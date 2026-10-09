@@ -44,3 +44,4 @@ ggml-cuda-re-instantiate-cuda-graphs-that-sat-idle-on-integrated-gpus.patch
 ggml-argmax-over-bf16-rounded-values.patch
 llama-bf16-rounded-argmax-for-batched-greedy-picks.patch
 ggml-cuda-honor-ggml_prec_f32-with-cublas_compute_32f_pedantic.patch
+ggml-cpu-run-the-fused-attention-op-on-the-cpu.patch
