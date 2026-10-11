@@ -27,6 +27,8 @@ sys.path.insert(0, str(ROOT))
 from conversion.asr import _pick_dtype
 from conversion.asr import convert as convert_asr
 from conversion.asr import reshape_for_emission
+from conversion.asr import detect_head_type
+from conversion.asr_aed import remap as remap_aed
 from conversion.diarization import is_high_resolution_v3
 from conversion.diarization import remap as remap_diarization
 from conversion.registry import (
@@ -64,7 +66,7 @@ from conversion.salm import q2_0_uses_top_level as salm_q2_0_uses_top_level
 from conversion.salm import reused_encoder as salm_reused_encoder
 from conversion.salm import stage as stage_salm
 from conversion.salm import tensor_rules as salm_tensor_rules
-from conversion.source import extract_archive
+from conversion.source import extract_archive, find_checkpoint_files
 
 
 class ConverterContractTest(unittest.TestCase):
@@ -203,6 +205,11 @@ class ConverterContractTest(unittest.TestCase):
                 "target": "nemo.collections.asr.modules.parallel_expert_encoder.ParallelExpertEncoderPT",
                 "asr_encoder_cfg": {},
             },
+            "canary": {
+                "target": "nemo.collections.asr.models.EncDecMultiTaskModel",
+                "encoder": {},
+                "transf_decoder": {},
+            },
             "pnc": {"target": "nemo.collections.nlp.models.PunctuationCapitalizationModel"},
             "tts": {"target": "nemo.collections.tts.models.magpietts.MagpieTTSModel"},
             "codec": {"target": "nemo.collections.tts.models.AudioCodecModel"},
@@ -213,7 +220,7 @@ class ConverterContractTest(unittest.TestCase):
                 checkpoint = self._checkpoint(root, expected, config)
                 request = ConversionRequest(source=str(checkpoint), outfile=root / "out.gguf")
                 actual, resolved = detect_architecture(request)
-                self.assertEqual(actual, expected)
+                self.assertEqual(actual, "asr" if expected == "canary" else expected)
                 self.assertEqual(resolved, checkpoint)
 
             salm = root / "salm"
@@ -937,6 +944,30 @@ class ConverterContractTest(unittest.TestCase):
             "learnable_sil_emb",
         )
         self.assertIsNone(remap_diarization("sortformer_modules.hidden_to_spks.weight"))
+
+    def test_canary_aed_contract_head_remapping_and_tokenizers(self) -> None:
+        self.assertEqual(detect_head_type({"transf_decoder": {}, "joint": {}}, {}), "aed")
+        self.assertEqual(
+            remap_aed("transf_decoder._embedding.token_embedding.weight"),
+            "transf_decoder.embedding.token_embedding.weight",
+        )
+        self.assertEqual(
+            remap_aed("transf_decoder._decoder.layers.0.second_sub_layer.key_net.weight"),
+            "transf_decoder.layers.0.second_sub_layer.key_net.weight",
+        )
+        self.assertEqual(remap_aed("log_softmax.mlp.layer0.bias"), "log_softmax.mlp.layer0.bias")
+        self.assertIsNone(remap_aed("transf_encoder.layers.0.weight"))
+        self.assertIsNone(remap_aed("preprocessor.featurizer.window"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # aggregate tokenizers ship one model per language: every one must be found
+            for name in ("spl_tokens_tokenizer.model", "en_tokenizer.model", "de_tokenizer.model"):
+                (root / name).write_bytes(b"")
+            files = find_checkpoint_files(root)
+            self.assertEqual(
+                sorted(p.name for p in files["tokenizers"]),
+                ["de_tokenizer.model", "en_tokenizer.model", "spl_tokens_tokenizer.model"],
+            )
 
     def test_archive_traversal_and_links_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
