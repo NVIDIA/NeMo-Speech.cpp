@@ -76,6 +76,7 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
             if (s < 0 || s >= max_slots_)
                 bad_slot = true;
         decode_sizes.push_back(static_cast<int>(slots.size()));
+        decode_slots.push_back(slots);
         if (fail_next_decode) {
             fail_next_decode = false;
             return false;
@@ -86,13 +87,15 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
     }
     void release(int slot) override { released.push_back(slot); }
     bool prefillSteps() const override { return prefill_steps; }
+    void segmentEnded(int slot) override { segments_ended.push_back(slot); }
 
     bool prefill_steps = true;
     int max_slots_;
     int prefills = 0, decodes = 0, max_rows = 0;
     bool duplicate_slots = false, bad_slot = false, fail_next_decode = false;
     int fail_prefill_slot = -2;
-    std::vector<int> prefill_slots, released, decode_sizes;
+    std::vector<int> prefill_slots, released, decode_sizes, segments_ended;
+    std::vector<std::vector<int>> decode_slots;
 };
 
 // A request with scripted segments of `frames[i]` steps each (the last step of a segment ends
@@ -427,6 +430,52 @@ main() {
         int rows = 0;
         for (int n : backend.decode_sizes) rows += n;
         expect(rows == 10 && backend.prefills == 3, "every step decoded, one prefill per segment");
+    }
+
+    // 5c. Prefill ahead (max_decode_rows < max_slots): decode steps never exceed the row cap, a
+    //     row that decodes keeps its place until its segment ends, waiting prefilled requests
+    //     fill freed rows, and a multi-segment request reports each segment end.
+    {
+        Log log;
+        FakeBackend backend(4);
+        backend.prefill_steps = false;
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 4;
+        cfg.max_decode_rows = 2;
+        cfg.max_prefills_per_iter = 4;
+        Scheduler sched(backend, cfg);
+        std::vector<std::shared_ptr<FakeRequest>> reqs;
+        std::vector<std::unique_ptr<Result>> results;
+        const std::vector<std::vector<int>> frames = {{4}, {6, 3}, {2}, {5}, {3}, {1}};
+        for (size_t i = 0; i < frames.size(); ++i) {
+            reqs.push_back(std::make_shared<FakeRequest>("a" + std::to_string(i), frames[i], log));
+            results.push_back(std::make_unique<Result>());
+            sched.submit(reqs.back(), done_into(*results.back()));
+        }
+        sched.runOnce();
+        expect(backend.prefills == 4, "every slot prefilled ahead in the first iteration");
+        sched.waitIdle();
+        for (auto& r : results) expect(r->ok, "prefilled-ahead requests completed");
+        int rows = 0;
+        for (int n : backend.decode_sizes) {
+            expect(n <= 2, "decode steps within the row cap");
+            rows += n;
+        }
+        expect(rows == 24, "every frame decoded once");
+        expect(!backend.duplicate_slots && !backend.bad_slot, "distinct valid slots per step");
+        expect(backend.segments_ended.size() == 1, "one segment end reported (the two-segment request)");
+        // a row that decoded stays in every step until its segment ends
+        bool kept = true;
+        for (size_t k = 1; k < backend.decode_slots.size(); ++k) {
+            for (int slot : backend.decode_slots[k - 1]) {
+                const auto& next = backend.decode_slots[k];
+                const bool in_next = std::find(next.begin(), next.end(), slot) != next.end();
+                const bool freed = std::count(backend.released.begin(), backend.released.end(), slot) > 0 ||
+                                   std::count(backend.segments_ended.begin(), backend.segments_ended.end(), slot) > 0;
+                kept = kept && (in_next || freed);
+            }
+        }
+        expect(kept, "decoding rows keep their place");
     }
 
     // 6. Threaded mode: many requests through the scheduler thread.

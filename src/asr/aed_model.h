@@ -91,7 +91,7 @@ class AedModel final : public AsrModel {
 
    private:
     void ensure_no_engine(const char* what) const;
-    void build_network(int slots, double memory_seconds);
+    void build_network(int slots, int decode_seats, double memory_seconds);
 
     AedConfig cfg_;
     AedTokenizer tokenizer_;

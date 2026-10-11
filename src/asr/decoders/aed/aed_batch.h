@@ -58,6 +58,7 @@ class AedBatchBackend final : public batching::IBackend<AedTraits> {
         const std::vector<int>& slots, const std::vector<const AedRowInput*>& rows,
         std::vector<AedRowOutput>& out) override;
     void release(int slot) override { net_.releaseSlot(slot); }
+    void segmentEnded(int slot) override { net_.releaseSeat(slot); }
 
    private:
     AedNetwork& net_;

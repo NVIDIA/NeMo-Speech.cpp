@@ -44,6 +44,9 @@ struct BatchingConfig {
     // Silence-pad offline utterances to this duration multiple so mixed
     // lengths share batch keys and graph shapes. 0 = off.
     int offline_bucket_ms = 0;
+    // Encoder-decoder (Canary) in-flight batching: requests whose audio is encoded ahead, in
+    // large batches, while they wait for a decode row. -1 = as many as the decode rows; 0 = off.
+    int encode_ahead_slots = -1;
 
     void Register(common::ParameterParser& p) {
         p.Register("enabled", &enabled, "Enable transparent dynamic batching");
@@ -62,6 +65,10 @@ struct BatchingConfig {
             "offline_bucket_ms", &offline_bucket_ms,
             "Pad offline utterances with silence to this duration multiple so "
             "mixed lengths batch together (0 = off)");
+        p.Register(
+            "encode_ahead_slots", &encode_ahead_slots,
+            "Canary: requests encoded ahead while they wait for a decode row (-1 = as many as the "
+            "decode rows, 0 = off)");
     }
 };
 

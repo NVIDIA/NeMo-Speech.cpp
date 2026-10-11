@@ -41,19 +41,24 @@ AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingC
     offline_fe_ = std::make_unique<MelSpectrogramExtractor>(fe_cfg_, nullptr, batching);
     apply_model_mel_basis(*offline_fe_);
 
-    build_network(batching.enabled ? std::max(1, std::min(batching.max_batch_size, batching.state_arena_slots)) : 1,
-                  kMaxSegmentSeconds);
+    const int rows = batching.enabled ? std::max(1, std::min(batching.max_batch_size, batching.state_arena_slots)) : 1;
+    const int ahead = rows > 1 ? (batching.encode_ahead_slots < 0 ? rows : batching.encode_ahead_slots) : 0;
+    build_network(rows + ahead, rows, kMaxSegmentSeconds);
 
+    // Encoder passes are efficient only on many segments. Without encode-ahead, freed slots gather
+    // (up to 8 decode steps, or until a quarter of the rows wait) into one prefill. With it, the
+    // waiting prefilled requests keep every decode row busy, so prefill gathers half of them.
     engine_cfg_.max_slots = net_->slots();
-    // Encoder passes are efficient only on many segments: let freed slots gather (up to 8 decode
-    // steps, or until a quarter of the slots wait) and prefill them all in one batch.
-    engine_cfg_.max_prefills_per_iter = net_->slots();
-    engine_cfg_.max_decode_steps_before_prefill = 8;
-    engine_cfg_.prefill_batch_min = std::max(1, net_->slots() / 4);
+    engine_cfg_.max_decode_rows = net_->decodeSeats();
+    engine_cfg_.max_prefills_per_iter = net_->decodeSeats();
+    engine_cfg_.max_decode_steps_before_prefill = ahead > 0 ? 32 : 8;
+    engine_cfg_.prefill_batch_min = std::max(1, ahead > 0 ? ahead / 2 : rows / 4);
     engine_cfg_.max_queue_depth = static_cast<size_t>(std::max(1, batching.max_queue_depth));
     GGMLF_LOG_INFO(
-        "[asr_model] canary decoder: %d layers, prompt %s, %zu languages, %d slot(s), %d-lane steps\n",
-        cfg_.n_layers, cfg_.prompt_format.c_str(), cfg_.languages.size(), net_->slots(), kStepLanes);
+        "[asr_model] canary decoder: %d layers, prompt %s, %zu languages, %d slot(s), %d decode row(s), "
+        "%d-lane steps\n",
+        cfg_.n_layers, cfg_.prompt_format.c_str(), cfg_.languages.size(), net_->slots(), net_->decodeSeats(),
+        kStepLanes);
 }
 
 AedModel::~AedModel() {
@@ -160,7 +165,7 @@ AedModel::transcribe_static(
     const std::vector<std::shared_ptr<AedRequest>>& requests, int batch, double* decode_seconds) {
     ensure_no_engine("static batching");
     std::lock_guard<std::mutex> lock(run_mu_);
-    batch = std::max(1, std::min(batch, net_->slots()));
+    batch = std::max(1, std::min(batch, net_->decodeSeats()));
     // Longest first, so each batch holds segments of similar length: less encoder padding and
     // fewer steps spent waiting on one long row. Results keep the callers' order.
     std::vector<std::shared_ptr<batching::IRequest<AedTraits>>> generic(requests.begin(), requests.end());
@@ -181,9 +186,10 @@ AedModel::transcribe_static(
 }
 
 void
-AedModel::build_network(int slots, double memory_seconds) {
+AedModel::build_network(int slots, int decode_seats, double memory_seconds) {
     AedNetwork::Options options;
     options.slots = slots;
+    options.decode_seats = decode_seats;
     options.step_lanes = kStepLanes;
     const size_t max_samples = static_cast<size_t>(memory_seconds * fe_cfg_.sample_rate);
     options.max_enc_frames = enc_cfg_.subsample_time_length(mel_frames(fe_cfg_, max_samples));
@@ -199,7 +205,7 @@ void
 AedModel::set_memory_seconds(double seconds) {
     ensure_no_engine("resizing the encoder memory");
     std::lock_guard<std::mutex> lock(run_mu_);
-    build_network(net_->slots(), std::max(seconds, kMaxSegmentSeconds));
+    build_network(net_->slots(), net_->decodeSeats(), std::max(seconds, kMaxSegmentSeconds));
 }
 
 AedResult
@@ -220,6 +226,8 @@ AedModel::set_engine_config(const batching::SchedulerConfig& config) {
     }
     engine_cfg_ = config;
     engine_cfg_.max_slots = std::min(std::max(1, config.max_slots), net_->slots());
+    const int rows = config.max_decode_rows > 0 ? config.max_decode_rows : engine_cfg_.max_slots;
+    engine_cfg_.max_decode_rows = std::min(rows, net_->decodeSeats());
 }
 
 AedScheduler&
@@ -240,7 +248,7 @@ AedModel::engine_stats() const {
 
 AedResult
 AedModel::recognize(const float* audio, size_t n_samples, const AedTask& task) {
-    if (!(batching_.enabled && net_->slots() > 1)) {
+    if (!(batching_.enabled && net_->decodeSeats() > 1)) {
         return transcribe(audio, n_samples, task);
     }
     std::string error;

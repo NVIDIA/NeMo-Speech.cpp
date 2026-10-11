@@ -103,11 +103,17 @@ class IBackend {
         std::vector<RowOutput>& out) = 0;
     // The slot's request left the batch.
     virtual void release(int slot) = 0;
+    // The slot's segment ended and another follows (prefilled later on the same slot).
+    virtual void segmentEnded(int slot) { (void)slot; }
 };
 
 struct SchedulerConfig {
-    // Requests decoding together (slots of the K/V arenas).
+    // Requests admitted together (slots of the K/V arenas).
     int max_slots = 8;
+    // Rows of one decode step; 0 = max_slots. Fewer than max_slots prefills requests ahead: they
+    // wait, prefilled, for a decode row (admission order), and prefill runs at once whenever a
+    // decode row would otherwise stay empty.
+    int max_decode_rows = 0;
     // Prefills the scheduler runs between two decode steps, and how many decode steps may run
     // back to back while requests wait for prefill.
     int max_prefills_per_iter = 2;
@@ -296,6 +302,7 @@ class Scheduler {
         int slot = -1;
         bool cancel = false;
         bool ended_ok = false;  // left the batch after its last segment (vs failed/cancelled)
+        bool stepping = false;  // decoded a step of its current segment: keeps its decode row
         RowInput row;
     };
     using EntryPtr = std::shared_ptr<Entry>;
@@ -419,6 +426,8 @@ class Scheduler {
         }
         if (more) {
             e->phase = Phase::Prefill;  // keeps its slot; the next prefill reseeds it
+            e->stepping = false;
+            backend_.segmentEnded(e->slot);
             return;
         }
         removeActive(e);
@@ -474,7 +483,7 @@ class Scheduler {
     // Applies a prefill's output: the request decodes next, ends its segment or failed.
     void applyOutput(const EntryPtr& e, const RowOutput& out) {
         if (!backend_.prefillSteps()) {
-            e->phase = Phase::Decode;  // its first step joins this iteration's decode step
+            e->phase = Phase::Decode;  // its first step joins a decode step
             return;
         }
         const StepStatus st = e->request->applyStep(out);
@@ -484,18 +493,20 @@ class Scheduler {
             endSegment(e);
         } else {
             e->phase = Phase::Decode;
+            e->stepping = true;
         }
     }
 
     bool runPrefills() {
         std::vector<EntryPtr> pending;
-        bool decoding = false;
+        int n_decoding = 0;
         for (const EntryPtr& e : active_) {
             if (e->phase == Phase::Prefill)
                 pending.push_back(e);
             else if (e->phase == Phase::Decode)
-                decoding = true;
+                ++n_decoding;
         }
+        const bool decoding = n_decoding > 0;
         if (pending.empty()) {
             return false;
         }
@@ -505,7 +516,8 @@ class Scheduler {
         if (decoding && decode_steps_since_prefill_ < config_.max_decode_steps_before_prefill) {
             const bool gathered = config_.prefill_batch_min > 0 && decode_steps_since_prefill_ >= 1 &&
                                   static_cast<int>(pending.size()) >= config_.prefill_batch_min;
-            if (!gathered) {
+            const bool ahead = decodeRows() < config_.max_slots;
+            if (!gathered && !(ahead && n_decoding < decodeRows())) {
                 return false;
             }
         }
@@ -572,10 +584,17 @@ class Scheduler {
     bool runDecode() {
         AddTime add_time{this, &Stats::decode_ms};
         std::vector<EntryPtr> batch;
-        const std::vector<EntryPtr> active = active_;
+        // Rows already decoding keep their place; the others take free rows in admission order.
+        std::vector<EntryPtr> active;
+        for (const EntryPtr& e : active_)
+            if (e->phase == Phase::Decode && e->stepping)
+                active.push_back(e);
+        for (const EntryPtr& e : active_)
+            if (e->phase == Phase::Decode && !e->stepping)
+                active.push_back(e);
         for (const EntryPtr& e : active) {
-            if (e->phase != Phase::Decode) {
-                continue;
+            if (static_cast<int>(batch.size()) >= decodeRows()) {
+                break;  // the rest wait for a row
             }
             e->row = RowInput{};
             const StepStatus st = e->request->prepareStep(e->row);
@@ -611,6 +630,7 @@ class Scheduler {
         }
         for (size_t i = 0; i < batch.size(); ++i) {
             const EntryPtr& e = batch[i];
+            e->stepping = true;
             const StepStatus st = e->request->applyStep(outs[i]);
             if (st == StepStatus::Failed) {
                 fail(e);
@@ -619,6 +639,10 @@ class Scheduler {
             }
         }
         return true;
+    }
+
+    int decodeRows() const {
+        return config_.max_decode_rows > 0 ? std::min(config_.max_decode_rows, config_.max_slots) : config_.max_slots;
     }
 
     Backend& backend_;

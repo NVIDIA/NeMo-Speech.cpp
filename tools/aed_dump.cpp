@@ -13,7 +13,8 @@
 //                [--slots S] [--stagger-ms M] [--cancel-every K] [--queue-depth Q] [--repeat R]
 //                [--threads T]  (CPU backend threads; default min(16, hardware threads))
 //                [--prefills-per-iter P] [--decode-steps-before-prefill D] [--prefill-batch-min N]
-//                (ifb scheduler; defaults from the model)
+//                [--encode-ahead A]  (ifb scheduler; defaults from the model; --slots S = decode rows,
+//                A extra slots encode ahead, default S)
 //       jobs.json: [{"id","wav","src","tgt","pnc","ts"}]
 //       out.json:  {"results":[{"id","ok","cancelled","rejected","ids","text","words","segments"}],
 //                   "decode_wall_s","audio_s","stats":{...}}
@@ -107,7 +108,7 @@ struct Loaded {
 };
 
 Loaded
-load(const std::string& path, bool cpu, int slots, int threads = 0) {
+load(const std::string& path, bool cpu, int slots, int threads = 0, int encode_ahead = 0) {
     ggml_runtime::Params params;
     params.use_gpu = !cpu;
     params.n_threads = threads > 0 ? threads
@@ -119,6 +120,7 @@ load(const std::string& path, bool cpu, int slots, int threads = 0) {
     batching.enabled = slots > 1;
     batching.max_batch_size = std::max(1, slots);
     batching.state_arena_slots = std::max(1, slots);
+    batching.encode_ahead_slots = encode_ahead;
     l.model = asr::AsrModel::load(*l.bm, path, batching);
     l.aed = dynamic_cast<asr::AedModel*>(l.model.get());
     if (!l.aed)
@@ -312,7 +314,8 @@ cmd_run(int argc, char** argv) {
     }
 
     const int slots = mode == "static" ? batch : (mode == "ifb" ? slots_opt : 1);
-    Loaded l = load(path, cpu, slots, threads);
+    // encode-ahead slots only serve in-flight batching
+    Loaded l = load(path, cpu, slots, threads, int_opt(argc, argv, "--encode-ahead", mode == "ifb" ? -1 : 0));
     std::vector<asr::AedResult> results(jobs.size());
     std::vector<char> cancelled(jobs.size(), 0), rejected(jobs.size(), 0);
     double wall = 0.0;
@@ -337,7 +340,6 @@ cmd_run(int argc, char** argv) {
                 results[i] = requests[i]->result();
     } else if (mode == "ifb") {
         nemo_speech::batching::SchedulerConfig cfg = l.aed->engine_config();
-        cfg.max_slots = slots;
         cfg.max_prefills_per_iter = int_opt(argc, argv, "--prefills-per-iter", cfg.max_prefills_per_iter);
         cfg.max_decode_steps_before_prefill =
             int_opt(argc, argv, "--decode-steps-before-prefill", cfg.max_decode_steps_before_prefill);
@@ -421,6 +423,7 @@ cmd_run(int argc, char** argv) {
         stats["rejected"] = static_cast<double>(st.rejected);
         stats["max_active"] = st.max_active;
         stats["prefill_ms"] = st.prefill_ms;
+        stats["slots"] = cfg.max_slots;
         stats["decode_ms"] = st.decode_ms;
     } else {
         throw std::runtime_error("unknown --mode " + mode);

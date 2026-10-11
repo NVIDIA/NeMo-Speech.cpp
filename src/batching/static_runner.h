@@ -65,6 +65,7 @@ class StaticBatchRunner {
             finish(r, false);
         } else if (more) {
             r.phase = Phase::Prefill;
+            backend_.segmentEnded(r.slot);
         } else {
             finish(r, true);
         }

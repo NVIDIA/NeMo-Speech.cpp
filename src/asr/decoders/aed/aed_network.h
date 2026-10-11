@@ -3,6 +3,10 @@
 // Canary (attention encoder-decoder) network: the FastConformer encoder and the Transformer
 // decoder in one Session, over per-slot K/V arenas (src/batching/slot_kv_arena.h).
 //
+// A slot holds a request's encoder memory (cross arena); a decode seat holds a decoding row's
+// self-attention cache. There may be fewer seats than slots: a segment is then encoded ahead into
+// its slot while it waits, and takes a free seat at its first step.
+//
 // Graphs:
 //   encode   one segment's mel -> encoder -> each decoder layer's cross-attention K/V, written
 //            into the segment's slot (its rows of the cross arena). Optionally returns the encoder
@@ -55,7 +59,10 @@ AedConfig load_aed_config(const ggml_runtime::GGUFLoader& loader);
 class AedNetwork {
    public:
     struct Options {
-        int slots = 1;            // decoding slots (requests in flight)
+        int slots = 1;            // request slots (each holds a segment's encoder memory)
+        // Rows decoding at once (self-attention caches); 0 = slots. With fewer seats than slots,
+        // segments are encoded ahead into their slots and take a seat at their first step.
+        int decode_seats = 0;
         int step_lanes = 8;       // lanes of every step graph
         int max_enc_frames = 0;   // encoder frames a segment may have (cross capacity - 1)
         int threads = 4;
@@ -73,6 +80,7 @@ class AedNetwork {
     AedNetwork& operator=(const AedNetwork&) = delete;
 
     int slots() const { return options_.slots; }
+    int decodeSeats() const { return options_.decode_seats; }
     int stepLanes() const { return options_.step_lanes; }
     int maxEncFrames() const { return options_.max_enc_frames; }
     const AedConfig& config() const { return cfg_; }
@@ -113,6 +121,8 @@ class AedNetwork {
     // Encoder frames in the slot's cross memory (0 before its segment is encoded).
     int slotEncoderFrames(int slot) const;
     void releaseSlot(int slot);
+    // Free the slot's decode seat (its segment ended); its encoder memory stays.
+    void releaseSeat(int slot);
 
     std::vector<ggml_runtime::Session*> sessions() const;
 
@@ -128,19 +138,23 @@ class AedNetwork {
     BatchInputs batchInputs(const std::vector<const float*>& mels, const std::vector<int>& n_frames) const;
     bool stepChunk(
         const StepRow* rows, int n, int32_t* ids, std::vector<std::vector<float>>* logits, size_t logit_base);
+    // The slot's decode seat, taking a free one at its first step (-1 when none is free).
+    int seatFor(int slot);
 
     ggml_runtime::BackendManager& bm_;
     EncoderConfig enc_cfg_;
     AedConfig cfg_;
     Options options_;
     int cross_capacity_ = 0;
-    std::unique_ptr<batching::SlotKvArena> self_;
-    std::unique_ptr<batching::SlotKvArena> cross_;
+    std::unique_ptr<batching::SlotKvArena> self_;   // per decode seat
+    std::unique_ptr<batching::SlotKvArena> cross_;  // per slot
+    std::vector<int> seat_of_;     // slot -> seat (-1 = none)
+    std::vector<int> free_seats_;
     std::unique_ptr<FastConformerEncoder> encoder_;
     std::unique_ptr<Root> root_;
     std::unique_ptr<ggml_runtime::Session> session_;
     // host staging
-    std::vector<int32_t> tokens_, positions_, lane_slots_, self_meta_, cross_meta_, unused_;
+    std::vector<int32_t> tokens_, positions_, lane_slots_, cross_lanes_, self_meta_, cross_meta_, unused_;
     std::vector<float> cross_mask_, logits_;
 };
 

@@ -79,7 +79,14 @@ One thread owns the model. Each iteration:
    prefill, or until `prefill_batch_min` requests wait (when set). Canary sets a
    budget of every slot, 8 steps and a quarter of the slots, so freed slots
    gather into one encoder pass.
-3. Runs one `decode` step for every request in the decode phase.
+3. Runs one `decode` step for every request in the decode phase, at most
+   `max_decode_rows` of them: rows already decoding first, then the others in
+   admission order. With fewer decode rows than slots, admitted requests are
+   prefilled ahead and wait for a row, and prefill runs at once whenever a row
+   would stay empty. Canary uses this (`encode_ahead_slots`, default: as many as
+   the decode rows): a slot holds a segment's encoder memory, a decode seat its
+   self-attention cache, so the encoder runs on large batches while every decode
+   row stays busy.
 4. Evicts the requests that ended. `finish()` or `abort()` runs on a short-lived
    finishing thread, so draining output (MagpieTTS's codec) never blocks the batch.
 
