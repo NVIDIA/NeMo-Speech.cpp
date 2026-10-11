@@ -23,14 +23,6 @@ layer_selected(const std::vector<int32_t>& layers, int layer) {
            std::find(layers.begin(), layers.end(), static_cast<int32_t>(layer)) != layers.end();
 }
 
-std::string
-self_arena_name(int layer) {
-    return "magpietts.batch.kv." + std::to_string(layer);
-}
-
-constexpr const char* kCrossK = "magpietts.batch.cross_k";
-constexpr const char* kCrossV = "magpietts.batch.cross_v";
-
 }  // namespace
 
 // Step graph of one bucket. Inputs (bucket B, lanes L = B or 2B):
@@ -40,9 +32,10 @@ constexpr const char* kCrossV = "magpietts.batch.cross_v";
 class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
    public:
     Module(
-        const magpietts_model& model, const MagpieLaneLayout& layout, int cache_len,
+        const magpietts_model& model, const batching::SlotKvArena& arena, int cache_len,
         int text_capacity)
-        : model_(model), layout_(layout), cache_len_(cache_len), text_capacity_(text_capacity) {
+        : model_(model), arena_(arena), layout_(arena.layout()), cache_len_(cache_len),
+          text_capacity_(text_capacity) {
         const magpietts_transformer& tr = model_.decoder;
         for (int il = 0; il < static_cast<int>(tr.layers.size()); ++il) {
             if (tr.layers[il].has_cross &&
@@ -79,19 +72,7 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
             for (ggml_tensor* tensor : layer.ff_proj) import(tensor);
             for (ggml_tensor* tensor : layer.ff_out) import(tensor);
         }
-        const magpietts_hparams& h = model_.hparams;
-        auto* tc = session->model_tensor_container.get();
-        for (int layer = 0; layer < h.n_dec_layer; ++layer) {
-            tc->create_tensor_3d(
-                self_arena_name(layer), GGML_TYPE_F32, static_cast<int64_t>(h.n_embd) * cache_len_,
-                layout_.arenaLanes(), 2);
-        }
-        const int64_t cross_dim = static_cast<int64_t>(tr.n_cross_head) * tr.n_cross_dhead;
-        // [cross_dim * text_capacity, layers, slots]: a slot's rows of every layer are one block.
-        tc->create_tensor_3d(
-            kCrossK, GGML_TYPE_F32, cross_dim * text_capacity_, h.n_dec_layer, layout_.arena_slots);
-        tc->create_tensor_3d(
-            kCrossV, GGML_TYPE_F32, cross_dim * text_capacity_, h.n_dec_layer, layout_.arena_slots);
+        arena_.defineTensors(session->model_tensor_container.get());
     }
 
     ggml_runtime::TensorBag build_graph(
@@ -130,10 +111,12 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
         }
         audio = ggml_scale(ctx, audio, 1.0f / static_cast<float>(h.stacked_audio_codebooks()));
         audio = ggml_add(ctx, audio, ggml_get_rows(ctx, tr.pos_emb, positions.tensor));
-        ggml_tensor* x = layout_.use_cfg ? ggml_concat(ctx, audio, audio, 1) : audio;  // [E, L]
+        const bool cfg = layout_.lanesPerSlot() == 2;
+        ggml_tensor* x = cfg ? ggml_concat(ctx, audio, audio, 1) : audio;  // [E, L]
 
-        auto cross_k = session->model_tensor_container->get_tensor_by_name(kCrossK).tensor;
-        auto cross_v = session->model_tensor_container->get_tensor_by_name(kCrossV).tensor;
+        auto* tc_model = session->model_tensor_container.get();
+        auto cross_k = tc_model->get_tensor_by_name(arena_.crossKName()).tensor;
+        auto cross_v = tc_model->get_tensor_by_name(arena_.crossVName()).tensor;
         ggml_tensor* prior_bias = ggml_reshape_4d(ctx, prior.tensor, TC, 1, 1, B);
         ggml_tensor* mask_bias = ggml_reshape_4d(ctx, mask.tensor, TC, 1, 1, B);
         ggml_tensor* alignment_sum = nullptr;
@@ -152,7 +135,7 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
             ggml_tensor* q = split_heads(0);
             ggml_tensor* k = split_heads(static_cast<size_t>(E) * element);
             ggml_tensor* v = split_heads(static_cast<size_t>(2 * E) * element);
-            auto arena = session->model_tensor_container->get_tensor_by_name(self_arena_name(il));
+            auto arena = tc_model->get_tensor_by_name(arena_.selfName(il));
 #if defined(NEMO_SPEECH_GGML_PATCHED)
             ggml_tensor* heads = ggml_fused_attn_cached(
                 ctx, q, k, v, nullptr, arena.tensor, lane_slots.tensor, cache_meta.tensor,
@@ -173,18 +156,15 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
                 // Text cross-attention for the conditional half only.
                 ggml_tensor* cond = ggml_view_2d(ctx, x, E, B, x->nb[1], 0);
                 ggml_tensor* uncond =
-                    layout_.use_cfg
-                        ? ggml_view_2d(ctx, x, E, B, x->nb[1], static_cast<size_t>(B) * x->nb[1])
+                    cfg ? ggml_view_2d(ctx, x, E, B, x->nb[1], static_cast<size_t>(B) * x->nb[1])
                         : nullptr;
                 ggml_tensor* query =
                     linear(ctx, layer.cross_q, layer_norm(ctx, cond, layer.norm_xattn_query));
                 ggml_tensor* qh = ggml_permute(
                     ctx, ggml_reshape_4d(ctx, query, cd_head, c_heads, 1, B), 0, 2, 1, 3);
-                auto gather = [&](ggml_tensor* arena_plane) {
-                    ggml_tensor* layer_rows = ggml_view_2d(
-                        ctx, arena_plane, cross_dim * TC, layout_.arena_slots,
-                        arena_plane->nb[2], static_cast<size_t>(il) * arena_plane->nb[1]);
-                    return ggml_get_rows(ctx, layer_rows, cross_slots.tensor);  // [CD*TC, B]
+                auto gather = [&](ggml_tensor* arena_plane) {  // [CD*TC, B]
+                    return batching::SlotKvArena::gatherCross(
+                        ctx, arena_plane, il, cross_dim * TC, layout_.arena_slots, cross_slots.tensor);
                 };
                 ggml_tensor* kh = ggml_permute(
                     ctx, ggml_reshape_4d(ctx, gather(cross_k), cd_head, c_heads, TC, B), 0, 2, 1,
@@ -242,20 +222,13 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
     }
 
     void set_data(ggml_runtime::Session* session) override {
-        auto* tc = session->model_tensor_container.get();
-        for (int layer = 0; layer < model_.hparams.n_dec_layer; ++layer) {
-            auto arena = tc->get_tensor_by_name(self_arena_name(layer));
-            ggml_backend_tensor_memset(arena.tensor, 0, 0, ggml_nbytes(arena.tensor));
-        }
-        for (const char* name : {kCrossK, kCrossV}) {
-            auto t = tc->get_tensor_by_name(name);
-            ggml_backend_tensor_memset(t.tensor, 0, 0, ggml_nbytes(t.tensor));
-        }
+        arena_.clear(session->model_tensor_container.get());
     }
 
    private:
     const magpietts_model& model_;
-    MagpieLaneLayout layout_;
+    const batching::SlotKvArena& arena_;
+    batching::LaneLayout layout_;
     int cache_len_ = 0;
     int text_capacity_ = 0;
     int alignment_layers_ = 0;
@@ -302,15 +275,8 @@ MagpieBatchDecoder::init(std::string* error) {
         return fail("missing audio embeddings");
     }
     layout_.arena_slots = config_.max_slots + 1;  // + dummy slot
-    layout_.use_cfg = config_.use_cfg;
-    buckets_ = config_.buckets;
-    std::sort(buckets_.begin(), buckets_.end());
-    buckets_.erase(std::remove_if(buckets_.begin(), buckets_.end(), [](int b) { return b < 1; }),
-                   buckets_.end());
-    buckets_.erase(std::unique(buckets_.begin(), buckets_.end()), buckets_.end());
-    if (buckets_.empty() || buckets_.back() < config_.max_slots) {
-        buckets_.push_back(config_.max_slots);
-    }
+    layout_.lanes_per_slot = config_.use_cfg ? 2 : 1;
+    buckets_ = batching::normalize_buckets(config_.buckets, config_.max_slots);
     const int stacking = std::max(1, static_cast<int>(h.frame_stacking_factor));
     const int steps = config_.max_decoder_positions > 0
                           ? config_.max_decoder_positions * stacking
@@ -326,7 +292,16 @@ MagpieBatchDecoder::init(std::string* error) {
     if (text_capacity_ < 1 || text_capacity_ > h.n_ctx) {
         return fail("text_capacity must be in [1, n_ctx]");
     }
-    slots_.assign(static_cast<size_t>(layout_.arena_slots), SlotState{});
+    batching::SlotKvArenaConfig arena_config;
+    arena_config.prefix = "magpietts.batch";
+    arena_config.n_layers = h.n_dec_layer;
+    arena_config.row_dim = h.n_embd;
+    arena_config.cache_len = cache_len_;
+    // [cross_dim * text_capacity, layers, slots]: a slot's rows of every layer are one block.
+    arena_config.cross_dim = static_cast<int64_t>(tr.n_cross_head) * tr.n_cross_dhead;
+    arena_config.cross_capacity = text_capacity_;
+    arena_config.layout = layout_;
+    arena_ = std::make_unique<batching::SlotKvArena>(arena_config);
 
     const bool gpu = magpietts_backend_is_cuda(model_.backend);
     ggml_runtime::Params params;
@@ -335,10 +310,11 @@ MagpieBatchDecoder::init(std::string* error) {
     try {
         backend_manager_ = gpu ? std::make_unique<ggml_runtime::BackendManager>(params, model_.backend)
                                : std::make_unique<ggml_runtime::BackendManager>(params);
-        module_ = std::make_unique<Module>(model_, layout_, cache_len_, text_capacity_);
+        module_ = std::make_unique<Module>(model_, *arena_, cache_len_, text_capacity_);
         session_ = std::make_unique<ggml_runtime::Session>(*backend_manager_, module_.get(), nullptr);
         session_->set_run_cache_capacity(buckets_.size() + 1);
         session_->setup();
+        arena_->bind(session_->model_tensor_container.get());
     }
     catch (const std::exception& e) {
         session_.reset();
@@ -347,27 +323,26 @@ MagpieBatchDecoder::init(std::string* error) {
         return fail(std::string("batched decoder setup failed: ") + e.what());
     }
     // the dummy slot pads steps: one valid (zero) cache row and one (zero) text row
-    SlotState& dummy = slots_[static_cast<size_t>(dummySlot())];
+    batching::SlotKvArena::SlotState& dummy = arena_->state(dummySlot());
     dummy.n_tokens = 1;
     dummy.valid = 1;
-    dummy.text_len = 1;
+    dummy.cross_len = 1;
     return true;
 }
 
 float*
 MagpieBatchDecoder::selfArena(int layer) const {
-    return static_cast<float*>(
-        session_->model_tensor_container->get_tensor_by_name(self_arena_name(layer)).tensor->data);
+    return static_cast<float*>(arena_->selfArena(layer)->data);
 }
 
 float*
 MagpieBatchDecoder::crossK() const {
-    return static_cast<float*>(session_->model_tensor_container->get_tensor_by_name(kCrossK).tensor->data);
+    return static_cast<float*>(arena_->crossK()->data);
 }
 
 float*
 MagpieBatchDecoder::crossV() const {
-    return static_cast<float*>(session_->model_tensor_container->get_tensor_by_name(kCrossV).tensor->data);
+    return static_cast<float*>(arena_->crossV()->data);
 }
 
 bool
@@ -375,48 +350,26 @@ MagpieBatchDecoder::seedSlot(int slot, const DecoderKvCache& cond, const Decoder
     if (!session_ || slot < 0 || slot >= dummySlot()) {
         return false;
     }
+    const bool cfg = layout_.lanesPerSlot() == 2;
     const int n = cond.n_tokens;
     if (n <= 0 || n > cache_len_ || cond.n_embd != model_.hparams.n_embd ||
         cond.n_layers != model_.hparams.n_dec_layer ||
-        (layout_.use_cfg && (!uncond || uncond->n_tokens != n || uncond->n_layers != cond.n_layers))) {
+        (cfg && (!uncond || uncond->n_tokens != n || uncond->n_layers != cond.n_layers))) {
         fprintf(stderr, "batched decoder: incompatible prefill caches for slot %d\n", slot);
         return false;
     }
-    // two views per copy: layers x lanes x {K, V}
-    ggml_init_params params = {
-        ggml_tensor_overhead() * static_cast<size_t>(8 * cond.n_layers + 8), nullptr, true};
-    ggml_context* ctx = ggml_init(params);
-    const size_t f = sizeof(float);
-    const size_t rows = static_cast<size_t>(n) * cond.n_embd;
-    const size_t src_layer_bytes = static_cast<size_t>(cond.n_ctx) * cond.n_embd * f;
-    const size_t dst_row0 = static_cast<size_t>(cache_len_ - n) * cond.n_embd * f;
-    const DecoderKvCache* sources[2] = {&cond, layout_.use_cfg ? uncond : nullptr};
-    const int lanes[2] = {layout_.condLane(slot), layout_.use_cfg ? layout_.uncondLane(slot) : -1};
+    const size_t src_layer_bytes = static_cast<size_t>(cond.n_ctx) * cond.n_embd * sizeof(float);
+    const DecoderKvCache* sources[2] = {&cond, cfg ? uncond : nullptr};
     for (int layer = 0; layer < cond.n_layers; ++layer) {
-        ggml_tensor* arena =
-            session_->model_tensor_container->get_tensor_by_name(self_arena_name(layer)).tensor;
-        for (int lane = 0; lane < 2; ++lane) {
-            if (!sources[lane]) {
-                continue;
-            }
-            for (int plane = 0; plane < 2; ++plane) {
-                ggml_tensor* src_base = plane == 0 ? sources[lane]->memory_k : sources[lane]->memory_v;
-                ggml_tensor* src =
-                    ggml_view_1d(ctx, src_base, static_cast<int64_t>(rows), layer * src_layer_bytes);
-                ggml_tensor* dst = ggml_view_1d(
-                    ctx, arena, static_cast<int64_t>(rows),
-                    plane * arena->nb[2] + static_cast<size_t>(lanes[lane]) * arena->nb[1] + dst_row0);
-                ggml_backend_view_init(src);
-                ggml_backend_view_init(dst);
-                ggml_backend_tensor_copy(src, dst);
+        for (int kind = 0; kind < 2; ++kind) {
+            if (sources[kind]) {
+                arena_->seedLane(
+                    layout_.lane(slot, kind), layer, sources[kind]->memory_k, sources[kind]->memory_v,
+                    layer * src_layer_bytes, n);
             }
         }
     }
-    ggml_free(ctx);
-    SlotState& s = slots_[static_cast<size_t>(slot)];
-    s.n_tokens = n;
-    s.valid = n;
-    s.ring_head = 0;
+    arena_->setSeeded(slot, n);
     return true;
 }
 
@@ -427,60 +380,39 @@ MagpieBatchDecoder::setSlotCross(int slot, const DecoderCrossKvCache& cross, int
         fprintf(stderr, "batched decoder: invalid cross cache for slot %d (text_len %d)\n", slot, text_len);
         return false;
     }
-    const int64_t cross_dim = cross.n_cross_dim;
     const int stride = cross.capacity > 0 ? cross.capacity : cross.text_len;
-    ggml_init_params params = {
-        ggml_tensor_overhead() * static_cast<size_t>(4 * cross.n_layers + 8), nullptr, true};
-    ggml_context* ctx = ggml_init(params);
-    const size_t f = sizeof(float);
-    for (const char* name : {kCrossK, kCrossV}) {
-        ggml_tensor* arena = session_->model_tensor_container->get_tensor_by_name(name).tensor;
-        ggml_tensor* src_base = name == kCrossK ? cross.memory_k : cross.memory_v;
-        for (int layer = 0; layer < cross.n_layers; ++layer) {
-            ggml_tensor* src = ggml_view_1d(
-                ctx, src_base, cross_dim * text_len,
-                static_cast<size_t>(layer) * stride * cross_dim * f);
-            ggml_tensor* dst = ggml_view_1d(
-                ctx, arena, cross_dim * text_len,
-                static_cast<size_t>(slot) * arena->nb[2] + static_cast<size_t>(layer) * arena->nb[1]);
-            ggml_backend_view_init(src);
-            ggml_backend_view_init(dst);
-            ggml_backend_tensor_copy(src, dst);
-        }
+    for (int layer = 0; layer < cross.n_layers; ++layer) {
+        arena_->copyCross(
+            slot, layer, cross.memory_k, cross.memory_v,
+            static_cast<size_t>(layer) * stride * cross.n_cross_dim * sizeof(float), text_len);
     }
-    ggml_free(ctx);
-    slots_[static_cast<size_t>(slot)].text_len = text_len;
+    arena_->setCrossLen(slot, text_len);
     return true;
 }
 
 void
 MagpieBatchDecoder::releaseSlot(int slot) {
-    if (slot >= 0 && slot < dummySlot()) {
-        slots_[static_cast<size_t>(slot)] = SlotState{};
-    }
+    arena_->release(slot);
 }
 
 int
 MagpieBatchDecoder::slotTokens(int slot) const {
-    return slot >= 0 && slot < static_cast<int>(slots_.size()) ? slots_[static_cast<size_t>(slot)].n_tokens : 0;
+    return slot >= 0 && slot < layout_.arena_slots ? arena_->state(slot).n_tokens : 0;
 }
 
 int
 MagpieBatchDecoder::slotRingHead(int slot) const {
-    return slots_.at(static_cast<size_t>(slot)).ring_head;
+    return arena_->state(slot).ring_head;
 }
 
 int
 MagpieBatchDecoder::slotValid(int slot) const {
-    return slots_.at(static_cast<size_t>(slot)).valid;
+    return arena_->state(slot).valid;
 }
 
 void
 MagpieBatchDecoder::advanceSlot(int slot) {
-    SlotState& s = slots_.at(static_cast<size_t>(slot));
-    ++s.n_tokens;
-    s.valid = std::min(cache_len_, s.valid + 1);
-    s.ring_head = (s.ring_head + 1) % cache_len_;
+    arena_->advance(slot);
 }
 
 bool
@@ -500,9 +432,6 @@ MagpieBatchDecoder::step(
     const int TC = text_capacity_;
     tokens_.assign(static_cast<size_t>(n_cb) * bucket, 0);
     positions_.assign(static_cast<size_t>(bucket), 0);
-    cross_slots_.assign(static_cast<size_t>(bucket), dummySlot());
-    lane_slots_.assign(static_cast<size_t>(L), 0);
-    cache_meta_.assign(static_cast<size_t>(L) * 2, 0);
     mask_.assign(static_cast<size_t>(TC) * bucket, kPadBias);
     prior_.assign(static_cast<size_t>(TC) * bucket, kPadBias);
     bool any_alignment = false;
@@ -515,8 +444,8 @@ MagpieBatchDecoder::step(
                 fprintf(stderr, "batched decoder: row %d has invalid slot %d\n", b, slot);
                 return false;
             }
-            const SlotState& s = slots_[static_cast<size_t>(slot)];
-            if (s.n_tokens <= 0 || !row.tokens || row.text_len <= 0 || row.text_len > s.text_len ||
+            const batching::SlotKvArena::SlotState& s = arena_->state(slot);
+            if (s.n_tokens <= 0 || !row.tokens || row.text_len <= 0 || row.text_len > s.cross_len ||
                 s.n_tokens >= h.n_ctx) {
                 fprintf(stderr, "batched decoder: row %d (slot %d) is not ready\n", b, slot);
                 return false;
@@ -526,18 +455,8 @@ MagpieBatchDecoder::step(
             }
             any_alignment = any_alignment || row.collect_alignment;
         }
-        const SlotState& s = slots_[static_cast<size_t>(slot)];
         const int text_len = real ? rows[static_cast<size_t>(b)].text_len : 1;
-        positions_[static_cast<size_t>(b)] = real ? s.n_tokens : 0;
-        cross_slots_[static_cast<size_t>(b)] = slot;
-        const int lane_count = layout_.lanesPerSlot();
-        for (int lane = 0; lane < lane_count; ++lane) {
-            const int col = lane * bucket + b;
-            lane_slots_[static_cast<size_t>(col)] =
-                lane == 0 ? layout_.condLane(slot) : layout_.uncondLane(slot);
-            cache_meta_[static_cast<size_t>(col)] = s.ring_head;
-            cache_meta_[static_cast<size_t>(L + col)] = s.valid;
-        }
+        positions_[static_cast<size_t>(b)] = real ? arena_->state(slot).n_tokens : 0;
         float* mask_row = mask_.data() + static_cast<size_t>(b) * TC;
         float* prior_row = prior_.data() + static_cast<size_t>(b) * TC;
         const std::vector<float>* p = real ? rows[static_cast<size_t>(b)].prior : nullptr;
@@ -548,6 +467,9 @@ MagpieBatchDecoder::step(
                                : 0.0f;
         }
     }
+    step_slots_.clear();
+    for (const MagpieBatchDecoderRow& row : rows) step_slots_.push_back(row.slot);
+    arena_->stepInputs(step_slots_, bucket, lane_slots_, cache_meta_, cross_slots_);
 
     using Input = ggml_runtime::Session::Input;
     std::vector<Input> inputs = {

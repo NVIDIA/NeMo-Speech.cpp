@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "batching/scheduler.h"
+
 namespace nemo_speech::tts {
 
 struct MagpieBatchConfig {
@@ -36,6 +38,15 @@ struct MagpieBatchConfig {
     int threads = 4;
     // Use the fused CUDA kernels (Q8_0 models on sm_80+) when available.
     bool use_fused_kernels = true;
+
+    batching::SchedulerConfig schedulerConfig() const {
+        batching::SchedulerConfig c;
+        c.max_slots = max_slots;
+        c.max_prefills_per_iter = max_prefills_per_iter;
+        c.max_decode_steps_before_prefill = max_decode_steps_before_prefill;
+        c.max_queue_depth = max_queue_depth;
+        return c;
+    }
 };
 
 }  // namespace nemo_speech::tts

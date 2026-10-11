@@ -372,6 +372,7 @@ endif()
 
 add_subdirectory(src/runtime/ggml)
 add_subdirectory(src/common)
+add_subdirectory(src/batching)
 if(NEMO_SPEECH_BUILD_HTTP)
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib/httplib.h")
         message(FATAL_ERROR

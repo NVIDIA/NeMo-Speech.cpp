@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// MagpieBatchScheduler with a fake backend and scripted requests (no model): admission order,
-// the slot bound, eviction and slot reuse, the prefill budget, longform re-prefill on the same
-// slot, cancellation, queue-depth rejection and failure handling.
+// The shared in-flight batching Scheduler with a fake backend and scripted requests (no model):
+// admission order, the slot bound, eviction and slot reuse, the prefill budget, multi-segment
+// re-prefill on the same slot, batched prefill, cancellation, queue-depth rejection and failure
+// handling.
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -13,10 +14,10 @@
 #include <string>
 #include <vector>
 
-#include "tts/magpietts/batch/batch_scheduler.h"
+#include "batching/scheduler.h"
 
-namespace tts = nemo_speech::tts;
-using Status = tts::IMagpieBatchRequest::Status;
+namespace batching = nemo_speech::batching;
+using Status = batching::StepStatus;
 
 namespace {
 
@@ -30,6 +31,19 @@ expect(bool cond, const std::string& what) {
     }
 }
 
+struct FakeRowInput {
+    int frame_index = 0;
+};
+struct FakeRowOutput {
+    std::vector<int32_t> codes;
+};
+struct FakeTraits {
+    using RowInput = FakeRowInput;
+    using RowOutput = FakeRowOutput;
+    static const char* name() { return "fake"; }
+};
+using Scheduler = batching::Scheduler<FakeTraits>;
+
 struct Log {
     std::mutex mutex;
     std::vector<std::string> events;
@@ -39,10 +53,10 @@ struct Log {
     }
 };
 
-class FakeBackend final : public tts::IMagpieBatchBackend {
+class FakeBackend final : public batching::IBackend<FakeTraits> {
    public:
     explicit FakeBackend(int max_slots) : max_slots_(max_slots) {}
-    bool prefill(int slot, const tts::MagpieBatchRowInput& row, tts::MagpieBatchRowOutput& out) override {
+    bool prefill(int slot, const FakeRowInput& row, FakeRowOutput& out) override {
         ++prefills;
         prefill_slots.push_back(slot);
         if (fail_prefill_slot == slot)
@@ -51,8 +65,8 @@ class FakeBackend final : public tts::IMagpieBatchBackend {
         return true;
     }
     bool decode(
-        const std::vector<int>& slots, const std::vector<const tts::MagpieBatchRowInput*>& rows,
-        std::vector<tts::MagpieBatchRowOutput>& out) override {
+        const std::vector<int>& slots, const std::vector<const FakeRowInput*>& rows,
+        std::vector<FakeRowOutput>& out) override {
         ++decodes;
         max_rows = std::max(max_rows, static_cast<int>(slots.size()));
         std::set<int> distinct(slots.begin(), slots.end());
@@ -79,9 +93,9 @@ class FakeBackend final : public tts::IMagpieBatchBackend {
     std::vector<int> prefill_slots, released, decode_sizes;
 };
 
-// A request with scripted text chunks of `frames[i]` frames each (the last frame of a chunk ends
+// A request with scripted segments of `frames[i]` steps each (the last step of a segment ends
 // it, like an EOS).
-class FakeRequest final : public tts::IMagpieBatchRequest {
+class FakeRequest final : public batching::IRequest<FakeTraits> {
    public:
     FakeRequest(std::string name, std::vector<int> frames, Log& log)
         : name_(std::move(name)), frames_(std::move(frames)), log_(log) {}
@@ -90,23 +104,23 @@ class FakeRequest final : public tts::IMagpieBatchRequest {
         started = true;
         return !fail_start;
     }
-    bool beginTextChunk() override {
+    bool beginSegment() override {
         step_ = 0;
         ++chunks_begun;
         return true;
     }
-    Status prepareStep(tts::MagpieBatchRowInput& row) override {
+    Status prepareStep(FakeRowInput& row) override {
         row.frame_index = frame_++;
         return Status::Continue;
     }
-    Status applyStep(const tts::MagpieBatchRowOutput& out) override {
+    Status applyStep(const FakeRowOutput& out) override {
         if (out.codes.size() != 1)
             return Status::Failed;
         ++frames_done;
         ++step_;
-        return step_ >= frames_[static_cast<size_t>(chunk_)] ? Status::EndChunk : Status::Continue;
+        return step_ >= frames_[static_cast<size_t>(chunk_)] ? Status::EndSegment : Status::Continue;
     }
-    bool endTextChunk(bool& more) override {
+    bool endSegment(bool& more) override {
         ++chunk_;
         more = chunk_ < static_cast<int>(frames_.size());
         return true;
@@ -136,7 +150,7 @@ struct Result {
     std::atomic<bool> ok{false};
 };
 
-tts::MagpieBatchScheduler::Done
+Scheduler::Done
 done_into(Result& r) {
     return [&r](bool ok) {
         r.ok = ok;
@@ -152,10 +166,10 @@ main() {
     {
         Log log;
         FakeBackend backend(2);
-        tts::MagpieBatchConfig cfg;
+        batching::SchedulerConfig cfg;
         cfg.max_slots = 2;
         cfg.max_decode_steps_before_prefill = 0;
-        tts::MagpieBatchScheduler sched(backend, cfg);
+        Scheduler sched(backend, cfg);
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         const int lengths[5] = {3, 8, 2, 5, 4};
@@ -179,7 +193,7 @@ main() {
         }
         expect(backend.max_rows <= 2 && !backend.duplicate_slots && !backend.bad_slot, "slot bound");
         expect(backend.released.size() == 5, "every slot released once per request");
-        const tts::MagpieBatchStats st = sched.stats();
+        const batching::Stats st = sched.stats();
         expect(st.completed == 5 && st.active == 0 && st.queued == 0 && st.max_active == 2, "stats after drain");
         // r0 (3 frames) ends first: r2 must take its slot while r1 is still decoding
         expect(backend.prefill_slots.size() == 5 && backend.prefill_slots[2] == backend.prefill_slots[0],
@@ -191,11 +205,11 @@ main() {
     {
         Log log;
         FakeBackend backend(8);
-        tts::MagpieBatchConfig cfg;
+        batching::SchedulerConfig cfg;
         cfg.max_slots = 8;
         cfg.max_prefills_per_iter = 1;
         cfg.max_decode_steps_before_prefill = 3;
-        tts::MagpieBatchScheduler sched(backend, cfg);
+        Scheduler sched(backend, cfg);
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         for (int i = 0; i < 4; ++i) {
@@ -223,13 +237,13 @@ main() {
         for (auto& r : results) expect(r->ok, "budgeted requests completed");
     }
 
-    // 3. Longform: a request with three chunks re-prefills on its own slot.
+    // 3. Multi-segment: a request with three segments re-prefills on its own slot.
     {
         Log log;
         FakeBackend backend(2);
-        tts::MagpieBatchConfig cfg;
+        batching::SchedulerConfig cfg;
         cfg.max_slots = 2;
-        tts::MagpieBatchScheduler sched(backend, cfg);
+        Scheduler sched(backend, cfg);
         auto longform = std::make_shared<FakeRequest>("long", std::vector<int>{4, 6, 3}, log);
         auto other = std::make_shared<FakeRequest>("other", std::vector<int>{10}, log);
         Result r1, r2;
@@ -252,10 +266,10 @@ main() {
     {
         Log log;
         FakeBackend backend(1);
-        tts::MagpieBatchConfig cfg;
+        batching::SchedulerConfig cfg;
         cfg.max_slots = 1;
         cfg.max_queue_depth = 3;
-        tts::MagpieBatchScheduler sched(backend, cfg);
+        Scheduler sched(backend, cfg);
         auto a = std::make_shared<FakeRequest>("a", std::vector<int>{50}, log);
         auto b = std::make_shared<FakeRequest>("b", std::vector<int>{5}, log);
         auto c = std::make_shared<FakeRequest>("c", std::vector<int>{5}, log);
@@ -281,9 +295,9 @@ main() {
     {
         Log log;
         FakeBackend backend(2);
-        tts::MagpieBatchConfig cfg;
+        batching::SchedulerConfig cfg;
         cfg.max_slots = 2;
-        tts::MagpieBatchScheduler sched(backend, cfg);
+        Scheduler sched(backend, cfg);
         auto bad_start = std::make_shared<FakeRequest>("bad", std::vector<int>{3}, log);
         bad_start->fail_start = true;
         auto x = std::make_shared<FakeRequest>("x", std::vector<int>{6}, log);
@@ -302,13 +316,68 @@ main() {
         expect(x->aborted && y->aborted, "failed requests are aborted");
         expect(sched.stats().active == 0, "no request left active");
     }
-    // 5. Threaded mode: many requests through the scheduler thread.
+    // 5. Batched prefill: the iteration's prefills reach the backend as one prefillBatch call
+    //    (within the budget); a row whose prefill fails fails alone.
+    {
+        class BatchPrefillBackend final : public batching::IBackend<FakeTraits> {
+           public:
+            bool batchesPrefill() const override { return true; }
+            bool prefill(int, const FakeRowInput&, FakeRowOutput&) override {
+                single = true;
+                return false;
+            }
+            void prefillBatch(
+                const std::vector<int>& slots, const std::vector<const FakeRowInput*>& rows,
+                std::vector<FakeRowOutput>& out, std::vector<char>& ok) override {
+                batch_sizes.push_back(static_cast<int>(slots.size()));
+                out.assign(rows.size(), FakeRowOutput{});
+                ok.assign(rows.size(), 1);
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    out[i].codes.assign(1, rows[i]->frame_index);
+                    if (slots[i] == fail_slot)
+                        ok[i] = 0;
+                }
+            }
+            bool decode(
+                const std::vector<int>&, const std::vector<const FakeRowInput*>& rows,
+                std::vector<FakeRowOutput>& out) override {
+                out.resize(rows.size());
+                for (size_t i = 0; i < rows.size(); ++i) out[i].codes.assign(1, rows[i]->frame_index);
+                return true;
+            }
+            void release(int) override {}
+            bool single = false;
+            int fail_slot = 1;
+            std::vector<int> batch_sizes;
+        };
+        Log log;
+        BatchPrefillBackend backend;
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 4;
+        cfg.max_prefills_per_iter = 3;
+        Scheduler sched(backend, cfg);
+        std::vector<std::shared_ptr<FakeRequest>> reqs;
+        std::vector<std::unique_ptr<Result>> results;
+        for (int i = 0; i < 4; ++i) {
+            reqs.push_back(std::make_shared<FakeRequest>("b" + std::to_string(i), std::vector<int>{4}, log));
+            results.push_back(std::make_unique<Result>());
+            sched.submit(reqs.back(), done_into(*results.back()));
+        }
+        sched.runOnce();
+        expect(!backend.single, "prefill goes through prefillBatch");
+        expect(backend.batch_sizes.size() == 1 && backend.batch_sizes[0] == 3, "three prefills in one batch");
+        sched.waitIdle();
+        expect(results[0]->ok && !results[1]->ok && results[2]->ok && results[3]->ok,
+               "only the row whose prefill failed fails");
+        expect(reqs[1]->aborted, "the failed row is aborted");
+    }
+    // 6. Threaded mode: many requests through the scheduler thread.
     {
         Log log;
         FakeBackend backend(4);
-        tts::MagpieBatchConfig cfg;
+        batching::SchedulerConfig cfg;
         cfg.max_slots = 4;
-        tts::MagpieBatchScheduler sched(backend, cfg);
+        Scheduler sched(backend, cfg);
         sched.start();
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;

@@ -166,6 +166,7 @@ if(TARGET nemo_speech_cli)
     endif()
 endif()
 
+add_subdirectory(batching)
 if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR)
     add_subdirectory(asr)
 endif()

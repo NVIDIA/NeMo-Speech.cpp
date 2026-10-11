@@ -63,13 +63,16 @@ noise, but not bit for bit.
 
 ## Architecture
 
-All files are in `src/tts/magpietts/batch/` unless noted.
+The scheduler, the slot pool and the K/V arena layout are the shared batching
+library in `src/batching/` ([`batching.md`](batching.md)). MagpieTTS supplies
+its step rows and the model side. All files below are in
+`src/tts/magpietts/batch/` unless noted.
 
 | file | role |
 |---|---|
-| `batch_scheduler.*` | the scheduler thread: admission (FCFS), prefill budget, batched decode, eviction, cancellation, finishing threads |
-| `slot_pool.*` | slot ownership, planar lane layout (`[cond_0..cond_{B-1} \| uncond_0..uncond_{B-1}]`), bucket choice |
-| `batch_decoder.*` | slot arenas (self-attention ring caches per lane, cross-attention rows per slot) and the ggml step graph |
+| `batch_scheduler.h` | MagpieTTS rows (`MagpieBatchRowInput` / `MagpieBatchRowOutput`) of the shared `batching::Scheduler`: admission (FCFS), prefill budget, batched decode, eviction, cancellation, finishing threads |
+| `src/batching/slot_pool.h` | slot ownership, planar lane layout (`[cond_0..cond_{B-1} \| uncond_0..uncond_{B-1}]`, two lanes per slot with CFG), bucket choice |
+| `batch_decoder.*` | the ggml step graph over a `batching::SlotKvArena` (self-attention ring caches per lane, cross-attention rows per slot) |
 | `batch_lt.*` | the ggml batched local transformer with per-row host sampling |
 | `batch_backend.*` | prefill into shared scratch caches and the handoff to a slot; batched steps on the fused kernels or the graphs |
 | `batch_request.h` + `magpietts.cpp` | the request adapter: `MagpieRequestRunner` in engine mode, so the per-request logic is the serial runtime's |

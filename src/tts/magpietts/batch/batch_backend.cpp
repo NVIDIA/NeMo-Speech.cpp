@@ -388,7 +388,7 @@ MagpieBatchModelBackend::decode(
         return decodeFused(slots, rows, out);
     }
     const int n = static_cast<int>(rows.size());
-    const int bucket = magpie_batch_bucket(decoder_.buckets(), n);
+    const int bucket = batching::bucket_for(decoder_.buckets(), n);
     if (n < 1 || static_cast<int>(slots.size()) != n || bucket < 0) {
         return false;
     }
@@ -523,7 +523,7 @@ MagpieBatchModelBackend::decodeFused(
     if (B < 1 || B > f.max_rows || static_cast<int>(slots.size()) != B) {
         return false;
     }
-    const MagpieLaneLayout& layout = decoder_.layout();
+    const batching::LaneLayout& layout = decoder_.layout();
     int32_t* tokens = f.in<int32_t>(f.off_tokens);
     int32_t* positions = f.in<int32_t>(f.off_positions);
     int32_t* arena_lane = f.in<int32_t>(f.off_arena_lane);
@@ -548,7 +548,7 @@ MagpieBatchModelBackend::decodeFused(
         text_len[b] = r.text_len;
         for (int lane = 0; lane < lanes_per; ++lane) {
             const int l = lane * B + b;
-            arena_lane[l] = lane == 0 ? layout.condLane(slot) : layout.uncondLane(slot);
+            arena_lane[l] = layout.lane(slot, lane);
             ring[l] = decoder_.slotRingHead(slot);
             valid[l] = decoder_.slotValid(slot);
         }

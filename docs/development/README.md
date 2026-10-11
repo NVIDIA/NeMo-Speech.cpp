@@ -9,6 +9,9 @@ the server want [ASR configuration](../asr/configuration.md),
 
 - [`diagnostics.md`](diagnostics.md) - build switches, runtime knobs, and
   `check_backend_coverage` for catching silent CPU fallbacks on a new backend.
+- [`batching.md`](batching.md) - the shared static and in-flight batching
+  library for autoregressive decoders (Canary, MagpieTTS): scheduler, static
+  runner, slot pool and K/V arenas.
 - [`asr-batching.md`](asr-batching.md) - exact-shape neural microbatching and
   indexed streaming-state arenas.
 - [`tts-batching.md`](tts-batching.md) - MagpieTTS in-flight batching: the

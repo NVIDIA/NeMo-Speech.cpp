@@ -1,0 +1,120 @@
+# Batching autoregressive decoders
+
+`src/batching/` holds the model-agnostic part of batched autoregressive
+decoding. Two engines use it:
+
+- MagpieTTS in-flight batching ([`tts-batching.md`](tts-batching.md)).
+- Canary (AED speech recognition and translation): static and in-flight
+  batching, see the Canary section of [`../asr/models.md`](../asr/models.md).
+
+A model plugs in two small interfaces and gets both an in-flight (continuous)
+scheduler and a static batch runner. It also gets a per-slot K/V arena layout
+that a fused cached-attention op can read without moving any K/V when requests
+join or leave.
+
+This is separate from the exact-shape neural microbatching in
+[`asr-batching.md`](asr-batching.md). That batcher groups concurrent encoder
+and RNNT stage calls that already have identical shapes. It does not schedule
+token-by-token decoding.
+
+## Pieces
+
+| file | what |
+|---|---|
+| `slot_pool.h` | `SlotPool`: slots `[0, max_slots)` plus a reserved dummy slot that pads a step to its bucket. `LaneLayout`: lanes per slot, planar by lane kind (MagpieTTS CFG uses 2, Canary 1). `bucket_for` / `normalize_buckets`: fixed graph shapes. |
+| `scheduler.h` | `Scheduler<Traits>`: the in-flight scheduler thread. Also defines the `IRequest<Traits>` / `IBackend<Traits>` interfaces, `SchedulerConfig` and `Stats`. |
+| `static_runner.h` | `StaticBatchRunner<Traits>`: groups of up to `batch` requests, prefilled together and decoded in lockstep. Same interfaces as the scheduler. |
+| `blocking.h` | `submit_and_wait`: a blocking call over the asynchronous submit, used by server threads. |
+| `slot_kv_arena.*` | `SlotKvArena`: per-lane circular self-attention caches and per-slot cross-attention memory, plus the step inputs for `ggml_fused_attn_cached` and `ggml_get_rows`. |
+
+`Traits` names a model's step rows:
+
+```cpp
+struct MyTraits {
+    using RowInput = ...;    // what a request feeds into one step (prefill fields on a segment's first)
+    using RowOutput = ...;   // what the step produced for it
+    static const char* name();  // log / NVTX label
+};
+```
+
+## The interfaces
+
+A request is a sequence of **segments**: MagpieTTS text chunks, or Canary
+long-audio segments. Each segment starts with a prefill on the request's slot
+and then decodes step by step.
+
+`IRequest<Traits>` is called on the scheduler thread, except `finish` and
+`abort`. It has these methods:
+- `start()`
+- `beginSegment()`
+- `prepareStep(RowInput&)`
+- `applyStep(const RowOutput&)`, which returns `Continue`, `EndSegment` or `Failed`
+- `endSegment(bool& more)`
+- `finish()`
+- `abort()`
+
+`IBackend<Traits>` has these methods:
+- `prefill(slot, row, out)`: runs a segment's prefill and its first step.
+- `prefillBatch(slots, rows, outs, ok)` with `batchesPrefill()`: by default,
+  `batchesPrefill()` is false and the runners prepare and `prefill` one request
+  at a time. A row may then point at shared state that the next request's
+  `beginSegment` overwrites; MagpieTTS's text encoder output is one example.
+  Canary overrides both to run one batched encoder pass over the admitted
+  segments, so its rows own their inputs.
+- `decode(slots, rows, outs)`: one batched step.
+- `release(slot)`.
+
+Both runners call exactly these methods in the same order for a request. So a
+model's static and in-flight paths share every line of model code, and a fake
+backend tests the scheduling logic without a model (`tests/cpp/batching/`).
+
+## In-flight scheduler
+
+One thread owns the model. Each iteration:
+
+1. Admits queued requests first-come first-served into free slots, and calls `start()`.
+2. Prefills up to `max_prefills_per_iter` requests whose segment starts, as one
+   `prefillBatch` call when the backend batches prefill. While other requests decode, this waits until
+   `max_decode_steps_before_prefill` decode steps have run since the last
+   prefill.
+3. Runs one `decode` step for every request in the decode phase.
+4. Evicts the requests that ended. `finish()` or `abort()` runs on a short-lived
+   finishing thread, so draining output (MagpieTTS's codec) never blocks the batch.
+
+Cancellation, queue-depth rejection and per-row failures affect only their own
+request. `Stats` counts decode steps and rows (the mean batch is rows / steps),
+prefills, and the time spent in each phase.
+
+## K/V arena layout
+
+```
+self-attention, per layer:  [row_dim * cache_len, lanes, 2]   (plane 0 = K, plane 1 = V)
+cross-attention:            [cross_dim * cross_capacity, layers, slots]   (one tensor for K, one for V)
+```
+
+- **Self-attention cache.** A lane's cache is a ring. Logical row `j` is at
+  physical `(ring_head + j) % cache_len`, oldest first. A seeded prefill of `n`
+  rows sits in the last `n` physical rows with `ring_head = 0`.
+- **Step inputs.** Each step passes `lane_slots` and `cache_meta` (ring heads,
+  then valid lengths). `ggml_fused_attn_cached` attends the newest `valid` rows
+  plus the new one, and appends the new K/V at `ring_head`. The caller then calls
+  `advance(slot)`.
+- **Cross-attention memory** is gathered per step row with `ggml_get_rows` on
+  `cross_slots`. Rows past a slot's `cross_len` are masked by the model.
+- **Dummy slot.** It pads a step to the bucket size, with one zero row of each.
+
+The CPU and CUDA forwards of `ggml_fused_attn_cached` come from the project's
+ggml patches, so batched decoders need `NEMO_SPEECH_GGML_PATCHED`.
+
+## Adding a model
+
+1. Define `Traits` and the row types.
+2. Write the batched step over a `SlotKvArena`.
+   - Declare the tensors in `Module::define_tensors` with `defineTensors`, zero
+     them in `set_data` with `clear`, and call `bind` after `Session::setup`.
+   - Seed slots from the model's serial prefill (`seedLane` + `setSeeded`,
+     `copyCross` + `setCrossLen`), or decode the prompt through the step itself.
+3. Implement `IBackend` and an `IRequest` adapter that reuses the serial runtime's
+   per-request logic. Batched and serial runs then share the same token logic.
+4. Test the request and backend under `StaticBatchRunner` and `Scheduler`,
+   against the serial path.

@@ -259,7 +259,7 @@ main(int argc, char** argv) {
         }
         if (rows.empty())
             continue;
-        const int bucket = tts::magpie_batch_bucket(batch.buckets(), static_cast<int>(rows.size()) + 1);
+        const int bucket = nemo_speech::batching::bucket_for(batch.buckets(), static_cast<int>(rows.size()) + 1);
         ggml_runtime::DeviceTensor hidden;
         std::vector<std::vector<float>> align;
         if (!batch.step(rows, bucket, hidden, align)) {

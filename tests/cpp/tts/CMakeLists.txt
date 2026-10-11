@@ -37,15 +37,9 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
         SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
-# In-flight batching: slot pool / bucket logic, and the batched decoder step against the serial
-# decoder (needs a model: NEMO_SPEECH_TEST_TTS_MODEL, skipped otherwise).
-add_executable(test_magpietts_slot_pool test_magpietts_slot_pool.cpp)
-target_link_libraries(test_magpietts_slot_pool PRIVATE nemo_speech_tts_magpietts)
-add_test(NAME magpietts_slot_pool COMMAND test_magpietts_slot_pool)
-add_executable(test_magpietts_batch_scheduler test_magpietts_batch_scheduler.cpp)
-target_link_libraries(test_magpietts_batch_scheduler PRIVATE nemo_speech_tts_magpietts Threads::Threads)
-add_test(NAME magpietts_batch_scheduler COMMAND test_magpietts_batch_scheduler)
-set_tests_properties(magpietts_batch_scheduler PROPERTIES TIMEOUT 120)
+# In-flight batching: the batched decoder step against the serial decoder (needs a model:
+# NEMO_SPEECH_TEST_TTS_MODEL, skipped otherwise). The slot pool and scheduler tests live in
+# tests/cpp/batching (shared library).
 if(NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_magpietts_batch_decoder test_magpietts_batch_decoder.cpp)
     target_link_libraries(test_magpietts_batch_decoder PRIVATE nemo_speech_tts_magpietts)

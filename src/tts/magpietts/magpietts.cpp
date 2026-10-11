@@ -1177,7 +1177,7 @@ class MagpieRequestRunner {
                     if (status == StepStatus::Failed) {
                         return false;
                     }
-                    if (status == StepStatus::EndChunk) {
+                    if (status == StepStatus::EndSegment) {
                         break;
                     }
                 }
@@ -1286,7 +1286,7 @@ class MagpieRequestRunner {
         const magpietts_hparams& h = state_.h;
         MagpieTextChunkState& chunk = state_.chunk;
         if (chunk.step >= chunk.max_decoder_positions) {
-            return StepStatus::EndChunk;
+            return StepStatus::EndSegment;
         }
         pending_ = MagpieStepOutput{};
         const StepStatus status = beginStep(pending_);
@@ -1849,7 +1849,7 @@ class MagpieRequestRunner {
         }
         out.frames_remaining = h.max_decoder_steps - step * h.frame_stacking_factor;
         if (out.frames_remaining <= 0) {
-            return StepStatus::EndChunk;
+            return StepStatus::EndSegment;
         }
         if (codec_worker_->is_failed()) {
             codec_worker_->join();
@@ -2230,10 +2230,10 @@ class MagpieRequestRunner {
                     attention_prior.lastAttendedRelative(), text_len,
                     chunk.suppressed_nonfinal_frames);
             }
-            return StepStatus::EndChunk;
+            return StepStatus::EndSegment;
         }
         if (terminate_after_frame) {
-            return StepStatus::EndChunk;
+            return StepStatus::EndSegment;
         }
         return StepStatus::Continue;
     }
@@ -2394,7 +2394,7 @@ class MagpieBatchRequestAdapter final : public IMagpieBatchRequest {
 
     bool start() override { return runner_->engineStart(); }
 
-    bool beginTextChunk() override {
+    bool beginSegment() override {
         const auto& chunks = runner_->state().token_chunks;
         while (next_chunk_ < chunks.size() && chunks[next_chunk_].empty()) {
             ++next_chunk_;
@@ -2408,7 +2408,7 @@ class MagpieBatchRequestAdapter final : public IMagpieBatchRequest {
     Status prepareStep(MagpieBatchRowInput& row) override { return runner_->enginePrepare(row); }
     Status applyStep(const MagpieBatchRowOutput& out) override { return runner_->engineApply(out); }
 
-    bool endTextChunk(bool& more) override {
+    bool endSegment(bool& more) override {
         if (!runner_->engineEndChunk()) {
             return false;
         }

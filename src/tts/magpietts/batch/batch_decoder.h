@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Batched MagpieTTS decoder step over per-slot K/V arenas (in-flight batching, see GOAL.md).
 //
-// Every request owns a slot: one circular self-attention cache row per CFG lane (seeded from its
-// baked-context prefill) and its text's cross-attention K/V rows. A step decodes one stacked
+// Every request owns a slot of a batching::SlotKvArena: one circular self-attention cache per CFG
+// lane (lane kind 0 conditional, 1 unconditional; seeded from its baked-context prefill) and its
+// text's cross-attention K/V rows. A step decodes one stacked
 // frame for any set of seeded slots in one fixed-shape graph per bucket; rows reach their cache
 // through slot indirection, so requests join and leave without moving any K/V.
 #pragma once
@@ -13,10 +14,11 @@
 #include <vector>
 
 #include "batch_config.h"
+#include "batching/slot_kv_arena.h"
+#include "batching/slot_pool.h"
 #include "decoder.h"
 #include "model.h"
 #include "runtime/ggml/runtime.h"
-#include "slot_pool.h"
 
 namespace nemo_speech::tts {
 
@@ -45,7 +47,7 @@ class MagpieBatchDecoder {
     // configuration is unsupported.
     bool init(std::string* error);
 
-    const MagpieLaneLayout& layout() const { return layout_; }
+    const batching::LaneLayout& layout() const { return layout_; }
     const std::vector<int>& buckets() const { return buckets_; }
     int dummySlot() const { return layout_.arena_slots - 1; }
     int cacheLen() const { return cache_len_; }
@@ -86,26 +88,21 @@ class MagpieBatchDecoder {
 
    private:
     class Module;
-    struct SlotState {
-        int n_tokens = 0;
-        int ring_head = 0;
-        int valid = 0;
-        int text_len = 0;
-    };
 
     const magpietts_model& model_;
     MagpieBatchConfig config_;
-    MagpieLaneLayout layout_;
+    batching::LaneLayout layout_;
     std::vector<int> buckets_;
     int cache_len_ = 0;
     int text_capacity_ = 0;
     int max_positions_ = 0;
-    std::vector<SlotState> slots_;
+    std::unique_ptr<batching::SlotKvArena> arena_;
     std::unique_ptr<ggml_runtime::BackendManager> backend_manager_;
     std::unique_ptr<Module> module_;
     std::unique_ptr<ggml_runtime::Session> session_;
     // host staging of the step inputs
     std::vector<int32_t> tokens_, positions_, lane_slots_, cache_meta_, cross_slots_;
+    std::vector<int> step_slots_;
     std::vector<float> prior_, mask_, alignment_;
 };
 

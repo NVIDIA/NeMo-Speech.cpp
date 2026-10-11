@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Model-agnostic batching for autoregressive decoders (docs/development/batching.md): slot pool,
+# in-flight scheduler, static runner (header-only templates) and the per-slot K/V arena (an object
+# library linked into each pipeline's shared library).
+add_library(nemo_speech_batching INTERFACE)
+target_include_directories(nemo_speech_batching INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+)
+target_link_libraries(nemo_speech_batching INTERFACE nemo_speech_common)
+
+add_library(nemo_speech_batching_kv OBJECT slot_kv_arena.cpp)
+set_target_properties(nemo_speech_batching_kv PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(nemo_speech_batching_kv PUBLIC nemo_speech_batching nemo_speech_runtime_ggml ggml)
