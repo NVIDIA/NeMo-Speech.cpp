@@ -231,7 +231,7 @@ RelPositionMultiHeadAttention::build_graph_masked(
     // the shared merge-heads reshape below.
     ggml_tensor* attn = nullptr;
     bool attn_heads_merged = false;
-#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+#if defined(NEMO_SPEECH_GGML_PATCHED)
     // The fused CUDA op accepts both the streaming per-key mask and the
     // offline per-(key,query) band mask. This entire branch is compiled ONLY
     // with a patched ggml: ggml_fused_relpos_attn is a patch-only symbol, so a
@@ -243,8 +243,13 @@ RelPositionMultiHeadAttention::build_graph_masked(
     // no GPU backend in the scheduler) must build the unfused graph or
     // ggml_backend_sched_split_graph aborts with no backend able to take the
     // node. use_gpu=true guarantees the GPU backend exists (BackendManager
-    // throws otherwise), and the scheduler places the op there.
-    const bool use_fused = session->params.use_gpu;
+    // throws otherwise), and the scheduler places the op there. fused_cpu
+    // opts CPU sessions into the patched CPU forward of the same op.
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+    const bool use_fused = session->params.use_gpu || fused_cpu;
+#else
+    const bool use_fused = fused_cpu;
+#endif
     if (use_fused) {
         // Canonical contiguous [d_k, len, n_head, batch] operands. Bias add and
         // rel-shift happen inside the kernel, so q_can is passed pre-bias.
@@ -255,10 +260,11 @@ RelPositionMultiHeadAttention::build_graph_masked(
         // kernel consumes arbitrary q_sq/q_sh/q_sb strides, so staging a
         // contiguous F32 copy here only adds a full activation round trip.
         auto q_can = ggml_permute(bf_ctx.ctx, q_multi_head, 0, 2, 1, 3);
-        auto k_can = ggml_cast(bf_ctx.ctx, k_multi_head, GGML_TYPE_F16);
+        const ggml_type kv_type = f32_kv ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        auto k_can = ggml_cast(bf_ctx.ctx, k_multi_head, kv_type);
         auto v_can =
-            ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, v_reshaped, 0, 2, 1, 3), GGML_TYPE_F16);
-        auto p_can = ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, p, 0, 2, 1, 3), GGML_TYPE_F16);
+            ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, v_reshaped, 0, 2, 1, 3), kv_type);
+        auto p_can = ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, p, 0, 2, 1, 3), kv_type);
         auto out = ggml_fused_relpos_attn(
             bf_ctx.ctx, q_can, k_can, v_can, p_can, pos_bias_u_tensor.tensor,
             pos_bias_v_tensor.tensor, attn_mask, scale_factor, /*merge_heads=*/true);

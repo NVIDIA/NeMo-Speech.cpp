@@ -266,6 +266,18 @@ class Recognizer {
     std::vector<std::string> translation_languages() const;
     const std::string& model_name() const { return model_name_; }
     std::vector<std::string> supported_languages() const;
+    // Whether the model itself translates speech in `source` into `target` (Canary), so a
+    // request with AsrRequestOptions::target_language needs no separate translation model.
+    bool translates_natively(const std::string& source, const std::string& target) const;
+    // Decoder steps and rows of the model's in-flight batching engine (Canary); false when the
+    // model has none (mean batch = rows / steps).
+    bool decoder_batch_stats(uint64_t& steps, uint64_t& rows) const;
+
+   private:
+    // Rejects a target_language the model cannot produce.
+    void check_target_language(const AsrRequestOptions& opts, const std::string& language_code) const;
+
+   public:
     double ms_per_enc_frame() const;
     // Receptive-field centre of encoder frame f relative to f *
     // ms_per_enc_frame() (see AsrModel::enc_frame_center_offset_ms).

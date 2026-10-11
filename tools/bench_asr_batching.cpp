@@ -40,6 +40,7 @@
 #include <cuda_profiler_api.h>
 #endif
 
+#include "aed_model.h"
 #include "fe.h"
 #include "model.h"
 #include "nvtx_utils.h"
@@ -195,7 +196,8 @@ parse_options(int argc, char** argv) {
         else if (a == "--reps")
             o.reps = std::atoi(value());
         else if (a == "--batching")
-            o.batching = std::atoi(value()) != 0;
+            // bare "--batching" (next is another option or nothing) enables it
+            o.batching = (i + 1 >= argc || argv[i + 1][0] == '-') ? true : std::atoi(value()) != 0;
         else if (a == "--max-batch")
             o.max_batch = std::atoi(value());
         else if (a == "--queue-us")
@@ -266,6 +268,18 @@ batching_config(const Options& o) {
     c.state_arena_slots = o.state_slots;
     c.offline_bucket_ms = o.bucket_ms;
     return c;
+}
+
+// Canary (AED): the in-flight engine's decoder steps (batches = steps, items = rows).
+BatchMetrics
+aed_metrics(AsrModel* model) {
+    BatchMetrics m;
+    const auto st = static_cast<AedModel*>(model)->engine_stats();
+    m.batches = st.decode_steps;
+    m.items = st.decode_rows;
+    m.requested_items = st.decode_rows;
+    m.max_observed_batch = static_cast<uint64_t>(st.max_active);
+    return m;
 }
 
 BatchMetrics
@@ -538,7 +552,9 @@ bench_stream(const Options& o, const std::vector<float>& audio, int sr) {
         const auto db =
             recognizer.diar_model() ? recognizer.diar_model()->batch_metrics() : BatchMetrics{};
         const auto pnb = recognizer.pnc_batch_metrics();
-        if (model->head_kind() == HeadKind::Ctc) {
+        if (model->head_kind() == HeadKind::Aed) {
+            eb = aed_metrics(model);
+        } else if (model->head_kind() == HeadKind::Ctc) {
             eb = static_cast<CtcModel*>(model)->batch_metrics();
         } else {
             auto* transducer = static_cast<RnntModel*>(model);
@@ -604,7 +620,9 @@ bench_stream(const Options& o, const std::vector<float>& audio, int sr) {
         row.items_per_s = wall_s > 0 ? static_cast<double>(row.samples) / wall_s : 0.0;
         row.rtfx = wall_s > 0 ? audio_s * n / wall_s : 0.0;
         row.stages.push_back(stage_row("frontend", delta(model->fe().batch_metrics(), fb)));
-        if (model->head_kind() == HeadKind::Ctc) {
+        if (model->head_kind() == HeadKind::Aed) {
+            row.stages.push_back(stage_row("aed_decoder", delta(aed_metrics(model), eb)));
+        } else if (model->head_kind() == HeadKind::Ctc) {
             auto* ctc = static_cast<CtcModel*>(model);
             row.stages.push_back(stage_row("ctc", delta(ctc->batch_metrics(), eb)));
         } else {
@@ -712,7 +730,9 @@ bench_offline(const Options& o, const std::vector<float>& audio, int sr) {
         const auto diar_before =
             recognizer.diar_model() ? recognizer.diar_model()->batch_metrics() : BatchMetrics{};
         const auto pnc_before = recognizer.pnc_batch_metrics();
-        if (model->head_kind() == HeadKind::Ctc) {
+        if (model->head_kind() == HeadKind::Aed) {
+            enc_before = aed_metrics(model);
+        } else if (model->head_kind() == HeadKind::Ctc) {
             auto* ctc = static_cast<CtcModel*>(model);
             fe_before = ctc->offline_frontend_batch_metrics();
             enc_before = ctc->batch_metrics();
@@ -756,7 +776,9 @@ bench_offline(const Options& o, const std::vector<float>& audio, int sr) {
         const double audio_s = static_cast<double>(audio.size()) / sr;
         row.items_per_s = wall_s > 0 ? n / wall_s : 0.0;
         row.rtfx = wall_s > 0 ? audio_s * n / wall_s : 0.0;
-        if (model->head_kind() == HeadKind::Ctc) {
+        if (model->head_kind() == HeadKind::Aed) {
+            row.stages.push_back(stage_row("aed_decoder", delta(aed_metrics(model), enc_before)));
+        } else if (model->head_kind() == HeadKind::Ctc) {
             auto* ctc = static_cast<CtcModel*>(model);
             row.stages.push_back(
                 stage_row("frontend", delta(ctc->offline_frontend_batch_metrics(), fe_before)));
@@ -826,7 +848,9 @@ bench_offline_manifest(
         BatchMetrics enc_before;
         BatchMetrics pred_before;
         BatchMetrics joint_before;
-        if (model->head_kind() == HeadKind::Ctc) {
+        if (model->head_kind() == HeadKind::Aed) {
+            enc_before = aed_metrics(model);
+        } else if (model->head_kind() == HeadKind::Ctc) {
             auto* ctc = static_cast<CtcModel*>(model);
             fe_before = ctc->offline_frontend_batch_metrics();
             enc_before = ctc->batch_metrics();
@@ -884,7 +908,9 @@ bench_offline_manifest(
         const double wall_s = row.wall_ms / 1000.0;
         row.items_per_s = wall_s > 0 ? clips.size() / wall_s : 0.0;
         row.rtfx = wall_s > 0 ? total_audio_s / wall_s : 0.0;
-        if (model->head_kind() == HeadKind::Ctc) {
+        if (model->head_kind() == HeadKind::Aed) {
+            row.stages.push_back(stage_row("aed_decoder", delta(aed_metrics(model), enc_before)));
+        } else if (model->head_kind() == HeadKind::Ctc) {
             auto* ctc = static_cast<CtcModel*>(model);
             row.stages.push_back(
                 stage_row("frontend", delta(ctc->offline_frontend_batch_metrics(), fe_before)));

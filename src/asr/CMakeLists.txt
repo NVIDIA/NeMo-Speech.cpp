@@ -9,6 +9,7 @@ file(GLOB ASR_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/features/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/encoder/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/decoders/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/decoders/aed/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/vad/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/diar/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/postproc/*.cpp"
@@ -35,6 +36,7 @@ target_include_directories(nemo_speech_asr PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/features
     ${CMAKE_CURRENT_SOURCE_DIR}/encoder
     ${CMAKE_CURRENT_SOURCE_DIR}/decoders
+    ${CMAKE_CURRENT_SOURCE_DIR}/decoders/aed
     ${CMAKE_CURRENT_SOURCE_DIR}/vad
     ${CMAKE_CURRENT_SOURCE_DIR}/diar
     ${CMAKE_CURRENT_SOURCE_DIR}/postproc
@@ -44,7 +46,9 @@ target_include_directories(nemo_speech_asr PUBLIC
 # Generic config parser (ParameterParser), shared with the other pipelines.
 # PUBLIC so config headers' `#include "parameter_parser.h"` and the inline
 # Register() methods reach every consumer (server, tests, C ABI).
-target_link_libraries(nemo_speech_asr PUBLIC nemo_speech_common)
+target_link_libraries(nemo_speech_asr PUBLIC nemo_speech_common nemo_speech_batching)
+# The shared batching K/V arena (Canary's decoder) lives in this library.
+target_link_libraries(nemo_speech_asr PRIVATE nemo_speech_batching_kv)
 
 # Inverse text normalization through the shared WFST runtime. Heavy deps remain
 # OFF by default; see scripts/build_itn_deps.sh.

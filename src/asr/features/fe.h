@@ -56,6 +56,15 @@ struct MelSpecConfig {
     // audio boundary. Cache-aware ASR models with normalize="NA" need this
     // explicitly because the normalization path does not otherwise mask it.
     bool mask_invalid_frames = false;
+    // Count that final centered frame as valid (NeMo's FilterbankFeatures.get_seq_len:
+    // floor((samples + 2 * (n_fft / 2) - n_fft) / hop) + 1): it is then normalized and kept, as
+    // for Canary. false keeps floor(samples / hop) valid frames.
+    bool count_final_frame = false;
+    // Pad the centered STFT by reflection (torch.stft's default pad_mode, which NeMo 2.x uses)
+    // instead of with zeros. Full-utterance (reflect_left) calls only.
+    bool stft_pad_reflect = false;
+    // CPU path: window, FFT, power and mel in double precision.
+    bool fft_double = false;
 };
 
 namespace ggml_runtime {
@@ -154,6 +163,7 @@ class MelSpectrogramExtractor {
     // CPU fast-path tables, built once and rebuilt whenever mel_basis_ changes.
     std::vector<std::pair<int, int>> fft_swaps_;  // bit-reversal swap list
     std::vector<float> fft_tw_re_, fft_tw_im_;    // per-stage FFT twiddles
+    std::vector<double> fft_tw_re_d_, fft_tw_im_d_;  // exact twiddles (fft_double)
     std::vector<int> mel_kbeg_, mel_kend_;        // nonzero span of each mel row
 
     void init_window();

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "gguf.h"
+#include "aed_runner.h"
 #include "model.h"
 #include "silero_vad.h"
 #ifdef NEMO_SPEECH_WITH_FLASHLIGHT
@@ -35,6 +36,8 @@ head_name(HeadKind head) {
             return "rnnt";
         case HeadKind::Tdt:
             return "tdt";
+        case HeadKind::Aed:
+            return "aed";
     }
     return "unknown";
 }
@@ -228,6 +231,10 @@ Recognizer::log_execution_status(bool streaming) const {
             }
             return;
         }
+        if (head == HeadKind::Aed) {
+            std::fprintf(stderr, "[asr] mode=streaming head=aed buffered: one final result per stream\n");
+            return;
+        }
         if (head == HeadKind::Ctc) {
             const float window = cfg_.streaming.ctc_left_padding + cfg_.streaming.chunk_size +
                                  cfg_.streaming.ctc_right_padding;
@@ -295,6 +302,9 @@ Recognizer::make_runner() const {
         throw std::invalid_argument(
             "SALM supports complete audio only; streaming recognition is unavailable");
     // head_kind() is the authoritative runner discriminator.
+    if (model_->head_kind() == HeadKind::Aed) {
+        return std::make_unique<AedRunner>(static_cast<AedModel*>(model_.get()));
+    }
     if (model_->head_kind() != HeadKind::Ctc) {
         auto* transducer = static_cast<RnntModel*>(model_.get());
         if (!transducer->supports_cache_streaming())
@@ -310,6 +320,18 @@ void
 Recognizer::warmup() {
     if (offline_backend_) {
         offline_backend_->warmup();
+        return;
+    }
+    if (model_->head_kind() == HeadKind::Aed) {
+        // One second of silence builds the encoder and decoder-step graphs (and starts the
+        // batching engine when batching is enabled).
+        auto runner = make_runner();
+        AsrRequestOptions opts;
+        opts.enable_automatic_punctuation = true;
+        runner->set_request_options(opts);
+        std::vector<float> silence(static_cast<size_t>(model_->sample_rate()), 0.0f);
+        runner->feed_audio(silence.data(), silence.size());
+        runner->finalize();
         return;
     }
     // Push ~4 s of silence through a real runner so the lazy per-shape graph
@@ -723,13 +745,28 @@ RecognitionStream::word_speaker_(int32_t start_ms, int32_t end_ms) const {
 std::unique_ptr<RecognitionStream>
 Recognizer::streaming_recognize(
     AsrRequestOptions opts, const std::string& language_code, bool coordinate_ingress) {
+    auto runner = make_runner();  // rejects offline-only (SALM) backends, which have no model_
+    check_target_language(opts, language_code);
     opts.language_code = language_code;
-    auto runner = make_runner();
+    opts.preserve_model_formatting = model_->head_kind() == HeadKind::Aed;
     log_execution_status(/*streaming=*/true);
     if (model_->has_prompt())
         runner->set_prompt_index(model_->prompt_index_for_lang(language_code));
     return std::make_unique<RecognitionStream>(
         this, std::move(runner), std::move(opts), coordinate_ingress);
+}
+
+void
+Recognizer::check_target_language(const AsrRequestOptions& opts, const std::string& language_code) const {
+    if (opts.target_language.empty())
+        return;
+    const std::string src = aed_base_language(language_code);
+    if (aed_base_language(opts.target_language) == src)
+        return;
+    if (!translates_natively(language_code, opts.target_language))
+        throw std::invalid_argument(
+            "this ASR model cannot translate speech into '" + opts.target_language +
+            "'; load a translation model instead");
 }
 
 Result
@@ -742,16 +779,18 @@ Recognizer::recognize(
         opts.enable_automatic_punctuation = true;
         return offline_backend_->recognize(samples, n, std::move(opts), language_code, sample_rate);
     }
+    check_target_language(opts, language_code);
     // A lone in-flight request skips the ingress gather wait entirely.
     const ScopedActiveCount active(active_offline_requests_);
     const ScopedBatchCohort cohort_scope(offline_ingress_batches_.arrive(active.count()));
     const ggml_backend_t gpu = bm_->gpu_backend_handle();
     const bool vulkan =
         gpu != nullptr && std::string(ggml_backend_name(gpu)).rfind("Vulkan", 0) == 0;
-    const bool exceeds_offline_limit = exceeds_offline_position_limit(*model_, n, sample_rate);
+    const bool aed = model_->head_kind() == HeadKind::Aed;
+    const bool exceeds_offline_limit = !aed && exceeds_offline_position_limit(*model_, n, sample_rate);
     const bool supports_streaming =
-        model_->head_kind() == HeadKind::Ctc ||
-        static_cast<RnntModel*>(model_.get())->supports_cache_streaming();
+        !aed && (model_->head_kind() == HeadKind::Ctc ||
+                 static_cast<RnntModel*>(model_.get())->supports_cache_streaming());
     // Vulkan RNNT support was originally validated on the cache-aware graph.
     // Keep that compatibility route until the offline graph has Vulkan parity
     // coverage; CTC and offline-only TDT remain offline.
@@ -759,7 +798,10 @@ Recognizer::recognize(
         (exceeds_offline_limit || (vulkan && model_->head_kind() != HeadKind::Ctc)) &&
         supports_streaming;
     std::unique_ptr<AsrRunner> runner;
-    if (use_streaming) {
+    if (aed) {
+        // Canary segments long audio itself (AedModel::segment).
+        runner = make_runner();
+    } else if (use_streaming) {
         runner = make_runner();
     } else {
         // Past the positional-encoding limit OfflineRunner splits the audio at
@@ -770,6 +812,7 @@ Recognizer::recognize(
     if (model_->has_prompt())
         runner->set_prompt_index(model_->prompt_index_for_lang(language_code));
     opts.language_code = language_code;
+    opts.preserve_model_formatting = aed;
     auto stream = std::make_unique<RecognitionStream>(
         this, std::move(runner), std::move(opts), /*coordinate_ingress=*/false);
     stream->push(samples, n, sample_rate);
@@ -834,6 +877,29 @@ Recognizer::supported_languages() const {
     if (languages.empty())
         languages.push_back("en-US");
     return languages;
+}
+
+bool
+Recognizer::translates_natively(const std::string& source, const std::string& target) const {
+    if (!model_ || model_->head_kind() != HeadKind::Aed || target.empty())
+        return false;
+    const auto* aed = static_cast<const AedModel*>(model_.get());
+    const std::string src = aed_base_language(source);
+    return aed->supports_language(target) &&
+           (src.empty() || src == "auto" || aed->supports_language(src));
+}
+
+bool
+Recognizer::decoder_batch_stats(uint64_t& steps, uint64_t& rows) const {
+    if (!model_ || model_->head_kind() != HeadKind::Aed)
+        return false;
+    const auto* aed = static_cast<const AedModel*>(model_.get());
+    if (!aed->engine_running())
+        return false;
+    const batching::Stats st = aed->engine_stats();
+    steps = st.decode_steps;
+    rows = st.decode_rows;
+    return true;
 }
 
 double

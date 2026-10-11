@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "aed_model.h"
 #include "cache_aware_encoder.h"  // CacheAwareEncoder (cache-aware streaming subsystem)
 #include "nn.h"
 #include "nvtx_utils.h"
@@ -1284,6 +1285,10 @@ load_fe_cfg(const ggml_runtime::GGUFLoader& loader, const std::string& A) {
     fe.hann_periodic = loader.get_bool(A + ".preprocessor.hann_periodic", fe.hann_periodic);
     fe.mask_invalid_frames =
         loader.get_bool(A + ".preprocessor.mask_invalid_frames", fe.mask_invalid_frames);
+    fe.count_final_frame =
+        loader.get_bool(A + ".preprocessor.count_final_frame", fe.count_final_frame);
+    fe.stft_pad_reflect = loader.get_bool(A + ".preprocessor.stft_pad_reflect", fe.stft_pad_reflect);
+    fe.fft_double = loader.get_bool(A + ".preprocessor.fft_double", fe.fft_double);
     return fe;
 }
 
@@ -1361,6 +1366,8 @@ AsrModel::load(
             head = HeadKind::Rnnt;
         } else if (h == "tdt") {
             head = HeadKind::Tdt;
+        } else if (h == "aed") {
+            head = HeadKind::Aed;
         } else {
             throw std::runtime_error("Unknown asr.head_type='" + h + "'");
         }
@@ -1402,8 +1409,10 @@ AsrModel::load(
     }
     c.vocab = loader.get_str_array(c.ns + ".tokenizer.vocab");
 
-    const char* head_name =
-        head == HeadKind::Ctc ? "ctc" : (head == HeadKind::Tdt ? "tdt" : "rnnt");
+    const char* head_name = head == HeadKind::Ctc   ? "ctc"
+                            : head == HeadKind::Tdt ? "tdt"
+                            : head == HeadKind::Aed ? "aed"
+                                                    : "rnnt";
     GGMLF_LOG_INFO(
         "[asr_model] arch=%s head=%s d_model=%d n_layers=%d n_heads=%d d_ff=%d k=%d "
         "feat_in=%d sr=%d vocab=%zu\n",
@@ -1416,6 +1425,9 @@ AsrModel::load(
     // here in a member of AsrModel we have access.
     if (head == HeadKind::Ctc) {
         return std::unique_ptr<AsrModel>(new CtcModel(bm, std::move(c), batching));
+    }
+    if (head == HeadKind::Aed) {
+        return std::unique_ptr<AsrModel>(new AedModel(bm, std::move(c), batching));
     }
     return std::unique_ptr<AsrModel>(new RnntModel(bm, std::move(c), batching));
 }

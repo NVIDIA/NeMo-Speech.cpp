@@ -97,6 +97,16 @@ struct EncoderConfig {
     int offline_left_ctx = -1;
     int offline_right_ctx = -1;
 
+    // Keep the fused CUDA attention's K/V/P in F32 instead of F16 storage (F32 parity models).
+    bool f32_attention = false;
+    // Padded batches: zero the padded frames after the conv module's GLU, right before the
+    // depthwise convolution (NeMo's ConformerConvolution pad_mask), not only on its input, so a
+    // row never sees its neighbours' padding through the GLU biases.
+    bool mask_conv_after_glu = false;
+    // CPU sessions run the fused attention op too (patched ggml): masked padding then cannot change
+    // a row's attention sums, so padded batches equal unpadded runs on the CPU as well.
+    bool fused_attention_cpu = false;
+
     // Output length after subsampling at feat_in==80, factor 8.
     int subsample_out_length() const {
         int len = feat_in;
@@ -184,7 +194,19 @@ class SubSampling : public ggml_runtime::Module {
         ggml_runtime::TensorContainer* tc) override;
     void set_data(ggml_runtime::Session* session) override;
 
+    // Symmetric (offline) subsampling of a padded batch: after every strided stage but the
+    // last, the frames past each row's valid length are zeroed (stage_masks[i]: [1, T_i, 1, B]
+    // of 1/0), so each row sees the zero padding its unpadded run would.
+    ggml_runtime::TensorBag build_graph_masked(
+        ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks, ggml_runtime::TensorContainer* tc);
+
    private:
+    // (W=F_sub, H=T_sub, C, B) conv output -> (d_model, T_sub, B) projection.
+    ggml_runtime::TensorBag project(
+        ggml_runtime::Session* session, ggml_runtime::TensorBag conv_output,
+        ggml_runtime::TensorContainer* tc);
+
     std::string name_;
     EncoderConfig cfg_;
     ggml_runtime::SequenceModule* conv_;
@@ -367,6 +389,10 @@ class FastConformerEncoder : public ggml_runtime::Module {
     ggml_runtime::TensorBag build_pre_encode(
         ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
         ggml_runtime::TensorContainer* tc);
+    // build_pre_encode over a padded batch with SubSampling::build_graph_masked's stage masks.
+    ggml_runtime::TensorBag build_pre_encode_masked(
+        ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks, ggml_runtime::TensorContainer* tc);
     // build_graph_from_embeddings: (d_model, T, B) embeddings -> encoder
     // output. Optional inputs are an additive attention key mask followed by
     // a multiplicative valid-frame mask used before each convolution.

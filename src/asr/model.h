@@ -43,7 +43,7 @@ struct ModelConfig {
     }
 };
 
-enum class HeadKind { Ctc, Rnnt, Tdt };
+enum class HeadKind { Ctc, Rnnt, Tdt, Aed };
 
 class AsrModel {
    public:

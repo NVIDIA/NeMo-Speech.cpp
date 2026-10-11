@@ -1,0 +1,52 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cuda: honor GGML_PREC_F32 on F32 products with FP32 math
+
+ggml-cuda enables TF32 tensor-op math on its cuBLAS handles, and its mmf
+kernels multiply F32 with TF32 MMA, so F32 x F32 products run with 10-bit
+mantissas even when the graph marks the product GGML_PREC_F32. For F32
+products marked that way, skip mmf and run cuBLAS with CUBLAS_DEFAULT_MATH
+(restoring TF32 afterwards). Canary's f32 models use it so their CUDA outputs
+match the reference to FP32 accuracy; unmarked and quantized products keep the
+TF32 / tensor-core paths.
+
+Upstream: candidate (GGML_PREC_F32 already means "full precision" for F16 and
+quantized products; needs a test-backend-ops case comparing marked F32 GEMMs
+with the CPU).
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 538da52595bdd669aa9a601240e9b3bd4ee40e89..a8159715d84079fc5d6371e5bb1a4666da6035a1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1911,6 +1911,22 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
++    // GGML_PREC_F32 on an F32 product asks for full FP32 math: lift the handle's TF32 tensor-op
++    // mode for this product (restored on return).
++    struct cublas_math_guard {
++        cublasHandle_t handle = nullptr;
++        ~cublas_math_guard() {
++            if (handle) {
++                cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH);
++            }
++        }
++    } math_guard;
++    const bool fp32_math = dst->op_params[0] == GGML_PREC_F32 && src0->type == GGML_TYPE_F32;
++    if (fp32_math) {
++        math_guard.handle = ctx.cublas_handle();
++        CUBLAS_CHECK(cublasSetMathMode(math_guard.handle, CUBLAS_DEFAULT_MATH));
++    }
++
+     const int32_t hint = ggml_get_op_params_i32(dst, 1);
+     if (hint == GGML_HINT_SRC0_IS_HADAMARD && ggml_cuda_op_fwht(ctx, src1, dst)) {
+         return;
+@@ -1955,7 +1971,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+         return;
+     }
+-    if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
++    // mmf multiplies F32 with TF32 tensor cores: not for FP32-math products.
++    if (!fp32_math && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return;
+     }

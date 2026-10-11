@@ -166,6 +166,39 @@ SubSampling::build_graph(
         conv_output = bag;
         (void)bf_ctx_in;
     }
+    return project(session, conv_output, session_tensor_container);
+}
+
+ggml_runtime::TensorBag
+SubSampling::build_graph_masked(
+    ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+    const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
+    ggml_runtime::TensorContainer* session_tensor_container) {
+    if (cfg_.conv_context == ConvContext::Causal) {
+        throw std::runtime_error("masked subsampling supports symmetric (offline) convolutions only");
+    }
+    // Stages end at their ReLU: conv(s2) relu | dw(s2) pw relu | dw(s2) pw relu.
+    ggml_runtime::TensorBag bag = input_tensors;
+    size_t stage = 0;
+    for (auto* m : conv_->modules) {
+        bag = m->build_graph(session, bag, session_tensor_container);
+        if (dynamic_cast<ggml_runtime::ReLU*>(m) != nullptr) {
+            if (stage < stage_masks.size() && stage_masks[stage].tensor != nullptr) {
+                auto t = bag.get_tensor(0);
+                auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(t.buft);
+                bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
+                    ggml_mul(bf_ctx.ctx, t.tensor, stage_masks[stage].tensor), t.buft));
+            }
+            ++stage;
+        }
+    }
+    return project(session, bag, session_tensor_container);
+}
+
+ggml_runtime::TensorBag
+SubSampling::project(
+    ggml_runtime::Session* session, ggml_runtime::TensorBag conv_output,
+    ggml_runtime::TensorContainer* session_tensor_container) {
     auto conv_ret_tensor = conv_output.get_tensor(0);
     auto buft_ctx = session_tensor_container->get_ctx_of_buffer_type(conv_ret_tensor.buft);
     // NeMo: x = x.view(b, -1, t) then Linear along feature dim.
@@ -479,6 +512,12 @@ ConformerConv::build_graph(
         auto x_glu = ggml_mul(bf_ctx.ctx, part_a, part_b_sigmoid);
         out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(x_glu, input_tensor.buft));
     }
+    if (input_tensors.tensor_count() >= 2) {
+        // optional post-GLU valid mask [T, 1, B] (EncoderConfig::mask_conv_after_glu)
+        auto x = out_bag.get_tensor(0);
+        out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
+            ggml_mul(bf_ctx.ctx, x.tensor, input_tensors.get_tensor(1).tensor), x.buft));
+    }
 
     return build_post_glu(
         session, session_tensor_container, out_bag.get_tensor(0), /*cache_cur=*/nullptr,
@@ -643,7 +682,8 @@ ConformerLayer::ConformerLayer(const std::string& name, const EncoderConfig& cfg
     feed_forward1_ = new ConformerFF(name_ + ".feed_forward1", cfg.d_model, cfg.d_ff, cfg.use_bias);
     norm_self_att_ = new ggml_runtime::LayerNorm(name_ + ".norm_self_att", input_shape);
     self_attn_ = new ggml_runtime::RelPositionMultiHeadAttention(
-        name_ + ".self_attn", cfg.n_heads, cfg.d_model, cfg.use_bias);
+        name_ + ".self_attn", cfg.n_heads, cfg.d_model, cfg.use_bias, cfg.f32_attention,
+        cfg.fused_attention_cpu);
     norm_conv_ = new ggml_runtime::LayerNorm(name_ + ".norm_conv", input_shape);
     conv_ = new ConformerConv(
         name_ + ".conv", cfg.d_model, cfg.conv_kernel_size, cfg.use_bias, cfg.conv_norm,
@@ -743,6 +783,13 @@ ConformerLayer::build_graph(
         conv_in.set_first_tensor(ggml_runtime::ggml_bf_tensor(masked, normalized.buft));
     }
     if (cache == nullptr) {
+        if (cfg_.mask_conv_after_glu && input_tensors.tensor_count() >= 4) {
+            // [1, T, B] valid mask -> [T, 1, B], the post-GLU (T, C, B) layout
+            auto valid = input_tensors.get_tensor(3);
+            conv_in.add_tensor(ggml_runtime::ggml_bf_tensor(
+                ggml_reshape_3d(bf_ctx.ctx, valid.tensor, valid.tensor->ne[1], 1, valid.tensor->ne[2]),
+                valid.buft));
+        }
         conv_in = conv_->build_graph(session, conv_in, session_tensor_container);
     } else if (cache->dw_conv_w_ct != nullptr && conv_->supports_ct_layout()) {
         // Channels-inner conv module: needs the repacked depthwise weight and
@@ -1266,6 +1313,14 @@ FastConformerEncoder::build_pre_encode(
     ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
     ggml_runtime::TensorContainer* session_tensor_container) {
     return pre_encode_->build_graph(session, input_tensors, session_tensor_container);
+}
+
+ggml_runtime::TensorBag
+FastConformerEncoder::build_pre_encode_masked(
+    ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+    const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
+    ggml_runtime::TensorContainer* session_tensor_container) {
+    return pre_encode_->build_graph_masked(session, input_tensors, stage_masks, session_tensor_container);
 }
 
 ggml_runtime::TensorBag

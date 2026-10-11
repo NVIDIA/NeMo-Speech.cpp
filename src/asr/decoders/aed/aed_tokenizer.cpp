@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+#include "aed_tokenizer.h"
+
+#include <cctype>
+#include <regex>
+#include <stdexcept>
+
+namespace nemo_speech::asr {
+
+namespace {
+
+constexpr const char* kWordBoundary = "\xE2\x96\x81";  // U+2581, SentencePiece's space
+
+std::string
+strip(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+}  // namespace
+
+AedTokenizer::AedTokenizer(
+    std::vector<std::string> pieces, std::vector<std::string> langs, std::vector<int32_t> offsets)
+    : pieces_(std::move(pieces)), langs_(std::move(langs)), offsets_(std::move(offsets)) {
+    if (langs_.empty() || langs_.size() != offsets_.size() || offsets_[0] != 0) {
+        throw std::runtime_error("AED tokenizer: inconsistent sub-tokenizer offsets");
+    }
+    const int special_end = offsets_.size() > 1 ? offsets_[1] : static_cast<int>(pieces_.size());
+    for (int i = 0; i < special_end && i < static_cast<int>(pieces_.size()); ++i) {
+        special_.emplace(pieces_[static_cast<size_t>(i)], i);
+    }
+}
+
+int
+AedTokenizer::special(const std::string& piece) const {
+    auto it = special_.find(piece);
+    return it == special_.end() ? -1 : it->second;
+}
+
+std::string
+AedTokenizer::raw(const std::vector<int32_t>& ids) const {
+    std::string out;
+    for (int32_t id : ids) {
+        if (id < 0 || id >= size()) {
+            continue;
+        }
+        const std::string& p = pieces_[static_cast<size_t>(id)];
+        for (size_t i = 0; i < p.size();) {
+            if (p.compare(i, 3, kWordBoundary) == 0) {
+                out += ' ';
+                i += 3;
+            } else {
+                out += p[i++];
+            }
+        }
+    }
+    return out;
+}
+
+std::string
+AedTokenizer::text(const std::vector<int32_t>& ids) const {
+    return strip(raw(ids));
+}
+
+std::string
+AedTokenizer::text_with_timestamps(
+    const std::vector<int32_t>& ids, double frame_sec, double offset_sec,
+    std::vector<AedWord>& words) const {
+    words.clear();
+    const std::string text = strip(raw(ids));
+    static const std::regex any_pair(R"(<\|\d+\|>.*?<\|\d+\|>)");
+    if (!std::regex_search(text, any_pair)) {
+        return text;
+    }
+    static const std::regex pair(R"(<\|(\d+)\|>(.*?)<\|(\d+)\|>)");
+    std::string joined;
+    for (auto it = std::sregex_iterator(text.begin(), text.end(), pair); it != std::sregex_iterator(); ++it) {
+        const std::string content = strip((*it)[2].str());
+        if (content.empty()) {
+            continue;
+        }
+        AedWord w;
+        w.word = content;
+        w.start = offset_sec + std::stoi((*it)[1].str()) * frame_sec;
+        w.end = offset_sec + std::stoi((*it)[3].str()) * frame_sec;
+        words.push_back(w);
+        if (!joined.empty())
+            joined += ' ';
+        joined += content;
+    }
+    return joined;
+}
+
+}  // namespace nemo_speech::asr

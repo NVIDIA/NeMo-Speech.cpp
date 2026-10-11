@@ -76,12 +76,28 @@ make_fft_tables(
     }
 }
 
+// Twiddles computed directly in double (no recurrence) for the double-precision frontend.
+static void
+make_fft_twiddles_double(int n, std::vector<double>& tw_re, std::vector<double>& tw_im) {
+    tw_re.assign(static_cast<size_t>(std::max(0, n - 1)), 0.0);
+    tw_im.assign(static_cast<size_t>(std::max(0, n - 1)), 0.0);
+    for (int len = 2; len <= n; len <<= 1) {
+        const int off = len / 2 - 1;
+        for (int k = 0; k < len / 2; k++) {
+            const double ang = -2.0 * 3.14159265358979323846 * k / len;
+            tw_re[off + k] = std::cos(ang);
+            tw_im[off + k] = std::sin(ang);
+        }
+    }
+}
+
 // Iterative radix-2 FFT over real and imaginary arrays of equal length, using
 // tables from make_fft_tables for that length.
+template <typename T>
 static void
 fft_radix2_inplace(
-    const std::vector<std::pair<int, int>>& swaps, const std::vector<float>& tw_re_all,
-    const std::vector<float>& tw_im_all, std::vector<float>& re, std::vector<float>& im) {
+    const std::vector<std::pair<int, int>>& swaps, const std::vector<T>& tw_re_all,
+    const std::vector<T>& tw_im_all, std::vector<T>& re, std::vector<T>& im) {
     const int n = static_cast<int>(re.size());
     if (n <= 1)
         return;
@@ -91,16 +107,16 @@ fft_radix2_inplace(
     }
     for (int len = 2; len <= n; len <<= 1) {
         const int half = len / 2;
-        const float* tw_re = tw_re_all.data() + (half - 1);
-        const float* tw_im = tw_im_all.data() + (half - 1);
+        const T* tw_re = tw_re_all.data() + (half - 1);
+        const T* tw_im = tw_im_all.data() + (half - 1);
         for (int i = 0; i < n; i += len) {
             for (int k = 0; k < half; k++) {
-                const float cur_re = tw_re[k];
-                const float cur_im = tw_im[k];
-                const float ur = re[i + k];
-                const float ui = im[i + k];
-                const float vr = re[i + k + half] * cur_re - im[i + k + half] * cur_im;
-                const float vi = re[i + k + half] * cur_im + im[i + k + half] * cur_re;
+                const T cur_re = tw_re[k];
+                const T cur_im = tw_im[k];
+                const T ur = re[i + k];
+                const T ui = im[i + k];
+                const T vr = re[i + k + half] * cur_re - im[i + k + half] * cur_im;
+                const T vi = re[i + k + half] * cur_im + im[i + k + half] * cur_re;
                 re[i + k] = ur + vr;
                 im[i + k] = ui + vi;
                 re[i + k + half] = ur - vr;
@@ -180,6 +196,7 @@ class FeModule : public ggml_runtime::Module {
         // (caller pre-prepended real left context, no extra pad). Encoded via
         // ne[1] so Session::run_cache_ keys disambiguate the two graphs even
         // when n_audio_padded happens to coincide.
+        // refl_flag = 3: the host already reflect-padded both sides (stft_pad_reflect).
         const bool reflect_left = (refl_flag == 2);
         const int p0 = reflect_left ? cfg_.n_fft / 2 : 0;
         const int hop = static_cast<int>(cfg_.window_stride * cfg_.sample_rate + 0.5f);
@@ -370,6 +387,8 @@ MelSpectrogramExtractor::batch_metrics() const {
 void
 MelSpectrogramExtractor::init_cpu_tables() {
     make_fft_tables(cfg_.n_fft, fft_swaps_, fft_tw_re_, fft_tw_im_);
+    if (cfg_.fft_double)
+        make_fft_twiddles_double(cfg_.n_fft, fft_tw_re_d_, fft_tw_im_d_);
     // Triangular filterbank rows are nonzero only over a short contiguous span.
     // Restricting each row's dot product to [kbeg, kend) between its first and
     // last exactly-nonzero entry keeps the accumulation order, and the skipped
@@ -528,11 +547,13 @@ MelSpectrogramExtractor::compute_padded(
     // right samples are never actually read.
     std::vector<float> padded;
     padded.reserve(n_samples + n_fft_);
+    const int half = n_fft_ / 2;
+    const bool reflect_pad = cfg_.stft_pad_reflect && reflect_left && n_samples > static_cast<size_t>(half);
     if (reflect_left) {
-        for (int i = 0; i < n_fft_ / 2; i++) padded.push_back(0.0f);
+        for (int i = 0; i < half; i++) padded.push_back(reflect_pad ? preemphed[half - i] : 0.0f);
     }
     for (size_t i = 0; i < n_samples; i++) padded.push_back(preemphed[i]);
-    for (int i = 0; i < n_fft_ / 2; i++) padded.push_back(0.0f);
+    for (int i = 0; i < half; i++) padded.push_back(reflect_pad ? preemphed[n_samples - 2 - i] : 0.0f);
 
     n_frames = static_cast<int>((padded.size() - n_fft_) / hop + 1);
     if (n_frames <= 0) {
@@ -546,8 +567,35 @@ MelSpectrogramExtractor::compute_padded(
 
     std::vector<float> re(n_fft_, 0.0f);
     std::vector<float> im(n_fft_, 0.0f);
+    std::vector<double> re_d, im_d;
+    if (cfg_.fft_double) {
+        re_d.assign(n_fft_, 0.0);
+        im_d.assign(n_fft_, 0.0);
+    }
 
-    for (int f = 0; f < n_frames; f++) {
+    for (int f = 0; f < n_frames && cfg_.fft_double; f++) {
+        // Double-precision window, FFT, power and mel (fft_double): the float FFT's rounding
+        // dominates near-silent bins, which per-feature normalization then amplifies.
+        const int offset = f * hop;
+        std::fill(re_d.begin(), re_d.end(), 0.0);
+        std::fill(im_d.begin(), im_d.end(), 0.0);
+        const int woff = cfg_.stft_center_window ? (n_fft_ - win) / 2 : 0;
+        for (int i = 0; i < win; i++) {
+            re_d[woff + i] = static_cast<double>(padded[offset + woff + i]) * window_[i];
+        }
+        fft_radix2_inplace(fft_swaps_, fft_tw_re_d_, fft_tw_im_d_, re_d, im_d);
+        double* power = re_d.data();
+        for (int k = 0; k < n_bins; k++) power[k] = re_d[k] * re_d[k] + im_d[k] * im_d[k];
+        for (int m = 0; m < cfg_.n_mels; m++) {
+            const float* row = mel_basis_.data() + static_cast<size_t>(m) * n_bins;
+            double acc = 0.0;
+            for (int k = mel_kbeg_[m]; k < mel_kend_[m]; k++) acc += row[k] * power[k];
+            features[static_cast<size_t>(m) + static_cast<size_t>(f) * cfg_.n_mels] =
+                static_cast<float>(std::log(acc + cfg_.log_zero_guard));
+        }
+    }
+
+    for (int f = 0; f < n_frames && !cfg_.fft_double; f++) {
         const int offset = f * hop;
         std::fill(re.begin(), re.end(), 0.0f);
         std::fill(im.begin(), im.end(), 0.0f);
@@ -575,7 +623,8 @@ MelSpectrogramExtractor::compute_padded(
         }
     }
 
-    const int valid = std::min(static_cast<int>(valid_samples) / hop, n_frames);
+    const int valid =
+        std::min(static_cast<int>(valid_samples) / hop + (cfg_.count_final_frame ? 1 : 0), n_frames);
     if (cfg_.mask_invalid_frames) {
         for (int f = valid; f < n_frames; ++f) {
             std::fill_n(features.data() + static_cast<size_t>(f) * cfg_.n_mels, cfg_.n_mels, 0.0f);
@@ -809,8 +858,12 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
     const bool normalize = requests.front().normalize && cfg_.normalize_per_feature;
     const int n_fft_ = cfg_.n_fft;
     const int hop = hop_length();
-    const int n_audio_padded = reflect_left ? (int)n_samples + 1 : (int)n_samples + n_fft_ / 2 + 1;
-    const int p0 = reflect_left ? n_fft_ / 2 : 0;
+    const int half = n_fft_ / 2;
+    const bool reflect_pad = cfg_.stft_pad_reflect && reflect_left && n_samples > static_cast<size_t>(half);
+    const int n_audio_padded = reflect_pad ? (int)n_samples + n_fft_
+                               : reflect_left ? (int)n_samples + 1
+                                              : (int)n_samples + n_fft_ / 2 + 1;
+    const int p0 = reflect_left && !reflect_pad ? n_fft_ / 2 : 0;
     const int n_frames = (n_audio_padded + 2 * p0 - n_fft_) / hop + 1;
     std::vector<BatchResult> results(requests.size());
     if (n_frames <= 0) {
@@ -819,7 +872,8 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
 
     // refl_flag is encoded in ne[1] so the graph cache distinguishes the two
     // padding modes. Only the first row contains pre-emphasized audio.
-    const int refl_flag = reflect_left ? 2 : 1;
+    const int refl_flag = reflect_pad ? 3 : (reflect_left ? 2 : 1);
+    const int lead = reflect_pad ? half : 0;  // samples start after the left reflection
     const size_t input_item = static_cast<size_t>(n_audio_padded) * refl_flag;
     std::vector<float> pre(input_item * requests.size(), 0.0f);
     for (size_t b = 0; b < requests.size(); ++b) {
@@ -827,7 +881,7 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
         if (request.audio.size() != n_samples || request.valid_samples > n_samples ||
             request.reflect_left != reflect_left || request.normalize != normalize)
             throw std::runtime_error("GPU frontend batch contains incompatible inputs");
-        float* dst = pre.data() + b * input_item;
+        float* dst = pre.data() + b * input_item + lead;
         if (request.valid_samples == 0)
             continue;
         dst[0] = request.audio[0];
@@ -837,6 +891,12 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
         } else if (request.valid_samples > 1) {
             std::memcpy(
                 dst + 1, request.audio.data() + 1, (request.valid_samples - 1) * sizeof(float));
+        }
+        if (reflect_pad) {
+            for (int i = 0; i < half; ++i) {
+                dst[-1 - i] = dst[1 + i];
+                dst[n_samples + i] = dst[n_samples - 2 - i];
+            }
         }
     }
 
@@ -873,7 +933,9 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
         auto& features = results[b].features;
         results[b].n_frames = n_frames;
         features.assign(packed.begin() + b * output_item, packed.begin() + (b + 1) * output_item);
-        const int valid = std::min(static_cast<int>(requests[b].valid_samples) / hop, n_frames);
+        const int valid = std::min(
+            static_cast<int>(requests[b].valid_samples) / hop + (cfg_.count_final_frame ? 1 : 0),
+            n_frames);
         if (cfg_.mask_invalid_frames) {
             for (int f = valid; f < n_frames; ++f) {
                 std::fill_n(features.data() + static_cast<size_t>(f) * n_mels, n_mels, 0.0f);

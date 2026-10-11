@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+#include "aed_model.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+
+#include "batching/blocking.h"
+#include "batching/static_runner.h"
+
+namespace nemo_speech::asr {
+
+namespace {
+
+int
+mel_frames(const MelSpecConfig& fe, size_t n_samples) {
+    const int hop = static_cast<int>(fe.window_stride * fe.sample_rate + 0.5f);
+    return static_cast<int>(n_samples / static_cast<size_t>(hop)) + 1;
+}
+
+}  // namespace
+
+AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingConfig& batching)
+    : AsrModel(bm, std::move(c), batching), batching_(batching) {
+    cfg_ = load_aed_config(*loader());
+    tokenizer_ = AedTokenizer(vocab_, cfg_.tok_langs, cfg_.tok_offsets);
+    if (tokenizer_.size() != cfg_.vocab_size) {
+        throw std::runtime_error("Canary: tokenizer and decoder vocabulary sizes differ");
+    }
+    limits_.max_seq = cfg_.max_seq;
+    limits_.max_generation_delta = cfg_.max_generation_delta;
+    limits_.eos_id = cfg_.eos_id;
+    limits_.pad_id = cfg_.pad_id;
+    limits_.frame_sec = ms_per_enc_frame() / 1000.0;
+    limits_.sample_rate = fe_cfg_.sample_rate;
+
+    // CPU frontend on every backend: its FFT matches NeMo's features far more closely than the
+    // GPU frontend's DFT matmuls in low-energy bins, and costs little next to the encoder.
+    offline_fe_ = std::make_unique<MelSpectrogramExtractor>(fe_cfg_, nullptr, batching);
+    apply_model_mel_basis(*offline_fe_);
+
+    build_network(batching.enabled ? std::max(1, std::min(batching.max_batch_size, batching.state_arena_slots)) : 1,
+                  kMaxSegmentSeconds);
+
+    engine_cfg_.max_slots = net_->slots();
+    engine_cfg_.max_prefills_per_iter = 4;
+    engine_cfg_.max_decode_steps_before_prefill = 1;
+    engine_cfg_.max_queue_depth = static_cast<size_t>(std::max(1, batching.max_queue_depth));
+    GGMLF_LOG_INFO(
+        "[asr_model] canary decoder: %d layers, prompt %s, %zu languages, %d slot(s), %d-lane steps\n",
+        cfg_.n_layers, cfg_.prompt_format.c_str(), cfg_.languages.size(), net_->slots(), kStepLanes);
+}
+
+AedModel::~AedModel() {
+    if (engine_) {
+        engine_->stop();
+    }
+}
+
+std::vector<AsrModel::DiagSession>
+AedModel::diagnostic_sessions() const {
+    std::vector<DiagSession> out;
+    for (ggml_runtime::Session* s : net_->sessions()) out.push_back({"canary", s});
+    return out;
+}
+
+bool
+AedModel::supports_language(const std::string& code) const {
+    const std::string base = aed_base_language(code);
+    return std::find(cfg_.languages.begin(), cfg_.languages.end(), base) != cfg_.languages.end();
+}
+
+std::vector<int32_t>
+AedModel::prompt_ids(const AedTask& task) const {
+    return aed_build_prompt(cfg_.prompt_format, tokenizer_, cfg_.languages, task);
+}
+
+std::vector<AedSegment>
+AedModel::segment(const float* audio, size_t n_samples) const {
+    const int sr = fe_cfg_.sample_rate;
+    const size_t max_len = static_cast<size_t>(kMaxSegmentSeconds * sr);
+    const size_t search = static_cast<size_t>(5.0 * sr);
+    const size_t win = static_cast<size_t>(0.05 * sr);
+    std::vector<AedSegment> out;
+    size_t begin = 0;
+    while (n_samples - begin > max_len) {
+        // Near-equal parts: cut at the quietest 50 ms window within 5 s of the ideal boundary
+        // (never past max_len), so no segment is left with a short tail of context.
+        const size_t rest = n_samples - begin;
+        const size_t parts = (rest + max_len - 1) / max_len;
+        const size_t ideal = begin + rest / parts;
+        const size_t lo = std::max(begin + win, ideal > search ? ideal - search : 0);
+        const size_t hi = std::min(begin + max_len, ideal + search);
+        size_t best = std::min(ideal, begin + max_len);
+        double best_energy = -1.0;
+        for (size_t s = lo; s + win <= hi; s += win / 2) {
+            double e = 0.0;
+            for (size_t i = s; i < s + win; ++i) e += static_cast<double>(audio[i]) * audio[i];
+            if (best_energy < 0.0 || e < best_energy) {
+                best_energy = e;
+                best = s + win / 2;
+            }
+        }
+        out.push_back({begin, best});
+        begin = best;
+    }
+    if (n_samples > begin) {
+        out.push_back({begin, n_samples});
+    }
+    return out;
+}
+
+std::shared_ptr<AedRequest>
+AedModel::make_request(const float* audio, size_t n_samples, const AedTask& task, std::string* error) const {
+    try {
+        if (!audio || n_samples == 0) {
+            throw std::invalid_argument("empty audio");
+        }
+        if (task.timestamps && !supports_timestamps()) {
+            throw std::invalid_argument("this Canary model does not predict timestamps");
+        }
+        std::vector<int32_t> prompt = prompt_ids(task);
+        return std::make_shared<AedRequest>(
+            audio, segment(audio, n_samples), std::move(prompt), limits_, tokenizer_, task.timestamps);
+    }
+    catch (const std::exception& e) {
+        if (error)
+            *error = e.what();
+        return nullptr;
+    }
+}
+
+void
+AedModel::ensure_no_engine(const char* what) const {
+    if (engine_) {
+        throw std::logic_error(std::string(what) + " cannot run while the Canary batching engine runs");
+    }
+}
+
+AedResult
+AedModel::transcribe(const float* audio, size_t n_samples, const AedTask& task) {
+    std::string error;
+    auto request = make_request(audio, n_samples, task, &error);
+    if (!request) {
+        AedResult r;
+        r.error = error;
+        return r;
+    }
+    transcribe_static({request}, 1);
+    return request->result();
+}
+
+std::vector<AedResult>
+AedModel::transcribe_static(
+    const std::vector<std::shared_ptr<AedRequest>>& requests, int batch, double* decode_seconds) {
+    ensure_no_engine("static batching");
+    std::lock_guard<std::mutex> lock(run_mu_);
+    batch = std::max(1, std::min(batch, net_->slots()));
+    // Longest first, so each batch holds segments of similar length: less encoder padding and
+    // fewer steps spent waiting on one long row. Results keep the callers' order.
+    std::vector<std::shared_ptr<batching::IRequest<AedTraits>>> generic(requests.begin(), requests.end());
+    std::stable_sort(generic.begin(), generic.end(), [&](const auto& a, const auto& b) {
+        auto samples = [](const auto& r) { return r ? static_cast<const AedRequest&>(*r).firstSegmentSamples() : 0; };
+        return samples(a) > samples(b);
+    });
+    batching::StaticBatchRunner<AedTraits> runner(*backend_, batch);
+    const auto t0 = std::chrono::steady_clock::now();
+    runner.run(generic);
+    if (decode_seconds) {
+        *decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    std::vector<AedResult> out;
+    out.reserve(requests.size());
+    for (const auto& r : requests) out.push_back(r ? r->result() : AedResult{});
+    return out;
+}
+
+void
+AedModel::build_network(int slots, double memory_seconds) {
+    AedNetwork::Options options;
+    options.slots = slots;
+    options.step_lanes = kStepLanes;
+    const size_t max_samples = static_cast<size_t>(memory_seconds * fe_cfg_.sample_rate);
+    options.max_enc_frames = enc_cfg_.subsample_time_length(mel_frames(fe_cfg_, max_samples));
+    options.threads = bm_->get_params().n_threads;
+    options.fp32_math = loader()->get_u32("general.file_type", 1) == 0;  // all-F32 model
+    backend_.reset();
+    net_.reset();
+    net_ = std::make_unique<AedNetwork>(*bm_, loader(), enc_cfg_, cfg_, options);
+    backend_ = std::make_unique<AedBatchBackend>(*net_, *offline_fe_);
+}
+
+void
+AedModel::set_memory_seconds(double seconds) {
+    ensure_no_engine("resizing the encoder memory");
+    std::lock_guard<std::mutex> lock(run_mu_);
+    build_network(net_->slots(), std::max(seconds, kMaxSegmentSeconds));
+}
+
+AedResult
+AedModel::teacher_forced(
+    const float* audio, size_t n_samples, const std::vector<int32_t>& prompt,
+    const std::vector<int32_t>& targets) {
+    auto request = std::make_shared<AedRequest>(
+        audio, std::vector<AedSegment>{{0, n_samples}}, prompt, limits_, tokenizer_, false, &targets);
+    transcribe_static({request}, 1);
+    return request->result();
+}
+
+void
+AedModel::set_engine_config(const batching::SchedulerConfig& config) {
+    std::lock_guard<std::mutex> lock(engine_mu_);
+    if (engine_) {
+        throw std::logic_error("the Canary batching engine already runs");
+    }
+    engine_cfg_ = config;
+    engine_cfg_.max_slots = std::min(std::max(1, config.max_slots), net_->slots());
+}
+
+AedScheduler&
+AedModel::engine() {
+    std::lock_guard<std::mutex> lock(engine_mu_);
+    if (!engine_) {
+        std::lock_guard<std::mutex> run_lock(run_mu_);
+        engine_ = std::make_unique<AedScheduler>(*backend_, engine_cfg_);
+        engine_->start();
+    }
+    return *engine_;
+}
+
+batching::Stats
+AedModel::engine_stats() const {
+    return engine_ ? engine_->stats() : batching::Stats{};
+}
+
+AedResult
+AedModel::recognize(const float* audio, size_t n_samples, const AedTask& task) {
+    if (!(batching_.enabled && net_->slots() > 1)) {
+        return transcribe(audio, n_samples, task);
+    }
+    std::string error;
+    auto request = make_request(audio, n_samples, task, &error);
+    AedResult failed;
+    if (!request) {
+        failed.error = error;
+        return failed;
+    }
+    AedScheduler& sched = engine();
+    const bool ok = batching::submit_and_wait(
+        [&](std::function<void(bool)> done) { return sched.submit(request, std::move(done)); });
+    if (!ok && request->result().error.empty()) {
+        request->result().error = "the Canary batching engine rejected or failed the request";
+    }
+    return request->result();
+}
+
+void
+AedModel::mel(const float* audio, size_t n_samples, std::vector<float>& features, int& n_frames) {
+    offline_fe_->compute(audio, n_samples, features, n_frames);
+}
+
+void
+AedModel::encode(const float* audio, size_t n_samples, std::vector<float>& enc, int& n_enc) {
+    ensure_no_engine("diagnostic encoding");
+    std::lock_guard<std::mutex> lock(run_mu_);
+    std::vector<float> feats;
+    int n_frames = 0;
+    offline_fe_->compute(audio, n_samples, feats, n_frames);
+    n_enc = net_->encode(feats.data(), n_frames, enc);
+}
+
+void
+AedModel::encode_batch(const std::vector<std::vector<float>>& audios, std::vector<std::vector<float>>& enc) {
+    ensure_no_engine("diagnostic encoding");
+    std::lock_guard<std::mutex> lock(run_mu_);
+    std::vector<std::vector<float>> feats(audios.size());
+    std::vector<int> frames(audios.size());
+    std::vector<const float*> ptrs;
+    for (size_t i = 0; i < audios.size(); ++i) {
+        offline_fe_->compute(audios[i].data(), audios[i].size(), feats[i], frames[i]);
+        ptrs.push_back(feats[i].data());
+    }
+    net_->encodeBatch(ptrs, frames, enc);
+}
+
+}  // namespace nemo_speech::asr

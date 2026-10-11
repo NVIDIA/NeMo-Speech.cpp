@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Canary (attention encoder-decoder) network: the FastConformer encoder and the Transformer
+// decoder in one Session, over per-slot K/V arenas (src/batching/slot_kv_arena.h).
+//
+// Graphs:
+//   encode   one segment's mel -> encoder -> each decoder layer's cross-attention K/V, written
+//            into the segment's slot (its rows of the cross arena). Optionally returns the encoder
+//            output (debug / parity).
+//   step     one decoder step for up to step_lanes rows, each on its own slot: token + position
+//            embedding, pre-LN self-attention over the slot's ring cache (the new K/V appended in
+//            place), cross-attention over the slot's encoder memory, FFN, final LayerNorm, the
+//            output projection and argmax. The logits variant also returns [vocab, lanes].
+//   batch    a padded batch of mels through the encoder only (masks keep every row equal to its
+//            unpadded run; diagnostics).
+//
+// A step always runs step_lanes lanes (padding lanes use the reserved dummy slot) so a row's
+// arithmetic never depends on which or how many other rows share the step: serial, static and
+// in-flight batching produce the same tokens.
+#pragma once
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "batching/slot_kv_arena.h"
+#include "fastconformer.h"
+#include "runtime.h"
+
+namespace nemo_speech::asr {
+
+struct AedConfig {
+    std::string prompt_format;  // "canary" | "canary2"
+    int vocab_size = 0;
+    int bos_id = 0;
+    int eos_id = 0;
+    int pad_id = 0;
+    int nospeech_id = 0;
+    int max_generation_delta = 50;
+    bool proj_linear = false;
+    std::vector<std::string> languages;
+    int n_layers = 0;
+    int hidden = 0;
+    int inner = 0;
+    int n_heads = 0;
+    int max_seq = 0;
+    // tokenizer
+    std::vector<std::string> tok_langs;
+    std::vector<int32_t> tok_offsets;
+};
+
+AedConfig load_aed_config(const ggml_runtime::GGUFLoader& loader);
+
+class AedNetwork {
+   public:
+    struct Options {
+        int slots = 1;            // decoding slots (requests in flight)
+        int step_lanes = 8;       // lanes of every step graph
+        int max_enc_frames = 0;   // encoder frames a segment may have (cross capacity - 1)
+        int threads = 4;
+        // Full-FP32 products (no TF32 tensor cores) for every F32-weight matmul: the f32
+        // (parity) models.
+        bool fp32_math = false;
+    };
+
+    AedNetwork(
+        ggml_runtime::BackendManager& bm, ggml_runtime::GGUFLoader* loader, const EncoderConfig& enc,
+        const AedConfig& cfg, const Options& options);
+    ~AedNetwork();
+
+    AedNetwork(const AedNetwork&) = delete;
+    AedNetwork& operator=(const AedNetwork&) = delete;
+
+    int slots() const { return options_.slots; }
+    int stepLanes() const { return options_.step_lanes; }
+    int maxEncFrames() const { return options_.max_enc_frames; }
+    const AedConfig& config() const { return cfg_; }
+
+    // Encode one segment (mel frame-major [n_frames][feat_in]) into `slot`'s cross memory and
+    // reset the slot's self-attention cache. Returns the encoder frame count (0 on failure: too
+    // long for the cross capacity). enc_out (optional) receives the encoder output [T][d_model].
+    int encodeIntoSlot(int slot, const float* mel, int n_frames, std::vector<float>* enc_out);
+
+    // Encoder only, one segment of any length (diagnostics). Returns the frame count.
+    int encode(const float* mel, int n_frames, std::vector<float>& enc_out);
+    // Whether encodeBatchIntoSlots gives each segment the tokens encodeIntoSlot would: with FP32
+    // math only (quantized and F16 products pick kernels by batch shape).
+    bool batchesEncoder() const { return options_.fp32_math; }
+    // Encode several segments as one padded batch into their slots (encodeIntoSlot for each,
+    // batched). n_enc receives each segment's encoder frames; false when one does not fit.
+    bool encodeBatchIntoSlots(
+        const std::vector<int>& slots, const std::vector<const float*>& mels, const std::vector<int>& n_frames,
+        std::vector<int>& n_enc);
+    // Encoder only, on a padded batch of segments (frame-major mels). enc_out[i] is [T_i][d_model].
+    void encodeBatch(
+        const std::vector<const float*>& mels, const std::vector<int>& n_frames,
+        std::vector<std::vector<float>>& enc_out);
+
+    struct StepRow {
+        int slot = -1;
+        int token = 0;
+        bool logits = false;
+    };
+    // One decoder step for `rows` (distinct slots), run step_lanes rows per graph. ids[i] is row
+    // i's argmax; logits (optional) gets [vocab] per row that asked for it. False on failure.
+    bool step(
+        const std::vector<StepRow>& rows, std::vector<int32_t>& ids,
+        std::vector<std::vector<float>>* logits);
+
+    // Decoder rows the slot has seen (its next position).
+    int slotPosition(int slot) const;
+    void releaseSlot(int slot);
+
+    std::vector<ggml_runtime::Session*> sessions() const;
+
+   private:
+    class Root;
+    // Host inputs of a padded, masked encoder batch.
+    struct BatchInputs {
+        int B = 0, Tm = 0, T1 = 0, T2 = 0, T3 = 0;
+        std::vector<float> feats, m1, m2, attn, valid;
+        std::vector<int> t_out;
+        std::vector<ggml_runtime::Session::Input> inputs(const char* features_name, int feat_in) const;
+    };
+    BatchInputs batchInputs(const std::vector<const float*>& mels, const std::vector<int>& n_frames) const;
+    bool stepChunk(
+        const StepRow* rows, int n, int32_t* ids, std::vector<std::vector<float>>* logits, size_t logit_base);
+
+    ggml_runtime::BackendManager& bm_;
+    EncoderConfig enc_cfg_;
+    AedConfig cfg_;
+    Options options_;
+    int cross_capacity_ = 0;
+    std::unique_ptr<batching::SlotKvArena> self_;
+    std::unique_ptr<batching::SlotKvArena> cross_;
+    std::unique_ptr<FastConformerEncoder> encoder_;
+    std::unique_ptr<Root> root_;
+    std::unique_ptr<ggml_runtime::Session> session_;
+    // host staging
+    std::vector<int32_t> tokens_, positions_, lane_slots_, self_meta_, cross_meta_, unused_;
+    std::vector<float> cross_mask_, logits_;
+};
+
+}  // namespace nemo_speech::asr

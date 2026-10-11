@@ -40,9 +40,14 @@ class RelPositionalEncoding : public Module {
 
 class RelPositionMultiHeadAttention : public Module {
    public:
+    // f32_kv: keep K/V/P in F32 for the fused CUDA kernel instead of F16 storage (parity runs of
+    // F32 models). fused_cpu: CPU sessions also run the fused attention op (the patched CPU
+    // forward), whose sequential key accumulation makes masked padding exactly neutral.
     RelPositionMultiHeadAttention(
-        const std::string& name, int n_head, int n_feat, bool use_bias = true)
-        : name(name), n_head(n_head), n_feat(n_feat), use_bias(use_bias) {
+        const std::string& name, int n_head, int n_feat, bool use_bias = true, bool f32_kv = false,
+        bool fused_cpu = false)
+        : name(name), n_head(n_head), n_feat(n_feat), use_bias(use_bias), f32_kv(f32_kv),
+          fused_cpu(fused_cpu) {
         d_k = n_feat / n_head;
         pos_bias_u_name = this->name + ".pos_bias_u";
         pos_bias_v_name = this->name + ".pos_bias_v";
@@ -87,6 +92,8 @@ class RelPositionMultiHeadAttention : public Module {
     int n_feat;
     int d_k;
     bool use_bias;
+    bool f32_kv = false;
+    bool fused_cpu = false;
     Linear* linear_out;
     Linear* linear_pos;
 };
