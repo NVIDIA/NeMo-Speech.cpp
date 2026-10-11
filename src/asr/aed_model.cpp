@@ -45,8 +45,11 @@ AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingC
                   kMaxSegmentSeconds);
 
     engine_cfg_.max_slots = net_->slots();
-    engine_cfg_.max_prefills_per_iter = 4;
-    engine_cfg_.max_decode_steps_before_prefill = 1;
+    // Encoder passes are efficient only on many segments: let freed slots gather (up to 8 decode
+    // steps, or until a quarter of the slots wait) and prefill them all in one batch.
+    engine_cfg_.max_prefills_per_iter = net_->slots();
+    engine_cfg_.max_decode_steps_before_prefill = 8;
+    engine_cfg_.prefill_batch_min = std::max(1, net_->slots() / 4);
     engine_cfg_.max_queue_depth = static_cast<size_t>(std::max(1, batching.max_queue_depth));
     GGMLF_LOG_INFO(
         "[asr_model] canary decoder: %d layers, prompt %s, %zu languages, %d slot(s), %d-lane steps\n",

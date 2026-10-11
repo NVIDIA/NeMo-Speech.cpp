@@ -76,7 +76,9 @@ One thread owns the model. Each iteration:
 2. Prefills up to `max_prefills_per_iter` requests whose segment starts, as one
    `prefillBatch` call when the backend batches prefill. While other requests decode, this waits until
    `max_decode_steps_before_prefill` decode steps have run since the last
-   prefill.
+   prefill, or until `prefill_batch_min` requests wait (when set). Canary sets a
+   budget of every slot, 8 steps and a quarter of the slots, so freed slots
+   gather into one encoder pass.
 3. Runs one `decode` step for every request in the decode phase.
 4. Evicts the requests that ended. `finish()` or `abort()` runs on a short-lived
    finishing thread, so draining output (MagpieTTS's codec) never blocks the batch.

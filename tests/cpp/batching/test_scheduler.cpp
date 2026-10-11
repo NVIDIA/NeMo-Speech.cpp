@@ -237,6 +237,37 @@ main() {
         for (auto& r : results) expect(r->ok, "budgeted requests completed");
     }
 
+    // 2b. prefill_batch_min: while others decode, one waiting prefill holds off (up to the decode
+    //     budget) until enough requests wait, then they prefill together.
+    {
+        Log log;
+        FakeBackend backend(4);
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 4;
+        cfg.max_prefills_per_iter = 4;
+        cfg.max_decode_steps_before_prefill = 100;
+        cfg.prefill_batch_min = 2;
+        Scheduler sched(backend, cfg);
+        std::vector<std::shared_ptr<FakeRequest>> reqs;
+        std::vector<std::unique_ptr<Result>> results;
+        auto add = [&](int frames) {
+            reqs.push_back(std::make_shared<FakeRequest>("g" + std::to_string(reqs.size()), std::vector<int>{frames}, log));
+            results.push_back(std::make_unique<Result>());
+            sched.submit(reqs.back(), done_into(*results.back()));
+        };
+        add(60);
+        sched.runOnce();
+        expect(backend.prefills == 1, "an idle scheduler prefills at once");
+        add(10);
+        for (int i = 0; i < 5; ++i) sched.runOnce();
+        expect(backend.prefills == 1, "a lone prefill waits while others decode");
+        add(10);
+        sched.runOnce();
+        expect(backend.prefills == 3, "two waiting requests prefill together");
+        sched.waitIdle();
+        for (auto& r : results) expect(r->ok, "gathered requests completed");
+    }
+
     // 3. Multi-segment: a request with three segments re-prefills on its own slot.
     {
         Log log;

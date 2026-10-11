@@ -11,6 +11,9 @@
 //   aed_dump teacher <gguf> <wav> <ids.json> <out.bin> [--cpu]  ids.json {"prompt":[],"target":[]}
 //   aed_dump run <gguf> <jobs.json> <out.json> [--cpu] [--mode serial|static|ifb] [--batch N]
 //                [--slots S] [--stagger-ms M] [--cancel-every K] [--queue-depth Q] [--repeat R]
+//                [--threads T]  (CPU backend threads; default min(16, hardware threads))
+//                [--prefills-per-iter P] [--decode-steps-before-prefill D] [--prefill-batch-min N]
+//                (ifb scheduler; defaults from the model)
 //       jobs.json: [{"id","wav","src","tgt","pnc","ts"}]
 //       out.json:  {"results":[{"id","ok","cancelled","rejected","ids","text","words","segments"}],
 //                   "decode_wall_s","audio_s","stats":{...}}
@@ -104,10 +107,11 @@ struct Loaded {
 };
 
 Loaded
-load(const std::string& path, bool cpu, int slots) {
+load(const std::string& path, bool cpu, int slots, int threads = 0) {
     ggml_runtime::Params params;
     params.use_gpu = !cpu;
-    params.n_threads = static_cast<int>(std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
+    params.n_threads = threads > 0 ? threads
+                                   : static_cast<int>(std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
     Loaded l;
     l.bm = std::make_unique<ggml_runtime::BackendManager>(params);
     l.bm->init_backends();
@@ -275,6 +279,7 @@ cmd_run(int argc, char** argv) {
     const int cancel_every = int_opt(argc, argv, "--cancel-every", 0);
     const int queue_depth = int_opt(argc, argv, "--queue-depth", 0);
     const int repeat = int_opt(argc, argv, "--repeat", 0);
+    const int threads = int_opt(argc, argv, "--threads", 0);
 
     std::vector<Job> base;
     const json::Value jobs_json = json::Value::parse(read_file(jobs_path));
@@ -307,7 +312,7 @@ cmd_run(int argc, char** argv) {
     }
 
     const int slots = mode == "static" ? batch : (mode == "ifb" ? slots_opt : 1);
-    Loaded l = load(path, cpu, slots);
+    Loaded l = load(path, cpu, slots, threads);
     std::vector<asr::AedResult> results(jobs.size());
     std::vector<char> cancelled(jobs.size(), 0), rejected(jobs.size(), 0);
     double wall = 0.0;
@@ -331,10 +336,12 @@ cmd_run(int argc, char** argv) {
             if (requests[i])
                 results[i] = requests[i]->result();
     } else if (mode == "ifb") {
-        nemo_speech::batching::SchedulerConfig cfg;
+        nemo_speech::batching::SchedulerConfig cfg = l.aed->engine_config();
         cfg.max_slots = slots;
-        cfg.max_prefills_per_iter = 4;
-        cfg.max_decode_steps_before_prefill = 1;
+        cfg.max_prefills_per_iter = int_opt(argc, argv, "--prefills-per-iter", cfg.max_prefills_per_iter);
+        cfg.max_decode_steps_before_prefill =
+            int_opt(argc, argv, "--decode-steps-before-prefill", cfg.max_decode_steps_before_prefill);
+        cfg.prefill_batch_min = int_opt(argc, argv, "--prefill-batch-min", cfg.prefill_batch_min);
         cfg.max_queue_depth = queue_depth > 0 ? static_cast<size_t>(queue_depth) : 4096;
         l.aed->set_engine_config(cfg);
         asr::AedScheduler& engine = l.aed->engine();
@@ -413,6 +420,8 @@ cmd_run(int argc, char** argv) {
         stats["cancelled"] = static_cast<double>(st.cancelled);
         stats["rejected"] = static_cast<double>(st.rejected);
         stats["max_active"] = st.max_active;
+        stats["prefill_ms"] = st.prefill_ms;
+        stats["decode_ms"] = st.decode_ms;
     } else {
         throw std::runtime_error("unknown --mode " + mode);
     }

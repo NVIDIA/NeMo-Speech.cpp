@@ -108,6 +108,11 @@ struct SchedulerConfig {
     // back to back while requests wait for prefill.
     int max_prefills_per_iter = 2;
     int max_decode_steps_before_prefill = 1;
+    // When > 0, prefill also runs (after at least one decode step) as soon as this many requests
+    // wait for it, so max_decode_steps_before_prefill can be large without leaving a full batch
+    // of free slots idle. Models whose prefill batches (an encoder pass) use it to gather freed
+    // slots into one prefill instead of one per decode step.
+    int prefill_batch_min = 0;
     // Requests waiting for a slot; submissions beyond it are rejected.
     size_t max_queue_depth = 256;
 };
@@ -487,9 +492,14 @@ class Scheduler {
             return false;
         }
         // Prefill takes priority over decoding, but at most every max_decode_steps_before_prefill
-        // decode steps while other requests are decoding, so it cannot stall them for long.
+        // decode steps while other requests are decoding, so it cannot stall them for long; or
+        // sooner once prefill_batch_min requests wait.
         if (decoding && decode_steps_since_prefill_ < config_.max_decode_steps_before_prefill) {
-            return false;
+            const bool gathered = config_.prefill_batch_min > 0 && decode_steps_since_prefill_ >= 1 &&
+                                  static_cast<int>(pending.size()) >= config_.prefill_batch_min;
+            if (!gathered) {
+                return false;
+            }
         }
         decode_steps_since_prefill_ = 0;
         AddTime add_time{this, &Stats::prefill_ms};

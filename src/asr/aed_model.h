@@ -77,6 +77,7 @@ class AedModel final : public AsrModel {
     AedScheduler& engine();
     bool engine_running() const { return static_cast<bool>(engine_); }
     void set_engine_config(const batching::SchedulerConfig& config);
+    const batching::SchedulerConfig& engine_config() const { return engine_cfg_; }
     batching::Stats engine_stats() const;
     // Through the engine when batching is enabled, serially otherwise.
     AedResult recognize(const float* audio, size_t n_samples, const AedTask& task);
