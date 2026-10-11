@@ -25,8 +25,10 @@ namespace nemo_speech::asr {
 
 class AedModel final : public AsrModel {
    public:
-    // Rows of every decoder step graph (see aed_network.h).
-    static constexpr int kStepLanes = 8;
+    // Rows of every decoder step graph (see aed_network.h): the decode rows rounded up to 8, 16
+    // or 32 (more rows run 32 per graph). One width per model keeps serial, static and in-flight
+    // decoding token-identical; wider steps read the decoder weights once for more rows.
+    static int step_lanes_for(int decode_rows) { return decode_rows <= 8 ? 8 : decode_rows <= 16 ? 16 : 32; }
     // Canary was trained on utterances of up to 40 s.
     static constexpr double kMaxSegmentSeconds = 40.0;
 

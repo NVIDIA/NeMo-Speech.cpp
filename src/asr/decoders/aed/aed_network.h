@@ -20,7 +20,8 @@
 //
 // A step always runs step_lanes lanes (padding lanes use the reserved dummy slot) so a row's
 // arithmetic never depends on which or how many other rows share the step: serial, static and
-// in-flight batching produce the same tokens.
+// in-flight batching produce the same tokens. Networks of different lane counts pick different
+// matmul kernels and may differ by rounding.
 #pragma once
 
 #include <memory>

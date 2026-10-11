@@ -58,7 +58,7 @@ AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingC
         "[asr_model] canary decoder: %d layers, prompt %s, %zu languages, %d slot(s), %d decode row(s), "
         "%d-lane steps\n",
         cfg_.n_layers, cfg_.prompt_format.c_str(), cfg_.languages.size(), net_->slots(), net_->decodeSeats(),
-        kStepLanes);
+        net_->stepLanes());
 }
 
 AedModel::~AedModel() {
@@ -190,7 +190,7 @@ AedModel::build_network(int slots, int decode_seats, double memory_seconds) {
     AedNetwork::Options options;
     options.slots = slots;
     options.decode_seats = decode_seats;
-    options.step_lanes = kStepLanes;
+    options.step_lanes = step_lanes_for(decode_seats);
     const size_t max_samples = static_cast<size_t>(memory_seconds * fe_cfg_.sample_rate);
     options.max_enc_frames = enc_cfg_.subsample_time_length(mel_frames(fe_cfg_, max_samples));
     options.threads = bm_->get_params().n_threads;
