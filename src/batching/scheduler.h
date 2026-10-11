@@ -77,6 +77,10 @@ class IBackend {
     virtual ~IBackend() = default;
     // Prefill `row`'s segment into `slot` and run its first step.
     virtual bool prefill(int slot, const RowInput& row, RowOutput& out) = 0;
+    // Whether prefill runs the segment's first step. When false, prefill only seeds the slot (its
+    // output is ignored) and the first step runs in the next decode step with the other rows: the
+    // runners call prepareStep again for it, so prepareStep must not advance the request.
+    virtual bool prefillSteps() const { return true; }
     // Whether prefillBatch batches. When false the runners prepare and prefill one request at a
     // time (prepareStep, prefill, applyStep), so a row may point at state the next request's
     // beginSegment overwrites (MagpieTTS's shared text encoder output). When true every prefilled
@@ -469,6 +473,10 @@ class Scheduler {
 
     // Applies a prefill's output: the request decodes next, ends its segment or failed.
     void applyOutput(const EntryPtr& e, const RowOutput& out) {
+        if (!backend_.prefillSteps()) {
+            e->phase = Phase::Decode;  // its first step joins this iteration's decode step
+            return;
+        }
         const StepStatus st = e->request->applyStep(out);
         if (st == StepStatus::Failed) {
             fail(e);

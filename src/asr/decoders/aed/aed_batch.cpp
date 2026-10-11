@@ -72,29 +72,10 @@ AedBatchBackend::prefillBatch(
     for (size_t i : enc_index) {  // one segment, or a batch with a segment too long
         n_enc[i] = net_.encodeIntoSlot(slots[i], mels[i].data(), n_frames[i], nullptr);
     }
-    std::vector<AedNetwork::StepRow> step_rows;
-    std::vector<size_t> step_index;
+    // The first step joins the next decode step (prefillSteps() is false).
     for (size_t i = 0; i < rows.size(); ++i) {
-        if (n_enc[i] <= 0) {
-            continue;
-        }
         out[i].n_enc = n_enc[i];
-        step_rows.push_back({slots[i], rows[i]->token, rows[i]->want_logits});
-        step_index.push_back(i);
-    }
-    if (step_rows.empty()) {
-        return;
-    }
-    std::vector<int32_t> ids;
-    std::vector<std::vector<float>> logits;
-    if (!net_.step(step_rows, ids, &logits)) {
-        return;
-    }
-    for (size_t k = 0; k < step_rows.size(); ++k) {
-        const size_t i = step_index[k];
-        out[i].id = ids[k];
-        out[i].logits = std::move(logits[k]);
-        ok[i] = 1;
+        ok[i] = n_enc[i] > 0 ? 1 : 0;
     }
 }
 
@@ -115,6 +96,7 @@ AedBatchBackend::decode(
     for (size_t i = 0; i < rows.size(); ++i) {
         out[i].id = ids[i];
         out[i].logits = std::move(logits[i]);
+        out[i].n_enc = net_.slotEncoderFrames(slots[i]);
     }
     return true;
 }

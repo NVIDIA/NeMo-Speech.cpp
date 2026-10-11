@@ -110,6 +110,8 @@ class AedNetwork {
 
     // Decoder rows the slot has seen (its next position).
     int slotPosition(int slot) const;
+    // Encoder frames in the slot's cross memory (0 before its segment is encoded).
+    int slotEncoderFrames(int slot) const;
     void releaseSlot(int slot);
 
     std::vector<ggml_runtime::Session*> sessions() const;

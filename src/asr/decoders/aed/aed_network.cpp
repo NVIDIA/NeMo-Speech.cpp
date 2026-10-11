@@ -420,6 +420,11 @@ AedNetwork::slotPosition(int slot) const {
     return self_->state(slot).n_tokens;
 }
 
+int
+AedNetwork::slotEncoderFrames(int slot) const {
+    return cross_->state(slot).cross_len;
+}
+
 void
 AedNetwork::releaseSlot(int slot) {
     self_->release(slot);

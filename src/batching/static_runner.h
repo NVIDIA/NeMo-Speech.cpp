@@ -71,6 +71,10 @@ class StaticBatchRunner {
     }
 
     void apply(Row& r, const RowOutput& out) {
+        if (!backend_.prefillSteps()) {
+            r.phase = Phase::Decode;  // the first step runs in the next lockstep decode step
+            return;
+        }
         const StepStatus st = r.request->applyStep(out);
         if (st == StepStatus::Failed) {
             finish(r, false);

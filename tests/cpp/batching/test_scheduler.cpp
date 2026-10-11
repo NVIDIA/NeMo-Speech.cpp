@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The shared in-flight batching Scheduler with a fake backend and scripted requests (no model):
 // admission order, the slot bound, eviction and slot reuse, the prefill budget, multi-segment
-// re-prefill on the same slot, batched prefill, cancellation, queue-depth rejection and failure
+// re-prefill on the same slot, batched and encode-only prefill, cancellation, queue-depth rejection and failure
 // handling.
 #include <algorithm>
 #include <atomic>
@@ -85,7 +85,9 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
         return true;
     }
     void release(int slot) override { released.push_back(slot); }
+    bool prefillSteps() const override { return prefill_steps; }
 
+    bool prefill_steps = true;
     int max_slots_;
     int prefills = 0, decodes = 0, max_rows = 0;
     bool duplicate_slots = false, bad_slot = false, fail_next_decode = false;
@@ -402,6 +404,31 @@ main() {
                "only the row whose prefill failed fails");
         expect(reqs[1]->aborted, "the failed row is aborted");
     }
+    // 5b. Encode-only prefill (prefillSteps() false): the prefill output is ignored and every
+    //     step of a segment, the first included, runs in a decode step with the other rows.
+    {
+        Log log;
+        FakeBackend backend(2);
+        backend.prefill_steps = false;
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 2;
+        Scheduler sched(backend, cfg);
+        auto a = std::make_shared<FakeRequest>("a", std::vector<int>{5, 2}, log);
+        auto b = std::make_shared<FakeRequest>("b", std::vector<int>{3}, log);
+        Result ra, rb;
+        sched.submit(a, done_into(ra));
+        sched.submit(b, done_into(rb));
+        sched.runOnce();
+        expect(backend.prefills == 2 && backend.decode_sizes == std::vector<int>({2}),
+               "prefilled rows take their first step in the same iteration's decode");
+        sched.waitIdle();
+        expect(ra.ok && rb.ok, "encode-only prefill requests completed");
+        expect(a->frames_done == 7 && b->frames_done == 3, "no step lost or doubled");
+        int rows = 0;
+        for (int n : backend.decode_sizes) rows += n;
+        expect(rows == 10 && backend.prefills == 3, "every step decoded, one prefill per segment");
+    }
+
     // 6. Threaded mode: many requests through the scheduler thread.
     {
         Log log;

@@ -64,7 +64,9 @@ class Backend final : public batching::IBackend<Traits> {
         return true;
     }
     void release(int slot) override { released.push_back(slot); }
+    bool prefillSteps() const override { return prefill_steps; }
 
+    bool prefill_steps = true;
     bool fail_prefill_once = false, duplicate = false;
     std::vector<int> prefill_sizes, decode_sizes, prefill_slots, released;
 };
@@ -134,6 +136,27 @@ main() {
         for (int s : backend.prefill_slots) expect(s >= 0 && s < 3, "slots within the group");
         expect(backend.released.size() == 7, "a slot release per request");
         expect(runner.decodeSteps() == want.size(), "decode step count");
+    }
+    // 1b. Encode-only prefill (prefillSteps() false): every step, the first included, is a
+    //     lockstep decode step.
+    {
+        Backend backend;
+        backend.prefill_steps = false;
+        batching::StaticBatchRunner<Traits> runner(backend, 3);
+        const std::vector<int> lengths = {4, 2, 6};
+        std::vector<std::shared_ptr<batching::IRequest<Traits>>> reqs;
+        std::vector<Request*> raw;
+        for (int n : lengths) {
+            auto r = std::make_shared<Request>(std::vector<int>{n});
+            raw.push_back(r.get());
+            reqs.push_back(r);
+        }
+        const std::vector<char> ok = runner.run(reqs);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            expect(ok[i] && raw[i]->finished && raw[i]->total_ == lengths[i], "encode-only request " + std::to_string(i));
+        }
+        expect(backend.prefill_sizes == std::vector<int>({3}), "encode-only: one batched prefill");
+        expect(backend.decode_sizes == std::vector<int>({3, 3, 2, 2, 1, 1}), "encode-only: lockstep decode sizes");
     }
     // 2. Multi-segment re-prefill on the same slot, alongside a single-segment row.
     {

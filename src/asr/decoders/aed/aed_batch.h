@@ -5,9 +5,9 @@
 // in-flight batching, so all three produce the same tokens.
 //
 // A request is one or more audio segments. Each segment's prefill encodes its audio into the
-// request's slot and runs the first prompt token; the remaining prompt tokens are forced through
-// ordinary decode steps (batched with other requests), then decoding is greedy until EOS or
-// NeMo's length cap min(max_seq, encoder frames + max_generation_delta).
+// request's slot; the prompt tokens are then forced through ordinary decode steps (batched with
+// other requests, the first one included), then decoding is greedy until EOS or NeMo's length cap
+// min(max_seq, encoder frames + max_generation_delta).
 #pragma once
 
 #include <memory>
@@ -33,7 +33,7 @@ struct AedRowInput {
 struct AedRowOutput {
     int32_t id = -1;            // argmax of the step
     std::vector<float> logits;  // when asked for
-    int n_enc = 0;              // prefill: the segment's encoder frames
+    int n_enc = 0;              // the slot's encoder frames
 };
 
 struct AedTraits {
@@ -49,6 +49,7 @@ class AedBatchBackend final : public batching::IBackend<AedTraits> {
     AedBatchBackend(AedNetwork& net, MelSpectrogramExtractor& fe) : net_(net), fe_(fe) {}
 
     bool batchesPrefill() const override { return true; }
+    bool prefillSteps() const override { return false; }
     bool prefill(int slot, const AedRowInput& row, AedRowOutput& out) override;
     void prefillBatch(
         const std::vector<int>& slots, const std::vector<const AedRowInput*>& rows,
