@@ -34,6 +34,23 @@ Intel Core i7-11700K, 8 threads for both engines, on a 100-utterance subset of t
 | NeMo-Speech.cpp (Q8_0) | 160 ms | **27.0** · 28.9 | **5.6×** | 3.00% |
 | NeMo (FP32) | 160 ms | 103.5 · 112.5 | 1.5× | 3.14% |
 
+## Speech recognition and translation (Canary)
+
+RTX A4500, F32 GGUFs with full FP32 math (token-identical to NeMo). Offline
+requests on a 14.2 s English clip through the recognizer
+(`tools/bench_asr_batching offline ... --concurrency 1,8 --batching`).
+
+| Model | Concurrency | Throughput (RTFX) | Latency (ms)<br>p50 · p95 |
+|---|:---:|:---:|:---:|
+| canary-1b-flash | 1 | 67.2× | 207 · 211 |
+| canary-1b-flash | 8 | **206.5×** | 546 · 559 |
+| canary-1b | 1 | 20.2× | 702 · 706 |
+| canary-1b | 8 | **110.5×** | 1023 · 1034 |
+
+Static batching (`aed_dump run --mode static --batch 8`, 63 mixed ASR/AST
+tasks of 3-15 s on canary-1b-flash) is 2.57× faster than serial decoding; every
+mode returns the same tokens.
+
 ## Speech synthesis (MagpieTTS)
 
 MagpieTTS Multilingual 357M v2607, streaming.

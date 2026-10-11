@@ -227,6 +227,8 @@ to_options(const nemo_speech_asr_recognition_options* o) {
     if (HAS_FIELD(o, nemo_speech_asr_recognition_options, max_speaker_count) &&
         o->max_speaker_count > 0)
         opts.max_speaker_count = o->max_speaker_count;
+    if (HAS_FIELD(o, nemo_speech_asr_recognition_options, target_language))
+        opts.target_language = str_or_empty(o->target_language);
     if (HAS_FIELD(o, nemo_speech_asr_recognition_options, speech_context_count) &&
         o->speech_contexts) {
         for (size_t i = 0; i < o->speech_context_count; ++i) {

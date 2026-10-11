@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """CLI smoke test with real models: ASR, diarization, and a TTS round trip.
 
+With --asr-model, the ASR checks run on that model instead of the default one; a Canary
+model also translates natively with --translate-to.
+
 With grammar directories, it also checks text normalization: TN must turn digits
 into words before synthesis, and ITN must turn them back in the transcript.
 
@@ -131,9 +134,11 @@ def main() -> None:
     parser.add_argument("--backend", default="cpu")
     parser.add_argument("--audio", required=True)
     parser.add_argument("--skip-tts", action="store_true")
+    parser.add_argument("--asr-model", help="ASR GGUF path or indexed repo for the ASR checks")
     parser.add_argument("--itn-model-dir", help="ITN grammar directory")
     parser.add_argument("--tn-model-dir", help="TN grammar directory")
     args = parser.parse_args()
+    asr_model = ["--model", args.asr_model] if args.asr_model else []
 
     with tempfile.TemporaryDirectory(prefix="nemo-speech-smoke-") as temporary:
         work = pathlib.Path(temporary)
@@ -142,10 +147,21 @@ def main() -> None:
             features = json.loads(run(args.binary, "doctor", "--json"))["features"]
             check(features.get("text_normalization") is True, "build includes text normalization")
 
-        text = run(args.binary, "transcribe", args.audio, "--backend", args.backend)
+        text = run(args.binary, "transcribe", args.audio, "--backend", args.backend, *asr_model)
         ratio = similarity(text, JFK_TEXT)
         print(f"asr transcript: {text.strip()!r} (similarity {ratio:.2f})")
         check(ratio >= 0.9, "ASR offline transcript matches the reference")
+
+        if args.asr_model and "canary" in pathlib.Path(args.asr_model).name.lower():
+            translated = run(
+                args.binary, "transcribe", args.audio, "--backend", args.backend,
+                *asr_model, "--translate-to", "de",
+            )
+            print(f"asr native translation: {translated.strip()!r}")
+            check(
+                bool(translated.strip()) and similarity(translated, JFK_TEXT) < 0.6,
+                "Canary translates natively",
+            )
 
         if args.itn_model_dir:
             text = run(
@@ -167,6 +183,7 @@ def main() -> None:
             args.audio,
             "--backend",
             args.backend,
+            *asr_model,
             "--stream",
             "--endpointing",
         )

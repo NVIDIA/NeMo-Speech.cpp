@@ -135,6 +135,38 @@
       ]
     },
     {
+      "repo": "nvidia/canary-1b-flash",
+      "aliases": ["canary-1b-flash", "canary-flash"],
+      "revision": "0000000000000000000000000000000000000000",
+      "license": "CC-BY-4.0",
+      "license_url": "https://huggingface.co/nvidia/canary-1b-flash",
+      "artifacts": [
+        {
+          "role": "asr",
+          "type": "file",
+          "filename": "canary-1b-flash.q8_0.gguf",
+          "size": 998991104,
+          "sha256": "b809a9b211f4a7d1114fe89ceec64a71e00eb66ffbaf742c4cf85c4331a7259a"
+        }
+      ]
+    },
+    {
+      "repo": "nvidia/canary-1b",
+      "aliases": ["canary-1b"],
+      "revision": "0000000000000000000000000000000000000000",
+      "license": "CC-BY-NC-4.0",
+      "license_url": "https://huggingface.co/nvidia/canary-1b",
+      "artifacts": [
+        {
+          "role": "asr",
+          "type": "file",
+          "filename": "canary-1b.q8_0.gguf",
+          "size": 1136284640,
+          "sha256": "3de494229e81f293a938ef939130c1028267f367772db6171faae886e506cbb7"
+        }
+      ]
+    },
+    {
       "repo": "nvidia/Nemotron-3-Diarization",
       "aliases": ["nemotron-3-diarization", "nemotron-diar"],
       "revision": "f667ed73aee57d40cc39428eb768b4fd87a0a29e",

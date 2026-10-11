@@ -219,6 +219,9 @@ typedef struct nemo_speech_asr_recognition_options {
     // loaded Sortformer model (four speakers for V2, eight for supported V3).
     bool enable_speaker_diarization;
     int32_t max_speaker_count;
+    // Speech translation target ("de", "fr", ...) for models that translate natively (Canary);
+    // NULL/"" or the source language = transcription. Other models reject a different target.
+    const char* target_language;
 } nemo_speech_asr_recognition_options;
 
 // Zero-initialized structs with `size` set to the current sizeof, holding the

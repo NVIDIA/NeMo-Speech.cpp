@@ -205,6 +205,17 @@ extract_options(const nr_asr::RecognitionConfig& cfg) {
             }
         }
     }
+    // Models that translate natively (Canary): custom_configuration["target_language"]
+    // requests speech translation; "pnc" and "timestamps" ("true"/"false") override
+    // enable_automatic_punctuation and enable_word_time_offsets.
+    const auto& cc = cfg.custom_configuration();
+    auto flag = [](const std::string& v) { return v == "1" || v == "true" || v == "yes"; };
+    if (auto it = cc.find("target_language"); it != cc.end())
+        o.target_language = it->second;
+    if (auto it = cc.find("pnc"); it != cc.end())
+        o.enable_automatic_punctuation = flag(it->second);
+    if (auto it = cc.find("timestamps"); it != cc.end())
+        o.enable_word_time_offsets = flag(it->second);
     return o;
 }
 

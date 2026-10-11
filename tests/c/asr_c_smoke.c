@@ -7,6 +7,10 @@
  *   asr_c_smoke MODEL.gguf WAV  -> offline + streaming recognition via the C ABI
  *   asr_c_smoke LLM.gguf WAV GPU PEE.gguf
  *                               -> SALM: offline recognition; streaming is rejected
+ *   asr_c_smoke MODEL.gguf WAV GPU TARGET   (TARGET: a language code, not a .gguf)
+ *                               -> also an offline speech translation into TARGET (models that
+ *                                  translate natively, e.g. Canary); must differ from the
+ *                                  transcript
  *
  * WAV must be 16 kHz mono 16-bit PCM (the test reads it as such).
  */
@@ -94,7 +98,12 @@ main(int argc, char** argv) {
         printf("[link/header/SALM config OK] pass MODEL WAV to run recognition\n");
         return 0;
     }
-    const char* salm_encoder = argc > 4 ? argv[4] : NULL;
+    /* The 4th argument is a SALM encoder (*.gguf) or a speech-translation target language. */
+    const char* arg4 = argc > 4 ? argv[4] : NULL;
+    const size_t arg4_len = arg4 ? strlen(arg4) : 0;
+    const int arg4_is_gguf = arg4_len > 5 && strcmp(arg4 + arg4_len - 5, ".gguf") == 0;
+    const char* salm_encoder = arg4_is_gguf ? arg4 : NULL;
+    const char* translate_to = arg4 && !arg4_is_gguf ? arg4 : NULL;
     const char* model = argv[1];
     const char* wav = argv[2];
 
@@ -155,6 +164,9 @@ main(int argc, char** argv) {
     }
     printf("offline: %s\n", nemo_speech_asr_result_transcript(r, 0));
     printf("offline words: %zu\n", nemo_speech_asr_result_word_count(r, 0));
+    char transcript[8192];
+    strncpy(transcript, nemo_speech_asr_result_transcript(r, 0), sizeof(transcript) - 1);
+    transcript[sizeof(transcript) - 1] = '\0';
     nemo_speech_asr_result_destroy(r);
 
     if (salm_encoder) {
@@ -170,6 +182,29 @@ main(int argc, char** argv) {
         }
         printf("streaming: rejected (%s)\n[C ABI SALM smoke OK]\n", nemo_speech_asr_last_error());
         return 0;
+    }
+
+    /* ---- offline speech translation (optional) ---- */
+    if (translate_to) {
+        nemo_speech_asr_recognition_options ast = opt;
+        ast.target_language = translate_to;
+        nemo_speech_asr_result* t = NULL;
+        if (nemo_speech_asr_recognize_f32(rec, &ast, audio, n, 16000, &t) != NEMO_SPEECH_ASR_OK) {
+            fprintf(stderr, "translation failed: %s\n", nemo_speech_asr_last_error());
+            free(audio);
+            nemo_speech_asr_destroy(rec);
+            return 1;
+        }
+        const char* translated = nemo_speech_asr_result_transcript(t, 0);
+        printf("translation (%s): %s\n", translate_to, translated);
+        const int ok = translated[0] != '\0' && strcmp(translated, transcript) != 0;
+        nemo_speech_asr_result_destroy(t);
+        if (!ok) {
+            fprintf(stderr, "translation is empty or equals the transcript\n");
+            free(audio);
+            nemo_speech_asr_destroy(rec);
+            return 1;
+        }
     }
 
     /* ---- streaming (160 ms chunks) ---- */

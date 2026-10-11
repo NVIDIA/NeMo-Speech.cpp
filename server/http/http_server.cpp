@@ -565,6 +565,14 @@ struct Server::Impl {
                 item["word_timestamps"] = model->supports_word_timestamps();
                 item["speaker_diarization"] = model->supports_speaker_diarization();
                 item["device"] = this->models.device_label();
+                uint64_t steps = 0, rows = 0;
+                if (model->decoder_batch_stats(steps, rows)) {
+                    Value stats(Value::Object{});
+                    stats["decode_steps"] = static_cast<double>(steps);
+                    stats["decode_rows"] = static_cast<double>(rows);
+                    stats["mean_batch"] = steps ? static_cast<double>(rows) / steps : 0.0;
+                    item["batch_stats"] = std::move(stats);
+                }
                 data.emplace_back(std::move(item));
             }
             catch (const std::exception&) {
@@ -846,6 +854,46 @@ struct Server::Impl {
                 }
                 catch (const std::exception&) {
                 }
+                // ASR models that translate natively (Canary) need no translation model.
+                {
+                    const std::string target = form_value(request, "target_language", "en-US");
+                    std::shared_ptr<asr::Recognizer> recognizer;
+                    try {
+                        recognizer = this->models.asr();
+                    }
+                    catch (const std::exception&) {
+                    }
+                    if (recognizer && recognizer->translates_natively(requested_source, target)) {
+                        if (refuse_unknown_model(request, response, served))
+                            return;
+                        asr::AsrRequestOptions native;
+                        native.language_code = requested_source;
+                        native.target_language = target;
+                        native.enable_automatic_punctuation =
+                            form_bool(request, "automatic_punctuation", true);
+                        native.cancelled = [&request] { return request.is_connection_closed(); };
+                        const auto result = recognizer->recognize(
+                            source_audio.samples.data(), source_audio.samples.size(), native,
+                            requested_source, source_audio.sample_rate);
+                        const std::string text = result.alternatives.empty()
+                                                     ? std::string()
+                                                     : result.alternatives.front().transcript;
+                        if (format == "text") {
+                            response.set_content(text + "\n", "text/plain; charset=utf-8");
+                            return;
+                        }
+                        Value output(Value::Object{});
+                        output["text"] = text;
+                        if (format == "verbose_json") {
+                            output["task"] = "translate";
+                            output["language"] = target;
+                            output["duration"] = static_cast<double>(source_audio.samples.size()) /
+                                                 source_audio.sample_rate;
+                        }
+                        response.set_content(output.dump(), "application/json");
+                        return;
+                    }
+                }
 #if defined(NEMO_SPEECH_REGISTRY_SPEECH)
                 if (this->models.has_speech_translation()) {  // ASR -> NMT, into target_language
                     if (refuse_unknown_model(request, response, served))
@@ -910,8 +958,8 @@ struct Server::Impl {
                 if (!recognizer || !recognizer->supports_translation()) {
                     fail(
                         response, 501,
-                        "speech translation needs an NMT model, or a speech-LLM model that "
-                        "translates");
+                        "speech translation needs an NMT model, or a speech-LLM or "
+                        "speech-translation model that translates");
                     return;
                 }
                 if (refuse_unknown_model(request, response, served))
