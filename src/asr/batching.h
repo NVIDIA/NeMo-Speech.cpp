@@ -47,6 +47,11 @@ struct BatchingConfig {
     // Encoder-decoder (Canary) in-flight batching: requests whose audio is encoded ahead, in
     // large batches, while they wait for a decode row. -1 = as many as the decode rows; 0 = off.
     int encode_ahead_slots = -1;
+    // Keep batched results token-identical to unbatched ones (encoder-decoder models): FP32 math
+    // for F32 weights and one encoder pass per segment for quantized and F16 weights, whose
+    // kernels depend on the batch shape. Off = TF32 tensor cores and batched encoding for every
+    // weight type, faster, with results that may differ by rounding with the batch composition.
+    bool exact_batching = true;
 
     void Register(common::ParameterParser& p) {
         p.Register("enabled", &enabled, "Enable transparent dynamic batching");
@@ -69,6 +74,10 @@ struct BatchingConfig {
             "encode_ahead_slots", &encode_ahead_slots,
             "Canary: requests encoded ahead while they wait for a decode row (-1 = as many as the "
             "decode rows, 0 = off)");
+        p.Register(
+            "exact_batching", &exact_batching,
+            "Canary: keep batched results token-identical to unbatched ones (off = TF32 and "
+            "batched encoding for every weight type, faster)");
     }
 };
 

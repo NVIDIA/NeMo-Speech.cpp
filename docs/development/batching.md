@@ -94,6 +94,25 @@ Cancellation, queue-depth rejection and per-row failures affect only their own
 request. `Stats` counts decode steps and rows (the mean batch is rows / steps),
 prefills, and the time spent in each phase.
 
+## Exact and fast batching (Canary)
+
+By default Canary's batched results are token-identical to serial decoding:
+F32 models compute in full FP32, quantized and F16 models encode one segment
+per pass (their kernels depend on the batch shape), and every decoder step of a
+model has the same lane count (8, 16 or 32, from its decode rows). Setting
+`exact_batching` off allows TF32 tensor cores and batched encoding for every
+weight type. It is much faster, and a few transcripts may then change by
+rounding with the batch composition.
+
+LibriSpeech test-clean / test-other, canary-1b-flash, batch 32, RTX A4500:
+
+| Model, mode | In-flight RTFx | Static RTFx | WER (%) |
+|---|---:|---:|---|
+| f32, exact | 301 / 300 | 297 / 301 | 1.50 / 2.89 |
+| f32, fast | 550 / 549 | 544 / 548 | 1.50 / 2.89 |
+| q8_0, exact | 342 / 336 | 341 / 332 | 1.49 / 2.88 |
+| q8_0, fast | 498 / 503 | 496 / 499 | 1.50 / 2.87 |
+
 ## K/V arena layout
 
 ```

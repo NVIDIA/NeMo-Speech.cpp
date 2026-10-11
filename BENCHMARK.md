@@ -51,6 +51,18 @@ Static batching (`aed_dump run --mode static --batch 8`, 63 mixed ASR/AST
 tasks of 3-15 s on canary-1b-flash) is 2.57× faster than serial decoding; every
 mode returns the same tokens.
 
+LibriSpeech test-clean / test-other (5.4 h each, sorted by duration),
+canary-1b-flash, 32 decode rows, `aed_dump run`. RTFx excludes model load and
+includes the CPU mel. "Fast" is `exact_batching` off (TF32, batched encoding of
+quantized models; see `docs/development/batching.md`).
+
+| Model, math | In-flight | Static | WER (%) | Peak GPU |
+|---|---:|---:|---|---:|
+| f32, exact FP32 | 301× / 300× | 297× / 301× | 1.50 / 2.89 | 12.9 GB |
+| f32, fast | **550× / 549×** | 544× / 548× | 1.50 / 2.89 | 13.0 GB |
+| q8_0, exact | 342× / 336× | 341× / 332× | 1.49 / 2.88 | 6.1 GB |
+| q8_0, fast | 498× / 503× | 496× / 499× | 1.50 / 2.87 | 12.2 GB |
+
 ## Speech synthesis (MagpieTTS)
 
 MagpieTTS Multilingual 357M v2607, streaming.

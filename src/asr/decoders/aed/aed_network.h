@@ -70,6 +70,9 @@ class AedNetwork {
         // Full-FP32 products (no TF32 tensor cores) for every F32-weight matmul: the f32
         // (parity) models.
         bool fp32_math = false;
+        // Encode several segments as one padded batch. Their tokens equal per-segment encoding
+        // only with fp32_math (other products pick kernels by batch shape).
+        bool batch_encoder = false;
     };
 
     AedNetwork(
@@ -93,9 +96,8 @@ class AedNetwork {
 
     // Encoder only, one segment of any length (diagnostics). Returns the frame count.
     int encode(const float* mel, int n_frames, std::vector<float>& enc_out);
-    // Whether encodeBatchIntoSlots gives each segment the tokens encodeIntoSlot would: with FP32
-    // math only (quantized and F16 products pick kernels by batch shape).
-    bool batchesEncoder() const { return options_.fp32_math; }
+    // Whether prefill encodes several segments with encodeBatchIntoSlots.
+    bool batchesEncoder() const { return options_.batch_encoder; }
     // Encode several segments as one padded batch into their slots (encodeIntoSlot for each,
     // batched). n_enc receives each segment's encoder frames; false when one does not fit.
     bool encodeBatchIntoSlots(

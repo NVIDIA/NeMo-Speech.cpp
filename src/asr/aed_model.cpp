@@ -194,7 +194,11 @@ AedModel::build_network(int slots, int decode_seats, double memory_seconds) {
     const size_t max_samples = static_cast<size_t>(memory_seconds * fe_cfg_.sample_rate);
     options.max_enc_frames = enc_cfg_.subsample_time_length(mel_frames(fe_cfg_, max_samples));
     options.threads = bm_->get_params().n_threads;
-    options.fp32_math = loader()->get_u32("general.file_type", 1) == 0;  // all-F32 model
+    // An all-F32 model computes in FP32 and batches its encoder exactly; without exact batching,
+    // every model uses TF32 and batches its encoder.
+    const bool exact = batching_.exact_batching;
+    options.fp32_math = exact && loader()->get_u32("general.file_type", 1) == 0;
+    options.batch_encoder = options.fp32_math || !exact;
     backend_.reset();
     net_.reset();
     net_ = std::make_unique<AedNetwork>(*bm_, loader(), enc_cfg_, cfg_, options);
