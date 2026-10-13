@@ -424,6 +424,7 @@ AedNetwork::AedNetwork(
     ec.tensor_core_attention = !options_.fp32_math;
     ec.f16_activations = !options_.fp32_math;
     ec.fused_conv_module = !options_.fp32_math;
+    ec.fused_subsampling = !options_.fp32_math;
     encoder_ = std::make_unique<FastConformerEncoder>("encoder", ec);
     // the decoder Session first: it allocates the cross arena the encoder Session imports
     dec_root_ = std::make_unique<Root>(*this, Part::Decoder);

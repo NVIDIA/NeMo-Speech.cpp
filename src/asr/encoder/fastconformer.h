@@ -113,6 +113,8 @@ struct EncoderConfig {
     bool f16_activations = false;
     // CUDA: offline BatchNorm convolution modules run GLU through SiLU as one fused op.
     bool fused_conv_module = false;
+    // CUDA: the striding subsampler's first stage (conv, bias, ReLU, mask) runs as one op.
+    bool fused_subsampling = false;
 
     // Output length after subsampling at feat_in==80, factor 8.
     int subsample_out_length() const {
