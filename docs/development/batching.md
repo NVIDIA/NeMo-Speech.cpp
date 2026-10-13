@@ -143,8 +143,10 @@ Outside full FP32 the encoder's CUDA graph also changes shape (`EncoderConfig`):
 `tensor_core_attention` runs relative-position attention as cuBLAS GEMMs plus one
 shift/mask/softmax kernel; `f16_activations` feeds F16-weight projections F16
 inputs, which lets ggml-cuda fuse each projection's GEMM with its bias and SiLU
-or residual add; `fused_conv_module` runs the convolution module from GLU to
-SiLU as one op (`ggml_conformer_conv_dw`).
+or residual add (and the LayerNorm after a residual add); `fused_conv_module`
+runs the convolution module from GLU to SiLU as one op (`ggml_conformer_conv_dw`);
+`fused_subsampling` runs the subsampler's first stage (`ggml_conv_stem`) and its
+1x1 convolutions (`ggml_conv_pointwise`) as single ops.
 
 ## K/V arena layout
 

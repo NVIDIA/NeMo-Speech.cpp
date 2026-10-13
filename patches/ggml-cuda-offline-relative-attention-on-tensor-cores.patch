@@ -11,7 +11,9 @@ tensor-core path: the (q+u)K^T and (q+v)P^T products and the probability-V
 product run as strided-batched cuBLAS GEMMs (F16 operands, F32 accumulation),
 and one kernel applies the relative shift, scale, mask and softmax. The
 context is written at the node's output strides, so merged heads need no
-copy. Nodes without the flag keep the existing kernels.
+copy. Such a node may also take K/V as the F32 strided views of a fused QKV
+projection: the pass that biases Q gathers them into F16 rows as well, which
+saves two permute-casts. Nodes without the flag keep the existing kernels.
 
 Upstream: not planned (model-specific).
 

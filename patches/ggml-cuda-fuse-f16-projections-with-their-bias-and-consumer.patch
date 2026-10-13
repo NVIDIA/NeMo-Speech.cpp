@@ -8,10 +8,16 @@ layer spent more time in these passes than in its GEMMs.
 
 Fuse a MUL_MAT with F16 weights and its bias ADD with what consumes it: SiLU
 and a cast to F16 (the next projection's input), a scaled residual add, a
-residual add, or nothing. The GEMM writes an F16 temporary and one epilogue
-pass produces the final tensor. The GEMM call, the bias add, the SiLU and the
-residual arithmetic are those of the unfused ops, so results are bit-identical;
-the fusion only applies where ggml itself would have run that cuBLAS GEMM.
+residual add, or nothing. A residual add followed by a LayerNorm (and its F16
+cast) is fused with it too: one block per row writes the residual and the
+normalized row. The GEMM writes an F16 temporary and one epilogue pass
+produces the final tensors. The GEMM call, the bias add, the SiLU, the
+residual arithmetic and the LayerNorm's row loop and reduction are those of
+the unfused ops, so results are bit-identical; the fusion only applies where
+ggml itself would have run that cuBLAS GEMM.
+
+ggml_can_fuse never fuses through a view, but an in-place bias add is a view
+of the GEMM output, which the fusion replaces as well, so it is accepted.
 
 Upstream: candidate (needs a test-backend-ops case for each pattern).
 
