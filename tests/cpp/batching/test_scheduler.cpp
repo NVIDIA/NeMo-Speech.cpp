@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // The shared in-flight batching Scheduler with a fake backend and scripted requests (no model):
 // admission order, the slot bound, eviction and slot reuse, the prefill budget, multi-segment
-// re-prefill on the same slot, batched and encode-only prefill, cancellation, queue-depth rejection and failure
-// handling.
+// re-prefill on the same slot, batched, encode-only and asynchronous prefill, cancellation,
+// queue-depth rejection and failure handling.
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -88,8 +88,42 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
     void release(int slot) override { released.push_back(slot); }
     bool prefillSteps() const override { return prefill_steps; }
     void segmentEnded(int slot) override { segments_ended.push_back(slot); }
+    // Asynchronous prefill: prefillBatch only records the slots; collectPrefills completes them
+    // (unless held, which a waiting collect overrides).
+    bool batchesPrefill() const override { return async; }
+    bool prefillsAsync() const override { return async; }
+    void prefillBatch(
+        const std::vector<int>& slots, const std::vector<const FakeRowInput*>& rows,
+        std::vector<FakeRowOutput>& out, std::vector<char>& ok) override {
+        if (!async) {
+            batching::IBackend<FakeTraits>::prefillBatch(slots, rows, out, ok);
+            return;
+        }
+        ++prefill_batches;
+        prefills += static_cast<int>(slots.size());
+        in_flight.insert(in_flight.end(), slots.begin(), slots.end());
+        out.assign(rows.size(), FakeRowOutput{});
+        ok.assign(rows.size(), 1);
+    }
+    void collectPrefills(
+        std::vector<int>& slots, std::vector<FakeRowOutput>& out, std::vector<char>& ok, bool wait) override {
+        slots.clear();
+        if (hold && !wait) {
+            out.clear();
+            ok.clear();
+            return;
+        }
+        slots.swap(in_flight);
+        out.assign(slots.size(), FakeRowOutput{});
+        ok.assign(slots.size(), 1);
+        if (wait)
+            ++waits;
+    }
 
     bool prefill_steps = true;
+    bool async = false, hold = false;
+    int prefill_batches = 0, waits = 0;
+    std::vector<int> in_flight;
     int max_slots_;
     int prefills = 0, decodes = 0, max_rows = 0;
     bool duplicate_slots = false, bad_slot = false, fail_next_decode = false;
@@ -476,6 +510,64 @@ main() {
             }
         }
         expect(kept, "decoding rows keep their place");
+    }
+
+    // 5d. Asynchronous prefill: one prefill runs at a time while the other rows keep decoding; a
+    //     request cancelled during its prefill leaves once the prefill completes (its slot is not
+    //     reused before); stop() collects a running prefill before aborting.
+    {
+        Log log;
+        FakeBackend backend(4);
+        backend.async = true;
+        backend.prefill_steps = false;
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 4;
+        cfg.max_decode_rows = 2;
+        cfg.max_prefills_per_iter = 4;
+        cfg.prefill_batch_min = 2;
+        Scheduler sched(backend, cfg);
+        auto a0 = std::make_shared<FakeRequest>("a0", std::vector<int>{6}, log);
+        auto a1 = std::make_shared<FakeRequest>("a1", std::vector<int>{6}, log);
+        Result r0, r1, r2, r3;
+        sched.submit(a0, done_into(r0));
+        sched.submit(a1, done_into(r1));
+        sched.runOnce();
+        expect(backend.prefill_batches == 1 && backend.in_flight.size() == 2 && backend.decodes == 0,
+               "async: the first prefill starts, nothing decodes yet");
+        sched.runOnce();
+        expect(backend.in_flight.empty() && backend.decode_sizes == std::vector<int>({2}),
+               "async: collected rows decode");
+        backend.hold = true;
+        auto a2 = std::make_shared<FakeRequest>("a2", std::vector<int>{3}, log);
+        auto a3 = std::make_shared<FakeRequest>("a3", std::vector<int>{3}, log);
+        const int64_t id2 = sched.submit(a2, done_into(r2));
+        sched.submit(a3, done_into(r3));
+        sched.runOnce();
+        expect(backend.prefill_batches == 2 && backend.in_flight.size() == 2 && backend.decodes == 2,
+               "async: decoding goes on while the prefill runs");
+        const int slot2 = sched.slotOf(id2);
+        sched.cancel(id2);
+        sched.runOnce();
+        sched.runOnce();
+        expect(backend.prefill_batches == 2 && backend.decodes == 4, "async: one prefill at a time");
+        expect(std::count(backend.released.begin(), backend.released.end(), slot2) == 0,
+               "async: a cancelled request keeps its slot while its prefill runs");
+        backend.hold = false;
+        sched.waitIdle();
+        expect(r0.ok && r1.ok && r3.ok && r2.calls == 1 && !r2.ok, "async: completed, cancelled once");
+        expect(std::count(backend.released.begin(), backend.released.end(), slot2) == 1,
+               "async: the cancelled request's slot released after its prefill");
+        expect(a0->frames_done == 6 && a3->frames_done == 3 && a2->frames_done == 0, "async: steps");
+        for (int n : backend.decode_sizes) expect(n <= 2, "async: decode steps within the row cap");
+
+        auto a4 = std::make_shared<FakeRequest>("a4", std::vector<int>{2}, log);
+        Result r4;
+        backend.hold = true;
+        sched.submit(a4, done_into(r4));
+        sched.runOnce();
+        expect(backend.in_flight.size() == 1, "async: a prefill runs at stop()");
+        sched.stop();
+        expect(backend.in_flight.empty() && r4.calls == 1 && !r4.ok, "async: stop() collects, then aborts");
     }
 
     // 6. Threaded mode: many requests through the scheduler thread.

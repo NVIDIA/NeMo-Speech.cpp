@@ -52,6 +52,9 @@ struct BatchingConfig {
     // kernels depend on the batch shape. Off = TF32 tensor cores and batched encoding for every
     // weight type, faster, with results that may differ by rounding with the batch composition.
     bool exact_batching = true;
+    // Encoder-decoder (Canary) batching on a GPU: run the encoder on its own stream and thread, so
+    // encoder passes overlap the decoder steps (in-flight batching, and the next static batch).
+    bool encoder_stream = true;
 
     void Register(common::ParameterParser& p) {
         p.Register("enabled", &enabled, "Enable transparent dynamic batching");
@@ -78,6 +81,9 @@ struct BatchingConfig {
             "exact_batching", &exact_batching,
             "Canary: keep batched results token-identical to unbatched ones (off = TF32 and "
             "batched encoding for every weight type, faster)");
+        p.Register(
+            "encoder_stream", &encoder_stream,
+            "Canary: encode on a separate GPU stream and thread, overlapping the decoder steps");
     }
 };
 

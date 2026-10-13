@@ -4,11 +4,17 @@
 // requests run in groups of up to `batch`; a group is prefilled together and decoded in lockstep
 // until its last request ends (rows drop out as they finish, nothing joins mid-group). Runs on the
 // calling thread; finish()/abort() run inline.
+//
+// With asynchronous prefill (IBackend::prefillsAsync) and slots for two groups, the next group's
+// prefill starts as soon as the current group's did, on the other half of the slots, so it runs
+// while the current group decodes.
 #pragma once
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "scheduler.h"
@@ -24,15 +30,36 @@ class StaticBatchRunner {
     using RowOutput = typename Traits::RowOutput;
     using RequestPtr = std::shared_ptr<Request>;
 
-    // `batch` rows per group; the backend's arenas must hold that many slots.
-    StaticBatchRunner(Backend& backend, int batch) : backend_(backend), batch_(std::max(1, batch)) {}
+    // `batch` rows per group; the backend's arenas hold `slots` slots (at least `batch`).
+    StaticBatchRunner(Backend& backend, int batch, int slots = 0)
+        : backend_(backend), batch_(std::max(1, batch)), slots_(std::max(batch_, slots)) {}
 
     // Runs every request; ok[i] reports request i.
     std::vector<char> run(const std::vector<RequestPtr>& requests) {
         std::vector<char> ok(requests.size(), 0);
-        for (size_t first = 0; first < requests.size(); first += static_cast<size_t>(batch_)) {
-            const size_t end = std::min(requests.size(), first + static_cast<size_t>(batch_));
-            runGroup(requests, first, end, ok);
+        const bool pipeline = backend_.prefillsAsync() && slots_ >= 2 * batch_;
+        const size_t B = static_cast<size_t>(batch_);
+        std::vector<Row> cur, next;
+        if (!requests.empty()) {
+            cur = startGroup(requests, 0, std::min(requests.size(), B), 0);
+        }
+        int bank = 0;
+        for (size_t first = 0; first < requests.size(); first += B) {
+            prefill(cur);
+            const size_t next_first = first + B;
+            if (pipeline && next_first < requests.size()) {
+                bank = bank == 0 ? batch_ : 0;
+                next = startGroup(requests, next_first, std::min(requests.size(), next_first + B), bank);
+                prefill(next);  // runs while `cur` decodes
+            }
+            runGroup(cur);
+            for (const Row& r : cur) ok[r.index] = r.ok ? 1 : 0;
+            if (pipeline) {
+                cur = std::move(next);
+                next.clear();
+            } else if (next_first < requests.size()) {
+                cur = startGroup(requests, next_first, std::min(requests.size(), next_first + B), 0);
+            }
         }
         return ok;
     }
@@ -41,7 +68,8 @@ class StaticBatchRunner {
     uint64_t decodeRows() const { return decode_rows_; }
 
    private:
-    enum class Phase { Prefill, Decode, Done };
+    // Prefilling: an asynchronous prefill runs for the row's segment.
+    enum class Phase { Prefill, Prefilling, Decode, Done };
     struct Row {
         RequestPtr request;
         size_t index = 0;
@@ -86,13 +114,14 @@ class StaticBatchRunner {
         }
     }
 
-    void runGroup(const std::vector<RequestPtr>& requests, size_t first, size_t end, std::vector<char>& ok) {
+    // Rows of requests [first, end) on slots bank, bank + 1, ..., started.
+    std::vector<Row> startGroup(const std::vector<RequestPtr>& requests, size_t first, size_t end, int bank) {
         std::vector<Row> rows;
         for (size_t i = first; i < end; ++i) {
             Row r;
             r.request = requests[i];
             r.index = i;
-            r.slot = static_cast<int>(i - first);
+            r.slot = bank + static_cast<int>(i - first);
             rows.push_back(std::move(r));
         }
         for (Row& r : rows) {
@@ -103,55 +132,110 @@ class StaticBatchRunner {
                 r.slot = -1;
             }
         }
+        return rows;
+    }
+
+    // Prefills every row whose segment starts (together when the backend batches prefill; only
+    // started when it is asynchronous). False when no row needed one.
+    bool prefill(std::vector<Row>& rows) {
+        const bool batched = backend_.batchesPrefill() || backend_.prefillsAsync();
+        std::vector<Row*> pre;
+        bool prefilled = false;
+        for (Row& r : rows) {
+            if (r.phase != Phase::Prefill)
+                continue;
+            if (!r.request->beginSegment()) {
+                finish(r, false);
+                continue;
+            }
+            r.input = RowInput{};
+            const StepStatus st = r.request->prepareStep(r.input);
+            if (st == StepStatus::Failed) {
+                finish(r, false);
+            } else if (st == StepStatus::EndSegment) {
+                endSegment(r);
+            } else if (batched) {
+                pre.push_back(&r);
+            } else {
+                RowOutput out;
+                prefilled = true;
+                if (backend_.prefill(r.slot, r.input, out))
+                    apply(r, out);
+                else
+                    finish(r, false);
+            }
+        }
+        if (pre.empty()) {
+            return prefilled;
+        }
+        std::vector<int> slots;
+        std::vector<const RowInput*> inputs;
+        for (Row* r : pre) {
+            slots.push_back(r->slot);
+            inputs.push_back(&r->input);
+        }
+        std::vector<RowOutput> outs;
+        std::vector<char> pre_ok;
+        backend_.prefillBatch(slots, inputs, outs, pre_ok);
+        for (size_t i = 0; i < pre.size(); ++i) {
+            if (i >= pre_ok.size() || !pre_ok[i] || i >= outs.size())
+                finish(*pre[i], false);
+            else if (backend_.prefillsAsync())
+                pre[i]->phase = Phase::Prefilling;
+            else
+                apply(*pre[i], outs[i]);
+        }
+        return true;
+    }
+
+    // Waits for the rows' asynchronous prefills (results of other rows are kept for later).
+    void awaitPrefills(std::vector<Row>& rows) {
         for (;;) {
-            // prefill every row whose segment starts (together when the backend batches prefill)
-            const bool batched = backend_.batchesPrefill();
-            std::vector<Row*> pre;
-            bool prefilled = false;
+            bool waiting = false;
             for (Row& r : rows) {
-                if (r.phase != Phase::Prefill)
+                if (r.phase != Phase::Prefilling)
                     continue;
-                if (!r.request->beginSegment()) {
-                    finish(r, false);
+                auto it = collected_.find(r.slot);
+                if (it == collected_.end()) {
+                    waiting = true;
                     continue;
                 }
-                r.input = RowInput{};
-                const StepStatus st = r.request->prepareStep(r.input);
-                if (st == StepStatus::Failed) {
+                r.phase = Phase::Prefill;
+                if (it->second.second)
+                    apply(r, it->second.first);
+                else
                     finish(r, false);
-                } else if (st == StepStatus::EndSegment) {
-                    endSegment(r);
-                } else if (batched) {
-                    pre.push_back(&r);
-                } else {
-                    RowOutput out;
-                    prefilled = true;
-                    if (backend_.prefill(r.slot, r.input, out))
-                        apply(r, out);
-                    else
-                        finish(r, false);
-                }
+                collected_.erase(it);
             }
-            if (prefilled && pre.empty()) {
+            if (!waiting) {
+                return;
+            }
+            std::vector<int> slots;
+            std::vector<RowOutput> outs;
+            std::vector<char> pre_ok;
+            backend_.collectPrefills(slots, outs, pre_ok, true);
+            if (slots.empty()) {
+                for (Row& r : rows)
+                    if (r.phase == Phase::Prefilling)
+                        finish(r, false);  // nothing outstanding: lost
+                return;
+            }
+            for (size_t i = 0; i < slots.size(); ++i) {
+                collected_[slots[i]] = {i < outs.size() ? outs[i] : RowOutput{}, i < pre_ok.size() && pre_ok[i]};
+            }
+        }
+    }
+
+    void runGroup(std::vector<Row>& rows) {
+        for (;;) {
+            if (prefill(rows) && !backend_.prefillsAsync()) {
                 continue;  // re-check for rows that need prefill before decoding
             }
-            if (!pre.empty()) {
-                std::vector<int> slots;
-                std::vector<const RowInput*> inputs;
-                for (Row* r : pre) {
-                    slots.push_back(r->slot);
-                    inputs.push_back(&r->input);
-                }
-                std::vector<RowOutput> outs;
-                std::vector<char> pre_ok;
-                backend_.prefillBatch(slots, inputs, outs, pre_ok);
-                for (size_t i = 0; i < pre.size(); ++i) {
-                    if (i < pre_ok.size() && pre_ok[i] && i < outs.size())
-                        apply(*pre[i], outs[i]);
-                    else
-                        finish(*pre[i], false);
-                }
-                continue;  // re-check for rows that need prefill before decoding
+            awaitPrefills(rows);
+            bool again = false;
+            for (const Row& r : rows) again = again || r.phase == Phase::Prefill;
+            if (again) {
+                continue;  // a prefilled segment ended at once; the next one needs prefill
             }
             // one lockstep decode step over every decoding row
             std::vector<Row*> dec;
@@ -196,11 +280,12 @@ class StaticBatchRunner {
                     endSegment(*dec[i]);
             }
         }
-        for (const Row& r : rows) ok[r.index] = r.ok ? 1 : 0;
     }
 
     Backend& backend_;
     int batch_;
+    int slots_;
+    std::map<int, std::pair<RowOutput, bool>> collected_;  // slot -> finished asynchronous prefill
     uint64_t decode_steps_ = 0;
     uint64_t decode_rows_ = 0;
 };

@@ -90,35 +90,49 @@ load_aed_config(const ggml_runtime::GGUFLoader& loader) {
     return c;
 }
 
-// The Session root: encoder weights, decoder weights and both arenas; builds one of three
-// graphs depending on the first input's name.
+// A Session root. The encoder part holds the encoder, the projection and the decoder layers'
+// cross K/V projections (imports the cross arena); the decoder part the other decoder weights and
+// both arenas. Builds the graph its first input names.
 class AedNetwork::Root final : public ggml_runtime::Module {
    public:
-    Root(AedNetwork& net) : net_(net) {
+    Root(AedNetwork& net, Part part) : net_(net), part_(part) {
         const AedConfig& c = net_.cfg_;
+        const bool enc = part_ == Part::Encoder;
+        if (enc) {
+            if (c.proj_linear) {
+                add_linear("encoder_decoder_proj");
+            }
+            for (int l = 0; l < c.n_layers; ++l) {
+                add_linear(layer(l, "second_sub_layer.key_net"));
+                add_linear(layer(l, "second_sub_layer.value_net"));
+            }
+            return;
+        }
         add(dec("embedding.token_embedding.weight"));
         add(dec("embedding.position_embedding.pos_enc"));
         add_ln(dec("embedding.layer_norm"));
         for (int l = 0; l < c.n_layers; ++l) {
             for (const char* ln : {"layer_norm_1", "layer_norm_2", "layer_norm_3"}) add_ln(layer(l, ln));
-            for (const char* sub : {"first_sub_layer", "second_sub_layer"}) {
-                for (const char* p : {"query_net", "key_net", "value_net", "out_projection"}) {
-                    add_linear(layer(l, std::string(sub) + "." + p));
-                }
+            for (const char* p : {"query_net", "key_net", "value_net", "out_projection"}) {
+                add_linear(layer(l, std::string("first_sub_layer.") + p));
             }
+            add_linear(layer(l, "second_sub_layer.query_net"));
+            add_linear(layer(l, "second_sub_layer.out_projection"));
             add_linear(layer(l, "third_sub_layer.dense_in"));
             add_linear(layer(l, "third_sub_layer.dense_out"));
         }
         add_ln(dec("final_layer_norm"));
         add_linear("log_softmax.mlp.layer0");
-        if (c.proj_linear) {
-            add_linear("encoder_decoder_proj");
-        }
     }
 
     void define_tensors(ggml_runtime::Session* s) override {
-        net_.encoder_->define_tensors(s);
         auto* tc = s->model_tensor_container.get();
+        if (part_ == Part::Encoder) {
+            net_.encoder_->define_tensors(s);
+            for (int l = 0; l < net_.cfg_.n_layers; ++l) {
+                s->import_model_tensor("aed.cross.imported." + std::to_string(l), net_.cross_->selfArena(l));
+            }
+        }
         for (const std::string& name : weights_) {
             const std::vector<int64_t> ne = s->gguf_loader->get_tensor_ne(name);
             const ggml_type type = s->gguf_loader->get_tensor_type(name);
@@ -129,15 +143,21 @@ class AedNetwork::Root final : public ggml_runtime::Module {
                 default: throw std::runtime_error("Canary decoder: unexpected rank of " + name);
             }
         }
-        net_.self_->defineTensors(tc);
-        net_.cross_->defineTensors(tc);
+        if (part_ == Part::Decoder) {
+            net_.self_->defineTensors(tc);
+            net_.cross_->defineTensors(tc);
+        }
     }
 
     void set_data(ggml_runtime::Session* s) override {
-        net_.encoder_->set_data(s);
+        if (part_ == Part::Encoder) {
+            net_.encoder_->set_data(s);
+        }
         for (const std::string& name : weights_) s->load_weight(name);
-        net_.self_->clear(s->model_tensor_container.get());
-        net_.cross_->clear(s->model_tensor_container.get());
+        if (part_ == Part::Decoder) {
+            net_.self_->clear(s->model_tensor_container.get());
+            net_.cross_->clear(s->model_tensor_container.get());
+        }
     }
 
     ggml_runtime::TensorBag build_graph(
@@ -355,6 +375,7 @@ class AedNetwork::Root final : public ggml_runtime::Module {
     }
 
     AedNetwork& net_;
+    Part part_;
     std::vector<std::string> weights_;
 };
 
@@ -401,17 +422,29 @@ AedNetwork::AedNetwork(
     ec.mask_conv_after_glu = true;
     ec.fused_attention_cpu = true;
     encoder_ = std::make_unique<FastConformerEncoder>("encoder", ec);
-    root_ = std::make_unique<Root>(*this);
-    session_ = std::make_unique<ggml_runtime::Session>(bm_, root_.get(), loader);
+    // the decoder Session first: it allocates the cross arena the encoder Session imports
+    dec_root_ = std::make_unique<Root>(*this, Part::Decoder);
+    session_ = std::make_unique<ggml_runtime::Session>(bm_, dec_root_.get(), loader);
     session_->set_weight_load_hook(planar_q8_weight_load_hook());
-    // encode graphs are cached per mel length; keep the step graphs and recent lengths
-    session_->set_run_cache_capacity(64);
     session_->setup();
     self_->bind(session_->model_tensor_container.get());
     cross_->bind(session_->model_tensor_container.get());
     // the dummy slot pads steps: one valid (zero) row in both memories
     self_->state(self_->dummySlot()) = {1, 0, 1, 0};
     cross_->state(cross_->dummySlot()) = {1, 0, 1, 1};
+
+    ggml_runtime::BackendManager* enc_bm = &bm_;
+    if (options_.encoder_stream && bm_.gpu_backend_handle() != nullptr) {
+        enc_bm_ = std::make_unique<ggml_runtime::BackendManager>(bm_.get_params());
+        enc_bm_->init_backends();
+        enc_bm = enc_bm_.get();
+    }
+    enc_root_ = std::make_unique<Root>(*this, Part::Encoder);
+    enc_session_ = std::make_unique<ggml_runtime::Session>(*enc_bm, enc_root_.get(), loader);
+    enc_session_->set_weight_load_hook(planar_q8_weight_load_hook());
+    // encode graphs are cached per mel length; keep recent lengths
+    enc_session_->set_run_cache_capacity(64);
+    enc_session_->setup();
     cross_mask_.assign(static_cast<size_t>(cross_capacity_) + 1, 0.0f);
     cross_mask_.back() = kMaskedOut;
 }
@@ -420,7 +453,39 @@ AedNetwork::~AedNetwork() = default;
 
 std::vector<ggml_runtime::Session*>
 AedNetwork::sessions() const {
-    return {session_.get()};
+    return {enc_session_.get(), session_.get()};
+}
+
+void
+AedNetwork::syncEncoder() {
+    if (enc_bm_) {
+        ggml_backend_synchronize(enc_bm_->gpu_backend_handle());
+    }
+}
+
+void
+AedNetwork::commitEncoded(int slot, int frames) {
+    batching::SlotKvArena::SlotState& c = cross_->state(slot);
+    c.n_tokens = frames;
+    c.valid = frames;
+    c.ring_head = frames;  // rows [0, T): the newest T rows of a ring whose head is T
+    c.cross_len = frames;
+    releaseSeat(slot);  // the segment starts a new decoder history
+}
+
+void
+AedNetwork::encodeSlots(
+    const std::vector<int>& slots, const std::vector<const float*>& mels, const std::vector<int>& n_frames,
+    std::vector<int>& n_enc) {
+    n_enc.assign(slots.size(), 0);
+    if (slots.size() > 1 && batchesEncoder() && runEncodeBatchIntoSlots(slots, mels, n_frames, n_enc)) {
+        syncEncoder();
+        return;
+    }
+    for (size_t i = 0; i < slots.size(); ++i) {  // one segment, or a batch with a segment too long
+        n_enc[i] = runEncodeIntoSlot(slots[i], mels[i], n_frames[i], nullptr);
+    }
+    syncEncoder();
 }
 
 int
@@ -463,6 +528,16 @@ AedNetwork::releaseSlot(int slot) {
 
 int
 AedNetwork::encodeIntoSlot(int slot, const float* mel, int n_frames, std::vector<float>* enc_out) {
+    const int T = runEncodeIntoSlot(slot, mel, n_frames, enc_out);
+    syncEncoder();
+    if (T > 0) {
+        commitEncoded(slot, T);
+    }
+    return T;
+}
+
+int
+AedNetwork::runEncodeIntoSlot(int slot, const float* mel, int n_frames, std::vector<float>* enc_out) {
     const ggml_nvtx::range nvtx_range("canary_encode_segment");
     if (slot < 0 || slot >= options_.slots || n_frames <= 0) {
         return 0;
@@ -486,17 +561,11 @@ AedNetwork::encodeIntoSlot(int slot, const float* mel, int n_frames, std::vector
         outputs.push_back({0, "", enc_out->data(), enc_out->size() * sizeof(float)});
     }
     const int64_t t0 = now_us();
-    session_->run(inputs, outputs);
+    enc_session_->run(inputs, outputs);
     if (g_timing.enabled) {
         g_timing.encode_us += now_us() - t0;
         ++g_timing.encodes;
     }
-    batching::SlotKvArena::SlotState& c = cross_->state(slot);
-    c.n_tokens = T;
-    c.valid = T;
-    c.ring_head = T;  // rows [0, T): the newest T rows of a ring whose head is T
-    c.cross_len = T;
-    releaseSeat(slot);  // the segment starts a new decoder history
     return T;
 }
 
@@ -508,7 +577,7 @@ AedNetwork::encode(const float* mel, int n_frames, std::vector<float>& enc_out) 
         {kEncOnlyFeatures, GGML_TYPE_F32, mel, {enc_cfg_.feat_in, n_frames, 1, 1}}};
     std::vector<ggml_runtime::Session::Output> outputs = {
         {0, "", enc_out.data(), enc_out.size() * sizeof(float)}};
-    session_->run(inputs, outputs);
+    enc_session_->run(inputs, outputs);
     return T;
 }
 
@@ -516,6 +585,19 @@ bool
 AedNetwork::encodeBatchIntoSlots(
     const std::vector<int>& slots, const std::vector<const float*>& mels, const std::vector<int>& n_frames,
     std::vector<int>& n_enc) {
+    if (!runEncodeBatchIntoSlots(slots, mels, n_frames, n_enc)) {
+        return false;
+    }
+    syncEncoder();
+    for (size_t b = 0; b < slots.size(); ++b) commitEncoded(slots[b], n_enc[b]);
+    return true;
+}
+
+bool
+AedNetwork::runEncodeBatchIntoSlots(
+    const std::vector<int>& slots, const std::vector<const float*>& mels, const std::vector<int>& n_frames,
+    std::vector<int>& n_enc) {
+    const ggml_nvtx::range nvtx_range("canary_encode_batch");
     const int B = static_cast<int>(mels.size());
     n_enc.assign(static_cast<size_t>(B), 0);
     if (B == 0)
@@ -539,20 +621,10 @@ AedNetwork::encodeBatchIntoSlots(
     inputs.push_back({"aed.encs.rows", GGML_TYPE_I64, rows.data(), {2 * B}});
     std::vector<ggml_runtime::Session::Output> outputs;
     const int64_t t0 = now_us();
-    session_->run(inputs, outputs);
+    enc_session_->run(inputs, outputs);
     if (g_timing.enabled) {
         g_timing.encode_us += now_us() - t0;
         g_timing.encodes += B;
-    }
-    for (int b = 0; b < B; ++b) {
-        const int slot = slots[static_cast<size_t>(b)];
-        const int T = n_enc[static_cast<size_t>(b)];
-        batching::SlotKvArena::SlotState& c = cross_->state(slot);
-        c.n_tokens = T;
-        c.valid = T;
-        c.ring_head = T;
-        c.cross_len = T;
-        releaseSeat(slot);  // the segment starts a new decoder history
     }
     return true;
 }
@@ -612,7 +684,7 @@ AedNetwork::encodeBatch(
     std::vector<ggml_runtime::Session::Input> inputs = bi.inputs(kBatchFeatures, enc_cfg_.feat_in);
     std::vector<float> out(static_cast<size_t>(cfg_.hidden) * bi.T3 * B);
     std::vector<ggml_runtime::Session::Output> outputs = {{0, "", out.data(), out.size() * sizeof(float)}};
-    session_->run(inputs, outputs);
+    enc_session_->run(inputs, outputs);
     enc_out.assign(static_cast<size_t>(B), {});
     for (int b = 0; b < B; ++b) {
         const size_t base = static_cast<size_t>(b) * cfg_.hidden * bi.T3;

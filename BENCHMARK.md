@@ -53,15 +53,20 @@ mode returns the same tokens.
 
 LibriSpeech test-clean / test-other (5.4 h each, sorted by duration),
 canary-1b-flash, 32 decode rows, `aed_dump run`. RTFx excludes model load and
-includes the CPU mel. "Fast" is `exact_batching` off (TF32, batched encoding of
-quantized models; see `docs/development/batching.md`).
+includes the CPU mel. "Exact" keeps every batch token-identical to serial
+decoding (full FP32 for f32, one encoder pass per segment for f16 and q8_0);
+"fast" is `exact_batching` off (TF32, batched encoding for every weight type;
+see `docs/development/batching.md`). The encoder runs on its own GPU stream
+(`encoder_stream`, the default), overlapping the decoder steps.
 
 | Model, math | In-flight | Static | WER (%) | Peak GPU |
 |---|---:|---:|---|---:|
-| f32, exact FP32 | 301× / 300× | 297× / 301× | 1.50 / 2.89 | 12.9 GB |
-| f32, fast | **550× / 549×** | 544× / 548× | 1.50 / 2.89 | 13.0 GB |
-| q8_0, exact | 342× / 336× | 341× / 332× | 1.49 / 2.88 | 6.1 GB |
-| q8_0, fast | 498× / 503× | 496× / 499× | 1.50 / 2.87 | 12.2 GB |
+| f32, exact | 318× / 318× | 306× / 310× | 1.50 / 2.89 | 13.5 GB |
+| f32, fast | 604× / 614× | 586× / 593× | 1.50 / 2.89 | 13.5 GB |
+| f16, exact | 411× / 396× | 412× / 397× | 1.48 / 2.89 | 7.5 GB |
+| f16, fast | **687× / 699×** | 668× / 677× | 1.48 / 2.89 | 13.5 GB |
+| q8_0, exact | 361× / 352× | 362× / 352× | 1.49 / 2.88 | 6.1 GB |
+| q8_0, fast | 541× / 546× | 522× / 529× | 1.50 / 2.88 | 12.7 GB |
 
 ## Speech synthesis (MagpieTTS)
 

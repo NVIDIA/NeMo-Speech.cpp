@@ -16,6 +16,7 @@
 //                [--encode-ahead A]  (ifb scheduler; defaults from the model; --slots S = decode rows,
 //                A extra slots encode ahead, default S)
 //                [--fast-math]  (exact_batching off: TF32, batched encoding of quantized models)
+//                [--no-encoder-stream]  (encode on the decoder's stream, without overlap)
 //       jobs.json: [{"id","wav","src","tgt","pnc","ts"}]
 //       out.json:  {"results":[{"id","ok","cancelled","rejected","ids","text","words","segments"}],
 //                   "decode_wall_s","audio_s","stats":{...}}
@@ -109,7 +110,8 @@ struct Loaded {
 };
 
 Loaded
-load(const std::string& path, bool cpu, int slots, int threads = 0, int encode_ahead = 0, bool fast_math = false) {
+load(const std::string& path, bool cpu, int slots, int threads = 0, int encode_ahead = 0, bool fast_math = false,
+     bool encoder_stream = true) {
     ggml_runtime::Params params;
     params.use_gpu = !cpu;
     params.n_threads = threads > 0 ? threads
@@ -123,6 +125,7 @@ load(const std::string& path, bool cpu, int slots, int threads = 0, int encode_a
     batching.state_arena_slots = std::max(1, slots);
     batching.encode_ahead_slots = encode_ahead;
     batching.exact_batching = !fast_math;
+    batching.encoder_stream = encoder_stream;
     l.model = asr::AsrModel::load(*l.bm, path, batching);
     l.aed = dynamic_cast<asr::AedModel*>(l.model.get());
     if (!l.aed)
@@ -316,10 +319,13 @@ cmd_run(int argc, char** argv) {
     }
 
     const int slots = mode == "static" ? batch : (mode == "ifb" ? slots_opt : 1);
-    // encode-ahead slots only serve in-flight batching
+    // encode-ahead slots serve in-flight batching, and static batching's next batch with an
+    // encoder stream
+    const bool encoder_stream = !has_flag(argc, argv, "--no-encoder-stream");
     Loaded l = load(
-        path, cpu, slots, threads, int_opt(argc, argv, "--encode-ahead", mode == "ifb" ? -1 : 0),
-        has_flag(argc, argv, "--fast-math"));
+        path, cpu, slots, threads,
+        int_opt(argc, argv, "--encode-ahead", mode == "ifb" || (mode == "static" && encoder_stream) ? -1 : 0),
+        has_flag(argc, argv, "--fast-math"), encoder_stream);
     std::vector<asr::AedResult> results(jobs.size());
     std::vector<char> cancelled(jobs.size(), 0), rejected(jobs.size(), 0);
     double wall = 0.0;

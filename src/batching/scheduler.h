@@ -97,6 +97,20 @@ class IBackend {
             ok[i] = prefill(slots[i], *rows[i], out[i]) ? 1 : 0;
         }
     }
+    // Whether prefillBatch only starts the prefill (e.g. an encoder pass on another thread and
+    // stream). The runners then let decode steps go on and take each row's result from
+    // collectPrefills; a slot stays reserved until its prefill was collected. Implies
+    // batchesPrefill().
+    virtual bool prefillsAsync() const { return false; }
+    // Finished asynchronous prefills: slots[i] with out[i] and ok[i]. With wait, blocks until one
+    // finishes (or none is outstanding).
+    virtual void collectPrefills(
+        std::vector<int>& slots, std::vector<RowOutput>& out, std::vector<char>& ok, bool wait) {
+        (void)wait;
+        slots.clear();
+        out.clear();
+        ok.clear();
+    }
     // One step for every (slot, row) pair, in one batched step.
     virtual bool decode(
         const std::vector<int>& slots, const std::vector<const RowInput*>& rows,
@@ -122,6 +136,9 @@ struct SchedulerConfig {
     // wait for it, so max_decode_steps_before_prefill can be large without leaving a full batch
     // of free slots idle. Models whose prefill batches (an encoder pass) use it to gather freed
     // slots into one prefill instead of one per decode step.
+    // With asynchronous prefill (IBackend::prefillsAsync) one prefill runs at a time, alongside
+    // the decode steps; the next starts once it finished and prefill_batch_min requests wait, or
+    // at once when a decode row would stay empty.
     int prefill_batch_min = 0;
     // Requests waiting for a slot; submissions beyond it are rejected.
     size_t max_queue_depth = 256;
@@ -199,6 +216,8 @@ class Scheduler {
             e->done(false);
         }
         waiting_.clear();
+        while (prefilling_ > 0 && collectPrefills(true)) {
+        }
         const std::vector<EntryPtr> active = active_;
         for (const EntryPtr& e : active) fail(e);
         reapFinishers(true);
@@ -243,8 +262,12 @@ class Scheduler {
         ingest();
         dropCancelled();
         admit();
-        bool did = runPrefills();
+        bool did = collectPrefills(false);
+        did = runPrefills() || did;
         did = runDecode() || did;
+        if (!did && prefilling_ > 0) {
+            did = collectPrefills(true);  // nothing to decode: wait for the running prefill
+        }
         if (!did) {
             idle_.notify_all();
         }
@@ -293,7 +316,8 @@ class Scheduler {
     }
 
    private:
-    enum class Phase { Queued, Prefill, Decode };
+    // Prefilling: an asynchronous prefill runs for the request's segment.
+    enum class Phase { Queued, Prefill, Prefilling, Decode };
     struct Entry {
         int64_t id = 0;
         RequestPtr request;
@@ -366,7 +390,7 @@ class Scheduler {
         }
         const std::vector<EntryPtr> active = active_;
         for (const EntryPtr& e : active) {
-            if (e->cancel) {
+            if (e->cancel && e->phase != Phase::Prefilling) {  // a running prefill: once collected
                 fail(e);
             }
         }
@@ -510,10 +534,20 @@ class Scheduler {
         if (pending.empty()) {
             return false;
         }
-        // Prefill takes priority over decoding, but at most every max_decode_steps_before_prefill
-        // decode steps while other requests are decoding, so it cannot stall them for long; or
-        // sooner once prefill_batch_min requests wait.
-        if (decoding && decode_steps_since_prefill_ < config_.max_decode_steps_before_prefill) {
+        const bool async = backend_.prefillsAsync();
+        if (async) {
+            // One prefill at a time; the requests that wait meanwhile gather into the next.
+            if (prefilling_ > 0) {
+                return false;
+            }
+            const bool gathered = static_cast<int>(pending.size()) >= std::max(1, config_.prefill_batch_min);
+            if (decoding && !gathered && n_decoding >= decodeRows()) {
+                return false;
+            }
+        } else if (decoding && decode_steps_since_prefill_ < config_.max_decode_steps_before_prefill) {
+            // Prefill takes priority over decoding, but at most every max_decode_steps_before_prefill
+            // decode steps while other requests are decoding, so it cannot stall them for long; or
+            // sooner once prefill_batch_min requests wait.
             const bool gathered = config_.prefill_batch_min > 0 && decode_steps_since_prefill_ >= 1 &&
                                   static_cast<int>(pending.size()) >= config_.prefill_batch_min;
             const bool ahead = decodeRows() < config_.max_slots;
@@ -572,6 +606,11 @@ class Scheduler {
                 fail(e);
                 continue;
             }
+            if (async) {
+                e->phase = Phase::Prefilling;  // collectPrefills completes it
+                ++prefilling_;
+                continue;
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++stats_.prefills;
@@ -579,6 +618,44 @@ class Scheduler {
             applyOutput(e, outs[i]);
         }
         return true;
+    }
+
+    // Completes the asynchronous prefills that finished (with wait: at least one, unless none
+    // runs). True when one completed.
+    bool collectPrefills(bool wait) {
+        if (prefilling_ == 0) {
+            return false;
+        }
+        std::vector<int> slots;
+        std::vector<RowOutput> outs;
+        std::vector<char> ok;
+        {
+            AddTime add_time{this, &Stats::prefill_ms};
+            backend_.collectPrefills(slots, outs, ok, wait);
+        }
+        bool any = false;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            EntryPtr e;
+            for (const EntryPtr& a : active_)
+                if (a->slot == slots[i] && a->phase == Phase::Prefilling)
+                    e = a;
+            if (!e) {
+                continue;
+            }
+            any = true;
+            --prefilling_;
+            e->phase = Phase::Prefill;
+            if (i >= ok.size() || i >= outs.size() || !ok[i] || e->cancel) {
+                fail(e);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.prefills;
+            }
+            applyOutput(e, outs[i]);
+        }
+        return any;
     }
 
     bool runDecode() {
@@ -663,6 +740,7 @@ class Scheduler {
     std::deque<EntryPtr> waiting_;
     std::vector<EntryPtr> active_;  // admitted (prefill or decode), in admission order
     int decode_steps_since_prefill_ = 0;
+    int prefilling_ = 0;  // requests in Phase::Prefilling
     struct Finisher {
         std::thread thread;
         std::shared_ptr<std::atomic<bool>> done;

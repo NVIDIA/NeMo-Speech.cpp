@@ -61,6 +61,11 @@ and then decodes step by step.
   `beginSegment` overwrites; MagpieTTS's text encoder output is one example.
   Canary overrides both to run one batched encoder pass over the admitted
   segments, so its rows own their inputs.
+- `prefillsAsync()` and `collectPrefills(slots, outs, ok, wait)`: when
+  `prefillsAsync()` is true, `prefillBatch` only starts the prefill (Canary: an
+  encoder pass on its own thread and GPU stream). The runners keep decoding the
+  other rows and complete each started row when `collectPrefills` reports it;
+  its slot stays reserved until then.
 - `decode(slots, rows, outs)`: one batched step.
 - `release(slot)`.
 
@@ -90,6 +95,17 @@ One thread owns the model. Each iteration:
 4. Evicts the requests that ended. `finish()` or `abort()` runs on a short-lived
    finishing thread, so draining output (MagpieTTS's codec) never blocks the batch.
 
+With asynchronous prefill, step 2 starts a prefill only when none is running, and
+then with every waiting request once `prefill_batch_min` of them wait or a
+decode row would stay empty. Finished prefills are collected at the start of
+each iteration; when nothing can decode, the scheduler waits for the running
+one. A request cancelled during its prefill leaves once the prefill finished.
+
+The static runner uses asynchronous prefill to pipeline groups. With slots for
+two groups, it starts the next group's prefill on the other half of the slots
+right after the current group's, so the next encoder pass runs while the
+current group decodes.
+
 Cancellation, queue-depth rejection and per-row failures affect only their own
 request. `Stats` counts decode steps and rows (the mean batch is rows / steps),
 prefills, and the time spent in each phase.
@@ -104,14 +120,23 @@ model has the same lane count (8, 16 or 32, from its decode rows). Setting
 weight type. It is much faster, and a few transcripts may then change by
 rounding with the batch composition.
 
-LibriSpeech test-clean / test-other, canary-1b-flash, batch 32, RTX A4500:
+Canary's encoder also runs in its own Session on its own GPU stream and thread
+(`encoder_stream`, on by default with batching): in-flight batching encodes the
+next requests while the decoder steps run, and static batching encodes the next
+group while the current one decodes. Results do not change; a few fast-mode
+in-flight transcripts may, as the batches form differently.
 
-| Model, mode | In-flight RTFx | Static RTFx | WER (%) |
-|---|---:|---:|---|
-| f32, exact | 301 / 300 | 297 / 301 | 1.50 / 2.89 |
-| f32, fast | 550 / 549 | 544 / 548 | 1.50 / 2.89 |
-| q8_0, exact | 342 / 336 | 341 / 332 | 1.49 / 2.88 |
-| q8_0, fast | 498 / 503 | 496 / 499 | 1.50 / 2.87 |
+LibriSpeech test-clean / test-other, canary-1b-flash, batch 32, RTX A4500
+(RTFx in-flight · static):
+
+| Model, math | Same stream | Encoder stream | WER (%) |
+|---|---|---|---|
+| f32, exact | 300 / 302 · 298 / 301 | 318 / 318 · 306 / 310 | 1.50 / 2.89 |
+| f32, fast | 540 / 548 · 545 / 548 | 604 / 614 · 586 / 593 | 1.50 / 2.89 |
+| f16, exact | 390 / 376 · 386 / 372 | 411 / 396 · 412 / 397 | 1.48 / 2.89 |
+| f16, fast | 619 / 629 · 619 / 626 | 687 / 699 · 668 / 677 | 1.48 / 2.89 |
+| q8_0, exact | 344 / 336 · 341 / 333 | 361 / 352 · 362 / 352 | 1.49 / 2.88 |
+| q8_0, fast | 500 / 504 · 496 / 501 | 541 / 546 · 522 / 529 | 1.50 / 2.88 |
 
 ## K/V arena layout
 

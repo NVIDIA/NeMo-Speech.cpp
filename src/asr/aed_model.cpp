@@ -173,7 +173,7 @@ AedModel::transcribe_static(
         auto samples = [](const auto& r) { return r ? static_cast<const AedRequest&>(*r).firstSegmentSamples() : 0; };
         return samples(a) > samples(b);
     });
-    batching::StaticBatchRunner<AedTraits> runner(*backend_, batch);
+    batching::StaticBatchRunner<AedTraits> runner(*backend_, batch, net_->slots());
     const auto t0 = std::chrono::steady_clock::now();
     runner.run(generic);
     if (decode_seconds) {
@@ -199,6 +199,8 @@ AedModel::build_network(int slots, int decode_seats, double memory_seconds) {
     const bool exact = batching_.exact_batching;
     options.fp32_math = exact && loader()->get_u32("general.file_type", 1) == 0;
     options.batch_encoder = options.fp32_math || !exact;
+    // only batching overlaps encoding with decoding
+    options.encoder_stream = batching_.encoder_stream && decode_seats > 1;
     backend_.reset();
     net_.reset();
     net_ = std::make_unique<AedNetwork>(*bm_, loader(), enc_cfg_, cfg_, options);

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // StaticBatchRunner with a fake backend and scripted requests (no model): fixed groups, lockstep
 // decode steps that shrink as rows finish, batched prefill, multi-segment re-prefill on the same
-// slot, failures and per-request results.
+// slot, failures and per-request results, and asynchronous prefill pipelined with the previous
+// group's decoding.
 #include <algorithm>
 #include <cstdio>
 #include <memory>
@@ -42,12 +43,20 @@ struct Traits {
 class Backend final : public batching::IBackend<Traits> {
    public:
     bool batchesPrefill() const override { return true; }
+    bool prefillsAsync() const override { return async; }
     bool prefill(int, const RowIn&, RowOut&) override { return false; }
     void prefillBatch(
         const std::vector<int>& slots, const std::vector<const RowIn*>& rows, std::vector<RowOut>& out,
         std::vector<char>& ok) override {
         prefill_sizes.push_back(static_cast<int>(slots.size()));
         prefill_slots.insert(prefill_slots.end(), slots.begin(), slots.end());
+        events.push_back("P" + join(slots));
+        if (async) {
+            for (size_t i = 0; i < slots.size(); ++i) in_flight.push_back({slots[i], rows[i]->step});
+            out.assign(rows.size(), RowOut{});
+            ok.assign(rows.size(), 1);
+            return;
+        }
         out.assign(rows.size(), RowOut{});
         ok.assign(rows.size(), 1);
         for (size_t i = 0; i < rows.size(); ++i) {
@@ -55,8 +64,21 @@ class Backend final : public batching::IBackend<Traits> {
             ok[i] = fail_prefill_once && slots[i] == 0 ? (fail_prefill_once = false, 0) : 1;
         }
     }
+    void collectPrefills(std::vector<int>& slots, std::vector<RowOut>& out, std::vector<char>& ok, bool) override {
+        slots.clear();
+        out.clear();
+        ok.clear();
+        for (const auto& [slot, step] : in_flight) {
+            slots.push_back(slot);
+            out.push_back(RowOut{step});
+            ok.push_back(1);
+        }
+        in_flight.clear();
+    }
     bool decode(const std::vector<int>& slots, const std::vector<const RowIn*>& rows, std::vector<RowOut>& out) override {
         decode_sizes.push_back(static_cast<int>(slots.size()));
+        if (events.empty() || events.back()[0] != 'D' || events.back() != "D" + join(slots))
+            events.push_back("D" + join(slots));
         if (std::set<int>(slots.begin(), slots.end()).size() != slots.size())
             duplicate = true;
         out.resize(rows.size());
@@ -66,9 +88,18 @@ class Backend final : public batching::IBackend<Traits> {
     void release(int slot) override { released.push_back(slot); }
     bool prefillSteps() const override { return prefill_steps; }
 
+    static std::string join(const std::vector<int>& v) {
+        std::string s;
+        for (int x : v) s += (s.empty() ? "" : ",") + std::to_string(x);
+        return "[" + s + "]";
+    }
+
     bool prefill_steps = true;
+    bool async = false;
     bool fail_prefill_once = false, duplicate = false;
     std::vector<int> prefill_sizes, decode_sizes, prefill_slots, released;
+    std::vector<std::pair<int, int>> in_flight;  // asynchronous prefills: (slot, step)
+    std::vector<std::string> events;             // P[slots] per prefill, D[slots] per run of equal decode steps
 };
 
 // Segments of steps[i] steps; records the values it saw.
@@ -182,6 +213,36 @@ main() {
         expect(!ok[0] && a->aborted, "failed prefill aborts the row");
         expect(ok[1] && b->finished && b->total_ == 3, "neighbour unaffected");
         expect(!ok[2] && c->aborted, "failed start aborts the row");
+    }
+    // 4. Asynchronous prefill with slots for two groups: the next group's prefill starts (on the
+    //    other half of the slots) right after the current group's, before the current group
+    //    decodes; a multi-segment row re-prefills mid-group.
+    {
+        Backend backend;
+        backend.async = true;
+        backend.prefill_steps = false;
+        batching::StaticBatchRunner<Traits> runner(backend, 2, 4);
+        const std::vector<std::vector<int>> steps = {{3}, {2, 2}, {2}, {1}, {2}};
+        std::vector<std::shared_ptr<batching::IRequest<Traits>>> reqs;
+        std::vector<Request*> raw;
+        for (const auto& s : steps) {
+            auto r = std::make_shared<Request>(s);
+            raw.push_back(r.get());
+            reqs.push_back(r);
+        }
+        const std::vector<char> ok = runner.run(reqs);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            int total = 0;
+            for (int n : steps[i]) total += n;
+            expect(ok[i] && raw[i]->finished && raw[i]->total_ == total, "async request " + std::to_string(i));
+        }
+        const std::vector<std::string> want = {"P[0,1]", "P[2,3]", "D[0,1]", "P[1]", "D[0,1]", "D[1]",
+                                               "P[0]",   "D[2,3]", "D[2]",   "D[0]"};
+        expect(backend.events == want, "pipelined prefills and decode steps");
+        if (backend.events != want) {
+            for (const auto& e : backend.events) std::fprintf(stderr, "  %s\n", e.c_str());
+        }
+        expect(backend.in_flight.empty(), "every prefill collected");
     }
     if (failures) {
         std::fprintf(stderr, "%d static runner check(s) failed\n", failures);
