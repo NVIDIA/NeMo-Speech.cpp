@@ -222,26 +222,35 @@ class AedNetwork::Root final : public ggml_runtime::Module {
         auto enc = net_.encoder_->build_graph(s, enc_in, tc).get_tensor(0);
         auto bf = tc->get_ctx_of_buffer_type(enc.buft);
         ggml_context* ctx = bf.ctx;
-        const int64_t D = net_.cfg_.hidden;
-        const int64_t T = enc.tensor->ne[1];
-        const int64_t cap = net_.cross_capacity_;
-        ggml_tensor* x = project(s, ctx, ggml_reshape_2d(ctx, enc.tensor, enc.tensor->ne[0], T));
+        ggml_tensor* x = project(s, ctx, ggml_reshape_2d(ctx, enc.tensor, enc.tensor->ne[0], enc.tensor->ne[1]));
         ggml_tensor* rows = inputs.get_tensor(1).tensor;
         ggml_runtime::TensorBag out;
         out.add_tensor(ggml_runtime::ggml_bf_tensor(x, bf.buft));
-        for (int l = 0; l < net_.cfg_.n_layers; ++l) {
-            // K and V of this layer, zero-padded to the capacity: rows [D*cap, 2]
-            auto padded = [&](const char* net_name) {
-                ggml_tensor* t = linear(s, ctx, layer(l, std::string("second_sub_layer.") + net_name), x);
-                t = ggml_pad(ctx, t, 0, static_cast<int>(cap - T), 0, 0);
-                return ggml_reshape_2d(ctx, t, D * cap, 1);
-            };
-            ggml_tensor* kv = ggml_concat(ctx, padded("key_net"), padded("value_net"), 1);
-            ggml_tensor* arena = net_.cross_->selfArena(l);
-            ggml_tensor* arena2d = ggml_view_2d(ctx, arena, arena->ne[0], arena->ne[1] * arena->ne[2], arena->nb[1], 0);
-            out.add_tensor(ggml_runtime::ggml_bf_tensor(ggml_set_rows(ctx, arena2d, kv, rows), bf.buft));
-        }
+        writeCross(s, ctx, x, rows, out, bf.buft);
         return out;
+    }
+
+    // Each layer's cross K/V of x [D, T, B] into the first D*T elements of the arena rows `rows`
+    // (I64 [2B]: the K rows, then the V rows). Rows past a slot's cross_len are masked.
+    void writeCross(
+        ggml_runtime::Session* s, ggml_context* ctx, ggml_tensor* x, ggml_tensor* rows, ggml_runtime::TensorBag& out,
+        ggml_backend_buffer_type_t buft) const {
+        const int64_t D = net_.cfg_.hidden;
+        const int64_t T = x->ne[1];
+        const int64_t B = ggml_nrows(x) / T;
+        GGML_ASSERT(T <= net_.cross_capacity_);
+        ggml_tensor* k_rows = ggml_view_1d(ctx, rows, B, 0);
+        ggml_tensor* v_rows = ggml_view_1d(ctx, rows, B, B * rows->nb[0]);
+        for (int l = 0; l < net_.cfg_.n_layers; ++l) {
+            ggml_tensor* arena = net_.cross_->selfArena(l);
+            ggml_tensor* dst = ggml_view_2d(ctx, arena, D * T, arena->ne[1] * arena->ne[2], arena->nb[1], 0);
+            for (const char* net_name : {"key_net", "value_net"}) {
+                ggml_tensor* t = linear(s, ctx, layer(l, std::string("second_sub_layer.") + net_name), x);
+                t = ggml_reshape_2d(ctx, t, D * T, B);
+                ggml_tensor* r = net_name[0] == 'k' ? k_rows : v_rows;
+                out.add_tensor(ggml_runtime::ggml_bf_tensor(ggml_set_rows(ctx, dst, t, r), buft));
+            }
+        }
     }
 
     // features [F, T, 1, 1] -> encoder output only (diagnostics; no memory size limit)
@@ -278,23 +287,7 @@ class AedNetwork::Root final : public ggml_runtime::Module {
         if (!into_slots) {
             return out;
         }
-        const int64_t D = net_.cfg_.hidden;
-        const int64_t T = x->ne[1];
-        const int64_t B = x->ne[2];
-        const int64_t cap = net_.cross_capacity_;
-        ggml_tensor* rows = inputs.get_tensor(5).tensor;
-        for (int l = 0; l < net_.cfg_.n_layers; ++l) {
-            // [D, T, B] -> padded [D, cap, B] -> one row of D*cap per segment; K rows, then V rows
-            auto padded = [&](const char* net_name) {
-                ggml_tensor* t = linear(s, ctx, layer(l, std::string("second_sub_layer.") + net_name), x);
-                t = ggml_pad(ctx, t, 0, static_cast<int>(cap - T), 0, 0);
-                return ggml_reshape_2d(ctx, t, D * cap, B);
-            };
-            ggml_tensor* kv = ggml_concat(ctx, padded("key_net"), padded("value_net"), 1);
-            ggml_tensor* arena = net_.cross_->selfArena(l);
-            ggml_tensor* arena2d = ggml_view_2d(ctx, arena, arena->ne[0], arena->ne[1] * arena->ne[2], arena->nb[1], 0);
-            out.add_tensor(ggml_runtime::ggml_bf_tensor(ggml_set_rows(ctx, arena2d, kv, rows), bf.buft));
-        }
+        writeCross(s, ctx, x, inputs.get_tensor(5).tensor, out, bf.buft);
         return out;
     }
 
