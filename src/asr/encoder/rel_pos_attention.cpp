@@ -262,9 +262,11 @@ RelPositionMultiHeadAttention::build_graph_masked(
         // contiguous F32 copy here only adds a full activation round trip.
         auto q_can = ggml_permute(bf_ctx.ctx, q_multi_head, 0, 2, 1, 3);
         const ggml_type kv_type = f32_kv ? GGML_TYPE_F32 : GGML_TYPE_F16;
-        auto k_can = ggml_cast(bf_ctx.ctx, k_multi_head, kv_type);
-        auto v_can =
-            ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, v_reshaped, 0, 2, 1, 3), kv_type);
+        // The tensor-core path converts F32 K/V views itself, in its pass over Q.
+        const bool tc = tensor_cores && kv_type == GGML_TYPE_F16 && session->params.use_gpu;
+        auto v_view = ggml_permute(bf_ctx.ctx, v_reshaped, 0, 2, 1, 3);
+        auto k_can = tc ? k_multi_head : ggml_cast(bf_ctx.ctx, k_multi_head, kv_type);
+        auto v_can = tc ? v_view : ggml_cast(bf_ctx.ctx, v_view, kv_type);
         auto p_can = ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, p, 0, 2, 1, 3), kv_type);
         auto out = ggml_fused_relpos_attn(
             bf_ctx.ctx, q_can, k_can, v_can, p_can, pos_bias_u_tensor.tensor,

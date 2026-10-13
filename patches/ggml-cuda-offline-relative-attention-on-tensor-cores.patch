@@ -16,26 +16,27 @@ copy. Nodes without the flag keep the existing kernels.
 Upstream: not planned (model-specific).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 21015f8a9fac02038874027836b9cb02827989e9..3811be23499531d9552deaa7de12b3ca50629d35 100644
+index 21015f8a9fac02038874027836b9cb02827989e9..99aea724de1f8421059086f2beddf4cb2c8eb752 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -2557,6 +2557,11 @@ extern "C" {
+@@ -2557,6 +2557,12 @@ extern "C" {
              float                 scale,
              bool                  merge_heads);
  
 +    // Compute an offline ggml_fused_relpos_attn node with F16 K/V as cuBLAS tensor-core
 +    // GEMMs (F16 operands, F32 accumulation) and one shift/mask/softmax kernel in the CUDA
-+    // backend, instead of the per-query kernels. Other backends ignore it.
++    // backend, instead of the per-query kernels. Such a node may also take K/V as F32 strided views
++    // (converted in the op). Other backends ignore the flag.
 +    GGML_API void ggml_fused_attn_set_tensor_cores(struct ggml_tensor * a, bool enable);
 +
      // Streaming CUDA variant. K/V contain only the current chunk; cached K/V
      // are read directly from a persistent [n_feat*cache_len, slots, 2] F32
      // arena using one I32 slot id and circular-cache head per batch item.
 diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
-index 84e1c0255ad34c985cd6e4699e535ba7b7123d63..1e6357973382fd26f5da454598b35fad3b57344e 100644
+index 84e1c0255ad34c985cd6e4699e535ba7b7123d63..f48676fbf1d303c2738c3a5687332f2577dda664 100644
 --- a/ggml/src/ggml-cuda/fused-attention.cu
 +++ b/ggml/src/ggml-cuda/fused-attention.cu
-@@ -1332,6 +1332,130 @@ static __global__ void fused_attention_kernel(
+@@ -1332,6 +1332,154 @@ static __global__ void fused_attention_kernel(
      ctx[(size_t) b * o_sb + (size_t) i * o_si + (size_t) h * o_sh + d] = c * inv;
  }
  
@@ -48,17 +49,26 @@ index 84e1c0255ad34c985cd6e4699e535ba7b7123d63..1e6357973382fd26f5da454598b35fad
 +//   ctx     = softmax(scale*(AC + relshift(BD)) + mask) V
 +// and one kernel applies the relative shift, scale, mask and softmax.
 +
-+// Qu [b][h][i][d] and Qv [h][b][i][d] in F16, so both GEMMs run as strided batches.
++// Qu [b][h][i][d] and Qv [h][b][i][d] in F16, so both GEMMs run as strided batches. With F32
++// K/V (strided views of a fused QKV projection), row i of K and V is gathered into contiguous
++// F16 [b][h][j][d] in the same pass.
 +static __global__ void relpos_tc_prep_q(
 +        const float * __restrict__ Q, const float * __restrict__ bu, const float * __restrict__ bv,
 +        half * __restrict__ Qu, half * __restrict__ Qv,
-+        int dk, int q_len, int n_head, int batch, long q_sq, long q_sh, long q_sb) {
++        const float * __restrict__ K, const float * __restrict__ V, half * __restrict__ K16, half * __restrict__ V16,
++        int dk, int q_len, int n_head, int batch, long q_sq, long q_sh, long q_sb,
++        long k_sj, long k_sh, long k_sb, long v_sj, long v_sh, long v_sb) {
 +    const int i = blockIdx.x, h = blockIdx.y, b = blockIdx.z;
 +    const float * Qr = Q + (size_t) b * q_sb + (size_t) h * q_sh + (size_t) i * q_sq;
++    const size_t row = ((size_t) b * n_head + h) * q_len + i;
 +    for (int d = threadIdx.x; d < dk; d += blockDim.x) {
 +        const float x = Qr[d];
-+        Qu[(((size_t) b * n_head + h) * q_len + i) * dk + d] = __float2half(x + bu[h * dk + d]);
++        Qu[row * dk + d] = __float2half(x + bu[h * dk + d]);
 +        Qv[(((size_t) h * batch + b) * q_len + i) * dk + d] = __float2half(x + bv[h * dk + d]);
++        if (K16) {
++            K16[row * dk + d] = __float2half(K[(size_t) b * k_sb + (size_t) h * k_sh + (size_t) i * k_sj + d]);
++            V16[row * dk + d] = __float2half(V[(size_t) b * v_sb + (size_t) h * v_sh + (size_t) i * v_sj + d]);
++        }
 +    }
 +}
 +
@@ -112,10 +122,10 @@ index 84e1c0255ad34c985cd6e4699e535ba7b7123d63..1e6357973382fd26f5da454598b35fad
 +}
 +
 +static void relpos_attention_tensor_cores(
-+        ggml_backend_cuda_context & ctx, const float * Q, const half * K, const half * V,
++        ggml_backend_cuda_context & ctx, const float * Q, const void * K_in, const void * V_in, bool kv_f32,
 +        const half * P, const float * bu, const float * bv, const float * mask, float * dst,
 +        int dk, int q_len, int kv, int n_head, int batch, float scale,
-+        long q_sq, long q_sh, long q_sb, long k_sj, long k_sh, long v_sj, long v_sh,
++        long q_sq, long q_sh, long q_sb, long k_sj, long k_sh, long k_sb, long v_sj, long v_sh, long v_sb,
 +        long p_sr, long p_sh, long o_si, long o_sh, long o_sb, long m_sq, long m_sb) {
 +    cudaStream_t stream = ctx.stream();
 +    cublasHandle_t handle = ctx.cublas_handle();
@@ -127,10 +137,25 @@ index 84e1c0255ad34c985cd6e4699e535ba7b7123d63..1e6357973382fd26f5da454598b35fad
 +    ggml_cuda_pool_alloc<float> ac(ctx.pool(), rows * kv);
 +    ggml_cuda_pool_alloc<float> bd(ctx.pool(), rows * n_pos);
 +    ggml_cuda_pool_alloc<half> probs(ctx.pool(), rows * kv);
++    ggml_cuda_pool_alloc<half> k16(ctx.pool()), v16(ctx.pool());
++    const half * K = (const half *) K_in;
++    const half * V = (const half *) V_in;
++    if (kv_f32) {
++        k16.alloc(rows * dk);
++        v16.alloc(rows * dk);
++    }
 +
 +    relpos_tc_prep_q<<<dim3(q_len, n_head, batch), 128, 0, stream>>>(
-+        Q, bu, bv, qu.get(), qv.get(), dk, q_len, n_head, batch, q_sq, q_sh, q_sb);
++        Q, bu, bv, qu.get(), qv.get(), kv_f32 ? (const float *) K_in : nullptr, kv_f32 ? (const float *) V_in : nullptr,
++        kv_f32 ? k16.get() : nullptr, kv_f32 ? v16.get() : nullptr, dk, q_len, n_head, batch, q_sq, q_sh, q_sb,
++        k_sj, k_sh, k_sb, v_sj, v_sh, v_sb);
 +    CUDA_CHECK(cudaGetLastError());
++    if (kv_f32) {
++        K = k16.get();
++        V = v16.get();
++        k_sj = v_sj = dk;
++        k_sh = v_sh = (long) kv * dk;
++    }
 +
 +    const float one = 1.0f, zero = 0.0f;
 +    // AC: column-major [kv, q] = K^T(kv x dk) * Qu(dk x q), one batch entry per (b, h).
@@ -166,20 +191,45 @@ index 84e1c0255ad34c985cd6e4699e535ba7b7123d63..1e6357973382fd26f5da454598b35fad
  void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * q      = dst->src[0];
      const ggml_tensor * k      = dst->src[1];
-@@ -1470,6 +1594,20 @@ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -1349,7 +1497,9 @@ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor *
+     GGML_ASSERT(q->type == GGML_TYPE_F32);
+     // K/V/P may be F32 or (all together) F16 — see the kernel comment.
+     GGML_ASSERT(k->type == v->type);
+-    GGML_ASSERT(!relative || k->type == p->type);
++    // K/V may also be F32 strided views on the tensor-core path, which converts them itself.
++    const bool tc_requested = ggml_get_op_params_i32(dst, 2) != 0;
++    GGML_ASSERT(!relative || k->type == p->type || (tc_requested && k->type == GGML_TYPE_F32));
+     GGML_ASSERT(k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+     GGML_ASSERT(!relative || (bias_u->type == GGML_TYPE_F32 && bias_v->type == GGML_TYPE_F32));
+     GGML_ASSERT(dst->type == GGML_TYPE_F32);
+@@ -1427,8 +1577,9 @@ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const long cache_sj = (long) d_k * n_head;
+     const long cache_ss = cached ? (long) (kv_cache->nb[1] / sizeof(float)) : 0;
+     const long cache_sp = cached ? (long) (kv_cache->nb[2] / sizeof(float)) : 0;
+-    const long p_sr = relative ? (long)(p->nb[1] / ke) : 0;
+-    const long p_sh = relative ? (long)(p->nb[2] / ke) : 0;
++    const size_t pe = relative ? ggml_type_size(p->type) : ke;
++    const long p_sr = relative ? (long)(p->nb[1] / pe) : 0;
++    const long p_sh = relative ? (long)(p->nb[2] / pe) : 0;
+     const size_t oe = ggml_type_size(dst->type);
+     const long o_si = (long)(dst->nb[1] / oe), o_sh = (long)(dst->nb[2] / oe),
+                o_sb = (long)(dst->nb[3] / oe);
+@@ -1470,6 +1621,22 @@ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor *
          }
      };
  
 +    // Offline relative attention over contiguous F16 K/V on tensor cores (opt-in).
-+    const bool use_tensor_cores = ggml_get_op_params_i32(dst, 2) != 0 && relative && !cached &&
-+        k->type == GGML_TYPE_F16 && q_len > 1 && kv_len == q_len &&
-+        k_sj == d_k && k_sb == k_sh * n_head && v_sj == d_k && v_sb == v_sh * n_head;
++    const bool kv_f32 = k->type == GGML_TYPE_F32;
++    const bool use_tensor_cores = tc_requested && relative && !cached && p->type == GGML_TYPE_F16 &&
++        q_len > 1 && kv_len == q_len &&
++        (kv_f32 || (k_sj == d_k && k_sb == k_sh * n_head && v_sj == d_k && v_sb == v_sh * n_head));
++    GGML_ASSERT(!relative || use_tensor_cores || k->type == p->type);
 +    if (use_tensor_cores) {
 +        relpos_attention_tensor_cores(
-+            ctx, (const float *) q->data, (const half *) k->data, (const half *) v->data,
++            ctx, (const float *) q->data, k->data, v->data, kv_f32,
 +            (const half *) p->data, (const float *) bias_u->data, (const float *) bias_v->data,
 +            mask ? (const float *) mask->data : nullptr, (float *) dst->data,
-+            d_k, q_len, kv_len, n_head, batch, scale, q_sq, q_sh, q_sb, k_sj, k_sh, v_sj, v_sh,
++            d_k, q_len, kv_len, n_head, batch, scale, q_sq, q_sh, q_sb, k_sj, k_sh, k_sb, v_sj, v_sh, v_sb,
 +            p_sr, p_sh, o_si, o_sh, o_sb, m_sq, m_sb);
 +        return;
 +    }

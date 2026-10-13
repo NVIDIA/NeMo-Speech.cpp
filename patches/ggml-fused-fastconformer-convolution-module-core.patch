@@ -15,7 +15,7 @@ F32 or F16, the second one's input. The BatchNorm follows the unfused graph's
 Upstream: not planned (model-specific).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 3811be23499531d9552deaa7de12b3ca50629d35..15f1d08e500cba8abad07757aa9332068fa41b73 100644
+index 99aea724de1f8421059086f2beddf4cb2c8eb752..33931ecb68c07d47c2fa59c54484b4573a339817 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -603,6 +603,7 @@ extern "C" {
@@ -26,7 +26,7 @@ index 3811be23499531d9552deaa7de12b3ca50629d35..15f1d08e500cba8abad07757aa933206
  
          GGML_OP_COUNT,
      };
-@@ -2600,6 +2601,26 @@ extern "C" {
+@@ -2601,6 +2602,26 @@ extern "C" {
              float                 scale,
              bool                  merge_heads);
  
