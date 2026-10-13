@@ -683,7 +683,7 @@ ConformerLayer::ConformerLayer(const std::string& name, const EncoderConfig& cfg
     norm_self_att_ = new ggml_runtime::LayerNorm(name_ + ".norm_self_att", input_shape);
     self_attn_ = new ggml_runtime::RelPositionMultiHeadAttention(
         name_ + ".self_attn", cfg.n_heads, cfg.d_model, cfg.use_bias, cfg.f32_attention,
-        cfg.fused_attention_cpu);
+        cfg.fused_attention_cpu, cfg.tensor_core_attention);
     norm_conv_ = new ggml_runtime::LayerNorm(name_ + ".norm_conv", input_shape);
     conv_ = new ConformerConv(
         name_ + ".conv", cfg.d_model, cfg.conv_kernel_size, cfg.use_bias, cfg.conv_norm,

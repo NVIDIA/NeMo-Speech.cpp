@@ -106,6 +106,8 @@ struct EncoderConfig {
     // CPU sessions run the fused attention op too (patched ggml): masked padding then cannot change
     // a row's attention sums, so padded batches equal unpadded runs on the CPU as well.
     bool fused_attention_cpu = false;
+    // CUDA: offline F16 attention runs as tensor-core GEMMs instead of the per-query kernel.
+    bool tensor_core_attention = false;
 
     // Output length after subsampling at feat_in==80, factor 8.
     int subsample_out_length() const {

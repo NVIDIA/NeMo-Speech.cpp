@@ -43,11 +43,12 @@ class RelPositionMultiHeadAttention : public Module {
     // f32_kv: keep K/V/P in F32 for the fused CUDA kernel instead of F16 storage (parity runs of
     // F32 models). fused_cpu: CPU sessions also run the fused attention op (the patched CPU
     // forward), whose sequential key accumulation makes masked padding exactly neutral.
+    // tensor_cores: the CUDA op computes offline F16 attention as tensor-core GEMMs.
     RelPositionMultiHeadAttention(
         const std::string& name, int n_head, int n_feat, bool use_bias = true, bool f32_kv = false,
-        bool fused_cpu = false)
+        bool fused_cpu = false, bool tensor_cores = false)
         : name(name), n_head(n_head), n_feat(n_feat), use_bias(use_bias), f32_kv(f32_kv),
-          fused_cpu(fused_cpu) {
+          fused_cpu(fused_cpu), tensor_cores(tensor_cores) {
         d_k = n_feat / n_head;
         pos_bias_u_name = this->name + ".pos_bias_u";
         pos_bias_v_name = this->name + ".pos_bias_v";
@@ -94,6 +95,7 @@ class RelPositionMultiHeadAttention : public Module {
     bool use_bias;
     bool f32_kv = false;
     bool fused_cpu = false;
+    bool tensor_cores = false;
     Linear* linear_out;
     Linear* linear_pos;
 };

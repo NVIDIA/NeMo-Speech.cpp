@@ -46,3 +46,4 @@ llama-bf16-rounded-argmax-for-batched-greedy-picks.patch
 ggml-cuda-honor-ggml_prec_f32-with-cublas_compute_32f_pedantic.patch
 ggml-cpu-run-the-fused-attention-op-on-the-cpu.patch
 ggml-cuda-honor-ggml_prec_f32-on-f32-products-with-fp32-math.patch
+ggml-cuda-offline-relative-attention-on-tensor-cores.patch

@@ -268,6 +268,9 @@ RelPositionMultiHeadAttention::build_graph_masked(
         auto out = ggml_fused_relpos_attn(
             bf_ctx.ctx, q_can, k_can, v_can, p_can, pos_bias_u_tensor.tensor,
             pos_bias_v_tensor.tensor, attn_mask, scale_factor, /*merge_heads=*/true);
+        if (tensor_cores && kv_type == GGML_TYPE_F16) {
+            ggml_fused_attn_set_tensor_cores(out, true);
+        }
         attn = ggml_permute(bf_ctx.ctx, out, 0, 2, 1, 3);  // [d_k, n_head, q, batch]
         attn_heads_merged = true;
     }
