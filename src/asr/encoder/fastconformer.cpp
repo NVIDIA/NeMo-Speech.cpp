@@ -809,7 +809,10 @@ ConformerLayer::build_graph(
     ggml_runtime::TensorBag conv_in;
     conv_in.add_tensor(ggml_runtime::ggml_bf_tensor(residual, input_tensor.buft));
     conv_in = norm_conv_->build_graph(session, conv_in, session_tensor_container);
-    if (cache == nullptr && input_tensors.tensor_count() >= 4) {
+    // The fused conv module masks right after the GLU; pointwise conv 1 and the GLU act per frame,
+    // so masking their input as well only changes padded frames, which that mask zeroes anyway.
+    const bool masked_after_glu_only = cfg_.fused_conv_module && cfg_.mask_conv_after_glu;
+    if (cache == nullptr && input_tensors.tensor_count() >= 4 && !masked_after_glu_only) {
         auto normalized = conv_in.get_tensor(0);
         auto valid = input_tensors.get_tensor(3);
         auto masked = ggml_mul(bf_ctx.ctx, normalized.tensor, valid.tensor);
