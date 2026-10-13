@@ -131,6 +131,10 @@ SubSampling::build_graph(
     ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
     ggml_runtime::TensorContainer* session_tensor_container) {
     const bool causal = (cfg_.conv_context == ConvContext::Causal);
+    if (!causal && cfg_.fused_subsampling && session->params.use_gpu) {
+        // The fused stages, without padding masks (one unpadded segment).
+        return build_graph_masked(session, input_tensors, {}, session_tensor_container);
+    }
     ggml_runtime::TensorBag conv_output;
     if (!causal) {
         // Symmetric convolutions use their native padding.
