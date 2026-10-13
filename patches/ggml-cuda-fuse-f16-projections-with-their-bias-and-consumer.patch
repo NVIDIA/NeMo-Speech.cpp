@@ -160,7 +160,7 @@ index 0000000000000000000000000000000000000000..bde31197b9529b7415bc7beeb7767a65
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add,
 +        float scale, const ggml_tensor * residual, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a8159715d84079fc5d6371e5bb1a4666da6035a1..43aee55949b84e1a3ee8f2c3d65b9d40506fada0 100644
+index a8159715d84079fc5d6371e5bb1a4666da6035a1..1c912482535154f4f9e676a4f7bfd448963fb810 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -47,6 +47,7 @@
@@ -171,7 +171,7 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..43aee55949b84e1a3ee8f2c3d65b9d40
  #include "ggml-cuda/snake.cuh"
  #include "ggml-cuda/softcap.cuh"
  #include "ggml-cuda/softmax.cuh"
-@@ -4605,6 +4606,50 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4605,6 +4606,76 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          return fused_node_count - 1;
      }
  
@@ -180,12 +180,38 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..43aee55949b84e1a3ee8f2c3d65b9d40
 +    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && fast_fp16_hardware_available(cc) &&
 +        ggml_cuda_gemm_epilogue_supported(node, cgraph->nodes[i + 1])) {
 +        ggml_tensor * bias_add = cgraph->nodes[i + 1];
-+        if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_CPY })) {
++        // ggml_can_fuse rejects views as intermediate nodes. An in-place bias add is a view of
++        // the GEMM output only, and both are replaced here, so it may be one.
++        const auto internal = [&](int idx, const ggml_tensor * view_of) {
++            const ggml_tensor * t = cgraph->nodes[idx];
++            return ggml_node_get_use_count(cgraph, idx) == 1 && (t->view_src == nullptr || t->view_src == view_of) &&
++                   !(t->flags & GGML_TENSOR_FLAG_OUTPUT);
++        };
++        const bool head_ok = internal(i, nullptr) && internal(i + 1, node);
++        // nodes i+2.. form `ops`, each consuming the previous node.
++        const auto tail = [&](std::initializer_list<enum ggml_op> ops) {
++            int idx = i + 2;
++            const ggml_tensor * prev = bias_add;
++            for (enum ggml_op op : ops) {
++                if (idx >= cgraph->n_nodes) {
++                    return false;
++                }
++                const ggml_tensor * t = cgraph->nodes[idx];
++                if (t->op != op || !(t->flags & GGML_TENSOR_FLAG_COMPUTE) || (t->src[0] != prev && t->src[1] != prev) ||
++                    !ggml_are_same_shape(t, prev) || (idx < i + 1 + (int) ops.size() && !internal(idx, nullptr))) {
++                    return false;
++                }
++                prev = t;
++                ++idx;
++            }
++            return true;
++        };
++        if (head_ok && tail({ GGML_OP_UNARY, GGML_OP_CPY })) {
 +            const ggml_tensor * silu = cgraph->nodes[i + 2];
 +            ggml_tensor * cast = cgraph->nodes[i + 3];
 +            if (ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == bias_add &&
 +                silu->type == GGML_TYPE_F32 && cast->src[0] == silu && cast->type == GGML_TYPE_F16 &&
-+                ggml_is_contiguous(cast) && ggml_are_same_shape(cast, bias_add)) {
++                ggml_is_contiguous(cast)) {
 +                ggml_cuda_op_gemm_bias_silu_f16(*cuda_ctx, node, bias_add, cast);
 +                return 3;
 +            }
@@ -196,7 +222,7 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..43aee55949b84e1a3ee8f2c3d65b9d40
 +                           ggml_is_contiguous(add) && ggml_are_same_shape(r, add) && ggml_are_same_shape(add, bias_add)
 +                       ? r : nullptr;
 +        };
-+        if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD })) {
++        if (head_ok && tail({ GGML_OP_SCALE, GGML_OP_ADD })) {
 +            const ggml_tensor * scale = cgraph->nodes[i + 2];
 +            ggml_tensor * add = cgraph->nodes[i + 3];
 +            const ggml_tensor * residual = residual_of(add, scale);
@@ -205,7 +231,7 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..43aee55949b84e1a3ee8f2c3d65b9d40
 +                return 3;
 +            }
 +        }
-+        if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
++        if (head_ok && tail({ GGML_OP_ADD })) {
 +            ggml_tensor * add = cgraph->nodes[i + 2];
 +            const ggml_tensor * residual = residual_of(add, bias_add);
 +            if (residual) {
