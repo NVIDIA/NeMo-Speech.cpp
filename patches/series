@@ -50,3 +50,4 @@ ggml-cuda-offline-relative-attention-on-tensor-cores.patch
 ggml-cuda-fuse-f16-projections-with-their-bias-and-consumer.patch
 ggml-fused-fastconformer-convolution-module-core.patch
 ggml-fused-fastconformer-subsampling-stem.patch
+ggml-fastconformer-subsampling-pointwise-convolution.patch

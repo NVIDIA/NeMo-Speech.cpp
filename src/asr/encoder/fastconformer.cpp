@@ -198,6 +198,25 @@ SubSampling::build_graph_masked(
 #endif
     for (size_t mi = first_module; mi < conv_->modules.size(); ++mi) {
         auto* m = conv_->modules[mi];
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+        // A later stage's 1x1 conv, bias, ReLU and mask as one strided GEMM and one epilogue pass.
+        if (first_module > 0 && dynamic_cast<ggml_runtime::Conv2D*>(m) != nullptr && mi + 1 < conv_->modules.size() &&
+            dynamic_cast<ggml_runtime::ReLU*>(conv_->modules[mi + 1]) != nullptr) {
+            auto x = bag.get_tensor(0);
+            auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(x.buft);
+            auto tensor = [&](const char* suffix) {
+                return session->model_tensor_container
+                    ->get_tensor_by_name(name_ + ".conv." + std::to_string(mi) + suffix)
+                    .tensor;
+            };
+            ggml_tensor* mask = stage < stage_masks.size() ? stage_masks[stage].tensor : nullptr;
+            bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
+                ggml_conv_pointwise(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask), x.buft));
+            ++stage;
+            ++mi;  // its ReLU
+            continue;
+        }
+#endif
         bag = m->build_graph(session, bag, session_tensor_container);
         if (dynamic_cast<ggml_runtime::ReLU*>(m) != nullptr) {
             if (stage < stage_masks.size() && stage_masks[stage].tensor != nullptr) {
