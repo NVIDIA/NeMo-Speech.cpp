@@ -108,6 +108,9 @@ struct EncoderConfig {
     bool fused_attention_cpu = false;
     // CUDA: offline F16 attention runs as tensor-core GEMMs instead of the per-query kernel.
     bool tensor_core_attention = false;
+    // CUDA: projections with F16 weights take F16 inputs (cast where they are produced), so the
+    // backend fuses the cast into LayerNorm/SiLU and the bias into the GEMM epilogue.
+    bool f16_activations = false;
 
     // Output length after subsampling at feat_in==80, factor 8.
     int subsample_out_length() const {
@@ -227,10 +230,14 @@ class ConformerFF : public ggml_runtime::Module {
         ggml_runtime::TensorContainer* tc) override;
     void set_data(ggml_runtime::Session* session) override;
 
+    // GPU: feed F16-weight projections F16 activations, as BF16 weights already are.
+    void set_f16_inputs(bool on) { f16_inputs_ = on; }
+
    private:
     std::string name_;
     ggml_runtime::Linear* linear1_;
     ggml_runtime::Linear* linear2_;
+    bool f16_inputs_ = false;
 };
 
 // Conformer convolution module (pointwise + GLU + depthwise + norm + pointwise).
@@ -276,11 +283,15 @@ class ConformerConv : public ggml_runtime::Module {
 
     int kernel_size() const { return kernel_size_; }
 
+    // GPU: feed F16-weight pointwise convolutions F16 activations, as BF16 weights already are.
+    void set_f16_inputs(bool on) { f16_inputs_ = on; }
+
    private:
     std::string name_;
     int d_model_;
     int kernel_size_;
     bool use_bias_;
+    bool f16_inputs_ = false;
     ConvNorm norm_kind_;
     ConvContext context_;
     ggml_runtime::Conv1D* pointwise_conv1_;

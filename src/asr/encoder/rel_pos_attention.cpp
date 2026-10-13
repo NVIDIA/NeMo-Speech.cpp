@@ -178,8 +178,9 @@ RelPositionMultiHeadAttention::build_graph_masked(
         session->model_tensor_container->get_tensor_by_name(qkv_weight_name);
     ggml_tensor* qkv_input = input_tensor.tensor;
     if (session->params.use_gpu && qkv_input->type == GGML_TYPE_F32 &&
-        qkv_weight.tensor->type == GGML_TYPE_BF16) {
-        qkv_input = ggml_cast(bf_ctx.ctx, qkv_input, GGML_TYPE_BF16);
+        (qkv_weight.tensor->type == GGML_TYPE_BF16 ||
+         (f16_inputs && qkv_weight.tensor->type == GGML_TYPE_F16))) {
+        qkv_input = ggml_cast(bf_ctx.ctx, qkv_input, qkv_weight.tensor->type);
     }
     const int64_t qlen = input_tensor.tensor->ne[1];
     const int64_t batch = input_tensor.tensor->ne[2];

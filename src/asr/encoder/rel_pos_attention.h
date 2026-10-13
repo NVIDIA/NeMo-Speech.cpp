@@ -64,6 +64,9 @@ class RelPositionMultiHeadAttention : public Module {
         // NeMo RelPositionMultiHeadAttention always constructs linear_pos with bias=False.
         linear_pos = new Linear(this->name + ".linear_pos", n_feat, n_feat, false);
     };
+    // GPU: an F16 fused QKV projection takes F16 input (see EncoderConfig::f16_activations).
+    void set_f16_inputs(bool on) { f16_inputs = on; }
+
     ~RelPositionMultiHeadAttention() {
         delete linear_out;
         delete linear_pos;
@@ -96,6 +99,7 @@ class RelPositionMultiHeadAttention : public Module {
     bool f32_kv = false;
     bool fused_cpu = false;
     bool tensor_cores = false;
+    bool f16_inputs = false;
     Linear* linear_out;
     Linear* linear_pos;
 };

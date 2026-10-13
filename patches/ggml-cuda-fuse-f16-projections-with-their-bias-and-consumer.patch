@@ -1,0 +1,224 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cuda: fuse F16 projections with their bias and consumer
+
+ggml runs an F16-weight projection as an F16 cuBLAS GEMM, converts the F16
+result back to F32, then adds the bias, applies the activation and converts
+again for the next F16 projection, one full pass each. A FastConformer encoder
+layer spent more time in these passes than in its GEMMs.
+
+Fuse a MUL_MAT with F16 weights and its bias ADD with what consumes it: SiLU
+and a cast to F16 (the next projection's input), a scaled residual add, a
+residual add, or nothing. The GEMM writes an F16 temporary and one epilogue
+pass produces the final tensor. The GEMM call, the bias add, the SiLU and the
+residual arithmetic are those of the unfused ops, so results are bit-identical;
+the fusion only applies where ggml itself would have run that cuBLAS GEMM.
+
+Upstream: candidate (needs a test-backend-ops case for each pattern).
+
+diff --git a/ggml/src/ggml-cuda/gemm-epilogue.cu b/ggml/src/ggml-cuda/gemm-epilogue.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e4397d1a984ee89b74a70fd9c80d7dfbb100813
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gemm-epilogue.cu
+@@ -0,0 +1,115 @@
++#include "gemm-epilogue.cuh"
++#include "convert.cuh"
++#include "unary.cuh"
++
++// A projection with F16 weights runs as an F16 cuBLAS GEMM whose F16 result ggml converts
++// back to F32 before the bias add, the activation and the next projection's F16 input
++// conversion each make another full pass. Here the GEMM writes an F16 temporary and a
++// single pass applies the bias and what follows it.
++
++static bool gemm_epilogue_bias_ok(const ggml_tensor * mm, const ggml_tensor * bias_add, const ggml_tensor ** bias) {
++    if (bias_add->op != GGML_OP_ADD || bias_add->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const ggml_tensor * b = bias_add->src[0] == mm ? bias_add->src[1] : bias_add->src[1] == mm ? bias_add->src[0] : nullptr;
++    if (b == nullptr || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || ggml_nelements(b) != mm->ne[0]) {
++        return false;
++    }
++    *bias = b;
++    return ggml_are_same_shape(mm, bias_add) && ggml_is_contiguous(bias_add);
++}
++
++bool ggml_cuda_gemm_epilogue_supported(const ggml_tensor * mm, const ggml_tensor * bias_add) {
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * x = mm->src[1];
++    const ggml_tensor * b = nullptr;
++    return mm->op == GGML_OP_MUL_MAT && mm->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16 &&
++        (x->type == GGML_TYPE_F16 || x->type == GGML_TYPE_F32) &&
++        w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
++        ggml_is_contiguous(mm) && mm->op_params[0] != GGML_PREC_F32 &&
++        // where ggml would pick this same cuBLAS GEMM (narrower F32 inputs use mmvf/mmf)
++        (x->type == GGML_TYPE_F16 || x->ne[1] > 16) && getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") == nullptr &&
++        gemm_epilogue_bias_ok(mm, bias_add, &b);
++}
++
++// out[M, N] (column-major, ld M) = W^T x in F16 with F16 accumulation, as ggml's cuBLAS path.
++static void gemm_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, half * out) {
++    const ggml_tensor * w = mm->src[0];
++    const ggml_tensor * x = mm->src[1];
++    const int64_t M = w->ne[1], K = w->ne[0], N = ggml_nrows(x);
++    cudaStream_t stream = ctx.stream();
++
++    ggml_cuda_pool_alloc<half> x16(ctx.pool());
++    const half * xp = (const half *) x->data;
++    if (x->type == GGML_TYPE_F32) {
++        x16.alloc(ggml_nelements(x));
++        ggml_get_to_fp16_cuda(GGML_TYPE_F32)(x->data, x16.get(), ggml_nelements(x), stream);
++        xp = x16.get();
++    }
++    const half one = 1.0f, zero = 0.0f;
++    CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N, M, N, K,
++        &one, w->data, CUDA_R_16F, w->nb[1] / sizeof(half), xp, CUDA_R_16F, K,
++        &zero, out, CUDA_R_16F, M, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++}
++
++static __global__ void bias_silu_f16(
++        const half2 * __restrict__ y, const float * __restrict__ bias, half2 * __restrict__ dst, int64_t n2, int64_t m2) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n2) {
++        return;
++    }
++    const float2 v = __half22float2(y[i]);
++    const float2 b = ((const float2 *) bias)[i % m2];
++    const float a0 = v.x + b.x, a1 = v.y + b.y;
++    dst[i] = __floats2half2_rn(ggml_cuda_op_silu_single(a0), ggml_cuda_op_silu_single(a1));
++}
++
++static __global__ void bias_residual_f32(
++        const half2 * __restrict__ y, const float * __restrict__ bias, const float2 * __restrict__ residual,
++        float2 * __restrict__ dst, float scale, int64_t n2, int64_t m2) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n2) {
++        return;
++    }
++    const float2 v = __half22float2(y[i]);
++    const float2 b = ((const float2 *) bias)[i % m2];
++    float2 o = make_float2((v.x + b.x) * scale, (v.y + b.y) * scale);
++    if (residual) {
++        const float2 r = residual[i];
++        o.x += r.x;
++        o.y += r.y;
++    }
++    dst[i] = o;
++}
++
++void ggml_cuda_op_gemm_bias_silu_f16(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add,
++        ggml_tensor * cast) {
++    const ggml_tensor * bias = nullptr;
++    GGML_ASSERT(gemm_epilogue_bias_ok(mm, bias_add, &bias));
++    GGML_ASSERT(cast->type == GGML_TYPE_F16 && ggml_is_contiguous(cast) && mm->ne[0] % 2 == 0);
++    // Not in place: the allocator may have given the cast node the GEMM input's buffer.
++    ggml_cuda_pool_alloc<half> y(ctx.pool(), ggml_nelements(mm));
++    gemm_f16(ctx, mm, y.get());
++    const int64_t n2 = ggml_nelements(cast) / 2;
++    bias_silu_f16<<<(n2 + 255) / 256, 256, 0, ctx.stream()>>>(
++        (const half2 *) y.get(), (const float *) bias->data, (half2 *) cast->data, n2, mm->ne[0] / 2);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void ggml_cuda_op_gemm_bias_residual(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add,
++        float scale, const ggml_tensor * residual, ggml_tensor * dst) {
++    const ggml_tensor * bias = nullptr;
++    GGML_ASSERT(gemm_epilogue_bias_ok(mm, bias_add, &bias));
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && mm->ne[0] % 2 == 0);
++    GGML_ASSERT(residual == nullptr || (residual->type == GGML_TYPE_F32 && ggml_is_contiguous(residual) &&
++                                        ggml_are_same_shape(residual, dst)));
++    ggml_cuda_pool_alloc<half> y(ctx.pool(), ggml_nelements(mm));
++    gemm_f16(ctx, mm, y.get());
++    const int64_t n2 = ggml_nelements(dst) / 2;
++    bias_residual_f32<<<(n2 + 255) / 256, 256, 0, ctx.stream()>>>(
++        (const half2 *) y.get(), (const float *) bias->data,
++        residual ? (const float2 *) residual->data : nullptr, (float2 *) dst->data, scale, n2, mm->ne[0] / 2);
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/gemm-epilogue.cuh b/ggml/src/ggml-cuda/gemm-epilogue.cuh
+new file mode 100644
+index 0000000000000000000000000000000000000000..bde31197b9529b7415bc7beeb7767a6500b811d2
+--- /dev/null
++++ b/ggml/src/ggml-cuda/gemm-epilogue.cuh
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include "common.cuh"
++
++// F16-weight projection followed by its bias and the consumer's elementwise ops, as one
++// cuBLAS GEMM into F16 and one epilogue pass (see gemm-epilogue.cu).
++bool ggml_cuda_gemm_epilogue_supported(const ggml_tensor * mm, const ggml_tensor * bias_add);
++
++// silu(mm + bias) stored to the F16 cast node.
++void ggml_cuda_op_gemm_bias_silu_f16(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add,
++        ggml_tensor * cast);
++
++// (mm + bias) * scale + residual (residual may be null) stored to the F32 node dst.
++void ggml_cuda_op_gemm_bias_residual(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add,
++        float scale, const ggml_tensor * residual, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a8159715d84079fc5d6371e5bb1a4666da6035a1..43aee55949b84e1a3ee8f2c3d65b9d40506fada0 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -47,6 +47,7 @@
+ #include "ggml-cuda/rope.cuh"
+ #include "ggml-cuda/roll.cuh"
+ #include "ggml-cuda/scale.cuh"
++#include "ggml-cuda/gemm-epilogue.cuh"
+ #include "ggml-cuda/snake.cuh"
+ #include "ggml-cuda/softcap.cuh"
+ #include "ggml-cuda/softmax.cuh"
+@@ -4605,6 +4606,50 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         return fused_node_count - 1;
+     }
+ 
++    // F16 projection + bias + its consumer (SiLU into the next F16 projection, or the scaled
++    // residual add): one GEMM into F16 and one epilogue pass, bit-identical to the unfused ops.
++    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && fast_fp16_hardware_available(cc) &&
++        ggml_cuda_gemm_epilogue_supported(node, cgraph->nodes[i + 1])) {
++        ggml_tensor * bias_add = cgraph->nodes[i + 1];
++        if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_CPY })) {
++            const ggml_tensor * silu = cgraph->nodes[i + 2];
++            ggml_tensor * cast = cgraph->nodes[i + 3];
++            if (ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == bias_add &&
++                silu->type == GGML_TYPE_F32 && cast->src[0] == silu && cast->type == GGML_TYPE_F16 &&
++                ggml_is_contiguous(cast) && ggml_are_same_shape(cast, bias_add)) {
++                ggml_cuda_op_gemm_bias_silu_f16(*cuda_ctx, node, bias_add, cast);
++                return 3;
++            }
++        }
++        auto residual_of = [&](const ggml_tensor * add, const ggml_tensor * operand) -> const ggml_tensor * {
++            const ggml_tensor * r = add->src[0] == operand ? add->src[1] : add->src[1] == operand ? add->src[0] : nullptr;
++            return r && add->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) &&
++                           ggml_is_contiguous(add) && ggml_are_same_shape(r, add) && ggml_are_same_shape(add, bias_add)
++                       ? r : nullptr;
++        };
++        if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_ADD })) {
++            const ggml_tensor * scale = cgraph->nodes[i + 2];
++            ggml_tensor * add = cgraph->nodes[i + 3];
++            const ggml_tensor * residual = residual_of(add, scale);
++            if (scale->src[0] == bias_add && ggml_get_op_params_f32(scale, 1) == 0.0f && residual) {
++                ggml_cuda_op_gemm_bias_residual(*cuda_ctx, node, bias_add, ggml_get_op_params_f32(scale, 0), residual, add);
++                return 3;
++            }
++        }
++        if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
++            ggml_tensor * add = cgraph->nodes[i + 2];
++            const ggml_tensor * residual = residual_of(add, bias_add);
++            if (residual) {
++                ggml_cuda_op_gemm_bias_residual(*cuda_ctx, node, bias_add, 1.0f, residual, add);
++                return 2;
++            }
++        }
++        if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
++            ggml_cuda_op_gemm_bias_residual(*cuda_ctx, node, bias_add, 1.0f, nullptr, bias_add);
++            return 1;
++        }
++    }
++
+     // A 16-bit projection immediately following SiLU would otherwise launch an
+     // F32 SiLU kernel and then a separate input conversion.
+     if (ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_CPY })) {

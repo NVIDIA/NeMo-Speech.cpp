@@ -257,10 +257,14 @@ ConformerFF::build_graph(
     ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
     ggml_runtime::TensorContainer* session_tensor_container) {
     auto ff_input = input_tensors.get_tensor(0);
-    if (session->params.use_gpu && ff_input.tensor->type == GGML_TYPE_F32 &&
-        session->gguf_loader->get_tensor_type(name_ + ".linear1.weight") == GGML_TYPE_BF16) {
+    const ggml_type w1_type = session->gguf_loader->get_tensor_type(name_ + ".linear1.weight");
+    const ggml_type w2_type = session->gguf_loader->get_tensor_type(name_ + ".linear2.weight");
+    auto half_input = [&](ggml_type w) {
+        return w == GGML_TYPE_BF16 || (f16_inputs_ && w == GGML_TYPE_F16);
+    };
+    if (session->params.use_gpu && ff_input.tensor->type == GGML_TYPE_F32 && half_input(w1_type)) {
         auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(ff_input.buft);
-        auto cast = ggml_cast(bf_ctx.ctx, ff_input.tensor, GGML_TYPE_BF16);
+        auto cast = ggml_cast(bf_ctx.ctx, ff_input.tensor, w1_type);
         input_tensors.set_first_tensor(ggml_runtime::ggml_bf_tensor(cast, ff_input.buft));
     }
     auto out_bag = linear1_->build_graph(session, input_tensors, session_tensor_container);
@@ -270,9 +274,8 @@ ConformerFF::build_graph(
     // The second BF16 projection already rounds this activation to BF16 in
     // the CUDA backend. Make that conversion graph-visible so CUDA can fuse
     // SiLU with the cast and let cuBLAS consume the result directly.
-    if (session->params.use_gpu &&
-        session->gguf_loader->get_tensor_type(name_ + ".linear2.weight") == GGML_TYPE_BF16) {
-        silu = ggml_cast(bf_ctx.ctx, silu, GGML_TYPE_BF16);
+    if (session->params.use_gpu && half_input(w2_type)) {
+        silu = ggml_cast(bf_ctx.ctx, silu, w2_type);
     }
     out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(silu, bf_ctx.buft));
     return linear2_->build_graph(session, out_bag, session_tensor_container);
@@ -406,8 +409,8 @@ ConformerConv::build_post_glu(
         session->model_tensor_container->get_tensor_by_name(name_ + ".pointwise_conv2.weight");
     y_ct = ggml_silu(bf_ctx.ctx, y_ct);
     if (session->params.use_gpu && y_ct->type == GGML_TYPE_F32 &&
-        w2.tensor->type == GGML_TYPE_BF16) {
-        y_ct = ggml_cast(bf_ctx.ctx, y_ct, GGML_TYPE_BF16);
+        (w2.tensor->type == GGML_TYPE_BF16 || (f16_inputs_ && w2.tensor->type == GGML_TYPE_F16))) {
+        y_ct = ggml_cast(bf_ctx.ctx, y_ct, w2.tensor->type);
     }
     ggml_tensor* w2_mat = w2.tensor;
     if (w2_mat->ne[0] == 1 && w2_mat->ne[2] > 1) {
@@ -468,8 +471,8 @@ ConformerConv::build_graph(
         session->model_tensor_container->get_tensor_by_name(name_ + ".pointwise_conv1.weight");
     ggml_tensor* pointwise_input = input_tensor.tensor;
     if (session->params.use_gpu && pointwise_input->type == GGML_TYPE_F32 &&
-        w1.tensor->type == GGML_TYPE_BF16) {
-        pointwise_input = ggml_cast(bf_ctx.ctx, pointwise_input, GGML_TYPE_BF16);
+        (w1.tensor->type == GGML_TYPE_BF16 || (f16_inputs_ && w1.tensor->type == GGML_TYPE_F16))) {
+        pointwise_input = ggml_cast(bf_ctx.ctx, pointwise_input, w1.tensor->type);
     }
     ggml_tensor* w1_mat = w1.tensor;
     if (w1_mat->ne[0] == 1 && w1_mat->ne[2] > 1) {
@@ -684,6 +687,7 @@ ConformerLayer::ConformerLayer(const std::string& name, const EncoderConfig& cfg
     self_attn_ = new ggml_runtime::RelPositionMultiHeadAttention(
         name_ + ".self_attn", cfg.n_heads, cfg.d_model, cfg.use_bias, cfg.f32_attention,
         cfg.fused_attention_cpu, cfg.tensor_core_attention);
+    self_attn_->set_f16_inputs(cfg.f16_activations);
     norm_conv_ = new ggml_runtime::LayerNorm(name_ + ".norm_conv", input_shape);
     conv_ = new ConformerConv(
         name_ + ".conv", cfg.d_model, cfg.conv_kernel_size, cfg.use_bias, cfg.conv_norm,
@@ -691,6 +695,9 @@ ConformerLayer::ConformerLayer(const std::string& name, const EncoderConfig& cfg
     norm_feed_forward2_ = new ggml_runtime::LayerNorm(name_ + ".norm_feed_forward2", input_shape);
     feed_forward2_ = new ConformerFF(name_ + ".feed_forward2", cfg.d_model, cfg.d_ff, cfg.use_bias);
     norm_out_ = new ggml_runtime::LayerNorm(name_ + ".norm_out", input_shape);
+    feed_forward1_->set_f16_inputs(cfg.f16_activations);
+    feed_forward2_->set_f16_inputs(cfg.f16_activations);
+    conv_->set_f16_inputs(cfg.f16_activations);
 }
 
 ConformerLayer::~ConformerLayer() {
