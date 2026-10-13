@@ -489,6 +489,31 @@ ConformerConv::build_graph(
     }
     ggml_runtime::TensorBag out_bag;
 #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+    if (fused_core_ && session->params.use_gpu && norm_kind_ == ConvNorm::BatchNorm &&
+        context_ == ConvContext::Symmetric && ggml_is_contiguous(x_ct)) {
+        // GLU, the post-GLU padding mask, the depthwise conv, BatchNorm and SiLU in one op over
+        // the channel-inner (2*C,T,B) activations, straight into pointwise-conv2's input.
+        auto tensor = [&](const std::string& suffix) {
+            return session->model_tensor_container->get_tensor_by_name(name_ + suffix).tensor;
+        };
+        auto w2 = tensor(".pointwise_conv2.weight");
+        const bool f16_out = f16_inputs_ && w2->type == GGML_TYPE_F16;
+        ggml_tensor* valid = input_tensors.tensor_count() >= 2 ? input_tensors.get_tensor(1).tensor : nullptr;
+        ggml_tensor* y_ct = ggml_conformer_conv_dw(
+            bf_ctx.ctx, x_ct, valid, tensor(".depthwise_conv.weight"),
+            use_bias_ ? tensor(".depthwise_conv.bias") : nullptr, tensor(".batch_norm.running_mean"),
+            tensor(".batch_norm.running_var"), tensor(".batch_norm.weight"), tensor(".batch_norm.bias"),
+            tensor(".batch_norm.eps"), f16_out ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        if (w2->ne[0] == 1 && w2->ne[2] > 1) {
+            w2 = ggml_reshape_2d(bf_ctx.ctx, w2, w2->ne[1], w2->ne[2]);
+        }
+        auto z = ggml_mul_mat(bf_ctx.ctx, w2, y_ct);
+        if (use_bias_) {
+            z = ggml_add(bf_ctx.ctx, z, tensor(".pointwise_conv2.bias"));
+        }
+        out_bag.add_tensor(ggml_runtime::ggml_bf_tensor(z, input_tensor.buft));
+        return out_bag;
+    }
     if (session->params.use_gpu) {
         // Split contiguous (2*C,T,B) in the CUDA GLU kernel and materialize
         // only the final (T,C,B) depthwise-convolution layout.
@@ -698,6 +723,7 @@ ConformerLayer::ConformerLayer(const std::string& name, const EncoderConfig& cfg
     feed_forward1_->set_f16_inputs(cfg.f16_activations);
     feed_forward2_->set_f16_inputs(cfg.f16_activations);
     conv_->set_f16_inputs(cfg.f16_activations);
+    conv_->set_fused_core(cfg.fused_conv_module);
 }
 
 ConformerLayer::~ConformerLayer() {

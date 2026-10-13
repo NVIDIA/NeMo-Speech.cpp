@@ -111,6 +111,8 @@ struct EncoderConfig {
     // CUDA: projections with F16 weights take F16 inputs (cast where they are produced), so the
     // backend fuses the cast into LayerNorm/SiLU and the bias into the GEMM epilogue.
     bool f16_activations = false;
+    // CUDA: offline BatchNorm convolution modules run GLU through SiLU as one fused op.
+    bool fused_conv_module = false;
 
     // Output length after subsampling at feat_in==80, factor 8.
     int subsample_out_length() const {
@@ -285,6 +287,8 @@ class ConformerConv : public ggml_runtime::Module {
 
     // GPU: feed F16-weight pointwise convolutions F16 activations, as BF16 weights already are.
     void set_f16_inputs(bool on) { f16_inputs_ = on; }
+    // CUDA, offline BatchNorm modules: GLU through SiLU as one fused op (ggml_conformer_conv_dw).
+    void set_fused_core(bool on) { fused_core_ = on; }
 
    private:
     std::string name_;
@@ -292,6 +296,7 @@ class ConformerConv : public ggml_runtime::Module {
     int kernel_size_;
     bool use_bias_;
     bool f16_inputs_ = false;
+    bool fused_core_ = false;
     ConvNorm norm_kind_;
     ConvContext context_;
     ggml_runtime::Conv1D* pointwise_conv1_;

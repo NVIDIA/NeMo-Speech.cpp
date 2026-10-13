@@ -57,16 +57,18 @@ includes the CPU mel. "Exact" keeps every batch token-identical to serial
 decoding (full FP32 for f32, one encoder pass per segment for f16 and q8_0);
 "fast" is `exact_batching` off (TF32, batched encoding for every weight type;
 see `docs/development/batching.md`). The encoder runs on its own GPU stream
-(`encoder_stream`, the default), overlapping the decoder steps.
+(`encoder_stream`, the default), overlapping the decoder steps. Outside full FP32
+it runs attention on tensor cores, fuses its F16 projections with their bias and
+activation, and runs the convolution module as one kernel.
 
 | Model, math | In-flight | Static | WER (%) | Peak GPU |
 |---|---:|---:|---|---:|
 | f32, exact | 318× / 318× | 306× / 310× | 1.50 / 2.89 | 13.5 GB |
-| f32, fast | 604× / 614× | 586× / 593× | 1.50 / 2.89 | 13.5 GB |
-| f16, exact | 411× / 396× | 412× / 397× | 1.48 / 2.89 | 7.5 GB |
-| f16, fast | **687× / 699×** | 668× / 677× | 1.48 / 2.89 | 13.5 GB |
-| q8_0, exact | 361× / 352× | 362× / 352× | 1.49 / 2.88 | 6.1 GB |
-| q8_0, fast | 541× / 546× | 522× / 529× | 1.50 / 2.88 | 12.7 GB |
+| f32, fast | 733× / 724× | 703× / 698× | 1.50 / 2.89 | 14.2 GB |
+| f16, exact | 504× / 475× | 503× / 475× | 1.48 / 2.89 | 6.9 GB |
+| f16, fast | **1001× / 990×** | 967× / 960× | 1.49 / 2.89 | 13.5 GB |
+| q8_0, exact | 397× / 380× | 398× / 381× | 1.47 / 2.89 | 6.2 GB |
+| q8_0, fast | 632× / 631× | 614× / 612× | 1.49 / 2.88 | 12.7 GB |
 
 ## Speech synthesis (MagpieTTS)
 

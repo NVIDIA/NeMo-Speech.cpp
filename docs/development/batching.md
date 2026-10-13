@@ -127,7 +127,8 @@ group while the current one decodes. Results do not change; a few fast-mode
 in-flight transcripts may, as the batches form differently.
 
 LibriSpeech test-clean / test-other, canary-1b-flash, batch 32, RTX A4500
-(RTFx in-flight · static):
+(RTFx in-flight · static; measured before the encoder kernel work below, see
+`BENCHMARK.md` for current numbers):
 
 | Model, math | Same stream | Encoder stream | WER (%) |
 |---|---|---|---|
@@ -137,6 +138,13 @@ LibriSpeech test-clean / test-other, canary-1b-flash, batch 32, RTX A4500
 | f16, fast | 619 / 629 · 619 / 626 | 687 / 699 · 668 / 677 | 1.48 / 2.89 |
 | q8_0, exact | 344 / 336 · 341 / 333 | 361 / 352 · 362 / 352 | 1.49 / 2.88 |
 | q8_0, fast | 500 / 504 · 496 / 501 | 541 / 546 · 522 / 529 | 1.50 / 2.88 |
+
+Outside full FP32 the encoder's CUDA graph also changes shape (`EncoderConfig`):
+`tensor_core_attention` runs relative-position attention as cuBLAS GEMMs plus one
+shift/mask/softmax kernel; `f16_activations` feeds F16-weight projections F16
+inputs, which lets ggml-cuda fuse each projection's GEMM with its bias and SiLU
+or residual add; `fused_conv_module` runs the convolution module from GLU to
+SiLU as one op (`ggml_conformer_conv_dw`).
 
 ## K/V arena layout
 
