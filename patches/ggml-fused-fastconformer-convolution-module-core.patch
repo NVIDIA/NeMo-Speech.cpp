@@ -184,7 +184,7 @@ index 0000000000000000000000000000000000000000..1af63846dc3f79d5b49bac16c7579949
 +
 +void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1c912482535154f4f9e676a4f7bfd448963fb810..a5ce1bdb6199716f330f05fb48b7f9a102d20a1c 100644
+index c7d008183d6e7e639abd8a99cd8fdd8505026f34..1c95e2769969a6c2f23e136f6c91ba860f9c660b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -48,6 +48,7 @@
@@ -205,7 +205,7 @@ index 1c912482535154f4f9e676a4f7bfd448963fb810..a5ce1bdb6199716f330f05fb48b7f9a1
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6364,6 +6368,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6418,6 +6422,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0;  // d_k power of two
          case GGML_OP_CONV1D_FUSED:
              return ggml_cuda_conv1d_fused_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);

@@ -17,10 +17,10 @@ Upstream: candidate (needs a test-backend-ops case for each pattern).
 
 diff --git a/ggml/src/ggml-cuda/gemm-epilogue.cu b/ggml/src/ggml-cuda/gemm-epilogue.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..8e4397d1a984ee89b74a70fd9c80d7dfbb100813
+index 0000000000000000000000000000000000000000..c06c9051ef60def1e4d582f85e28b0b85e25cf00
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gemm-epilogue.cu
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,193 @@
 +#include "gemm-epilogue.cuh"
 +#include "convert.cuh"
 +#include "unary.cuh"
@@ -136,12 +136,90 @@ index 0000000000000000000000000000000000000000..8e4397d1a984ee89b74a70fd9c80d7df
 +        residual ? (const float2 *) residual->data : nullptr, (float2 *) dst->data, scale, n2, mm->ne[0] / 2);
 +    CUDA_CHECK(cudaGetLastError());
 +}
++
++// Residual epilogue followed by the next LayerNorm: one block per row writes the residual
++// stream (when anything else reads it) and the normalized row, F16 for a following F16
++// projection. The row loop and reduction are those of ggml's 1024-column LayerNorm, so the
++// result is bit-identical to the unfused ops.
++template <typename T>
++static __global__ void bias_residual_ln(
++        const half * __restrict__ y, const float * __restrict__ bias, const float * residual, float scale,
++        float * r_out, const float * __restrict__ gamma, const float * __restrict__ beta, T * __restrict__ ln_out,
++        int ncols, float eps) {
++    constexpr int block_size = 256;
++    const int64_t row = blockIdx.x;
++    const int tid = threadIdx.x;
++    y += row * ncols;
++    ln_out += row * ncols;
++    if (residual) {
++        residual += row * ncols;
++    }
++    if (r_out) {
++        r_out += row * ncols;
++    }
++
++    float2 mean_var = make_float2(0.0f, 0.0f);
++    for (int col = tid; col < ncols; col += block_size) {
++        float v = (__half2float(y[col]) + bias[col]) * scale;
++        if (residual) {
++            v += residual[col];
++        }
++        if (r_out) {
++            r_out[col] = v;  // may alias residual: each element is read before it is written
++        }
++        mean_var.x += v;
++        mean_var.y += v * v;
++    }
++    extern __shared__ float2 s_sum2[];
++    mean_var = block_reduce<block_reduce_method::SUM, block_size>(mean_var, s_sum2);
++    const float mean = mean_var.x / ncols;
++    const float var = mean_var.y / ncols - mean * mean;
++    const float inv_std = rsqrtf(var + eps);
++
++    for (int col = tid; col < ncols; col += block_size) {
++        float v;
++        if (r_out) {
++            v = r_out[col];
++        } else {
++            v = (__half2float(y[col]) + bias[col]) * scale;
++            if (residual) {
++                v += residual[col];
++            }
++        }
++        ln_out[col] = (T) ((v - mean) * inv_std * gamma[col] + beta[col]);
++    }
++}
++
++void ggml_cuda_op_gemm_bias_residual_ln(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add, float scale,
++        const ggml_tensor * residual, ggml_tensor * r_out, const ggml_tensor * gamma, const ggml_tensor * beta,
++        float eps, ggml_tensor * ln_out) {
++    const ggml_tensor * bias = nullptr;
++    GGML_ASSERT(gemm_epilogue_bias_ok(mm, bias_add, &bias));
++    const int ncols = (int) mm->ne[0];
++    GGML_ASSERT(ncols == 1024);
++    ggml_cuda_pool_alloc<half> y(ctx.pool(), ggml_nelements(mm));
++    gemm_f16(ctx, mm, y.get());
++    const int64_t rows = ggml_nrows(mm);
++    float * r = r_out ? (float *) r_out->data : nullptr;
++    const float * res = residual ? (const float *) residual->data : nullptr;
++    if (ln_out->type == GGML_TYPE_F16) {
++        bias_residual_ln<half><<<rows, 256, 8 * sizeof(float2), ctx.stream()>>>(
++            y.get(), (const float *) bias->data, res, scale, r, (const float *) gamma->data,
++            (const float *) beta->data, (half *) ln_out->data, ncols, eps);
++    } else {
++        bias_residual_ln<float><<<rows, 256, 8 * sizeof(float2), ctx.stream()>>>(
++            y.get(), (const float *) bias->data, res, scale, r, (const float *) gamma->data,
++            (const float *) beta->data, (float *) ln_out->data, ncols, eps);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
 diff --git a/ggml/src/ggml-cuda/gemm-epilogue.cuh b/ggml/src/ggml-cuda/gemm-epilogue.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..bde31197b9529b7415bc7beeb7767a6500b811d2
+index 0000000000000000000000000000000000000000..91582940ea3cb5e9e0ddf70a8b73d09608424573
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gemm-epilogue.cuh
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,24 @@
 +#pragma once
 +
 +#include "common.cuh"
@@ -159,8 +237,15 @@ index 0000000000000000000000000000000000000000..bde31197b9529b7415bc7beeb7767a65
 +void ggml_cuda_op_gemm_bias_residual(
 +        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add,
 +        float scale, const ggml_tensor * residual, ggml_tensor * dst);
++
++// (mm + bias) * scale + residual, then LayerNorm(gamma, beta, eps) into ln_out (F32 or F16). The
++// residual sum is stored to r_out unless it is null (nothing else reads it).
++void ggml_cuda_op_gemm_bias_residual_ln(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * bias_add, float scale,
++        const ggml_tensor * residual, ggml_tensor * r_out, const ggml_tensor * gamma, const ggml_tensor * beta,
++        float eps, ggml_tensor * ln_out);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a8159715d84079fc5d6371e5bb1a4666da6035a1..1c912482535154f4f9e676a4f7bfd448963fb810 100644
+index a8159715d84079fc5d6371e5bb1a4666da6035a1..c7d008183d6e7e639abd8a99cd8fdd8505026f34 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -47,6 +47,7 @@
@@ -171,7 +256,7 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..1c912482535154f4f9e676a4f7bfd448
  #include "ggml-cuda/snake.cuh"
  #include "ggml-cuda/softcap.cuh"
  #include "ggml-cuda/softmax.cuh"
-@@ -4605,6 +4606,76 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4605,6 +4606,130 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          return fused_node_count - 1;
      }
  
@@ -222,11 +307,62 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..1c912482535154f4f9e676a4f7bfd448
 +                           ggml_is_contiguous(add) && ggml_are_same_shape(r, add) && ggml_are_same_shape(add, bias_add)
 +                       ? r : nullptr;
 +        };
++        // A residual add (node j) followed by the next LayerNorm (NORM, MUL gamma, ADD beta, and an
++        // F16 cast when an F16 projection consumes it): one row-wise epilogue for all of them.
++        // Returns the number of extra nodes fused after j, or 0.
++        const auto try_residual_ln = [&](int j, float scale, const ggml_tensor * residual) -> int {
++            ggml_tensor * add = cgraph->nodes[j];
++            if (j + 3 >= cgraph->n_nodes || add->ne[0] != 1024 || ggml_nrows(add) != ggml_nrows(node)) {
++                return 0;
++            }
++            ggml_tensor * norm = cgraph->nodes[j + 1];
++            ggml_tensor * mul = cgraph->nodes[j + 2];
++            ggml_tensor * shift = cgraph->nodes[j + 3];
++            const int add_uses = ggml_node_get_use_count(cgraph, j);
++            if (norm->op != GGML_OP_NORM || norm->src[0] != add || add->view_src || (add_uses != 1 && add_uses != 2) ||
++                mul->op != GGML_OP_MUL || shift->op != GGML_OP_ADD || !internal(j + 1, nullptr) || !internal(j + 2, nullptr)) {
++                return 0;
++            }
++            const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[1] == norm ? mul->src[0] : nullptr;
++            const ggml_tensor * beta = shift->src[0] == mul ? shift->src[1] : shift->src[1] == mul ? shift->src[0] : nullptr;
++            const auto row_vector = [&](const ggml_tensor * t) {
++                return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == add->ne[0];
++            };
++            if (!row_vector(gamma) || !row_vector(beta) || !ggml_are_same_shape(shift, add) || !ggml_is_contiguous(shift) ||
++                shift->type != GGML_TYPE_F32) {
++                return 0;
++            }
++            ggml_tensor * out = shift;
++            int extra = 3;
++            if (j + 4 < cgraph->n_nodes && cgraph->nodes[j + 4]->op == GGML_OP_CPY && cgraph->nodes[j + 4]->src[0] == shift &&
++                cgraph->nodes[j + 4]->type == GGML_TYPE_F16 && internal(j + 3, nullptr) &&
++                ggml_is_contiguous(cgraph->nodes[j + 4])) {
++                out = cgraph->nodes[j + 4];
++                extra = 4;
++            }
++            // The output may have been given the residual's buffer once its readers were fused away.
++            const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
++                const char * a0 = (const char *) a->data;
++                const char * b0 = (const char *) b->data;
++                return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
++            };
++            if ((residual && overlaps(out, residual)) || (add_uses == 2 && overlaps(out, add))) {
++                return 0;
++            }
++            float eps;
++            memcpy(&eps, norm->op_params, sizeof(float));
++            ggml_cuda_op_gemm_bias_residual_ln(*cuda_ctx, node, bias_add, scale, residual, add_uses == 2 ? add : nullptr,
++                                               gamma, beta, eps, out);
++            return extra;
++        };
 +        if (head_ok && tail({ GGML_OP_SCALE, GGML_OP_ADD })) {
 +            const ggml_tensor * scale = cgraph->nodes[i + 2];
 +            ggml_tensor * add = cgraph->nodes[i + 3];
 +            const ggml_tensor * residual = residual_of(add, scale);
 +            if (scale->src[0] == bias_add && ggml_get_op_params_f32(scale, 1) == 0.0f && residual) {
++                if (const int extra = try_residual_ln(i + 3, ggml_get_op_params_f32(scale, 0), residual)) {
++                    return 3 + extra;
++                }
 +                ggml_cuda_op_gemm_bias_residual(*cuda_ctx, node, bias_add, ggml_get_op_params_f32(scale, 0), residual, add);
 +                return 3;
 +            }
@@ -235,6 +371,9 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..1c912482535154f4f9e676a4f7bfd448
 +            ggml_tensor * add = cgraph->nodes[i + 2];
 +            const ggml_tensor * residual = residual_of(add, bias_add);
 +            if (residual) {
++                if (const int extra = try_residual_ln(i + 2, 1.0f, residual)) {
++                    return 2 + extra;
++                }
 +                ggml_cuda_op_gemm_bias_residual(*cuda_ctx, node, bias_add, 1.0f, residual, add);
 +                return 2;
 +            }
