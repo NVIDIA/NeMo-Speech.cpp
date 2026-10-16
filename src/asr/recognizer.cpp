@@ -48,6 +48,7 @@ make_backend(const BackendConfig& backend) {
     p.use_gpu = (backend.gpu >= 0);
     p.gpu_device_idx = std::max(backend.gpu, 0);
     p.pe_bin_path = const_cast<char*>("");
+    p.gpu_fft = backend.gpu_fft;
     if (backend.threads > 0) {
         p.n_threads = backend.threads;
     } else {

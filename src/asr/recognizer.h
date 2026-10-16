@@ -33,9 +33,15 @@ class Recognizer;
 struct BackendConfig {
     int gpu = 0;      // -1 = CPU
     int threads = 0;  // CPU backend threads; 0 = min(8, hardware threads)
+    std::string gpu_fft = "auto";  // log-mel frontend transform on the GPU (ggml_runtime::Params)
     void Register(common::ParameterParser& p) {
         p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
         p.Register("threads", &threads, "CPU backend threads (0 = min(8, hardware threads))");
+        p.Register(
+            "gpu_fft", &gpu_fft,
+            "Log-mel frontend transform on the GPU: auto (radix2 where available, else dft), radix2 "
+            "(in-kernel FFT, patched CUDA builds), dft (DFT matrix products) or cpu",
+            {"--gpu-fft"});
     }
 };
 
