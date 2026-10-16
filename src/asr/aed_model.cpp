@@ -36,8 +36,9 @@ AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingC
     limits_.frame_sec = ms_per_enc_frame() / 1000.0;
     limits_.sample_rate = fe_cfg_.sample_rate;
 
-    // CPU frontend on every backend: its FFT matches NeMo's features far more closely than the
-    // GPU frontend's DFT matmuls in low-energy bins, and costs little next to the encoder.
+    // CPU frontend on every backend: its FP64 FFT matches NeMo's features most closely, and it runs
+    // beside the GPU, while the GPU frontend's per-request uploads and downloads stall the encoder
+    // (measured end to end at batch 32: CPU about 7% faster).
     offline_fe_ = std::make_unique<MelSpectrogramExtractor>(fe_cfg_, nullptr, batching);
     apply_model_mel_basis(*offline_fe_);
 

@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// NeMo-compatible log-mel extraction. GPU execution uses a cached ggml graph;
-// CPU execution uses a radix-2 FFT. Both return the same frame-major layout.
+// NeMo-compatible log-mel extraction. GPU execution (CUDA builds with the patched ggml) uses a cached
+// ggml graph around an in-kernel FP32 radix-2 FFT; CPU execution uses a radix-2 FFT in FP32 or FP64.
+// Both return the same frame-major layout.
 #pragma once
 
 #include <cstdint>

@@ -126,26 +126,15 @@ fft_radix2_inplace(
     }
 }
 
-// GPU graph: im2col → window → DFT → power → mel projection → log.
+// GPU graph: framed, windowed FFT power spectrum (ggml_stft_power, an in-kernel FP32 radix-2 FFT)
+// → FP32 mel projection → log. CUDA builds with the patched ggml only (NEMO_SPEECH_CUDA_FAST_PATHS).
 class FeModule : public ggml_runtime::Module {
    public:
     FeModule(
         const MelSpecConfig& cfg, const std::vector<float>& window,
         const std::vector<float>& mel_basis)
         : cfg_(cfg), n_bins_(cfg.n_fft / 2 + 1) {
-        // ggml has no FFT op, so the GPU path uses real DFT matrices shared by
-        // all frames.
         const int n_fft = cfg.n_fft;
-        dft_re_.assign((size_t)n_fft * (size_t)n_bins_, 0.0f);
-        dft_im_.assign((size_t)n_fft * (size_t)n_bins_, 0.0f);
-        const double TWO_PI = 6.283185307179586476925286766559;
-        for (int k = 0; k < n_bins_; ++k) {
-            for (int n = 0; n < n_fft; ++n) {
-                const double ang = TWO_PI * (double)k * (double)n / (double)n_fft;
-                dft_re_[(size_t)n + (size_t)k * n_fft] = static_cast<float>(std::cos(ang));
-                dft_im_[(size_t)n + (size_t)k * n_fft] = static_cast<float>(-std::sin(ang));
-            }
-        }
         // Window placement inside the n_fft frame: torch.stft centers it
         // (stft_center_window=true, NeMo parity); legacy ASR GGUFs were
         // validated against right-aligned placement (offset 0).
@@ -154,19 +143,13 @@ class FeModule : public ggml_runtime::Module {
         for (size_t i = 0; i < window.size() && woff + (int)i < n_fft; ++i)
             window_padded_[woff + i] = window[i];
         mel_basis_ = mel_basis;  // (n_mels, n_bins) row-major
-        // ggml_im2col reads its kernel arg only for output sizing; never reads
-        // the data. Allocate zeros once.
-        dummy_im2col_kernel_.assign(n_fft, 0.0f);
     }
     ~FeModule() override = default;
 
     void define_tensors(ggml_runtime::Session* session) override {
         auto* tc = session->model_tensor_container.get();
-        tc->create_tensor_2d("fe.dft_re", GGML_TYPE_F32, cfg_.n_fft, n_bins_);
-        tc->create_tensor_2d("fe.dft_im", GGML_TYPE_F32, cfg_.n_fft, n_bins_);
         tc->create_tensor_1d("fe.window", GGML_TYPE_F32, cfg_.n_fft);
         tc->create_tensor_2d("fe.mel_basis", GGML_TYPE_F32, n_bins_, cfg_.n_mels);
-        tc->create_tensor_3d("fe.im2col_kernel", GGML_TYPE_F32, cfg_.n_fft, 1, 1);
     }
 
     void set_data(ggml_runtime::Session* session) override { upload_static_weights(session); }
@@ -192,7 +175,7 @@ class FeModule : public ggml_runtime::Module {
         const int refl_flag = stats ? 2 : static_cast<int>(x.tensor->ne[1]);
         const int batch = static_cast<int>(x.tensor->ne[2]);
         // refl_flag = 2 → reflect_left=true (CPU-side pads n_fft/2 on the
-        // left, so im2col pads n_fft/2 too). refl_flag = 1 → reflect_left=false
+        // left, so the STFT pads n_fft/2 too). refl_flag = 1 → reflect_left=false
         // (caller pre-prepended real left context, no extra pad). Encoded via
         // ne[1] so Session::run_cache_ keys disambiguate the two graphs even
         // when n_audio_padded happens to coincide.
@@ -207,45 +190,29 @@ class FeModule : public ggml_runtime::Module {
         // by define_tensors + set_data during Session::setup()); the per-run
         // `tc` is the probe TC that holds this call's input + scratch.
         auto* mtc = session->model_tensor_container.get();
-        auto kernel = mtc->get_tensor_by_name("fe.im2col_kernel");
         auto window = mtc->get_tensor_by_name("fe.window");
-        auto dft_re = mtc->get_tensor_by_name("fe.dft_re");
-        auto dft_im = mtc->get_tensor_by_name("fe.dft_im");
         auto mel_basis = mtc->get_tensor_by_name("fe.mel_basis");
 
         // `x` is [audio, reflect-shape-key, batch]. Only the first row of the
         // reflect dimension contains samples; its sole purpose is to keep the
         // two padding modes distinct in Session's shape cache. View those rows
-        // as a strided [audio, 1, batch] tensor. ggml's 1-D CUDA im2col already
-        // treats ne[2] as N and honors nb[2], so one invocation frames the
-        // entire microbatch without allowing windows to cross item boundaries.
+        // as a strided [audio, 1, batch] tensor; the STFT honors its batch
+        // stride, so frames never cross item boundaries.
         //
         // Preserve B through the graph so output is directly [mel, frame, batch].
         ggml_tensor* audio_batch =
             stats ? x.tensor
                   : ggml_view_3d(
                         g, x.tensor, n_audio_padded, 1, batch, x.tensor->nb[1], x.tensor->nb[2], 0);
-        // With batch > 1 and the reflect discriminator row the view is strided; the CUDA backend
-        // only takes a contiguous im2col source (otherwise the scheduler falls back to the CPU
-        // im2col), so pack it first.
-        if (!ggml_is_contiguous(audio_batch))
-            audio_batch = ggml_cont(g, audio_batch);
-        ggml_tensor* frames = ggml_im2col(
-            g, kernel.tensor, audio_batch,
-            /*s0=*/hop, /*s1=*/0,
-            /*p0=*/p0, /*p1=*/0,
-            /*d0=*/1, /*d1=*/0,
-            /*is_2D=*/false, GGML_TYPE_F32);
-        ggml_tensor* window_2d = ggml_reshape_2d(g, window.tensor, cfg_.n_fft, 1);
-        ggml_tensor* windowed = ggml_mul(g, frames, window_2d);
-        ggml_tensor* re_spec = ggml_mul_mat(g, dft_re.tensor, windowed);
-        ggml_tensor* im_spec = ggml_mul_mat(g, dft_im.tensor, windowed);
-        // Keep the STFT DFT and mel-filterbank projections in strict IEEE FP32:
-        // cuBLAS's default TF32 math mode truncates inputs to 10-bit mantissas,
-        // which log(mel + eps) turns into ~1e-3 error and diverges across B=1/B=4.
-        ggml_prec_set_acc(re_spec, GGML_PREC_F32);
-        ggml_prec_set_acc(im_spec, GGML_PREC_F32);
-        ggml_tensor* power = ggml_add(g, ggml_sqr(g, re_spec), ggml_sqr(g, im_spec));
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+        // [n_bins, frame, batch] power spectrum, FP32 throughout.
+        ggml_tensor* power = ggml_stft_power(g, audio_batch, window.tensor, hop, p0);
+#else
+        ggml_tensor* power = nullptr;
+        GGML_ABORT("the GPU frontend requires the patched CUDA backend");
+#endif
+        // FP32 products: TF32 rounding of near-silent bins is amplified by the log and the
+        // per-feature normalization.
         ggml_tensor* mel = ggml_mul_mat(g, mel_basis.tensor, power);
         ggml_prec_set_acc(mel, GGML_PREC_F32);
         ggml_tensor* mel_eps = ggml_scale_bias(g, mel, 1.0f, cfg_.log_zero_guard);
@@ -275,27 +242,17 @@ class FeModule : public ggml_runtime::Module {
    private:
     void upload_static_weights(ggml_runtime::Session* session) {
         auto* tc = session->model_tensor_container.get();
-        auto dft_re = tc->get_tensor_by_name("fe.dft_re");
-        auto dft_im = tc->get_tensor_by_name("fe.dft_im");
         auto win = tc->get_tensor_by_name("fe.window");
         auto mb = tc->get_tensor_by_name("fe.mel_basis");
-        auto k = tc->get_tensor_by_name("fe.im2col_kernel");
-        ggml_backend_tensor_set(dft_re.tensor, dft_re_.data(), 0, dft_re_.size() * sizeof(float));
-        ggml_backend_tensor_set(dft_im.tensor, dft_im_.data(), 0, dft_im_.size() * sizeof(float));
         ggml_backend_tensor_set(
             win.tensor, window_padded_.data(), 0, window_padded_.size() * sizeof(float));
         ggml_backend_tensor_set(mb.tensor, mel_basis_.data(), 0, mel_basis_.size() * sizeof(float));
-        ggml_backend_tensor_set(
-            k.tensor, dummy_im2col_kernel_.data(), 0, dummy_im2col_kernel_.size() * sizeof(float));
     }
 
     MelSpecConfig cfg_;
     int n_bins_;
-    std::vector<float> dft_re_;
-    std::vector<float> dft_im_;
     std::vector<float> window_padded_;
     std::vector<float> mel_basis_;
-    std::vector<float> dummy_im2col_kernel_;
 };
 
 class MelSpectrogramExtractor::GpuBatcher {
@@ -350,7 +307,13 @@ MelSpectrogramExtractor::MelSpectrogramExtractor(
     init_mel_basis();
     init_cpu_tables();
 
-    if (bm_ != nullptr && bm_->gpu_backend_handle() != nullptr) {
+    // The GPU frontend's STFT op exists only in the patched CUDA backend; elsewhere the CPU path runs.
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+    const bool gpu_frontend = bm_ != nullptr && bm_->gpu_backend_handle() != nullptr;
+#else
+    const bool gpu_frontend = false;
+#endif
+    if (gpu_frontend) {
         module_ = std::make_unique<FeModule>(cfg_, window_, mel_basis_);
         session_ =
             std::make_unique<ggml_runtime::Session>(*bm_, module_.get(), /*gguf_loader=*/nullptr);
@@ -927,7 +890,7 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
 
     // Split the packed [mel,frame,batch] output and normalize each utterance
     // independently. The z-score loop is byte-identical to the CPU path; only
-    // the FFT/DFT arithmetic can introduce small frontend numeric differences.
+    // the FFT arithmetic can introduce small frontend numeric differences.
     const int n_mels = cfg_.n_mels;
     for (size_t b = 0; b < requests.size(); ++b) {
         auto& features = results[b].features;
