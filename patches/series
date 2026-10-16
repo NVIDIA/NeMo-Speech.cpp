@@ -51,4 +51,4 @@ ggml-cuda-fuse-f16-projections-with-their-bias-and-consumer.patch
 ggml-fused-fastconformer-convolution-module-core.patch
 ggml-fused-fastconformer-subsampling-stem.patch
 ggml-fastconformer-subsampling-pointwise-convolution.patch
-ggml-stft-power-spectrum-op-with-an-in-kernel-radix-2-fft.patch
+ggml-stft-power-spectrum-op-with-radix-2-and-bluestein-ffts.patch

@@ -25,7 +25,8 @@ column lists the short flag where one exists - the dotted form
 |---|---|---|---|
 | `asr.enabled` | - | `auto` | `true` / `false` / `auto` |
 | `asr.backend.gpu` | `--gpu`, `-g` | `0` | GPU index; `-1` = CPU |
-| `asr.backend.gpu_fft` | `--gpu-fft` | `auto` | log-mel frontend transform on the GPU: `radix2` (in-kernel FP32 FFT; CUDA builds with the patched ggml), `dft` (DFT matrix products, any GPU backend; TF32 on CUDA), `cpu` (CPU frontend); `auto` = `radix2` where available, else `dft`. Canary always uses the CPU frontend |
+| `asr.backend.fe_backend` | `--fe-backend` | `cpu` | log-mel frontend: `cpu`, or `gpu` (the GPU backend; a CPU-only backend keeps the CPU frontend). Canary always uses the CPU frontend |
+| `asr.backend.gpu_fft` | `--gpu-fft` | `radix2` | transform of the GPU frontend: `radix2` or `bluestein` (FP32 FFTs; CUDA builds with the patched ggml, other builds fall back to `dft`), `dft` (DFT matrix products, any GPU backend; TF32 on CUDA) |
 | `asr.model.path` | - | - | model GGUF path (required for ASR) |
 | `asr.model.name` | - | derived | display-name override |
 | `asr.streaming.chunk_size` | `--chunk-sec` | `0.16` | CTC buffered window (s) |

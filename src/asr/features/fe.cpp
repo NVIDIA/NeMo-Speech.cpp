@@ -126,40 +126,51 @@ fft_radix2_inplace(
     }
 }
 
-// The GPU frontend's power spectrum, selected by the backend's gpu_fft option (ggml_runtime::Params).
+// The log-mel frontend, selected by the backend's fe_backend and gpu_fft options (ggml_runtime::Params).
 enum class GpuFft {
-    None,    // no GPU frontend: the CPU path runs
-    Radix2,  // ggml_stft_power: in-kernel FP32 radix-2 FFT (CUDA builds with the patched ggml)
-    Dft,     // im2col framing and DFT matrix products: standard ggml ops, any GPU backend
+    None,       // the CPU frontend
+    Radix2,     // ggml_stft_power, radix-2 FFT (CUDA builds with the patched ggml)
+    Bluestein,  // ggml_stft_power, Bluestein FFT (CUDA builds with the patched ggml)
+    Dft,        // im2col framing and DFT matrix products: standard ggml ops, any GPU backend
 };
 
 GpuFft
 resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
-    if (bm == nullptr || bm->gpu_backend_handle() == nullptr)
+    if (bm == nullptr)
         return GpuFft::None;
-#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
-    constexpr bool radix2_available = true;
-#else
-    constexpr bool radix2_available = false;
-#endif
-    const std::string& mode = bm->get_params().gpu_fft;
-    if (mode == "cpu")
+    const ggml_runtime::Params& params = bm->get_params();
+    if (params.fe_backend == "cpu" || params.fe_backend.empty())
         return GpuFft::None;
-    if (mode == "dft")
-        return GpuFft::Dft;
-    if (mode == "radix2") {
-        if (!radix2_available)
-            throw std::invalid_argument("gpu_fft=radix2 needs a CUDA build with the patched ggml");
-        return GpuFft::Radix2;
+    if (params.fe_backend != "gpu")
+        throw std::invalid_argument("fe_backend must be cpu or gpu (got '" + params.fe_backend + "')");
+    if (bm->gpu_backend_handle() == nullptr)
+        return GpuFft::None;  // a CPU-only backend runs the CPU frontend
+    const std::string& fft = params.gpu_fft;
+    GpuFft mode;
+    if (fft == "radix2" || fft.empty())
+        mode = GpuFft::Radix2;
+    else if (fft == "bluestein")
+        mode = GpuFft::Bluestein;
+    else if (fft == "dft")
+        mode = GpuFft::Dft;
+    else
+        throw std::invalid_argument("gpu_fft must be radix2, bluestein or dft (got '" + fft + "')");
+#ifndef NEMO_SPEECH_CUDA_FAST_PATHS
+    if (mode != GpuFft::Dft) {
+        // The STFT op exists only in CUDA builds with the patched ggml.
+        static std::once_flag once;
+        std::call_once(once, [&] {
+            GGMLF_LOG_WARN("gpu_fft=%s needs a CUDA build with the patched ggml; using dft\n", fft.c_str());
+        });
+        mode = GpuFft::Dft;
     }
-    if (mode == "auto" || mode.empty())
-        return radix2_available ? GpuFft::Radix2 : GpuFft::Dft;
-    throw std::invalid_argument("gpu_fft must be auto, radix2, dft or cpu (got '" + mode + "')");
+#endif
+    return mode;
 }
 
 // GPU graph: framed, windowed power spectrum → mel projection → log. The spectrum comes from
-// ggml_stft_power (radix-2, FP32 throughout, with an FP32 mel projection) or from DFT matrix
-// products (ggml matmuls at the backend's default precision; TF32 on CUDA).
+// ggml_stft_power (radix-2 or Bluestein FFT, FP32 throughout, with an FP32 mel projection) or from DFT
+// matrix products (ggml matmuls at the backend's default precision; TF32 on CUDA).
 class FeModule : public ggml_runtime::Module {
    public:
     FeModule(
@@ -258,16 +269,18 @@ class FeModule : public ggml_runtime::Module {
                   : ggml_view_3d(
                         g, x.tensor, n_audio_padded, 1, batch, x.tensor->nb[1], x.tensor->nb[2], 0);
         ggml_tensor* mel = nullptr;
-        if (fft_ == GpuFft::Radix2) {
+        if (fft_ == GpuFft::Radix2 || fft_ == GpuFft::Bluestein) {
 #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
             // [n_bins, frame, batch] power spectrum, FP32 throughout.
-            ggml_tensor* power = ggml_stft_power(g, audio_batch, window.tensor, hop, p0);
+            ggml_tensor* power = ggml_stft_power(
+                g, audio_batch, window.tensor, hop, p0,
+                fft_ == GpuFft::Bluestein ? GGML_STFT_ALGO_BLUESTEIN : GGML_STFT_ALGO_RADIX2);
             // FP32 products: TF32 rounding of near-silent bins is amplified by the log and the
             // per-feature normalization.
             mel = ggml_mul_mat(g, mel_basis.tensor, power);
             ggml_prec_set_acc(mel, GGML_PREC_F32);
 #else
-            GGML_ABORT("gpu_fft=radix2 needs a CUDA build with the patched ggml");
+            GGML_ABORT("the STFT op needs a CUDA build with the patched ggml");
 #endif
         } else {
             auto kernel = mtc->get_tensor_by_name("fe.im2col_kernel");

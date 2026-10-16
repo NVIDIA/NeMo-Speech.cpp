@@ -3,7 +3,8 @@
 // Offline CTC smoke test. Loads a parakeet CTC GGUF, runs a WAV through
 // the new AsrModel + BufferedStreamRunner pipeline, prints transcript.
 //
-// Usage: ./test_ctc_offline <model.gguf> <audio.wav> [--gpu N]
+// Usage: ./test_ctc_offline <model.gguf> <audio.wav> [--gpu N] [--verify-offline-fe [--gpu-fft radix2|bluestein|dft]]
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -48,6 +49,23 @@ collapse_ids(const std::vector<int32_t>& ids, int blank) {
     return out;
 }
 
+// Levenshtein distance between two token sequences.
+static size_t
+edit_distance(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    std::vector<size_t> row(b.size() + 1);
+    for (size_t j = 0; j <= b.size(); ++j) row[j] = j;
+    for (size_t i = 1; i <= a.size(); ++i) {
+        size_t diag = row[0];
+        row[0] = i;
+        for (size_t j = 1; j <= b.size(); ++j) {
+            const size_t next = std::min({row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] != b[j - 1] ? 1 : 0)});
+            diag = row[j];
+            row[j] = next;
+        }
+    }
+    return row[b.size()];
+}
+
 static std::vector<int32_t>
 collapsed_argmax(const std::vector<float>& log_probs, int T, int C, int blank) {
     return collapse_ids(frame_argmax(log_probs, T, C), blank);
@@ -65,6 +83,7 @@ main(int argc, char** argv) {
     bool verify_compact = false;
     bool verify_batch = false;
     bool verify_offline_fe = false;
+    std::string gpu_fft = "radix2";
     RecognizerConfig cfg;
     for (int i = 3; i < argc; i++) {
         std::string a = argv[i];
@@ -76,6 +95,8 @@ main(int argc, char** argv) {
             verify_batch = true;
         else if (a == "--verify-offline-fe")
             verify_offline_fe = true;
+        else if (a == "--gpu-fft" && i + 1 < argc)
+            gpu_fft = argv[++i];
         else if (a == "--vad-model" && i + 1 < argc)
             cfg.vad.model_path = argv[++i];
         else if (a == "--vad-onset" && i + 1 < argc)
@@ -96,6 +117,11 @@ main(int argc, char** argv) {
     bm_params.use_gpu = (gpu >= 0);
     bm_params.gpu_device_idx = std::max(gpu, 0);
     bm_params.pe_bin_path = const_cast<char*>("");
+    // The offline-frontend check compares the GPU frontend with the CPU one.
+    if (verify_offline_fe) {
+        bm_params.fe_backend = "gpu";
+        bm_params.gpu_fft = gpu_fft;
+    }
     ggml_runtime::BackendManager bm(bm_params);
     if (verify_batch) {
         cfg.batching.enabled = true;
@@ -164,18 +190,35 @@ main(int argc, char** argv) {
         std::vector<int32_t> compact_ids;
         int n_mel = 0, cpu_T = 0, cpu_C = 0, gpu_T = 0, gpu_C = 0;
         int compact_T = 0;
-        // With batching disabled, the shared streaming frontend is the CPU
-        // radix-2 reference while infer_ctc() selects the offline GPU frontend.
-        ctc->fe().compute(audio.data(), audio.size(), cpu_mel, n_mel);
+        // The CPU frontend with the model's configuration and filterbank is the reference for the
+        // offline GPU frontend that infer_ctc() selects (fe_backend=gpu).
+        MelSpectrogramExtractor cpu_fe(ctc->fe().config());
+        cpu_fe.set_mel_basis(ctc->fe().mel_basis().data(), ctc->fe().n_mels(), ctc->fe().n_fft() / 2 + 1);
+        cpu_fe.compute(audio.data(), audio.size(), cpu_mel, n_mel);
         ctc->infer_ctc_from_mel(cpu_mel.data(), n_mel, cpu_lp, cpu_T, cpu_C);
         ctc->infer_ctc(audio.data(), audio.size(), gpu_lp, gpu_T, gpu_C);
         ctc->infer_ctc_greedy(audio.data(), audio.size(), compact_ids, compact_probs, compact_T);
         const auto cpu_ids = collapsed_argmax(cpu_lp, cpu_T, cpu_C, ctc->ctc_config().blank_id);
         const auto gpu_ids = collapsed_argmax(gpu_lp, gpu_T, gpu_C, ctc->ctc_config().blank_id);
-        if (cpu_ids != gpu_ids) {
-            std::fprintf(
-                stderr, "[offline-fe] CPU/GPU collapsed-token mismatch (%zu vs %zu)\n",
-                cpu_ids.size(), gpu_ids.size());
+        // The GPU and CPU transforms round differently, which can flip a marginal frame: bound the
+        // features (FP32 FFTs; the TF32 DFT's near-silent bins are far off by design) and the tokens.
+        std::vector<float> gpu_mel;
+        int n_gpu_mel = 0;
+        ctc->fe().compute(audio.data(), audio.size(), gpu_mel, n_gpu_mel);
+        if (n_gpu_mel != n_mel || gpu_mel.size() != cpu_mel.size()) {
+            std::fprintf(stderr, "[offline-fe] CPU/GPU feature shape mismatch\n");
+            return 5;
+        }
+        double feat_max = 0.0;
+        for (size_t i = 0; i < cpu_mel.size(); ++i)
+            feat_max = std::max(feat_max, static_cast<double>(std::fabs(gpu_mel[i] - cpu_mel[i])));
+        const size_t edits = edit_distance(cpu_ids, gpu_ids);
+        const size_t max_edits = std::max<size_t>(2, cpu_ids.size() / 100);
+        std::fprintf(
+            stderr, "[offline-fe] gpu_fft=%s: feature max diff %.3g, %zu of %zu tokens differ\n",
+            gpu_fft.c_str(), feat_max, edits, cpu_ids.size());
+        if ((gpu_fft != "dft" && feat_max > 5e-3) || edits > max_edits) {
+            std::fprintf(stderr, "[offline-fe] CPU/GPU frontend mismatch\n");
             return 5;
         }
         if (compact_T != gpu_T || compact_ids != frame_argmax(gpu_lp, gpu_T, gpu_C)) {
@@ -194,9 +237,7 @@ main(int argc, char** argv) {
             std::fprintf(stderr, "[offline-fe] CUDA run did not select GPU frontend\n");
             return 5;
         }
-        std::fprintf(
-            stderr, "[offline-fe] CPU/GPU exact collapsed-token parity (%zu tokens)\n",
-            cpu_ids.size());
+        std::fprintf(stderr, "[offline-fe] CPU/GPU frontends agree within tolerance\n");
     }
 
     if (verify_batch) {

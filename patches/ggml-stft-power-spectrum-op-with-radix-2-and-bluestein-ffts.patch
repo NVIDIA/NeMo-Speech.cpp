@@ -1,5 +1,5 @@
 From: Anand Joseph <anajoseph@nvidia.com>
-Subject: ggml: STFT power spectrum op with an in-kernel radix-2 FFT
+Subject: ggml: STFT power spectrum op with radix-2 and Bluestein FFTs
 
 ggml has no FFT, so a GPU log-mel frontend had to frame the audio with im2col
 and multiply by n_fft x (n_fft/2 + 1) DFT matrices: about 30 times the
@@ -8,15 +8,22 @@ bins the log and per-feature normalization amplify.
 
 ggml_stft_power frames hop-strided audio (zero outside it, optional left
 padding), applies a window and returns |FFT|^2 for bins 0..n_fft/2, in F32.
-The CUDA implementation runs one block per frame: the windowed frame is
-loaded bit-reversed into shared memory and transformed in log2(n_fft)
-radix-2 stages with sincospif twiddles. Power-of-two n_fft up to 4096. CUDA
-only.
+The CUDA implementation runs one block per frame in shared memory with one
+of two algorithms (enum ggml_stft_algo):
+- radix-2 (power-of-two n_fft up to 4096): the windowed frame is loaded
+  bit-reversed and transformed in log2(n_fft) stages with sincospif twiddles;
+- Bluestein (any n_fft up to 2048): the chirp-weighted frame is convolved
+  with the conjugate chirp through radix-2 transforms of 2^k >= 2*n_fft - 1
+  points; the chirp has unit modulus, so the power needs no post-multiply.
+  The filter spectrum is computed once per size in double on the host.
+GGML_STFT_ALGO_AUTO picks radix-2 for powers of two and Bluestein otherwise.
+At 512 points Bluestein is about 4-5x slower than radix-2, with similar F32
+accuracy. CUDA only.
 
 Upstream: candidate (needs a CPU implementation and test-backend-ops cases).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 483c9e9b56a41dc6e5fefcd29ab7e243cb3f654d..3398141b2e141162bde5b7abcb270b461b3bc6db 100644
+index 483c9e9b56a41dc6e5fefcd29ab7e243cb3f654d..e72b5234b8bac98dfbcb6e466c786547bf6d8791 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -606,6 +606,7 @@ extern "C" {
@@ -27,21 +34,29 @@ index 483c9e9b56a41dc6e5fefcd29ab7e243cb3f654d..3398141b2e141162bde5b7abcb270b46
  
          GGML_OP_COUNT,
      };
-@@ -2647,6 +2648,18 @@ extern "C" {
+@@ -2647,6 +2648,26 @@ extern "C" {
              struct ggml_tensor  * bias,
              struct ggml_tensor  * mask);
  
++    // FFT algorithm of ggml_stft_power.
++    enum ggml_stft_algo {
++        GGML_STFT_ALGO_AUTO      = 0,  // radix-2 for power-of-two n_fft, Bluestein otherwise
++        GGML_STFT_ALGO_RADIX2    = 1,  // power-of-two n_fft only (<= 4096)
++        GGML_STFT_ALGO_BLUESTEIN = 2,  // any n_fft (<= 2048): radix-2 transforms of 2^k >= 2*n_fft - 1 points
++    };
++
 +    // Power spectrum of hop-strided, windowed frames (CUDA only):
 +    //   frame t of item b holds x[t*hop - p0 + j, 0, b] * window[j], j < n_fft (zeros outside x)
 +    //   out[k, t, b] = |FFT(frame)[k]|^2, k <= n_fft/2, computed in F32
-+    // x [n, 1, B] F32 (rows may be strided); window [n_fft] F32 with n_fft a power of two (<= 4096).
++    // x [n, 1, B] F32 (rows may be strided); window [n_fft] F32.
 +    // Output [n_fft/2 + 1, (n + 2*p0 - n_fft)/hop + 1, B] F32.
 +    GGML_API struct ggml_tensor * ggml_stft_power(
 +            struct ggml_context * ctx,
 +            struct ggml_tensor  * x,
 +            struct ggml_tensor  * window,
 +            int                   hop,
-+            int                   p0);
++            int                   p0,
++            enum ggml_stft_algo   algo);
 +
      // Fused causal 1-D convolution over [T, C] activations (T contiguous, CUDA only):
      //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
@@ -105,11 +120,17 @@ index 5acd4a5f31eb860e67cf2d8d4ca6b785f0cbf40f..30b3bcd6f491dd5d03d82101e9807d8b
          case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
 diff --git a/ggml/src/ggml-cuda/stft.cu b/ggml/src/ggml-cuda/stft.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..a279e3e64ffe2ab75fafc1a344e324795a29a6dc
+index 0000000000000000000000000000000000000000..921dd6b66c9d59e98e32fa478d5da01035da3bec
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/stft.cu
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,169 @@
 +#include "stft.cuh"
++
++#include <cmath>
++#include <map>
++#include <mutex>
++#include <utility>
++#include <vector>
 +
 +// Frame t of item b: x[t*hop - p0 + j] * window[j], j < n_fft, zero outside [0, n).
 +static __device__ __forceinline__ float stft_sample(
@@ -118,20 +139,11 @@ index 0000000000000000000000000000000000000000..a279e3e64ffe2ab75fafc1a344e32479
 +    return i >= 0 && i < n ? xb[i] * window[j] : 0.0f;
 +}
 +
-+// One block per frame: the windowed frame is loaded in bit-reversed order into shared memory,
-+// transformed by log2(N) radix-2 stages (twiddles from sincospif) and written as |X[k]|^2.
-+static __global__ void stft_radix2_kernel(
-+        const float * __restrict__ x, const float * __restrict__ window, float * __restrict__ dst,
-+        int64_t n, int64_t x_sb, int n_fft, int log2n, int hop, int p0, int n_frames) {
-+    extern __shared__ float2 v[];
-+    const int t = blockIdx.x, b = blockIdx.y;
-+    const float * xb = x + (size_t) b * x_sb;
-+    for (int j = threadIdx.x; j < n_fft; j += blockDim.x) {
-+        v[__brev(j) >> (32 - log2n)] = make_float2(stft_sample(xb, window, n, t, j, hop, p0), 0.0f);
-+    }
-+    __syncthreads();
-+    for (int half = 1; half < n_fft; half <<= 1) {
-+        for (int i = threadIdx.x; i < n_fft / 2; i += blockDim.x) {
++// In-place radix-2 FFT stages over v[0..m) in shared memory: bit-reversed input, natural-order
++// output, forward sign, twiddles from sincospif.
++static __device__ void fft_radix2_stages(float2 * v, int m) {
++    for (int half = 1; half < m; half <<= 1) {
++        for (int i = threadIdx.x; i < m / 2; i += blockDim.x) {
 +            const int pos = i & (half - 1);
 +            const int a = ((i - pos) << 1) + pos;
 +            float s, c;
@@ -143,11 +155,111 @@ index 0000000000000000000000000000000000000000..a279e3e64ffe2ab75fafc1a344e32479
 +        }
 +        __syncthreads();
 +    }
++}
++
++// One block per frame: the windowed frame is loaded in bit-reversed order into shared memory,
++// transformed by log2(N) radix-2 stages and written as |X[k]|^2.
++static __global__ void stft_radix2_kernel(
++        const float * __restrict__ x, const float * __restrict__ window, float * __restrict__ dst,
++        int64_t n, int64_t x_sb, int n_fft, int log2n, int hop, int p0, int n_frames) {
++    extern __shared__ float2 v[];
++    const int t = blockIdx.x, b = blockIdx.y;
++    const float * xb = x + (size_t) b * x_sb;
++    for (int j = threadIdx.x; j < n_fft; j += blockDim.x) {
++        v[__brev(j) >> (32 - log2n)] = make_float2(stft_sample(xb, window, n, t, j, hop, p0), 0.0f);
++    }
++    __syncthreads();
++    fft_radix2_stages(v, n_fft);
 +    const int n_bins = n_fft / 2 + 1;
 +    float * out = dst + ((size_t) b * n_frames + t) * n_bins;
 +    for (int k = threadIdx.x; k < n_bins; k += blockDim.x) {
 +        out[k] = v[k].x * v[k].x + v[k].y * v[k].y;
 +    }
++}
++
++// Bluestein: an N-point DFT of any length as a circular convolution of length M (a power of two,
++// M >= 2N - 1) done with radix-2 FFTs. With the chirp w[n] = exp(-i*pi*n^2/N),
++//   X[k] = w[k] * sum_n (x[n] w[n]) conj(w[k - n]),
++// so X = w * IFFT(FFT(a) * B) with a = x*w and B = FFT of conj(w) laid out circularly. |w| = 1, so the
++// power spectrum needs no post-multiply: |X[k]|^2 = |IFFT(...)[k]|^2. The inverse transform runs as a
++// forward FFT of the conjugate, which yields M * conj(IFFT), hence the 1/M^2.
++static __global__ void stft_bluestein_kernel(
++        const float * __restrict__ x, const float * __restrict__ window, const float2 * __restrict__ B,
++        float * __restrict__ dst, int64_t n, int64_t x_sb, int n_fft, int m, int log2m, int hop, int p0,
++        int n_frames) {
++    extern __shared__ float2 v[];
++    const int t = blockIdx.x, b = blockIdx.y;
++    const float * xb = x + (size_t) b * x_sb;
++    const int shift = 32 - log2m;
++    for (int j = threadIdx.x; j < m; j += blockDim.x) {
++        float2 a = make_float2(0.0f, 0.0f);
++        if (j < n_fft) {
++            const float sample = stft_sample(xb, window, n, t, j, hop, p0);
++            float sn, cs;  // chirp angle pi * (j^2 mod 2N) / N, exact in its integer part
++            sincospif((float) ((j * j) % (2 * n_fft)) / n_fft, &sn, &cs);
++            a = make_float2(sample * cs, -sample * sn);
++        }
++        v[__brev(j) >> shift] = a;
++    }
++    __syncthreads();
++    fft_radix2_stages(v, m);
++    for (int k = threadIdx.x; k < m; k += blockDim.x) {
++        const float2 A = v[k], f = B[k];
++        v[k] = make_float2(A.x * f.x - A.y * f.y, -(A.x * f.y + A.y * f.x));  // conj(A * B)
++    }
++    __syncthreads();
++    for (int k = threadIdx.x; k < m; k += blockDim.x) {
++        const int r = __brev(k) >> shift;
++        if (k < r) {
++            const float2 tmp = v[k];
++            v[k] = v[r];
++            v[r] = tmp;
++        }
++    }
++    __syncthreads();
++    fft_radix2_stages(v, m);
++    const int n_bins = n_fft / 2 + 1;
++    const float scale = 1.0f / ((float) m * (float) m);
++    float * out = dst + ((size_t) b * n_frames + t) * n_bins;
++    for (int k = threadIdx.x; k < n_bins; k += blockDim.x) {
++        out[k] = (v[k].x * v[k].x + v[k].y * v[k].y) * scale;
++    }
++}
++
++// FFT of the circular conj-chirp filter for (device, N), computed once in double on the host.
++static const float2 * bluestein_filter(int device, int n_fft, int m) {
++    static std::mutex mu;
++    static std::map<std::pair<int, int>, float2 *> cache;
++    std::lock_guard<std::mutex> lock(mu);
++    auto it = cache.find({device, n_fft});
++    if (it != cache.end()) {
++        return it->second;
++    }
++    std::vector<double> br(m, 0.0), bi(m, 0.0);
++    for (int j = 0; j < n_fft; ++j) {
++        const double ang = M_PI * (double) (((int64_t) j * j) % (2 * n_fft)) / n_fft;
++        br[j] = std::cos(ang);
++        bi[j] = std::sin(ang);  // conj(w[j])
++        if (j > 0) {
++            br[m - j] = br[j];
++            bi[m - j] = bi[j];
++        }
++    }
++    std::vector<float2> f(m);
++    for (int k = 0; k < m; ++k) {  // direct DFT: once per size, m <= 4096
++        double re = 0.0, im = 0.0;
++        for (int j = 0; j < m; ++j) {
++            const double ang = -2.0 * M_PI * (double) (((int64_t) k * j) % m) / m;
++            re += br[j] * std::cos(ang) - bi[j] * std::sin(ang);
++            im += br[j] * std::sin(ang) + bi[j] * std::cos(ang);
++        }
++        f[k] = make_float2((float) re, (float) im);
++    }
++    float2 * d = nullptr;
++    CUDA_CHECK(cudaMalloc(&d, m * sizeof(float2)));
++    CUDA_CHECK(cudaMemcpy(d, f.data(), m * sizeof(float2), cudaMemcpyHostToDevice));
++    cache[{device, n_fft}] = d;
++    return d;
 +}
 +
 +void ggml_cuda_op_stft_power(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -165,14 +277,25 @@ index 0000000000000000000000000000000000000000..a279e3e64ffe2ab75fafc1a344e32479
 +    const float * wd = (const float *) window->data;
 +    float * out = (float *) dst->data;
 +
-+    const int threads = std::min(n_fft / 2, 256);
-+    stft_radix2_kernel<<<dim3(n_frames, B), threads, n_fft * sizeof(float2), stream>>>(
-+        xd, wd, out, n, x_sb, n_fft, __builtin_ctz(n_fft), hop, p0, n_frames);
++    // The constructor resolved GGML_STFT_ALGO_AUTO and checked the size against the algorithm.
++    if (ggml_get_op_params_i32(dst, 2) == GGML_STFT_ALGO_RADIX2) {
++        const int threads = std::min(n_fft / 2, 256);
++        stft_radix2_kernel<<<dim3(n_frames, B), threads, n_fft * sizeof(float2), stream>>>(
++            xd, wd, out, n, x_sb, n_fft, __builtin_ctz(n_fft), hop, p0, n_frames);
++    } else {
++        int m = 1;
++        while (m < 2 * n_fft - 1) {
++            m <<= 1;
++        }
++        const float2 * filt = bluestein_filter(ctx.device, n_fft, m);
++        stft_bluestein_kernel<<<dim3(n_frames, B), std::min(m / 2, 512), m * sizeof(float2), stream>>>(
++            xd, wd, filt, out, n, x_sb, n_fft, m, __builtin_ctz(m), hop, p0, n_frames);
++    }
 +    CUDA_CHECK(cudaGetLastError());
 +}
 diff --git a/ggml/src/ggml-cuda/stft.cuh b/ggml/src/ggml-cuda/stft.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..7abeaf4197b3b7cbe73eeede4162cee410fb185f
+index 0000000000000000000000000000000000000000..9e4b707f735e87c7fe9a9e9809b79824e4adec85
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/stft.cuh
 @@ -0,0 +1,7 @@
@@ -180,11 +303,11 @@ index 0000000000000000000000000000000000000000..7abeaf4197b3b7cbe73eeede4162cee4
 +
 +#include "common.cuh"
 +
-+// Power spectrum of hop-strided windowed frames (GGML_OP_STFT_POWER): one block per frame runs an
-+// FP32 radix-2 FFT in shared memory.
++// Power spectrum of hop-strided windowed frames (GGML_OP_STFT_POWER): one block per frame runs an FP32
++// FFT in shared memory, radix-2 or Bluestein (op param 2, ggml_stft_algo).
 +void ggml_cuda_op_stft_power(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 22f7784b5fa1478b4b1ee19cf8aa2ca6d0bfc17b..e801a38df77d59673d9610d1559f972d37559395 100644
+index 22f7784b5fa1478b4b1ee19cf8aa2ca6d0bfc17b..6d78d9baa3c905031a69b284fdc0f46f3dd9cbce 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1105,9 +1105,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -211,7 +334,7 @@ index 22f7784b5fa1478b4b1ee19cf8aa2ca6d0bfc17b..e801a38df77d59673d9610d1559f972d
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5811,6 +5813,28 @@ struct ggml_tensor * ggml_conv_pointwise(
+@@ -5811,6 +5813,35 @@ struct ggml_tensor * ggml_conv_pointwise(
      return result;
  }
  
@@ -220,16 +343,23 @@ index 22f7784b5fa1478b4b1ee19cf8aa2ca6d0bfc17b..e801a38df77d59673d9610d1559f972d
 +        struct ggml_tensor  * x,
 +        struct ggml_tensor  * window,
 +        int                   hop,
-+        int                   p0) {
++        int                   p0,
++        enum ggml_stft_algo   algo) {
 +    const int64_t n_fft = ggml_nelements(window);
 +    GGML_ASSERT(x->type == GGML_TYPE_F32 && window->type == GGML_TYPE_F32 && ggml_is_contiguous(window));
 +    GGML_ASSERT(x->nb[0] == sizeof(float) && x->ne[1] == 1 && x->ne[3] == 1);
-+    GGML_ASSERT(n_fft >= 2 && n_fft <= 4096 && (n_fft & (n_fft - 1)) == 0 && hop > 0 && p0 >= 0);
++    GGML_ASSERT(n_fft >= 2 && hop > 0 && p0 >= 0);
++    const bool pow2 = (n_fft & (n_fft - 1)) == 0;
++    if (algo == GGML_STFT_ALGO_AUTO) {
++        algo = pow2 ? GGML_STFT_ALGO_RADIX2 : GGML_STFT_ALGO_BLUESTEIN;
++    }
++    // radix-2 up to 4096 points; Bluestein (a 2^k >= 2N - 1 transform in shared memory) up to 2048
++    GGML_ASSERT(algo == GGML_STFT_ALGO_RADIX2 ? pow2 && n_fft <= 4096 : algo == GGML_STFT_ALGO_BLUESTEIN && n_fft <= 2048);
 +    const int64_t n_frames = (x->ne[0] + 2 * p0 - n_fft) / hop + 1;
 +    GGML_ASSERT(n_frames > 0);
 +
 +    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_fft / 2 + 1, n_frames, x->ne[2]);
-+    int32_t params[] = { hop, p0 };
++    int32_t params[] = { hop, p0, (int32_t) algo };
 +    ggml_set_op_params(result, params, sizeof(params));
 +    result->op     = GGML_OP_STFT_POWER;
 +    result->src[0] = x;

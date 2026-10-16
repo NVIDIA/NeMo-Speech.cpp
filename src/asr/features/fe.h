@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// NeMo-compatible log-mel extraction. GPU execution uses a cached ggml graph whose transform is an
-// in-kernel FP32 radix-2 FFT (CUDA builds with the patched ggml) or DFT matrix products (any GPU
-// backend), selected by the backend's gpu_fft option; CPU execution uses a radix-2 FFT in FP32 or
-// FP64. Both return the same frame-major layout.
+// NeMo-compatible log-mel extraction. The CPU frontend (the default) uses a radix-2 FFT in FP32 or
+// FP64. With the backend's fe_backend=gpu, a cached ggml graph runs on the GPU backend; its gpu_fft
+// option picks an FP32 radix-2 (default) or Bluestein FFT (CUDA builds with the patched ggml) or DFT
+// matrix products (any GPU backend). Both return the same frame-major layout.
 #pragma once
 
 #include <cstdint>
@@ -141,6 +141,9 @@ class MelSpectrogramExtractor {
     }
     int n_fft() const { return cfg_.n_fft; }
     int n_mels() const { return cfg_.n_mels; }
+    // The configuration and (n_mels, n_fft/2 + 1) filterbank in use, e.g. to build a CPU reference.
+    const MelSpecConfig& config() const { return cfg_; }
+    const std::vector<float>& mel_basis() const { return mel_basis_; }
     bool uses_gpu() const { return session_ != nullptr; }
     nemo_speech::asr::BatchMetrics batch_metrics() const;
     ggml_runtime::Session* diagnostic_session() const { return session_.get(); }

@@ -270,10 +270,11 @@ struct Params {
     int gpu_device_idx = 0;
     char* pe_bin_path = nullptr;
     int n_threads = 4;  // CPU backend threads
-    // Log-mel frontend transform on a GPU backend: "auto" (radix2 where available, else dft),
-    // "radix2" (in-kernel FFT, CUDA builds with the patched ggml), "dft" (DFT matrix products) or
-    // "cpu" (CPU frontend).
-    std::string gpu_fft = "auto";
+    // Log-mel frontend: "cpu" (default) or "gpu" (on this manager's GPU backend).
+    std::string fe_backend = "cpu";
+    // Its transform on the GPU: "radix2" (default) or "bluestein" FFT (CUDA builds with the patched
+    // ggml; others fall back to dft), or "dft" (DFT matrix products, any GPU backend).
+    std::string gpu_fft = "radix2";
 };
 
 // Owns ggml backend handles shared by one or more Sessions.
