@@ -86,6 +86,26 @@ the output does not depend on the seed.
   power-of-two batches of up to 16 frames, while the flow LM keeps stepping. After the first
   audio it waits for a few frames (`codec_min_batch`; default 2 on CPU and 4 on GPU) so each
   decode amortizes its fixed cost.
+- **CUDA flow step** (`flow_step_cuda.cu`). The ggml step graph is about 180 small kernels
+  per frame. On CUDA it is replaced by one kernel per phase, about 8 per transformer layer plus
+  the flow head, captured into CUDA graphs. The GEMVs read q8_0, f16 or f32 weights straight
+  from the ggml buffers. Each GEMV has a fused prologue (layer norm, adaLN modulate, or the
+  merge of the split attention partials) and a fused epilogue (bias, residual, GELU, SiLU, or
+  gate). Attention is split over keys; each block applies RoPE and appends this frame's K/V to
+  the f16 cache that the ggml prefill fills. Three graph slots let steps queue ahead of their
+  EOS readback, since the previous latent stays on the device. When generation stops early,
+  the speculative frames are dropped and the RNG is rewound, so the output is identical to
+  stepping one frame at a time. Set `PHONON_GGML_STEP=1` to use the ggml step graph instead
+  (for A/B checks). A persistent megakernel with a software grid barrier between phases was
+  slower on an RTX A4500: a barrier plus the per-block input prologue costs about as much as a
+  kernel boundary inside a graph.
+- **CPU codec.** Two ggml-cpu patches in `patches/` made Mimi decoding about 2x faster. The
+  first vectorizes ELU, which had been one `expm1f` per element and cost more than all the
+  GEMMs. The second parallelizes f32 concat over rows; the 2-D conv-history concats had run
+  single-threaded. The single-channel output conv uses frames as GEMM rows, so it splits over
+  time. Mimi weights default to f32 in q8_0 GGUFs, which is the faster GEMM path on CPU and the
+  reference precision. On CPU the flow LM gets `hardware_concurrency/4` threads (up to 6) and
+  Mimi `hardware_concurrency/2` (up to 12).
 - **Folded constants.** The converter folds the summed conditioners into the bias of
   `flow_lm.input_linear` (`num_speakers="1"`, `duration_delta=0`). It also folds the averaged
   time embedding of the single LSD step into `cond_embed`, and Mimi's latent de-normalization
@@ -101,7 +121,7 @@ the output does not depend on the seed.
 - **RNG** (`rng.*`): bit-exact with `rand` 0.9.4 `StdRng` (ChaCha12, `seed_from_u64`) and
   `rand_distr` 0.5.1 `Normal<f32>`, including how much of the stream each draw consumes at
   temperature 0.
-- **Model** (CPU, f32 GGUF, reference noise replayed): the latents differ from the Rust
+- **Model** (CPU, f32 GGUF, same seed as the reference): the latents differ from the Rust
   reference by a mean absolute error of about 1e-5. Frame counts are identical, and the audio
   SNR against the reference is 67 to 77 dB.
 - For a fixed seed, the flow-LM latents are bit-identical from run to run. With f16 or q8_0
@@ -117,10 +137,9 @@ the output does not depend on the seed.
 - Conditioners are fixed at conversion time to `num_speakers=1` and `duration_delta=0`.
 - Checkpoints with `prefix_sinks`, baked-in voices, a tanh GELU, or a non-summed conditioner
   fuser are rejected by the converter.
-- `UnigramTokenizer` does not fuse consecutive unknown characters the way HF `tokenizers` does
-  (`fuse_unk`). Its ByteFallback decoder also replaces only the invalid bytes of a broken
-  UTF-8 run, where HF replaces the whole run. Neither difference can be reached with the
-  published checkpoints, whose vocabularies contain all 256 byte pieces.
+- The `UnigramTokenizer` ByteFallback decoder replaces only the invalid bytes of a broken UTF-8
+  run, where HF replaces the whole run. The published checkpoints cannot reach this case: their
+  vocabularies contain all 256 byte pieces, and decoding only re-joins whole sentences.
 
 ## Tests
 

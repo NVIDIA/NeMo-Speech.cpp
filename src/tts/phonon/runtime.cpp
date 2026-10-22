@@ -3,7 +3,6 @@
 #include "phonon/runtime.h"
 
 #include <chrono>
-#include <cstdlib>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -202,8 +201,7 @@ PhononRuntime::synthesize_chunks(
                 }
                 pcm.resize(batch.size() * frame_samples);
                 const auto tc = Clock::now();
-                static const bool skip_codec = std::getenv("PHONON_SKIP_CODEC") != nullptr;
-                if (!skip_codec) mimi_->decode(lat.data(), (int)batch.size(), pcm.data());
+                mimi_->decode(lat.data(), (int)batch.size(), pcm.data());
                 codec_ms += ms_since(tc);
                 const bool keep = !on_pcm || on_pcm(pcm.data(), pcm.size());
                 std::lock_guard<std::mutex> lk(qm);

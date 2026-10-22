@@ -218,8 +218,11 @@ Model::load(const std::string& path, const ModelOptions& opts) {
         m->flow_backend_ = ggml_backend_cpu_init();
         m->codec_backend_ = ggml_backend_cpu_init();
         if (!m->flow_backend_ || !m->codec_backend_) throw std::runtime_error("failed to init CPU backend");
-        ggml_backend_cpu_set_n_threads(m->flow_backend_, default_threads(opts.flow_threads, 4));
-        ggml_backend_cpu_set_n_threads(m->codec_backend_, default_threads(opts.codec_threads, 8));
+        // The flow LM is a chain of small GEMVs and saturates early; the Mimi decoder takes the
+        // rest of the machine (half the logical CPUs, about one thread per physical core).
+        const int hc = (int)std::max(2u, std::thread::hardware_concurrency());
+        ggml_backend_cpu_set_n_threads(m->flow_backend_, default_threads(opts.flow_threads, std::clamp(hc / 4, 1, 6)));
+        ggml_backend_cpu_set_n_threads(m->codec_backend_, default_threads(opts.codec_threads, std::clamp(hc / 2, 1, 12)));
     }
     if (opts.verbose) {
         fprintf(stderr, "Phonon backend: %s\n", ggml_backend_name(m->flow_backend_));

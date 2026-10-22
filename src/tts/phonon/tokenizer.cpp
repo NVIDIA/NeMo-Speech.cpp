@@ -114,15 +114,18 @@ UnigramTokenizer::encode_word(const std::string& word, std::vector<int32_t>& out
         ids.push_back(node.id);
         end = (size_t)node.start;
     }
+    // Consecutive unknown spans are fused into one (as the reference's Unigram does) before byte
+    // fallback, which then emits one byte piece per byte, or a single unknown piece if a byte has
+    // no piece.
     for (size_t i = spans.size(); i-- > 0;) {
-        if (ids[i] != unk_id_ || !byte_fallback_) {
+        if (ids[i] != unk_id_) {
             out.push_back(ids[i]);
             continue;
         }
-        // Unknown span: one byte piece per byte (an unknown piece if one is missing).
-        const auto [s, e] = spans[i];
-        bool all = true;
-        for (size_t j = s; j < e; ++j) all = all && byte_ids_[(unsigned char)word[j]] >= 0;
+        size_t s = spans[i].first, e = spans[i].second;
+        while (i > 0 && ids[i - 1] == unk_id_) e = spans[--i].second;
+        bool all = byte_fallback_;
+        for (size_t j = s; all && j < e; ++j) all = byte_ids_[(unsigned char)word[j]] >= 0;
         if (!all) {
             out.push_back(unk_id_);
             continue;

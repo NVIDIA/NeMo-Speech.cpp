@@ -213,6 +213,10 @@ test_tokenizer() {
     const std::vector<int32_t> got = plain.encode("a \xC3\xA9");
     expect(got == std::vector<int32_t>({2, 1, 0}),
            "encode without byte fallback = " + ids_str(got) + ", want [2, 1, 0]");
+    // Consecutive unknown characters fuse into one <unk> (HF Unigram fuse_unk).
+    const std::vector<int32_t> fused = plain.encode("xyz");
+    expect(fused == std::vector<int32_t>({1, 0}),
+           "encode(\"xyz\") without byte fallback = " + ids_str(fused) + ", want [1, 0]");
 }
 
 }  // namespace
