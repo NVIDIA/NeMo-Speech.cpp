@@ -1,0 +1,872 @@
+# Phonon normalize_text known answers from the Rust reference (xn-ptts ptts::preprocess,
+# via phonon-tools/normalize_dump). Columns: lang, rules, input, expected.
+# Escapes: \\ \n \t \r, and \xHH for a raw (possibly invalid UTF-8) byte. Inputs are
+# decoded lossily (String::from_utf8_lossy) before normalization.
+en	default	Hello, world!	Hello, world!
+en	default		
+en	default	“hello” world it's	"hello" world it's
+en	default	«hello» ‹world›	"hello" "world
+en	default	a‐b‑c‒d―e	a-b-c-d-e
+en	default	a–b—c	a b c
+en	default	foo (bar) [baz] {qux} *quux*	foo, bar, baz qux quux
+en	default	• ‣ ◦ · a→b←c↑d↓e ➡ ➜	a b c d e
+en	default	wait… a…b	wait. a.b
+en	default	user@host @home	user at host at home
+en	default	café résumé 日本語	café résumé 日本語
+en	default	hello 😀 flag 🇫🇷 sun ☀	hello flag sun
+en	default	party 🎉 cup 🏆 globe 🌍 pizza 🍕 star ⭐	party cup globe pizza star
+en	default	sun ☀️ dev 👩‍💻 done	sun dev done
+en	default	Fish &, chips &.	Fish &, chips &.
+en	default	a;b:c	a, b:c
+en	default	time: 10:30	time, 10:30
+en	default	a :b	a, b
+en	default	note:	note,
+en	default	:start	, start
+en	default	; leading	, leading
+en	default	hello (world)	hello, world,
+en	default	foo ; bar  :  baz	foo, bar, baz
+en	default	a   b\t\tc\n\nd	a b c d
+en	default	hello   	hello
+en	default	a • b • c	a b c
+en	default	“Hello”; please email user@host (now)… 🚀	"Hello", please email user at host, now.
+en	default	Numbers: one, two, three, four, five. Special items: at sign, hash, dollar, percent.	Numbers, one, two, three, four, five. Special items, at sign, hash, dollar, percent.
+en	default	The conference will be held on Tuesday, March 15th at 3:30 PM.	The conference will be held on Tuesday, March 15th at 3:30 PM.
+en	default	Write to laurent.mazare@gmail.com!	Write to laurent dot mazare at gmail dot com!
+en	default	Mail (laurent+tag@gmail.com)	Mail, laurent plus tag at gmail dot com,
+en	default	a@.	a at.
+en	default	x @, y	x at, y
+en	default	C++.	C plus plus.
+en	default	1500+20	1 thousand 500 plus 20
+en	default	+33612345678	plus 33 billion 612 million 345 thousand 678
+en	default	It costs $1500 today.	It costs 1 thousand 500 dollars today.
+en	default	It costs 5$.	It costs 5 dollars.
+en	default	It costs -$5.	It costs minus 5 dollars.
+en	default	In $.	In.
+en	default	Only £50 left.	Only 50 pounds left.
+en	default	The fee is 2.9% plus 30¢.	The fee is 2.9% plus 30 cents.
+fr	default	Ça coûte 500€ aujourd'hui.	Ça coûte 500 euros aujourd'hui.
+de	default	Es kostet $2500 heute.	Es kostet 2 Tausend 500 Dollar heute.
+en	default	Call 555-123-4567 before 2024-05-12, it costs 12345678.	Call 555 123 4 5 6 7 before 2024-05-12, it costs 12 million 345 thousand 678.
+en	default	Visit www.kyutai.fr today.	Visit W-W-W dot kyutai dot F-R today.
+fr	default	Voir https://www.kyutai.fr/.	Voir H-T-T-P-S deux-points slash slash W-W-W point kyutai point F-R.
+en	default	It's 1:06pm on 20/12/2015.	It's 1:06pm on 20/12/2015.
+en	default	It sold for £3.2m.	It sold for 3 point 2 million pounds.
+en	default	We raised $2 million, then €3bn.	We raised 2 million dollars, then 3 billion euros.
+en	default	Ring +44 20 7946 0958.	Ring plus four four, two zero, seven nine four six, zero nine five eight.
+en	default	Text 07700 900123 now.	Text zero seven seven zero zero, nine zero zero one two three now.
+en	default	In 2019 2020 2021	In 2019 2020 2021
+en	default	The card ending in -4098.	The card ending in four zero nine eight.
+en	default	It fell to -12.	It fell to minus 12.
+en	default	Your order number is 48213.	Your order number is 48 thousand 213.
+en	default	Lt Col Vann and Lt. Col. Harris.	Lieutenant Colonel Vann and Lieutenant Colonel Harris.
+en	default	Rated ★★★★☆, or ★★★½.	Rated 4 out of 5 stars, or 3 point 5 stars.
+en	default	Wait ~10 minutes, ±2.	Wait about 10 minutes, plus or minus 2.
+en	default	I ❤️ NY, dial *67, it's 4.5%.	I love NY, dial star 67, it's 4.5%.
+en	default	Press 1, then #.	Press 1, then #.
+en	default	That was sooo good.	That was so good.
+en	default	He said, "go home!"	He said, "go home!
+en	default	It's the boys'	It's the boys'
+en	default	'Stop it.'	'Stop it.
+en	default	It's -40° outside.	It's minus 40 degrees outside.
+en	default	Water boils at 100°C, or 212 °F.	Water boils at 100 degrees Celsius, or 212 degrees Fahrenheit.
+en	default	It was -3.5°C, then 1°C.	It was minus 3 point 5 degrees Celsius, then 1 degree Celsius.
+en	default	Turn 90°, then 1°.	Turn 90 degrees, then 1 degree.
+en	default	A 45°Ceiling	A 45 degrees Ceiling
+en	default	1920×1080, 6÷2, x≤3, y≥4, a≠b, π≈3.14	1920 times 1 thousand 80, 6 divided by 2, x less than or equal to 3, y greater than or equal to 4, a is not equal to b, pi approximately 3 point 14
+en	default	√2, ∞, 5‰ and ∑	square root of 2, infinity, 5 per mille and sigma
+en	default	x² + y³ = 10⁻⁶	x squared plus y cubed equals 10 to the power of minus 6
+en	default	C₈H₁₈ and ¹³C	C8H18 and 13C
+en	default	ΔH, α and ω	delta H, alpha and omega
+en	default	and/or, to/from, reality/the deity.	and or, to from, reality the deity.
+en	default	40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025	40 km/h, 5 mg/kg, c/o, 3/4, 05/04/2025
+en	default	bǎohù zìjǐ in İstanbul, città	baohù ziji in Istanbul, città
+fr	default	Ça coûte 250 €.	Ça coûte 250 euros.
+fr	default	Ça coûte 42,00 €.	Ça coûte 42 euros.
+fr	default	Ça coûte 0,07 $.	Ça coûte 7 cents.
+fr	default	Ça coûte 4,59 €.	Ça coûte 4 euros et 59 centimes.
+de	default	Es kostet 250 €.	Es kostet 250 Euro.
+es	default	Cuesta 250 €.	Cuesta 250 euros.
+pt	default	Custa 30 ¢.	Custa 30 centavos.
+en	default	From 10 $20 bills.	From 10 20 dollars bills.
+fr	default	Le prix en €.	Le prix en €.
+pt	default	O total é de R$ 1.234,56.	O total é de mil 234 vírgula 56 reais.
+pt	default	A taxa é de R$ 250.	A taxa é de 250 reais.
+pt	default	Saldo: -R$ 12,50.	Saldo, menos 12 vírgula 50 reais.
+pt	default	Captamos R$ 3,5 bi no ano.	Captamos 3 vírgula 5 bilhões de reais no ano.
+pt	default	O negócio vale R$1,5 mi.	O negócio vale 1 vírgula 5 milhões de reais.
+pt	default	Custou R$ 1 mi.	Custou 1 milhão de reais.
+pt	default	Vale R$ 1 bi.	Vale 1 bilhão de reais.
+pt	default	Fica entre R$ 40-60.	Fica entre R$ 40 a 60.
+fr	default	Elle possède 40 000 livres.	Elle possède 40 mille livres.
+fr	default	Lot de 1 200 unités.	Lot de mille 200 unités.
+fr	default	La prime est de 1 000 €.	La prime est de mille euros.
+fr	default	Il y a 1 200 000 habitants.	Il y a 1 million 200 mille habitants.
+fr	default	Soit 1 234,56 kg.	Soit mille 234 virgule 56 kg.
+fr	default	Le code est RR 123 456 789 GB.	Le code est RR un deux trois, quatre cinq six, sept huit neuf GB.
+fr	default	Appelez le 01 23 45 67 89.	Appelez le zéro un, deux trois, quatre cinq, six sept, huit neuf.
+fr	default	Les numéros 12 1234 et 07 123.	Les numéros 12 mille 234 et zéro sept, un deux trois.
+en	default	a@b	a at b
+fr	default	a@b	a arobaze b
+de	default	a@b	a ät b
+es	default	1+1=2	1 mas 1 igual 2
+pt	default	1+1=2	1 mais 1 igual 2
+en	none	foo@bar.com	foo at bar.com
+en	none	C++.	C plus plus.
+fr	phones	+33612345678.	plus 33 6 12 34 56 78.
+fr	default	Il fait -5°C.	Il fait moins 5 degrés Celsius.
+fr	default	Appelez le n°5, ou le N° 12.	Appelez le numéro 5, ou le Numéro 12.
+en	default	Turn 90°, then 10n°.	Turn 90 degrees, then 10n degrees.
+es	default	El n.º 5, el nº 6, el n.° 7 y la N.º 8.	El número 5, el número 6, el número 7 y la Número 8.
+pt	default	Casa nº3.	Casa número 3.
+de	default	Es ist Haus n°3.	Es ist Haus Nummer 3.
+de	default	Es sind 21°C.	Es sind 21 Grad Celsius.
+es	default	Hace 1° y 3×2.	Hace 1 grado y 3 por 2.
+fr	default	Il a levé 2 € millions, ★★★☆☆.	Il a levé 2 millions d'euros, 3 étoiles sur 5.
+de	default	Sie zahlte $2 Millionen.	Sie zahlte 2 Millionen Dollar.
+en	all	It's 1:06pm on 20/12/2015.	It's 1-06 PM on 20-12 2015.
+de	all	Um 08:20 Uhr.	Um 8 Uhr 20 Uhr.
+en	default	a@b (c)	a at b, c,
+en	default	I paid 1500.	I paid 1 thousand 500.
+en	none	I paid 1500.	I paid 1500.
+en	default	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+en	default	It costs $4.59, or €1,234.56 today.	It costs 4 dollars and 59 cents, or 1 thousand 234 euros and 56 cents today.
+en	default	Il y a 1 200 000 habitants et 42 chats.	Il y a one, two zero zero, zero zero zero habitants et 42 chats.
+en	default	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 thousand 500 euros und 35 Mio. Dollar.
+en	default	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7 cents.
+en	default	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+en	default	Call +1-650-234-9653 or 01 23 45 67 89.	Call plus 1 650 234 9 6 5 3 or zero one, two three, four five, six seven, eight nine.
+en	default	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+en	default	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+en	default	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane dot doe at example dot com or visit https://www.example.org/docs?id equals 7.
+en	default	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith versus Mr. Jones, e.g. etc.
+en	default	Nooooo, sooo goooood!!!	No, so god!!!
+en	default	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 times 2 equals 6.
+en	default	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+en	default	It's -5°C, n°5, ★★★☆☆.	It's minus 5 degrees Celsius, number 5, 3 out of 5 stars.
+en	default	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 degrees Celsius & 70 degrees Fahrenheit, 1 plus 1 equals 2, x less than or equal to 3, y greater than or equal to 4, a is not equal to b, pi approximately 3 point 14
+en	default	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+en	default	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+en	default	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+en	default	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+en	default	   leading and trailing   spaces   	leading and trailing spaces
+en	default	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+en	default	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, minus 3 point 2 million dollars, 1 thousand 234 yen, 10 cents.
+en	default	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+en	default	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 thousand people, 1 million views, 9223372036854775808.
+en	default	Tab\there, CR\rhere.	Tab here, CR here.
+en	default	#hashtag @mention ~tilde ^caret |pipe	#hashtag at mention ~tilde ^caret |pipe
+en	default	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 459 euros à 14h30 le 14/07/2024.
+en	default	Llámame al 912 345 678 a las 18:45.	Llámame al nine one two, three four five, six seven eight a las 18:45.
+en	all	Hello, world!	Hello, world!
+en	all	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+en	all	It costs $4.59, or €1,234.56 today.	It costs 4 dollars and 59 cents, or 1 thousand 234 euros and 56 cents today.
+en	all	Il y a 1 200 000 habitants et 42 chats.	Il y a one, two zero zero, zero zero zero habitants et 42 chats.
+en	all	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 thousand 500 euros und 35 Mio. Dollar.
+en	all	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7 cents.
+en	all	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+en	all	Call +1-650-234-9653 or 01 23 45 67 89.	Call plus 1 650 234 9 6 5 3 or zero one, two three, four five, six seven, eight nine.
+en	all	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10-30 on 2024-03-15, or 12-25 2023.
+en	all	Um 08:20 Uhr am 3. Mai 2021.	Um 8-20 Uhr am 3. Mai 2021.
+en	all	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane dot doe at example dot com or visit https://www.example.org/docs?id equals 7.
+en	all	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith versus Mr. Jones, e.g. etc.
+en	all	Nooooo, sooo goooood!!!	No, so god!!!
+en	all	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 times 2 equals 6.
+en	all	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+en	all	It's -5°C, n°5, ★★★☆☆.	It's minus 5 degrees Celsius, number 5, 3 out of 5 stars.
+en	all	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 degrees Celsius & 70 degrees Fahrenheit, 1 plus 1 equals 2, x less than or equal to 3, y greater than or equal to 4, a is not equal to b, pi approximately 3 point 14
+en	all	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+en	all	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+en	all	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+en	all	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+en	all	   leading and trailing   spaces   	leading and trailing spaces
+en	all	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+en	all	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, minus 3 point 2 million dollars, 1 thousand 234 yen, 10 cents.
+en	all	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1-2 2003 at 9am.
+en	all	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 thousand people, 1 million views, 9223372036854775808.
+en	all	Tab\there, CR\rhere.	Tab here, CR here.
+en	all	#hashtag @mention ~tilde ^caret |pipe	#hashtag at mention ~tilde ^caret |pipe
+en	all	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 459 euros à 14h30 le 14-07 2024.
+en	all	Llámame al 912 345 678 a las 18:45.	Llámame al nine one two, three four five, six seven eight a las 18-45.
+en	none	Hello, world!	Hello, world!
+en	none	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+en	none	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+en	none	Il y a 1 200 000 habitants et 42 chats.	Il y a 1 200 000 habitants et 42 chats.
+en	none	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2500€ und 3,5 Mio. Dollar.
+en	none	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7¢.
+en	none	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+en	none	Call +1-650-234-9653 or 01 23 45 67 89.	Call plus 1-650-234-9653 or 01 23 45 67 89.
+en	none	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+en	none	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+en	none	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane.doe at example.com or visit https://www.example.org/docs?id equals 7.
+en	none	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+en	none	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+en	none	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 times 2 equals 6.
+en	none	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+en	none	It's -5°C, n°5, ★★★☆☆.	It's -5 degrees Celsius, number 5, 3 out of 5 stars.
+en	none	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 degrees Celsius & 70 degrees Fahrenheit, 1 plus 1 equals 2, x less than or equal to 3, y greater than or equal to 4, a is not equal to b, pi approximately 3.14
+en	none	ID 555-123-4567, code 12-34-56.	ID 555-123-4567, code 12-34-56.
+en	none	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+en	none	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+en	none	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+en	none	   leading and trailing   spaces   	leading and trailing spaces
+en	none	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+en	none	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, ¥1,234, 0.10€.
+en	none	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+en	none	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100000 people, 1000000 views, 9223372036854775808.
+en	none	Tab\there, CR\rhere.	Tab here, CR here.
+en	none	#hashtag @mention ~tilde ^caret |pipe	#hashtag at mention ~tilde ^caret |pipe
+en	none	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4,59€ à 14h30 le 14/07/2024.
+en	none	Llámame al 912 345 678 a las 18:45.	Llámame al 912 345 678 a las 18:45.
+fr	default	Hello, world!	Hello, world!
+fr	default	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+fr	default	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+fr	default	Il y a 1 200 000 habitants et 42 chats.	Il y a 1 million 200 mille habitants et 42 chats.
+fr	default	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 mille 500 euros und 3 virgule 5 Mio. Dollar.
+fr	default	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7 cents.
+fr	default	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+fr	default	Call +1-650-234-9653 or 01 23 45 67 89.	Call plus 1 650 234 9 6 5 3 or zéro un, deux trois, quatre cinq, six sept, huit neuf.
+fr	default	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+fr	default	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+fr	default	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane point doe arobaze example point com or visit https://www.example.org/docs?id égal 7.
+fr	default	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+fr	default	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+fr	default	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 fois 2 égal 6.
+fr	default	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+fr	default	It's -5°C, n°5, ★★★☆☆.	It's moins 5 degrés Celsius, numéro 5, 3 étoiles sur 5.
+fr	default	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 degrés Celsius & 70 degrés Fahrenheit, 1 plus 1 égal 2, x inférieur ou égal à 3, y supérieur ou égal à 4, a différent de b, pi environ 3.14
+fr	default	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+fr	default	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+fr	default	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+fr	default	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+fr	default	   leading and trailing   spaces   	leading and trailing spaces
+fr	default	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+fr	default	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 virgule 234 yens, 0.10€.
+fr	default	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+fr	default	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 mille people, 1 million views, 9223372036854775808.
+fr	default	Tab\there, CR\rhere.	Tab here, CR here.
+fr	default	#hashtag @mention ~tilde ^caret |pipe	#hashtag arobaze mention ~tilde ^caret |pipe
+fr	default	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 euros et 59 centimes à 14h30 le 14/07/2024.
+fr	default	Llámame al 912 345 678 a las 18:45.	Llámame al neuf un deux, trois quatre cinq, six sept huit a las 18:45.
+fr	all	Hello, world!	Hello, world!
+fr	all	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+fr	all	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+fr	all	Il y a 1 200 000 habitants et 42 chats.	Il y a 1 million 200 mille habitants et 42 chats.
+fr	all	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 mille 500 euros und 3 virgule 5 Mio. Dollar.
+fr	all	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7 cents.
+fr	all	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+fr	all	Call +1-650-234-9653 or 01 23 45 67 89.	Call plus 1 650 234 9 6 5 3 or zéro un, deux trois, quatre cinq, six sept, huit neuf.
+fr	all	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10h30 on 2024-03-15, or 12-25 2023.
+fr	all	Um 08:20 Uhr am 3. Mai 2021.	Um 8h20 Uhr am 3. Mai 2021.
+fr	all	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane point doe arobaze example point com or visit https://www.example.org/docs?id égal 7.
+fr	all	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+fr	all	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+fr	all	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 fois 2 égal 6.
+fr	all	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+fr	all	It's -5°C, n°5, ★★★☆☆.	It's moins 5 degrés Celsius, numéro 5, 3 étoiles sur 5.
+fr	all	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 degrés Celsius & 70 degrés Fahrenheit, 1 plus 1 égal 2, x inférieur ou égal à 3, y supérieur ou égal à 4, a différent de b, pi environ 3.14
+fr	all	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+fr	all	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+fr	all	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+fr	all	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+fr	all	   leading and trailing   spaces   	leading and trailing spaces
+fr	all	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+fr	all	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 virgule 234 yens, 0.10€.
+fr	all	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1-2 2003 at 9am.
+fr	all	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 mille people, 1 million views, 9223372036854775808.
+fr	all	Tab\there, CR\rhere.	Tab here, CR here.
+fr	all	#hashtag @mention ~tilde ^caret |pipe	#hashtag arobaze mention ~tilde ^caret |pipe
+fr	all	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 euros et 59 centimes à 14h30 le 14-07 2024.
+fr	all	Llámame al 912 345 678 a las 18:45.	Llámame al neuf un deux, trois quatre cinq, six sept huit a las 18h45.
+fr	none	Hello, world!	Hello, world!
+fr	none	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+fr	none	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+fr	none	Il y a 1 200 000 habitants et 42 chats.	Il y a 1200000 habitants et 42 chats.
+fr	none	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2500€ und 3,5 Mio. Dollar.
+fr	none	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7¢.
+fr	none	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+fr	none	Call +1-650-234-9653 or 01 23 45 67 89.	Call plus 1-650-234-9653 or 01 23 45 67 89.
+fr	none	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+fr	none	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+fr	none	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane.doe arobaze example.com or visit https://www.example.org/docs?id égal 7.
+fr	none	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+fr	none	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+fr	none	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 fois 2 égal 6.
+fr	none	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+fr	none	It's -5°C, n°5, ★★★☆☆.	It's -5 degrés Celsius, numéro 5, 3 étoiles sur 5.
+fr	none	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 degrés Celsius & 70 degrés Fahrenheit, 1 plus 1 égal 2, x inférieur ou égal à 3, y supérieur ou égal à 4, a différent de b, pi environ 3.14
+fr	none	ID 555-123-4567, code 12-34-56.	ID 555-123-4567, code 12-34-56.
+fr	none	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+fr	none	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+fr	none	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+fr	none	   leading and trailing   spaces   	leading and trailing spaces
+fr	none	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+fr	none	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, ¥1,234, 0.10€.
+fr	none	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+fr	none	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100000 people, 1000000 views, 9223372036854775808.
+fr	none	Tab\there, CR\rhere.	Tab here, CR here.
+fr	none	#hashtag @mention ~tilde ^caret |pipe	#hashtag arobaze mention ~tilde ^caret |pipe
+fr	none	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4,59€ à 14h30 le 14/07/2024.
+fr	none	Llámame al 912 345 678 a las 18:45.	Llámame al 912 345 678 a las 18:45.
+de	default	Hello, world!	Hello, world!
+de	default	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+de	default	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+de	default	Il y a 1 200 000 habitants et 42 chats.	Il y a eins, zwei null null, null null null habitants et 42 chats.
+de	default	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 Tausend 500 Euro und 3 Komma 5 Mio. Dollar.
+de	default	Cuesta 1.234,56 € y 7 ¢.	Cuesta ein Tausend 234 Komma 56 Euro y 7 Cent.
+de	default	O total é de R$ 1.234,56.	O total é de R$ ein Tausend 234 Komma 56.
+de	default	Call +1-650-234-9653 or 01 23 45 67 89.	Call Plus 1 650 234 9 6 5 3 or null eins, zwei drei, vier fünf, sechs sieben, acht neun.
+de	default	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+de	default	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+de	default	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane Punkt doe ät example Punkt com or visit https://www.example.org/docs?id Gleich 7.
+de	default	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+de	default	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+de	default	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 mal 2 Gleich 6.
+de	default	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+de	default	It's -5°C, n°5, ★★★☆☆.	It's minus 5 Grad Celsius, Nummer 5, 3 von 5 Sternen.
+de	default	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 Grad Celsius & 70 Grad Fahrenheit, 1 Plus 1 Gleich 2, x kleiner oder gleich 3, y größer oder gleich 4, a ungleich b, Pi ungefähr 3.14
+de	default	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+de	default	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+de	default	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+de	default	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+de	default	   leading and trailing   spaces   	leading and trailing spaces
+de	default	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+de	default	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 Komma 234 Yen, 0.10€.
+de	default	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+de	default	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 Tausend people, eine Million views, 9223372036854775808.
+de	default	Tab\there, CR\rhere.	Tab here, CR here.
+de	default	#hashtag @mention ~tilde ^caret |pipe	#hashtag ät mention ~tilde ^caret |pipe
+de	default	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 Komma 59 Euro à 14h30 le 14/07/2024.
+de	default	Llámame al 912 345 678 a las 18:45.	Llámame al neun eins zwei, drei vier fünf, sechs sieben acht a las 18:45.
+de	all	Hello, world!	Hello, world!
+de	all	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+de	all	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+de	all	Il y a 1 200 000 habitants et 42 chats.	Il y a eins, zwei null null, null null null habitants et 42 chats.
+de	all	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 Tausend 500 Euro und 3 Komma 5 Mio. Dollar.
+de	all	Cuesta 1.234,56 € y 7 ¢.	Cuesta ein Tausend 234 Komma 56 Euro y 7 Cent.
+de	all	O total é de R$ 1.234,56.	O total é de R$ ein Tausend 234 Komma 56.
+de	all	Call +1-650-234-9653 or 01 23 45 67 89.	Call Plus 1 650 234 9 6 5 3 or null eins, zwei drei, vier fünf, sechs sieben, acht neun.
+de	all	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10 Uhr 30 on 2024-03-15, or 12-25 2023.
+de	all	Um 08:20 Uhr am 3. Mai 2021.	Um 8 Uhr 20 Uhr am 3. Mai 2021.
+de	all	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane Punkt doe ät example Punkt com or visit https://www.example.org/docs?id Gleich 7.
+de	all	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+de	all	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+de	all	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 mal 2 Gleich 6.
+de	all	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+de	all	It's -5°C, n°5, ★★★☆☆.	It's minus 5 Grad Celsius, Nummer 5, 3 von 5 Sternen.
+de	all	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 Grad Celsius & 70 Grad Fahrenheit, 1 Plus 1 Gleich 2, x kleiner oder gleich 3, y größer oder gleich 4, a ungleich b, Pi ungefähr 3 Uhr 14
+de	all	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+de	all	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+de	all	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+de	all	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+de	all	   leading and trailing   spaces   	leading and trailing spaces
+de	all	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+de	all	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 Komma 234 Yen, 0.10€.
+de	all	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1-2 2003 at 9am.
+de	all	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 Tausend people, eine Million views, 9223372036854775808.
+de	all	Tab\there, CR\rhere.	Tab here, CR here.
+de	all	#hashtag @mention ~tilde ^caret |pipe	#hashtag ät mention ~tilde ^caret |pipe
+de	all	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 Komma 59 Euro à 14h30 le 14-07 2024.
+de	all	Llámame al 912 345 678 a las 18:45.	Llámame al neun eins zwei, drei vier fünf, sechs sieben acht a las 18 Uhr 45.
+de	none	Hello, world!	Hello, world!
+de	none	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+de	none	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+de	none	Il y a 1 200 000 habitants et 42 chats.	Il y a 1 200 000 habitants et 42 chats.
+de	none	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2500€ und 3,5 Mio. Dollar.
+de	none	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7¢.
+de	none	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+de	none	Call +1-650-234-9653 or 01 23 45 67 89.	Call Plus 1-650-234-9653 or 01 23 45 67 89.
+de	none	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+de	none	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+de	none	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane.doe ät example.com or visit https://www.example.org/docs?id Gleich 7.
+de	none	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+de	none	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+de	none	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 mal 2 Gleich 6.
+de	none	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+de	none	It's -5°C, n°5, ★★★☆☆.	It's -5 Grad Celsius, Nummer 5, 3 von 5 Sternen.
+de	none	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 Grad Celsius & 70 Grad Fahrenheit, 1 Plus 1 Gleich 2, x kleiner oder gleich 3, y größer oder gleich 4, a ungleich b, Pi ungefähr 3.14
+de	none	ID 555-123-4567, code 12-34-56.	ID 555-123-4567, code 12-34-56.
+de	none	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+de	none	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+de	none	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+de	none	   leading and trailing   spaces   	leading and trailing spaces
+de	none	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+de	none	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, ¥1,234, 0.10€.
+de	none	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+de	none	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100000 people, 1000000 views, 9223372036854775808.
+de	none	Tab\there, CR\rhere.	Tab here, CR here.
+de	none	#hashtag @mention ~tilde ^caret |pipe	#hashtag ät mention ~tilde ^caret |pipe
+de	none	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4,59€ à 14h30 le 14/07/2024.
+de	none	Llámame al 912 345 678 a las 18:45.	Llámame al 912 345 678 a las 18:45.
+es	default	Hello, world!	Hello, world!
+es	default	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+es	default	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+es	default	Il y a 1 200 000 habitants et 42 chats.	Il y a uno, dos cero cero, cero cero cero habitants et 42 chats.
+es	default	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 mil 500 euros und 3 coma 5 Mio. Dollar.
+es	default	Cuesta 1.234,56 € y 7 ¢.	Cuesta mil 234 coma 56 euros y 7 centavos.
+es	default	O total é de R$ 1.234,56.	O total é de R$ mil 234 coma 56.
+es	default	Call +1-650-234-9653 or 01 23 45 67 89.	Call mas 1 650 234 9 6 5 3 or cero uno, dos tres, cuatro cinco, seis siete, ocho nueve.
+es	default	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+es	default	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+es	default	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane punto doe arroba example punto com or visit https://www.example.org/docs?id igual 7.
+es	default	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+es	default	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+es	default	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 por 2 igual 6.
+es	default	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+es	default	It's -5°C, n°5, ★★★☆☆.	It's menos 5 grados Celsius, número 5, 3 de 5 estrellas.
+es	default	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 grados Celsius & 70 grados Fahrenheit, 1 mas 1 igual 2, x menor o igual que 3, y mayor o igual que 4, a distinto de b, pi aproximadamente 3.14
+es	default	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+es	default	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+es	default	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+es	default	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+es	default	   leading and trailing   spaces   	leading and trailing spaces
+es	default	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+es	default	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 coma 234 yenes, 0.10€.
+es	default	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+es	default	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 mil people, 1 millón views, 9223372036854775808.
+es	default	Tab\there, CR\rhere.	Tab here, CR here.
+es	default	#hashtag @mention ~tilde ^caret |pipe	#hashtag arroba mention ~tilde ^caret |pipe
+es	default	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 coma 59 euros à 14h30 le 14/07/2024.
+es	default	Llámame al 912 345 678 a las 18:45.	Llámame al nueve uno dos, tres cuatro cinco, seis siete ocho a las 18:45.
+es	all	Hello, world!	Hello, world!
+es	all	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+es	all	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+es	all	Il y a 1 200 000 habitants et 42 chats.	Il y a uno, dos cero cero, cero cero cero habitants et 42 chats.
+es	all	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 mil 500 euros und 3 coma 5 Mio. Dollar.
+es	all	Cuesta 1.234,56 € y 7 ¢.	Cuesta mil 234 coma 56 euros y 7 centavos.
+es	all	O total é de R$ 1.234,56.	O total é de R$ mil 234 coma 56.
+es	all	Call +1-650-234-9653 or 01 23 45 67 89.	Call mas 1 650 234 9 6 5 3 or cero uno, dos tres, cuatro cinco, seis siete, ocho nueve.
+es	all	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12-25 2023.
+es	all	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+es	all	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane punto doe arroba example punto com or visit https://www.example.org/docs?id igual 7.
+es	all	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+es	all	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+es	all	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 por 2 igual 6.
+es	all	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+es	all	It's -5°C, n°5, ★★★☆☆.	It's menos 5 grados Celsius, número 5, 3 de 5 estrellas.
+es	all	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 grados Celsius & 70 grados Fahrenheit, 1 mas 1 igual 2, x menor o igual que 3, y mayor o igual que 4, a distinto de b, pi aproximadamente 3.14
+es	all	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+es	all	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+es	all	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+es	all	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+es	all	   leading and trailing   spaces   	leading and trailing spaces
+es	all	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+es	all	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 coma 234 yenes, 0.10€.
+es	all	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1-2 2003 at 9am.
+es	all	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 mil people, 1 millón views, 9223372036854775808.
+es	all	Tab\there, CR\rhere.	Tab here, CR here.
+es	all	#hashtag @mention ~tilde ^caret |pipe	#hashtag arroba mention ~tilde ^caret |pipe
+es	all	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 coma 59 euros à 14h30 le 14-07 2024.
+es	all	Llámame al 912 345 678 a las 18:45.	Llámame al nueve uno dos, tres cuatro cinco, seis siete ocho a las 18:45.
+es	none	Hello, world!	Hello, world!
+es	none	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+es	none	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+es	none	Il y a 1 200 000 habitants et 42 chats.	Il y a 1 200 000 habitants et 42 chats.
+es	none	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2500€ und 3,5 Mio. Dollar.
+es	none	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7¢.
+es	none	O total é de R$ 1.234,56.	O total é de R$ 1.234,56.
+es	none	Call +1-650-234-9653 or 01 23 45 67 89.	Call mas 1-650-234-9653 or 01 23 45 67 89.
+es	none	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+es	none	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+es	none	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane.doe arroba example.com or visit https://www.example.org/docs?id igual 7.
+es	none	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+es	none	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+es	none	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 por 2 igual 6.
+es	none	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+es	none	It's -5°C, n°5, ★★★☆☆.	It's -5 grados Celsius, número 5, 3 de 5 estrellas.
+es	none	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 grados Celsius & 70 grados Fahrenheit, 1 mas 1 igual 2, x menor o igual que 3, y mayor o igual que 4, a distinto de b, pi aproximadamente 3.14
+es	none	ID 555-123-4567, code 12-34-56.	ID 555-123-4567, code 12-34-56.
+es	none	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+es	none	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+es	none	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+es	none	   leading and trailing   spaces   	leading and trailing spaces
+es	none	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+es	none	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, ¥1,234, 0.10€.
+es	none	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+es	none	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100000 people, 1000000 views, 9223372036854775808.
+es	none	Tab\there, CR\rhere.	Tab here, CR here.
+es	none	#hashtag @mention ~tilde ^caret |pipe	#hashtag arroba mention ~tilde ^caret |pipe
+es	none	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4,59€ à 14h30 le 14/07/2024.
+es	none	Llámame al 912 345 678 a las 18:45.	Llámame al 912 345 678 a las 18:45.
+pt	default	Hello, world!	Hello, world!
+pt	default	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+pt	default	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+pt	default	Il y a 1 200 000 habitants et 42 chats.	Il y a um, dois zero zero, zero zero zero habitants et 42 chats.
+pt	default	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 mil 500 euros und 3 vírgula 5 Mio. Dollar.
+pt	default	Cuesta 1.234,56 € y 7 ¢.	Cuesta mil 234 vírgula 56 euros y 7 centavos.
+pt	default	Call +1-650-234-9653 or 01 23 45 67 89.	Call mais 1 650 234 9 6 5 3 or zero um, dois três, quatro cinco, seis sete, oito nove.
+pt	default	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+pt	default	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+pt	default	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane ponto doe arroba example ponto com or visit https://www.example.org/docs?id igual 7.
+pt	default	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+pt	default	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+pt	default	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 vezes 2 igual 6.
+pt	default	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+pt	default	It's -5°C, n°5, ★★★☆☆.	It's menos 5 graus Celsius, número 5, 3 de 5 estrelas.
+pt	default	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 graus Celsius & 70 graus Fahrenheit, 1 mais 1 igual 2, x menor ou igual a 3, y maior ou igual a 4, a diferente de b, pi aproximadamente 3.14
+pt	default	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+pt	default	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+pt	default	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+pt	default	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+pt	default	   leading and trailing   spaces   	leading and trailing spaces
+pt	default	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+pt	default	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 vírgula 234 ienes, 0.10€.
+pt	default	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+pt	default	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 mil people, 1 milhão views, 9223372036854775808.
+pt	default	Tab\there, CR\rhere.	Tab here, CR here.
+pt	default	#hashtag @mention ~tilde ^caret |pipe	#hashtag arroba mention ~tilde ^caret |pipe
+pt	default	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 vírgula 59 euros à 14h30 le 14/07/2024.
+pt	default	Llámame al 912 345 678 a las 18:45.	Llámame al nove um dois, três quatro cinco, seis sete oito a las 18:45.
+pt	all	Hello, world!	Hello, world!
+pt	all	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+pt	all	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+pt	all	Il y a 1 200 000 habitants et 42 chats.	Il y a um, dois zero zero, zero zero zero habitants et 42 chats.
+pt	all	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2 mil 500 euros und 3 vírgula 5 Mio. Dollar.
+pt	all	Cuesta 1.234,56 € y 7 ¢.	Cuesta mil 234 vírgula 56 euros y 7 centavos.
+pt	all	O total é de R$ 1.234,56.	O total é de mil 234 vírgula 56 reais.
+pt	all	Call +1-650-234-9653 or 01 23 45 67 89.	Call mais 1 650 234 9 6 5 3 or zero um, dois três, quatro cinco, seis sete, oito nove.
+pt	all	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12-25 2023.
+pt	all	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+pt	all	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane ponto doe arroba example ponto com or visit https://www.example.org/docs?id igual 7.
+pt	all	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+pt	all	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+pt	all	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 vezes 2 igual 6.
+pt	all	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+pt	all	It's -5°C, n°5, ★★★☆☆.	It's menos 5 graus Celsius, número 5, 3 de 5 estrelas.
+pt	all	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 graus Celsius & 70 graus Fahrenheit, 1 mais 1 igual 2, x menor ou igual a 3, y maior ou igual a 4, a diferente de b, pi aproximadamente 3.14
+pt	all	ID 555-123-4567, code 12-34-56.	ID 555 123 4 5 6 7, code 12 34 56.
+pt	all	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+pt	all	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+pt	all	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+pt	all	   leading and trailing   spaces   	leading and trailing spaces
+pt	all	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+pt	all	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, 1 vírgula 234 ienes, 0.10€.
+pt	all	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1-2 2003 at 9am.
+pt	all	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100 mil people, 1 milhão views, 9223372036854775808.
+pt	all	Tab\there, CR\rhere.	Tab here, CR here.
+pt	all	#hashtag @mention ~tilde ^caret |pipe	#hashtag arroba mention ~tilde ^caret |pipe
+pt	all	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4 vírgula 59 euros à 14h30 le 14-07 2024.
+pt	all	Llámame al 912 345 678 a las 18:45.	Llámame al nove um dois, três quatro cinco, seis sete oito a las 18:45.
+pt	none	Hello, world!	Hello, world!
+pt	none	I have 3 cats and 21 dogs.	I have 3 cats and 21 dogs.
+pt	none	It costs $4.59, or €1,234.56 today.	It costs $4.59, or €1,234.56 today.
+pt	none	Il y a 1 200 000 habitants et 42 chats.	Il y a 1 200 000 habitants et 42 chats.
+pt	none	Es kostet 2500 € und 3,5 Mio. Dollar.	Es kostet 2500€ und 3,5 Mio. Dollar.
+pt	none	Cuesta 1.234,56 € y 7 ¢.	Cuesta 1.234,56€ y 7¢.
+pt	none	O total é de R$ 1.234,56.	O total é de R$1.234,56.
+pt	none	Call +1-650-234-9653 or 01 23 45 67 89.	Call mais 1-650-234-9653 or 01 23 45 67 89.
+pt	none	Meet me at 10:30 on 2024-03-15, or 12/25/2023.	Meet me at 10:30 on 2024-03-15, or 12/25/2023.
+pt	none	Um 08:20 Uhr am 3. Mai 2021.	Um 08:20 Uhr am 3. Mai 2021.
+pt	none	Write to jane.doe@example.com or visit https://www.example.org/docs?id=7.	Write to jane.doe arroba example.com or visit https://www.example.org/docs?id igual 7.
+pt	none	Dr. Smith vs. Mr. Jones, e.g. etc.	Dr. Smith vs. Mr. Jones, e.g. etc.
+pt	none	Nooooo, sooo goooood!!!	Nooooo, sooo goooood!!!
+pt	none	The 1st, 2nd, 3rd and 4th place; 50% off; 3×2=6.	The 1st, 2nd, 3rd and 4th place, 50% off, 3 vezes 2 igual 6.
+pt	none	a–b—c “quoted” «guillemets» ‹single›	a b c "quoted" "guillemets" "single
+pt	none	It's -5°C, n°5, ★★★☆☆.	It's -5 graus Celsius, número 5, 3 de 5 estrelas.
+pt	none	Temperatures of 21°C & 70°F; 1+1=2, x≤3, y≥4, a≠b, π≈3.14	Temperatures of 21 graus Celsius & 70 graus Fahrenheit, 1 mais 1 igual 2, x menor ou igual a 3, y maior ou igual a 4, a diferente de b, pi aproximadamente 3.14
+pt	none	ID 555-123-4567, code 12-34-56.	ID 555-123-4567, code 12-34-56.
+pt	none	Wait… what?! (really) [yes] {no}	Wait. what, really, yes no
+pt	none	Café, résumé, naïve, Ærøskøbing, Łódź, Şişli, İstanbul.	Café, résumé, naïve, Ærøskøbing, Łódz, Sisli, Istanbul.
+pt	none	hello 😀 world 🇫🇷 done 👩‍💻.	hello world done.
+pt	none	   leading and trailing   spaces   	leading and trailing spaces
+pt	none	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.	UPPER CASE TEXT AND ABBR like NASA, U.S.A. and FBI.
+pt	none	Prices: 5k £, -$3.2m, ¥1,234, 0.10€.	Prices, 5k £, -$3.2m, ¥1,234, 0.10€.
+pt	none	Version 2.0.1 released on 1/2/2003 at 9am.	Version 2.0.1 released on 1/2/2003 at 9am.
+pt	none	From 1999 to 2024, 100000 people; 1000000 views; 9223372036854775808.	From 1999 to 2024, 100000 people, 1000000 views, 9223372036854775808.
+pt	none	Tab\there, CR\rhere.	Tab here, CR here.
+pt	none	#hashtag @mention ~tilde ^caret |pipe	#hashtag arroba mention ~tilde ^caret |pipe
+pt	none	Ça coûte 4,59 € à 14h30 le 14/07/2024.	Ça coûte 4,59€ à 14h30 le 14/07/2024.
+pt	none	Llámame al 912 345 678 a las 18:45.	Llámame al 912 345 678 a las 18:45.
+en	default	0	0
+en	all	0	0
+en	none	0	0
+fr	default	1899	mille 899
+fr	all	1899	mille 899
+fr	none	1899	1899
+de	default	999999	999 Tausend 999
+de	all	999999	999 Tausend 999
+de	none	999999	999999
+es	default	999999999999	999 mil millones 999 millones 999 mil 999
+es	all	999999999999	999 mil millones 999 millones 999 mil 999
+es	none	999999999999	999999999999
+pt	default	9223372036854775808	9223372036854775808
+pt	all	9223372036854775808	9223372036854775808
+pt	none	9223372036854775808	9223372036854775808
+en	default	-1234	minus 1 thousand 234
+en	all	-1234	minus 1 thousand 234
+en	none	-1234	-1234
+fr	default	12,5	12 virgule 5
+fr	all	12,5	12 virgule 5
+fr	none	12,5	12,5
+de	default	5,	5,
+de	all	5,	5,
+de	none	5,	5,
+es	default	1st	1st
+es	all	1st	1st
+es	none	1st	1st
+pt	default	1er	1er
+pt	all	1er	1er
+pt	none	1er	1er
+en	default	1º	1º
+en	all	1º	1º
+en	none	1º	1º
+fr	default	n.º 8	numéro 8
+fr	all	n.º 8	numéro 8
+fr	none	n.º 8	numéro 8
+de	default	15-10	15-10
+de	all	15-10	15-10
+de	none	15-10	15-10
+es	default	1995-1990	1995-1990
+es	all	1995-1990	1995-1990
+es	none	1995-1990	1995-1990
+pt	default	10-15-20	10-15-20
+pt	all	10-15-20	10-15-20
+pt	none	10-15-20	10-15-20
+en	default	2024_05_12	2 0 2 4 underscore 05 underscore 12
+en	all	2024_05_12	2 0 2 4 underscore 05 underscore 12
+en	none	2024_05_12	2024_05_12
+fr	default	5-star	5-star
+fr	all	5-star	5-star
+fr	none	5-star	5-star
+de	default	1 000 000	eins, null null null, null null null
+de	all	1 000 000	eins, null null null, null null null
+de	none	1 000 000	1 000 000
+es	default	1 000	uno, cero cero cero
+es	all	1 000	uno, cero cero cero
+es	none	1 000	1 000
+pt	default	100 000 000 000	um zero zero, zero zero zero, zero zero zero, zero zero zero
+pt	all	100 000 000 000	um zero zero, zero zero zero, zero zero zero, zero zero zero
+pt	none	100 000 000 000	100 000 000 000
+en	default	0123456789	zero one two three four five six seven eight nine
+en	all	0123456789	zero one two three four five six seven eight nine
+en	none	0123456789	0123456789
+fr	default	+12	plus 12
+fr	all	+12	plus 12
+fr	none	+12	plus 12
+de	default	a+b	a Plus b
+de	all	a+b	a Plus b
+de	none	a+b	a Plus b
+es	default	100 %	100 %
+es	all	100 %	100 %
+es	none	100 %	100 %
+pt	default	20/12/2015	20/12/2015
+pt	all	20/12/2015	20-12 2015
+pt	none	20/12/2015	20/12/2015
+en	default	km/h	km/h
+en	all	km/h	km/h
+en	none	km/h	km/h
+fr	default	W/o	W/o
+fr	all	W/o	W/o
+fr	none	W/o	W/o
+de	default	22.45	22.45
+de	all	22.45	22 Uhr 45
+de	none	22.45	22.45
+es	default	24:00	24:00
+es	all	24:00	24:00
+es	none	24:00	24:00
+pt	default	$0	0 dólares
+pt	all	$0	0 dólares
+pt	none	$0	$0
+en	default	$0.01	1 cents
+en	all	$0.01	1 cents
+en	none	$0.01	$0.01
+fr	default	$1,234.56	$1,234.56
+fr	all	$1,234.56	$1,234.56
+fr	none	$1,234.56	$1,234.56
+de	default	$0,07	0 Komma 07 Dollar
+de	all	$0,07	0 Komma 07 Dollar
+de	none	$0,07	$0,07
+es	default	$3.2m	$3.2m
+es	all	$3.2m	$3.2m
+es	none	$3.2m	$3.2m
+pt	default	$2M	$2M
+pt	all	$2M	$2M
+pt	none	$2M	$2M
+en	default	$1.234	1 point 234 dollars
+en	all	$1.234	1 point 234 dollars
+en	none	$1.234	$1.234
+fr	default	€0	0 euros
+fr	all	€0	0 euros
+fr	none	€0	€0
+de	default	€0.01	€0.01
+de	all	€0.01	€0.01
+de	none	€0.01	€0.01
+es	default	€1,234.56	€1,234.56
+es	all	€1,234.56	€1,234.56
+es	none	€1,234.56	€1,234.56
+pt	default	€0,07	0 vírgula 07 euros
+pt	all	€0,07	0 vírgula 07 euros
+pt	none	€0,07	€0,07
+en	default	€3.2m	3 point 2 million euros
+en	all	€3.2m	3 point 2 million euros
+en	none	€3.2m	€3.2m
+fr	default	€2M	€2M
+fr	all	€2M	€2M
+fr	none	€2M	€2M
+de	default	€1.234	ein Tausend 234 Euro
+de	all	€1.234	ein Tausend 234 Euro
+de	none	€1.234	€1.234
+es	default	£0	0 libras
+es	all	£0	0 libras
+es	none	£0	£0
+pt	default	£0.01	£0.01
+pt	all	£0.01	£0.01
+pt	none	£0.01	£0.01
+en	default	£1,234.56	1 thousand 234 pounds and 56 cents
+en	all	£1,234.56	1 thousand 234 pounds and 56 cents
+en	none	£1,234.56	£1,234.56
+fr	default	£0,07	7 cents
+fr	all	£0,07	7 cents
+fr	none	£0,07	£0,07
+de	default	£3.2m	£3.2m
+de	all	£3.2m	£3.2m
+de	none	£3.2m	£3.2m
+es	default	£2M	£2M
+es	all	£2M	£2M
+es	none	£2M	£2M
+pt	default	£1.234	mil 234 libras
+pt	all	£1.234	mil 234 libras
+pt	none	£1.234	£1.234
+en	default	¥0	0 yen
+en	all	¥0	0 yen
+en	none	¥0	¥0
+fr	default	¥0.01	¥0.01
+fr	all	¥0.01	¥0.01
+fr	none	¥0.01	¥0.01
+de	default	¥1,234.56	¥1,234.56
+de	all	¥1,234.56	¥1,234.56
+de	none	¥1,234.56	¥1,234.56
+es	default	¥0,07	0 coma 07 yenes
+es	all	¥0,07	0 coma 07 yenes
+es	none	¥0,07	¥0,07
+pt	default	¥3.2m	¥3.2m
+pt	all	¥3.2m	¥3.2m
+pt	none	¥3.2m	¥3.2m
+en	default	¥2M	2 million yen
+en	all	¥2M	2 million yen
+en	none	¥2M	¥2M
+fr	default	¥1.234	¥1.234
+fr	all	¥1.234	¥1.234
+fr	none	¥1.234	¥1.234
+de	default	¢0	0 Cent
+de	all	¢0	0 Cent
+de	none	¢0	¢0
+es	default	¢0.01	¢0.01
+es	all	¢0.01	¢0.01
+es	none	¢0.01	¢0.01
+pt	default	¢1,234.56	¢1,234.56
+pt	all	¢1,234.56	¢1,234.56
+pt	none	¢1,234.56	¢1,234.56
+en	default	¢0,07	7 cents
+en	all	¢0,07	7 cents
+en	none	¢0,07	¢0,07
+fr	default	¢3.2m	¢3.2m
+fr	all	¢3.2m	¢3.2m
+fr	none	¢3.2m	¢3.2m
+de	default	¢2M	¢2M
+de	all	¢2M	¢2M
+de	none	¢2M	¢2M
+es	default	¢1.234	mil 234 centavos
+es	all	¢1.234	mil 234 centavos
+es	none	¢1.234	¢1.234
+pt	default	R$0	0 reais
+pt	all	R$0	0 reais
+pt	none	R$0	R$0
+en	default	R$0.01	R$0.01
+en	all	R$0.01	R$0.01
+en	none	R$0.01	R$0.01
+fr	default	R$1,234.56	R$1,234.56
+fr	all	R$1,234.56	R$1,234.56
+fr	none	R$1,234.56	R$1,234.56
+de	default	R$0,07	R$0,07
+de	all	R$0,07	R$0,07
+de	none	R$0,07	R$0,07
+es	default	R$3.2m	R$3.2m
+es	all	R$3.2m	R$3.2m
+es	none	R$3.2m	R$3.2m
+pt	default	R$2M	R$2M
+pt	all	R$2M	R$2M
+pt	none	R$2M	R$2M
+en	default	R$1.234	R$1.234
+en	all	R$1.234	R$1.234
+en	none	R$1.234	R$1.234
+fr	default	$2 million	2 million de dollars
+fr	all	$2 million	2 million de dollars
+fr	none	$2 million	$2 million
+de	default	R$ 	R$
+de	all	R$ 	R$
+de	none	R$ 	R$
+es	default	it costs 5$.	it costs 5 dólares.
+es	all	it costs 5$.	it costs 5 dólares.
+es	none	it costs 5$.	it costs 5$.
+pt	default	US$5	US$5
+pt	all	US$5	US$5
+pt	none	US$5	US$5
+en	default	fé@bar.com	fé at bar dot com
+en	all	fé@bar.com	fé at bar dot com
+en	none	fé@bar.com	fé at bar.com
+fr	default	example.html	example.html
+fr	all	example.html	example.html
+fr	none	example.html	example.html
+de	default	日本.jp	日本 Punkt J-P
+de	all	日本.jp	日本 Punkt J-P
+de	none	日本.jp	日本.jp
+es	default	v1.2.3	v1.2.3
+es	all	v1.2.3	v1.2.3
+es	none	v1.2.3	v1.2.3
+pt	default	sooo	sooo
+pt	all	sooo	sooo
+pt	none	sooo	sooo
+en	default	yaaaay	yay
+en	all	yaaaay	yay
+en	none	yaaaay	yaaaay
+fr	default	“Hello,” she said. ‘Hi’ — he said – then… «Bonjour» ‹oui› „Hallo“ ‚ja‘ 「こんにちは」	"Hello," she said. 'Hi' he said then. "Bonjour" "oui" "Hallo" 'ja' 「こんにちは」
+fr	all	“Hello,” she said. ‘Hi’ — he said – then… «Bonjour» ‹oui› „Hallo“ ‚ja‘ 「こんにちは」	"Hello," she said. 'Hi' he said then. "Bonjour" "oui" "Hallo" 'ja' 「こんにちは」
+fr	none	“Hello,” she said. ‘Hi’ — he said – then… «Bonjour» ‹oui› „Hallo“ ‚ja‘ 「こんにちは」	"Hello," she said. 'Hi' he said then. "Bonjour" "oui" "Hallo" 'ja' 「こんにちは」
+de	default	''	''
+de	all	''	''
+de	none	''	''
+es	default	ŃńŅņŇňŉŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžſ	NnNnNnŉŊŋOoOoOoŒœRrRrRrSsSsSsSsTtTtŦŧUuUuUuUuUuUuWwYyYZzZzZzſ
+es	all	ŃńŅņŇňŉŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžſ	NnNnNnŉŊŋOoOoOoŒœRrRrRrSsSsSsSsTtTtŦŧUuUuUuUuUuUuWwYyYZzZzZzſ
+es	none	ŃńŅņŇňŉŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽžſ	NnNnNnŉŊŋOoOoOoŒœRrRrRrSsSsSsSsTtTtŦŧUuUuUuUuUuUuWwYyYZzZzZzſ
+pt	default	         　ideographic　space	ideographic space
+pt	all	         　ideographic　space	ideographic space
+pt	none	         　ideographic　space	ideographic space
+en	default	0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99	zero, one, two, three, four, five, six, seven, eight, nine, one zero, one one, one two, one three, one four, one five, one six, one seven, one eight, one nine, two zero, two one, two two, two three, two four, two five, two six, two seven, two eight, two nine, three zero, three one, three two, three three, three four, three five, three six, three seven, three eight, three nine, four zero, four one, four two, four three, four four, four five, four six, four seven, four eight, four nine, five zero, five one, five two, five three, five four, five five, five six, five seven, five eight, five nine, six zero, six one, six two, six three, six four, six five, six six, six seven, six eight, six nine, seven zero, seven one, seven two, seven three, seven four, seven five, seven six, seven seven, seven eight, seven nine, eight zero, eight one, eight two, eight three, eight four, eight five, eight six, eight seven, eight eight, eight nine, nine zero, nine one, nine two, nine three, nine four, nine five, nine six, nine seven, nine eight, nine nine
+en	all	0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99	zero, one, two, three, four, five, six, seven, eight, nine, one zero, one one, one two, one three, one four, one five, one six, one seven, one eight, one nine, two zero, two one, two two, two three, two four, two five, two six, two seven, two eight, two nine, three zero, three one, three two, three three, three four, three five, three six, three seven, three eight, three nine, four zero, four one, four two, four three, four four, four five, four six, four seven, four eight, four nine, five zero, five one, five two, five three, five four, five five, five six, five seven, five eight, five nine, six zero, six one, six two, six three, six four, six five, six six, six seven, six eight, six nine, seven zero, seven one, seven two, seven three, seven four, seven five, seven six, seven seven, seven eight, seven nine, eight zero, eight one, eight two, eight three, eight four, eight five, eight six, eight seven, eight eight, eight nine, nine zero, nine one, nine two, nine three, nine four, nine five, nine six, nine seven, nine eight, nine nine
+en	none	0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99	0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99
+fr	default	1 2345	1 2 mille 345
+fr	all	1 2345	1 2 mille 345
+fr	none	1 2345	1 2345
+de	default	+44 20 7946 0958.	Plus vier vier, zwei null, sieben neun vier sechs, null neun fünf acht.
+de	all	+44 20 7946 0958.	Plus vier vier, zwei null, sieben neun vier sechs, null neun fünf acht.
+de	none	+44 20 7946 0958.	Plus 44 20 7946 0958.
+es	default	It's 1:06pm on 20/12/2015.	It's 1:06pm on 20/12/2015.
+es	all	It's 1:06pm on 20/12/2015.	It's 1:06pm on 20-12 2015.
+es	none	It's 1:06pm on 20/12/2015.	It's 1:06pm on 20/12/2015.
+pt	default	emoji ✂ ✈ ✉ ✌ ✍ ✏ ✒ ✔ ✖ ✝ ✡ ✨ ✳ ✴ ❄ ❇ ❌ ❎ ❓ ❔ ❕ ❗ ➕ ➖ ➗ ➰ ➿ ⤴ ⤵ ⬅ ⬆ ⬇ ⬛ ⬜ ⭐ ⭕ 〰 〽 ㊗ ㊙	emoji ⤴ ⤵ 〰 〽 ㊗ ㊙
+pt	all	emoji ✂ ✈ ✉ ✌ ✍ ✏ ✒ ✔ ✖ ✝ ✡ ✨ ✳ ✴ ❄ ❇ ❌ ❎ ❓ ❔ ❕ ❗ ➕ ➖ ➗ ➰ ➿ ⤴ ⤵ ⬅ ⬆ ⬇ ⬛ ⬜ ⭐ ⭕ 〰 〽 ㊗ ㊙	emoji ⤴ ⤵ 〰 〽 ㊗ ㊙
+pt	none	emoji ✂ ✈ ✉ ✌ ✍ ✏ ✒ ✔ ✖ ✝ ✡ ✨ ✳ ✴ ❄ ❇ ❌ ❎ ❓ ❔ ❕ ❗ ➕ ➖ ➗ ➰ ➿ ⤴ ⤵ ⬅ ⬆ ⬇ ⬛ ⬜ ⭐ ⭕ 〰 〽 ㊗ ㊙	emoji ⤴ ⤵ 〰 〽 ㊗ ㊙
+en	default	plain	plain
+en	default	\xff	�
+en	default	a\xc3	a�
+en	default	\xc3(	�,
+en	default	\xe2\x82	�
+en	default	\xe2\x82(	�,
+en	default	\xe2(\xa1	�, �
+en	default	\xf0\x90\x80	�
+en	default	\xf0\x90(\xbc	�, �
+en	default	\xf0(\x8c(	�, �,
+en	default	\xed\xa0\x80	���
+en	default	\xc0\xaf	��
+en	default	\xe0\x80\xaf	���
+en	default	\xf4\x90\x80\x80	����
+en	default	\xf5\x80\x80\x80	����
+en	default	\x80\x80\x80	���
+en	default	\xc2	�
+en	default	\xe0\xa0	�
+en	default	\xf0\x9f\x98	�
+en	default	12\xff34 5\xfe6 $\xa37	12�34 5�6$�7
+en	default	caf\xe9 r\xe9sum\xe9	caf� r�sum�
+en	default	﻿BOM line	﻿BOM line
+en	default	😀\xf0\x9f	�
+en	default	x€y\xe2\x82	x€y�

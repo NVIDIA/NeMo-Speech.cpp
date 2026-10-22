@@ -252,6 +252,48 @@ Unicode Character Database (`scripts/gen_grapheme_tables.py`,
 Copyright © 1991-2026 Unicode, Inc. License: Unicode License v3; the license text
 is reproduced below.
 
+### xn-ptts (Phonon TTS)
+
+Portions of `src/tts/phonon/` are ported from
+[`gradium-ai/xn-ptts`](https://github.com/gradium-ai/xn-ptts), revision
+`6f42148066dfe3640ab2099d5c2f088c826937d6` (crate `ptts` 0.4.0):
+
+- `normalize.*`: the text normalizer, from `ptts/src/preprocess.rs`
+- `text.*`: text planning and chunking, from `ptts/src/plan.rs` and
+  `ptts/src/tts_model.rs`
+- `rng.*`: the reference noise source `NormalRng`, from `ptts/src/flow_lm.rs`
+- `runtime.*`: request semantics that follow `ptts/src/synth.rs`
+
+The Phonon known-answer data under `tests/cpp/tts/data/phonon/` was generated with the reference
+implementation. It includes expected values taken from the xn-ptts unit tests.
+
+- Copyright (c) Gradium
+- License: MIT OR Apache-2.0, at the recipient's option. This project uses it under the MIT
+  terms below.
+
+Phonon model weights and voices are not part of this source tree. They are distributed
+separately under their own terms.
+
+### Rand
+
+`src/tts/phonon/rng.*` is a bit-exact C++ port of the following crates from the
+[Rand project](https://github.com/rust-random/rand):
+
+- `rand` 0.9.4: `StdRng` and `SeedableRng::seed_from_u64` usage
+- `rand_core` 0.9.5: `seed_from_u64` (PCG32 seed expansion) and `BlockRng` buffering
+- `rand_chacha` 0.9.0: the ChaCha12 block core
+- `rand_distr` 0.5.1: the `StandardNormal` ziggurat sampler and its tables, and `Normal<f32>`
+
+Copyrights:
+
+- Copyright 2018 Developers of the Rand project
+- Copyright (c) 2014 The Rust Project Developers
+- Authors: The Rand Project Developers, The Rust Project Developers, and (for `rand_chacha`)
+  The CryptoCorrosion Contributors
+
+License: MIT OR Apache-2.0, at the recipient's option. This project uses these crates under
+the MIT terms below.
+
 ## MIT License
 
 The following text applies to the MIT-licensed components and derived material

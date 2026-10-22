@@ -25,6 +25,12 @@ class CudaFlowStep {
     // Same contract as FlowLm::step: KV holds rows [0, pos); writes latent [ldim] and returns the
     // raw EOS logit. The previous latent lives in `prev` (shared with the ggml path).
     virtual float step(int pos, const float* noise, float* latent) = 0;
+    // Pipelined form: queue a step (conditioned on the latent of the previous queued step, which
+    // stays on the device) and later collect results in submission order. At most slots() steps
+    // may be outstanding.
+    virtual int slots() const = 0;
+    virtual void submit(int pos, const float* noise) = 0;
+    virtual float collect(float* latent) = 0;
 };
 
 // nullptr when CUDA is unavailable, the model is not on a CUDA backend, or a weight/cache type is

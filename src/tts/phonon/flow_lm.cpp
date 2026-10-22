@@ -105,6 +105,17 @@ fill_causal_mask(std::vector<uint16_t>& mask, int n_kv, int T, int pos) {
 
 }  // namespace
 
+// Cached text-prefill graph for a padded token count and KV bucket. Padding rows write KV rows
+// past the text that the sampling steps overwrite before any query can see them.
+struct FlowLm::PrefillGraph {
+    Graph g;
+    AttnInputs in;
+    ggml_tensor* ids = nullptr;
+    std::vector<int32_t> ids_host, pos_host;
+    std::vector<int64_t> rows_host;
+    std::vector<uint16_t> mask;
+};
+
 struct FlowLm::StepGraph {
     int n_kv = 0;
     Graph g;
@@ -137,6 +148,32 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
 }
 
 FlowLm::~FlowLm() = default;
+
+int
+FlowLm::pipeline_depth() const {
+#if defined(PHONON_CUDA_STEP)
+    if (fast_) return fast_->slots();
+#endif
+    return 1;
+}
+
+void
+FlowLm::submit(int pos, int n_kv, const float* noise) {
+#if defined(PHONON_CUDA_STEP)
+    if (fast_) return fast_->submit(pos, noise);
+#endif
+    sync_noise_.assign(noise, noise + model_.hparams().ldim);
+    sync_pos_ = pos;
+    sync_n_kv_ = n_kv;
+}
+
+float
+FlowLm::collect(float* latent) {
+#if defined(PHONON_CUDA_STEP)
+    if (fast_) return fast_->collect(latent);
+#endif
+    return step(sync_pos_, sync_n_kv_, sync_noise_.data(), latent);
+}
 
 int
 FlowLm::bucket(int needed) const {
@@ -206,7 +243,44 @@ FlowLm::prefill_embeddings(const float* x, int rows, int pos) {
 
 void
 FlowLm::prefill_tokens(const std::vector<int32_t>& tokens, int pos) {
-    run_prefill(nullptr, &tokens, (int)tokens.size(), pos);
+    const int n = (int)tokens.size();
+    if (n <= 0) return;
+    constexpr int kPad = 16;
+    const int rows = (n + kPad - 1) / kPad * kPad;
+    const int n_kv = bucket(pos + rows);
+    auto& slot = prefill_[{rows, n_kv}];
+    if (!slot) {
+        slot = std::make_unique<PrefillGraph>();
+        PrefillGraph& p = *slot;
+        p.g.init(kMaxNodes);
+        ggml_context* ctx = p.g.ctx;
+        p.in.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
+        p.in.rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
+        p.in.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, rows);
+        p.ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
+        for (ggml_tensor* t : {p.in.pos, p.in.rows, p.in.mask, p.ids}) ggml_set_input(t);
+        ggml_tensor* emb = ggml_get_rows(ctx, model_.weights().text_embd, p.ids);
+        backbone(ctx, p.g.gf, model_, emb, p.in, k_, v_, n_kv, false);
+        if (!p.g.allocate(model_.flow_backend())) throw std::runtime_error("phonon: prefill alloc failed");
+        p.ids_host.resize(rows);
+        p.pos_host.resize(rows);
+        p.rows_host.resize(rows);
+    }
+    PrefillGraph& p = *slot;
+    for (int i = 0; i < rows; ++i) {
+        p.ids_host[i] = i < n ? tokens[i] : tokens[n - 1];
+        p.pos_host[i] = pos + i;
+        p.rows_host[i] = pos + i;
+    }
+    fill_causal_mask(p.mask, n_kv, rows, pos);
+    ggml_backend_t be = model_.flow_backend();
+    ggml_backend_tensor_set_async(be, p.ids, p.ids_host.data(), 0, ggml_nbytes(p.ids));
+    ggml_backend_tensor_set_async(be, p.in.pos, p.pos_host.data(), 0, ggml_nbytes(p.in.pos));
+    ggml_backend_tensor_set_async(be, p.in.rows, p.rows_host.data(), 0, ggml_nbytes(p.in.rows));
+    ggml_backend_tensor_set_async(be, p.in.mask, p.mask.data(), 0, ggml_nbytes(p.in.mask));
+    if (ggml_backend_graph_compute(be, p.g.gf) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("phonon: prefill failed");
+    }
 }
 
 float

@@ -247,21 +247,39 @@ PhononRuntime::synthesize_chunks(
             st.text_tokens += (int)chunk.tokens.size();
             int pos = text_pos + (int)chunk.tokens.size();
             EosPolicy eos{chunk.frames_after_eos};
-            for (int f = 0; f < chunk.frame_budget; ++f) {
-                if (opts.replay_noise && !opts.replay_noise->empty()) {
-                    for (int i = 0; i < ldim; ++i) {
-                        noise[i] = (*opts.replay_noise)[replay_index++ % opts.replay_noise->size()];
+            // Steps are queued up to the flow LM's pipeline depth ahead of their results (the
+            // previous latent stays on the device), so the host round trip is off the critical
+            // path. On EOS the speculative steps are dropped and the RNG rewound to just after the
+            // last kept frame's draw, which keeps output identical to stepping one at a time.
+            const int depth = flow_->pipeline_depth();
+            std::deque<std::pair<NormalRng, size_t>> snaps;
+            int submitted = 0, collected = 0;
+            bool stop = false;
+            while (collected < chunk.frame_budget && !stop) {
+                while (submitted < chunk.frame_budget && submitted - collected < depth) {
+                    if (opts.replay_noise && !opts.replay_noise->empty()) {
+                        for (int i = 0; i < ldim; ++i) {
+                            noise[i] = (*opts.replay_noise)[replay_index++ % opts.replay_noise->size()];
+                        }
+                    } else {
+                        rng.fill(noise.data(), (size_t)ldim);
                     }
-                } else {
-                    rng.fill(noise.data(), (size_t)ldim);
+                    tf = Clock::now();
+                    flow_->submit(pos + submitted, n_kv, noise.data());
+                    st.flow_ms += ms_since(tf);
+                    snaps.emplace_back(rng, replay_index);
+                    ++submitted;
                 }
                 Item it;
                 it.latent.resize(ldim);
                 tf = Clock::now();
-                const float logit = flow_->step(pos++, n_kv, noise.data(), it.latent.data());
+                const float logit = flow_->collect(it.latent.data());
                 st.flow_ms += ms_since(tf);
-                if (on_frame) on_frame((int)ci, f, it.latent.data(), logit);
+                const auto after = snaps.front();
+                snaps.pop_front();
+                if (on_frame) on_frame((int)ci, collected, it.latent.data(), logit);
                 push(std::move(it));
+                ++collected;
                 ++st.frames;
                 if (st.frames == 1 && !model_->is_gpu()) {
                     // As the reference: hold the second step until the first audio is out, so
@@ -269,8 +287,17 @@ PhononRuntime::synthesize_chunks(
                     std::unique_lock<std::mutex> lk(qm);
                     qcv.wait(lk, [&] { return first_decoded || cancelled; });
                 }
-                if (is_cancelled()) break;
-                if (eos.should_stop(logit > h.eos_threshold)) break;
+                if (is_cancelled()) stop = true;
+                if (eos.should_stop(logit > h.eos_threshold)) {
+                    stop = true;
+                    rng = after.first;
+                    replay_index = after.second;
+                }
+            }
+            std::vector<float> discard(ldim);
+            while (collected < submitted) {
+                flow_->collect(discard.data());
+                ++collected;
             }
             ++st.chunks;
         }

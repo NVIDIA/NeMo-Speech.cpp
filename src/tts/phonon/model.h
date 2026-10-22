@@ -17,6 +17,7 @@
 #include <ggml.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -238,11 +239,18 @@ class FlowLm {
     // One sampling step at KV row `pos` (the KV holds rows [0, pos)) with the already scaled
     // noise [ldim]; writes latent [ldim] and returns the raw EOS logit.
     float step(int pos, int n_kv, const float* noise, float* latent);
+    // Steps that may be queued ahead of collection (1 = synchronous). With depth > 1, submit()
+    // queues a step conditioned on the previous submitted one and collect() returns results in
+    // order; the caller rewinds its RNG and discards the extra frames if it stops early.
+    int pipeline_depth() const;
+    void submit(int pos, int n_kv, const float* noise);
+    float collect(float* latent);
     // KV length bucket for a sequence that reaches `needed` rows.
     int bucket(int needed) const;
 
    private:
     struct StepGraph;
+    struct PrefillGraph;
     void run_prefill(const float* x, const std::vector<int32_t>* tokens, int rows, int pos);
 
     const Model& model_;
@@ -252,8 +260,11 @@ class FlowLm {
     std::vector<ggml_tensor*> v_;
     ggml_tensor* prev_ = nullptr;
     std::vector<std::unique_ptr<StepGraph>> steps_;
+    std::map<std::pair<int, int>, std::unique_ptr<PrefillGraph>> prefill_;
     std::vector<float> bos_;
     std::unique_ptr<CudaFlowStep> fast_;  // CUDA fused step, when available
+    std::vector<float> sync_noise_;       // synchronous fallback for submit()/collect()
+    int sync_pos_ = 0, sync_n_kv_ = 0;
 };
 
 // Streaming Mimi decoder state and per-batch-size decode graphs.
