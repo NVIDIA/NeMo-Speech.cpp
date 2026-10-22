@@ -1,0 +1,301 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+#include "phonon/runtime.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <stdexcept>
+#include <thread>
+
+#include "phonon/model.h"
+#include "phonon/rng.h"
+#include "phonon/text.h"
+
+namespace nemo_speech::tts::phonon {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double
+ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+// Post-EOS countdown, as the reference's EosPolicy.
+struct EosPolicy {
+    int after;
+    int countdown = -1;
+    bool should_stop(bool is_eos) {
+        if (is_eos && countdown < 0) countdown = after;
+        if (countdown < 0) return false;
+        if (countdown == 0) return true;
+        --countdown;
+        return false;
+    }
+};
+
+}  // namespace
+
+PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
+    ModelOptions mo;
+    mo.use_gpu = cfg.use_gpu;
+    mo.gpu_device = cfg.gpu_device;
+    mo.flow_threads = cfg.flow_threads;
+    mo.codec_threads = cfg.codec_threads;
+    mo.verbose = cfg.verbose;
+    model_ = Model::load(cfg.model_path, mo);
+    flow_ = std::make_unique<FlowLm>(*model_, cfg.kv_capacity);
+    mimi_ = std::make_unique<MimiDecoder>(*model_);
+}
+
+PhononRuntime::~PhononRuntime() = default;
+
+int
+PhononRuntime::sample_rate() const {
+    return model_->hparams().sample_rate;
+}
+
+double
+PhononRuntime::frame_rate() const {
+    return model_->hparams().frame_rate;
+}
+
+const std::vector<std::string>&
+PhononRuntime::voice_names() const {
+    return model_->voice_names();
+}
+
+const std::string&
+PhononRuntime::model_name() const {
+    return model_->name();
+}
+
+std::string
+PhononRuntime::default_voice() const {
+    const auto& names = model_->voice_names();
+    for (const std::string& n : names) {
+        if (n == "default") return n;
+    }
+    return names.empty() ? std::string() : names.front();
+}
+
+void
+PhononRuntime::prime_voice(int voice) {
+    if (voice == primed_voice_) return;
+    const std::vector<float> emb = model_->voice_embedding(voice);
+    const int rows = model_->voice_frames(voice);
+    flow_->prefill_embeddings(emb.data(), rows, 0);
+    primed_voice_ = voice;
+    voice_rows_ = rows;
+}
+
+int
+PhononRuntime::find_voice(const std::string& name) const {
+    return model_->find_voice(name);
+}
+
+const std::vector<std::string>&
+PhononRuntime::languages() const {
+    return model_->languages();
+}
+
+std::vector<ChunkPlan>
+PhononRuntime::plan(const std::string& text, const std::string& language) const {
+    return plan_chunks(model_->tokenizer(), text, language, model_->hparams().frame_rate);
+}
+
+PhononSynthesisStats
+PhononRuntime::synthesize(
+    const std::string& text, const PhononSynthesisOptions& opts, const PcmCallback& on_pcm,
+    const FrameCallback& on_frame) {
+    const auto t0 = Clock::now();
+    const std::vector<ChunkPlan> chunks = plan(text, opts.language);
+    const double plan_ms = ms_since(t0);
+    PhononSynthesisStats st = synthesize_chunks(chunks, opts, on_pcm, on_frame);
+    st.prep_ms += plan_ms;
+    st.ttfa_ms += plan_ms;
+    st.total_ms += plan_ms;
+    return st;
+}
+
+PhononSynthesisStats
+PhononRuntime::synthesize_chunks(
+    const std::vector<ChunkPlan>& chunks, const PhononSynthesisOptions& opts,
+    const PcmCallback& on_pcm, const FrameCallback& on_frame) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    PhononSynthesisStats st;
+    const auto t0 = Clock::now();
+    const Hparams& h = model_->hparams();
+    if (chunks.empty()) throw std::invalid_argument("nothing to synthesize: the text is empty");
+
+    const std::string voice_name = opts.voice.empty() ? default_voice() : opts.voice;
+    const int voice = model_->find_voice(voice_name);
+    if (voice < 0) {
+        std::string known;
+        for (const std::string& n : model_->voice_names()) known += (known.empty() ? "" : ", ") + n;
+        throw std::invalid_argument("unknown voice '" + voice_name + "'; known voices: " + known);
+    }
+    prime_voice(voice);
+    st.prep_ms = ms_since(t0);
+
+    const float temperature = opts.temperature < 0.0f ? h.default_temperature : opts.temperature;
+    NormalRng rng(temperature, opts.seed);
+    size_t replay_index = 0;
+    const int ldim = h.ldim;
+    const int frame_samples = h.frame_samples();
+
+    // Codec worker: decodes every latent already queued in one call (powers of two up to
+    // kMaxBatch, never waiting for a batch to fill) while the flow LM keeps stepping. A chunk
+    // boundary resets the decoder and ends the batch.
+    struct Item {
+        bool chunk_start = false;
+        std::vector<float> latent;
+    };
+    std::mutex qm;
+    std::condition_variable qcv;
+    std::deque<Item> queue;
+    bool done = false, cancelled = false, first_decoded = false;
+    std::exception_ptr codec_error;
+    double codec_ms = 0.0;
+    uint64_t samples = 0;
+    const size_t min_batch = (size_t)(cfg_.codec_min_batch > 0 ? cfg_.codec_min_batch
+                                                                 : (model_->is_gpu() ? 4 : 2));
+    std::thread worker([&]() {
+        std::vector<float> lat, pcm;
+        try {
+            for (;;) {
+                std::vector<Item> batch;
+                {
+                    std::unique_lock<std::mutex> lk(qm);
+                    // After the first audio, wait for a few frames (or a chunk end) so each decode
+                    // amortizes its fixed cost; the flow LM runs far ahead of real time.
+                    qcv.wait(lk, [&] {
+                        if (done || cancelled) return true;
+                        if (queue.empty()) return false;
+                        if (!first_decoded || queue.front().chunk_start) return true;
+                        size_t n = 0;
+                        while (n < queue.size() && !queue[n].chunk_start) ++n;
+                        return n >= min_batch || n < queue.size();
+                    });
+                    if (cancelled || (queue.empty() && done)) break;
+                    if (queue.front().chunk_start) {
+                        queue.pop_front();
+                        mimi_->reset();
+                        continue;
+                    }
+                    size_t avail = 0;
+                    while (avail < queue.size() && !queue[avail].chunk_start) ++avail;
+                    size_t take = 1;
+                    while (take * 2 <= std::min<size_t>(avail, MimiDecoder::kMaxBatch)) take *= 2;
+                    for (size_t i = 0; i < take; ++i) {
+                        batch.push_back(std::move(queue.front()));
+                        queue.pop_front();
+                    }
+                }
+                lat.resize(batch.size() * ldim);
+                for (size_t i = 0; i < batch.size(); ++i) {
+                    std::copy(batch[i].latent.begin(), batch[i].latent.end(), lat.begin() + i * ldim);
+                }
+                pcm.resize(batch.size() * frame_samples);
+                const auto tc = Clock::now();
+                static const bool skip_codec = std::getenv("PHONON_SKIP_CODEC") != nullptr;
+                if (!skip_codec) mimi_->decode(lat.data(), (int)batch.size(), pcm.data());
+                codec_ms += ms_since(tc);
+                const bool keep = !on_pcm || on_pcm(pcm.data(), pcm.size());
+                std::lock_guard<std::mutex> lk(qm);
+                samples += pcm.size();
+                if (!first_decoded) {
+                    first_decoded = true;
+                    st.ttfa_ms = ms_since(t0);
+                }
+                if (!keep) cancelled = true;
+                qcv.notify_all();
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(qm);
+            codec_error = std::current_exception();
+            cancelled = true;
+            qcv.notify_all();
+        }
+    });
+    auto push = [&](Item&& it) {
+        std::lock_guard<std::mutex> lk(qm);
+        queue.push_back(std::move(it));
+        qcv.notify_all();
+    };
+    auto is_cancelled = [&]() {
+        std::lock_guard<std::mutex> lk(qm);
+        return cancelled;
+    };
+
+    std::vector<float> noise(ldim);
+    try {
+        for (size_t ci = 0; ci < chunks.size() && !is_cancelled(); ++ci) {
+            const ChunkPlan& chunk = chunks[ci];
+            const int text_pos = voice_rows_;
+            const int needed = text_pos + (int)chunk.tokens.size() + chunk.frame_budget;
+            const int n_kv = flow_->bucket(needed);
+            auto tf = Clock::now();
+            flow_->prefill_tokens(chunk.tokens, text_pos);
+            flow_->reset_latent();
+            st.flow_ms += ms_since(tf);
+            push(Item{true, {}});
+            st.text_tokens += (int)chunk.tokens.size();
+            int pos = text_pos + (int)chunk.tokens.size();
+            EosPolicy eos{chunk.frames_after_eos};
+            for (int f = 0; f < chunk.frame_budget; ++f) {
+                if (opts.replay_noise && !opts.replay_noise->empty()) {
+                    for (int i = 0; i < ldim; ++i) {
+                        noise[i] = (*opts.replay_noise)[replay_index++ % opts.replay_noise->size()];
+                    }
+                } else {
+                    rng.fill(noise.data(), (size_t)ldim);
+                }
+                Item it;
+                it.latent.resize(ldim);
+                tf = Clock::now();
+                const float logit = flow_->step(pos++, n_kv, noise.data(), it.latent.data());
+                st.flow_ms += ms_since(tf);
+                if (on_frame) on_frame((int)ci, f, it.latent.data(), logit);
+                push(std::move(it));
+                ++st.frames;
+                if (st.frames == 1 && !model_->is_gpu()) {
+                    // As the reference: hold the second step until the first audio is out, so
+                    // the first decode (all TTFA waits on) does not compete for the CPU.
+                    std::unique_lock<std::mutex> lk(qm);
+                    qcv.wait(lk, [&] { return first_decoded || cancelled; });
+                }
+                if (is_cancelled()) break;
+                if (eos.should_stop(logit > h.eos_threshold)) break;
+            }
+            ++st.chunks;
+        }
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lk(qm);
+            cancelled = true;
+            qcv.notify_all();
+        }
+        worker.join();
+        throw;
+    }
+    {
+        std::lock_guard<std::mutex> lk(qm);
+        done = true;
+        qcv.notify_all();
+    }
+    worker.join();
+    if (codec_error) std::rethrow_exception(codec_error);
+    st.cancelled = cancelled;
+    st.codec_ms = codec_ms;
+    st.samples = samples;
+    st.total_ms = ms_since(t0);
+    st.audio_seconds = (double)st.samples / h.sample_rate;
+    return st;
+}
+
+}  // namespace nemo_speech::tts::phonon

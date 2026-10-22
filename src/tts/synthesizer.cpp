@@ -5,12 +5,16 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
 #include "audio_resampler.h"
+#include "phonon/runtime.h"
+#include "phonon/text.h"
 #include "tts/preproc/text_normalizer.h"
 
 namespace nemo_speech::tts {
@@ -48,7 +52,43 @@ add_preparation_timing(MagpieSynthesisStats& stats, const PreparedSynthesis& req
     stats.e2e_rtfx = stats.rtfx;
 }
 
+// "en-US" -> "en": Phonon normalizes per language, not per locale.
+std::string
+phonon_language(const std::string& code) {
+    std::string lang = lower_ascii(code);
+    const size_t cut = lang.find_first_of("-_");
+    if (cut != std::string::npos)
+        lang.resize(cut);
+    return lang.empty() ? "en" : lang;
+}
+
+phonon::PhononRuntimeConfig
+phonon_config(const MagpieRuntimeConfig& runtime) {
+    phonon::PhononRuntimeConfig config;
+    config.model_path = runtime.magpie_model;
+    config.use_gpu = !runtime.magpie_cpu;
+    config.flow_threads = runtime.threads;
+    config.codec_threads = runtime.codec_threads;
+    config.verbose = runtime.verbose;
+    return config;
+}
+
+std::string
+to_pcm16(const float* pcm, size_t n) {
+    std::string out(n * 2, '\0');
+    for (size_t i = 0; i < n; ++i) {
+        const int16_t v = static_cast<int16_t>(std::clamp(pcm[i], -1.0f, 1.0f) * 32767.0f);
+        std::memcpy(&out[i * 2], &v, 2);
+    }
+    return out;
+}
+
 }  // namespace
+
+bool
+is_phonon_model(const std::string& path) {
+    return !path.empty() && phonon::is_phonon_gguf(path);
+}
 
 struct Synthesizer::Impl {
     explicit Impl(SynthesizerConfig config)
@@ -56,17 +96,23 @@ struct Synthesizer::Impl {
               config.default_language_code.empty() ? "en-US"
                                                    : std::move(config.default_language_code)),
           default_voice_name(std::move(config.default_voice_name)),
-          default_speaker(config.runtime.speaker), runtime(std::move(config.runtime)),
+          default_speaker(config.runtime.speaker),
           text_normalizer(std::move(config.text_normalizer_model_dir)) {
+        if (is_phonon_model(config.runtime.magpie_model)) {
+            phonon = std::make_unique<phonon::PhononRuntime>(phonon_config(config.runtime));
+            default_speaker = std::max(0, phonon->find_voice(phonon->default_voice()));
+            return;
+        }
+        runtime = std::make_unique<MagpieTtsRuntime>(std::move(config.runtime));
         if (!config.tokenizer_model_dir.empty()) {
             tokenizer = std::make_unique<MagpieNativeTokenizer>(
                 std::move(config.tokenizer_model_dir), config.tokenizer);
-            if (tokenizer->profile_id() != runtime.tokenizer_profile() ||
-                tokenizer->text_vocab_size() != runtime.text_vocab_size()) {
+            if (tokenizer->profile_id() != runtime->tokenizer_profile() ||
+                tokenizer->text_vocab_size() != runtime->text_vocab_size()) {
                 throw std::invalid_argument(
                     "Magpie model/tokenizer mismatch: GGUF requires tokenizer profile '" +
-                    runtime.tokenizer_profile() + "' with text vocabulary " +
-                    std::to_string(runtime.text_vocab_size()) + ", but tokenizer directory is '" +
+                    runtime->tokenizer_profile() + "' with text vocabulary " +
+                    std::to_string(runtime->text_vocab_size()) + ", but tokenizer directory is '" +
                     tokenizer->profile_id() + "' with text vocabulary " +
                     std::to_string(tokenizer->text_vocab_size()));
             }
@@ -76,7 +122,8 @@ struct Synthesizer::Impl {
     std::string default_language_code;
     std::string default_voice_name;
     int default_speaker = 0;
-    MagpieTtsRuntime runtime;
+    std::unique_ptr<MagpieTtsRuntime> runtime;
+    std::unique_ptr<phonon::PhononRuntime> phonon;
     std::unique_ptr<MagpieNativeTokenizer> tokenizer;
     preproc::TextNormalizer text_normalizer;
 };
@@ -85,10 +132,10 @@ Synthesizer::Synthesizer(SynthesizerConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {
     if (!impl_->default_voice_name.empty())
         impl_->default_speaker = resolve_speaker(impl_->default_voice_name);
-    if (impl_->default_speaker < 0 || impl_->default_speaker >= impl_->runtime.speaker_count()) {
+    if (impl_->default_speaker < 0 || impl_->default_speaker >= speaker_count()) {
         throw std::invalid_argument(
             "default speaker " + std::to_string(impl_->default_speaker) + " must be in [0, " +
-            std::to_string(impl_->runtime.speaker_count() - 1) + "]");
+            std::to_string(speaker_count() - 1) + "]");
     }
 }
 
@@ -103,7 +150,7 @@ Synthesizer::resolve_speaker(const std::string& voice_name) const {
     try {
         const int value = std::stoi(voice_name, &consumed);
         if (consumed == voice_name.size()) {
-            if (value >= 0 && value < impl_->runtime.speaker_count())
+            if (value >= 0 && value < speaker_count())
                 return value;
             throw std::invalid_argument("voice speaker index is outside the model speaker range");
         }
@@ -116,11 +163,18 @@ Synthesizer::resolve_speaker(const std::string& voice_name) const {
         throw std::invalid_argument("voice speaker index is outside the model speaker range");
     }
 
+    if (impl_->phonon) {
+        const int voice = impl_->phonon->find_voice(voice_name);
+        if (voice >= 0)
+            return voice;
+        throw std::invalid_argument(
+            "unknown voice_name '" + voice_name + "'; known voices: " + join(speaker_names(), ", "));
+    }
     std::string wanted = lower_ascii(voice_name);
-    const std::string model_prefix = lower_ascii(impl_->runtime.model_name()) + ".";
+    const std::string model_prefix = lower_ascii(impl_->runtime->model_name()) + ".";
     if (wanted.rfind(model_prefix, 0) == 0)
         wanted.erase(0, model_prefix.size());
-    const auto& names = impl_->runtime.speaker_names();
+    const auto& names = impl_->runtime->speaker_names();
     for (size_t i = 0; i < names.size(); ++i) {
         if (lower_ascii(names[i]) == wanted)
             return static_cast<int>(i);
@@ -132,7 +186,7 @@ PreparedSynthesis
 Synthesizer::prepare(const SynthesisRequest& request) const {
     if (request.text.empty())
         throw std::invalid_argument("text is required");
-    if (!impl_->tokenizer) {
+    if (!impl_->tokenizer && !impl_->phonon) {
         throw std::invalid_argument("text synthesis requires a tokenizer model directory");
     }
     const int output_rate =
@@ -156,6 +210,27 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
     if (prepared.options.speaker < 0 || prepared.options.speaker >= speaker_count())
         throw std::invalid_argument("speaker is outside the model speaker range");
     prepared.metadata.speaker = prepared.options.speaker;
+
+    if (impl_->phonon) {
+        const auto start = std::chrono::steady_clock::now();
+        const std::string lang = phonon_language(prepared.metadata.language_code);
+        const auto chunks = impl_->phonon->plan(request.text, lang);
+        std::vector<std::string> texts;
+        for (const auto& chunk : chunks) {
+            prepared.token_chunks.push_back(chunk.tokens);
+            prepared.text_chunks.push_back(chunk.text);
+            prepared.tokens.insert(prepared.tokens.end(), chunk.tokens.begin(), chunk.tokens.end());
+        }
+        prepared.tokenizer_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count();
+        prepared.metadata.language_code = lang;
+        prepared.metadata.tokenizer_name = "phonon-unigram";
+        prepared.metadata.processed_text = join(prepared.text_chunks, " ");
+        prepared.metadata.token_count = prepared.tokens.size();
+        prepared.metadata.chunk_count = prepared.token_chunks.size();
+        return prepared;
+    }
 
     const auto tokenizer_start = std::chrono::steady_clock::now();
     const auto tokenized = impl_->tokenizer->tokenize(
@@ -199,6 +274,48 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
     return prepared;
 }
 
+MagpieSynthesisStats
+Synthesizer::synthesize_phonon(
+    const PreparedSynthesis& request, const std::function<bool(const std::string&)>& process) {
+    std::vector<phonon::ChunkPlan> chunks;
+    for (size_t i = 0; i < request.token_chunks.size(); ++i) {
+        phonon::ChunkPlan chunk;
+        chunk.text = i < request.text_chunks.size() ? request.text_chunks[i] : std::string();
+        chunk.tokens = request.token_chunks[i];
+        chunk.frames_after_eos = phonon::prepare_text_prompt(chunk.text).second;
+        chunk.frame_budget =
+            phonon::frame_budget(chunk.tokens.size(), impl_->phonon->frame_rate());
+        chunks.push_back(std::move(chunk));
+    }
+    phonon::PhononSynthesisOptions options;
+    options.voice = speaker_names().at(request.options.speaker);
+    options.language = request.metadata.language_code;
+    if (request.options.seed >= 0)
+        options.seed = static_cast<uint64_t>(request.options.seed);
+    if (request.options.override_temperature)
+        options.temperature = request.options.temperature;
+    const auto st = impl_->phonon->synthesize_chunks(
+        chunks, options,
+        [&](const float* pcm, size_t n) { return process(to_pcm16(pcm, n)); });
+    MagpieSynthesisStats stats;
+    stats.sample_rate = sample_rate();
+    stats.generated_frames = st.frames;
+    stats.chunks = st.chunks;
+    stats.e2e_chunks = st.chunks;
+    stats.samples_written = st.samples;
+    stats.audio_s = st.audio_seconds;
+    stats.elapsed_s = st.total_ms / 1000.0;
+    stats.ttfa_ms = st.ttfa_ms;
+    stats.e2e_ttfa_ms = st.ttfa_ms;
+    stats.decoder_audio_s = st.audio_seconds;
+    stats.decoder_elapsed_s = st.flow_ms / 1000.0;
+    stats.decoder_rtfx = st.flow_ms > 0.0 ? st.audio_seconds / (st.flow_ms / 1000.0) : 0.0;
+    stats.codec_audio_s = st.audio_seconds;
+    stats.codec_elapsed_s = st.codec_ms / 1000.0;
+    stats.codec_rtfx = st.codec_ms > 0.0 ? st.audio_seconds / (st.codec_ms / 1000.0) : 0.0;
+    return stats;
+}
+
 SynthesisResult
 Synthesizer::synthesize(const PreparedSynthesis& request, const PcmCallback& callback) {
     SynthesisResult result;
@@ -229,7 +346,11 @@ Synthesizer::synthesize(const PreparedSynthesis& request, const PcmCallback& cal
         return emit(std::string(reinterpret_cast<const char*>(converted.data()), converted.size()));
     };
 
-    result.stats = impl_->runtime.synthesize(request.token_chunks, request.options, process);
+    if (impl_->phonon) {
+        result.stats = synthesize_phonon(request, process);
+    } else {
+        result.stats = impl_->runtime->synthesize(request.token_chunks, request.options, process);
+    }
     if (!result.cancelled && resampler) {
         std::vector<uint8_t> tail;
         resampler->finish(&tail);
@@ -261,6 +382,8 @@ Synthesizer::synthesize_tokens(
     int output_sample_rate, const PcmCallback& callback) {
     if (tokens.empty())
         throw std::invalid_argument("text token list is empty");
+    if (impl_->phonon)
+        throw std::invalid_argument("Phonon models synthesize text, not pre-tokenized input");
     const int output_rate = output_sample_rate == 0 ? sample_rate() : output_sample_rate;
     if (output_rate < 8000 || output_rate > sample_rate()) {
         throw std::invalid_argument(
@@ -298,28 +421,31 @@ Synthesizer::warmup(const std::string& text, int steps) {
 
 int
 Synthesizer::sample_rate() const {
-    return impl_->runtime.sample_rate();
+    return impl_->phonon ? impl_->phonon->sample_rate() : impl_->runtime->sample_rate();
 }
 
 int
 Synthesizer::speaker_count() const {
-    return impl_->runtime.speaker_count();
+    return impl_->phonon ? static_cast<int>(impl_->phonon->voice_names().size())
+                         : impl_->runtime->speaker_count();
 }
 
 const std::vector<std::string>&
 Synthesizer::speaker_names() const {
-    return impl_->runtime.speaker_names();
+    return impl_->phonon ? impl_->phonon->voice_names() : impl_->runtime->speaker_names();
 }
 
 std::vector<std::string>
 Synthesizer::supported_language_codes() const {
+    if (impl_->phonon)
+        return impl_->phonon->languages();
     return impl_->tokenizer ? impl_->tokenizer->supported_language_codes()
                             : std::vector<std::string>{};
 }
 
 const std::string&
 Synthesizer::model_name() const {
-    return impl_->runtime.model_name();
+    return impl_->phonon ? impl_->phonon->model_name() : impl_->runtime->model_name();
 }
 
 const std::string&
