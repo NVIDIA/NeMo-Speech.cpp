@@ -227,7 +227,9 @@ def convert(
     sd = load_safetensors(weights)
     if outtype not in LINEAR_TYPES:
         raise ValueError(f"unsupported outtype {outtype}")
-    mimi_type = mimi_outtype or ("f32" if outtype == "f32" else "f16")
+    # Mimi stays f32 (as in the checkpoint) unless the whole file is f16: on CPU f32 is also the
+    # faster GEMM path for its activation-heavy convolutions.
+    mimi_type = mimi_outtype or ("f16" if outtype == "f16" else "f32")
     head_type = head_outtype or outtype
     flow, mimi = cfg["flow_lm"], cfg["mimi"]
     d = flow["d_model"]
@@ -371,7 +373,8 @@ def convert(
         w.add(f"mm.dec.{s}.r2.w", conv_weight(sd[f"{dp}{res}.block.3.conv.weight"]), "mimi")
         w.add(f"mm.dec.{s}.r2.b", sd[f"{dp}{res}.block.3.conv.bias"])
         idx += 3
-    w.add("mm.dec.final.w", conv_weight(sd[f"{dp}{idx + 1}.conv.weight"]), "mimi")
+    # One output channel: tiny, kept f32 (the runtime computes it with frames as GEMM rows).
+    w.add("mm.dec.final.w", conv_weight(sd[f"{dp}{idx + 1}.conv.weight"]))
     w.add("mm.dec.final.b", sd[f"{dp}{idx + 1}.conv.bias"])
 
     # ---- voices ----

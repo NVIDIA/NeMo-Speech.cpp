@@ -62,6 +62,25 @@ causal_conv(
     return ggml_add(ctx, y, c.b);
 }
 
+// causal_conv for a single output channel: frames are the GEMM rows (x_k^T w_k), so the work
+// splits over time instead of over one output row. Returns y [T] (as [T, 1]).
+inline ggml_tensor*
+causal_conv_mono(
+    ggml_context* ctx, const ConvW& c, ggml_tensor* x, ggml_tensor* prev, ggml_tensor** new_prev) {
+    const int64_t T = x->ne[1];
+    ggml_tensor* xp = ggml_concat(ctx, prev, x, 1);  // [Cin, T + K - 1]
+    *new_prev = ggml_view_2d(ctx, xp, c.cin, c.k - 1, xp->nb[1], (size_t)T * xp->nb[1]);
+    ggml_tensor* w = c.w->type == GGML_TYPE_F32 ? c.w : ggml_cast(ctx, c.w, GGML_TYPE_F32);
+    ggml_tensor* y = nullptr;
+    for (int k = 0; k < c.k; ++k) {
+        ggml_tensor* wk = ggml_view_2d(ctx, w, c.cin, 1, w->nb[1], (size_t)k * w->nb[2]);
+        ggml_tensor* xk = ggml_view_2d(ctx, xp, c.cin, T, xp->nb[1], (size_t)k * xp->nb[1]);
+        ggml_tensor* yk = ggml_mul_mat(ctx, xk, wk);  // [T, 1]
+        y = y ? ggml_add(ctx, y, yk) : yk;
+    }
+    return ggml_add(ctx, y, c.b);
+}
+
 // Transposed conv with kernel 2*stride over channel-major frames x [Cin, T]: one GEMM gives every
 // tap's contribution z [2*s*Cout, T]; output block j (s frames of Cout channels) is the first
 // half of z[:, j] plus the second half of z[:, j-1], with z[:, -1] carried in `partial`

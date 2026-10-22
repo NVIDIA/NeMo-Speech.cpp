@@ -137,7 +137,7 @@ MimiDecoder::graph_for(int frames) {
         r = ops::causal_conv(ctx, st.r2, ggml_elu(ctx, r), nullptr, nullptr);
         x = ggml_add(ctx, x, r);
     }
-    x = ops::causal_conv(ctx, w.dec_final, ggml_elu(ctx, x), final_prev_, &prev);
+    x = ops::causal_conv_mono(ctx, w.dec_final, ggml_elu(ctx, x), final_prev_, &prev);
     writes.push_back(ggml_cpy(ctx, prev, final_prev_));
     dg.pcm = ggml_reshape_1d(ctx, x, ggml_nelements(x));
     ggml_set_output(dg.pcm);

@@ -1,0 +1,76 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cpu: parallelize f32 concat over rows
+
+The f32 concat split work over dimension 2 only, so concatenating 2-D
+tensors (streaming conv histories joined to new frames, as in audio
+codecs) ran on a single thread, element by element. Split all rows
+across threads and copy a row with memcpy when it comes whole from one
+contiguous source (any concat not along dimension 0).
+
+Upstream: candidate (extend test-backend-ops concat cases to 2-D shapes).
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index f3c0deb7456afef5ecaa3a70eb528933d7458c0f..4424819917f12858a1c1703cc5fb7efe331c28b6 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -2068,24 +2068,45 @@ static void ggml_compute_forward_concat_f32(
+     int64_t o[4] = {0, 0, 0, 0};
+     o[dim] = src0->ne[dim];
+ 
+-    const float * x;
+-
+-    // TODO: smarter multi-theading
+-    for (int i3 = 0; i3 < ne3; i3++) {
+-        for (int i2 = ith; i2 < ne2; i2 += nth) {
+-            for (int i1 = 0; i1 < ne1; i1++) {
+-                for (int i0 = 0; i0 < ne0; i0++) {
+-                    if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+-                        x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
+-                    } else {
+-                        x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
+-                    }
+-
+-                    float * y = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++    // Rows (i1, i2, i3) are split across threads; splitting only i2 left 2-D concats on one
++    // thread. When dim != 0 each row comes whole from one source, and contiguous rows are copied
++    // with memcpy.
++    const int64_t nr  = ne1*ne2*ne3;
++    const int64_t dr  = (nr + nth - 1)/nth;
++    const int64_t ir0 = dr*ith;
++    const int64_t ir1 = MIN(ir0 + dr, nr);
+ 
+-                    *y = *x;
++    for (int64_t ir = ir0; ir < ir1; ++ir) {
++        const int64_t i3 = ir/(ne2*ne1);
++        const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
++        const int64_t i1 = ir - i3*ne2*ne1 - i2*ne1;
++
++        float * y = (float *)((char *)dst->data + i1*nb1 + i2*nb2 + i3*nb3);
++
++        if (dim != 0) {
++            const bool from0 = i1 < ne01 && i2 < ne02 && i3 < ne03;
++            const char * xr = from0
++                ? (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03
++                : (const char *)src1->data + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13;
++            const size_t xs0 = from0 ? nb00 : nb10;
++            if (xs0 == sizeof(float) && nb0 == sizeof(float)) {
++                memcpy(y, xr, ne0*sizeof(float));
++            } else {
++                for (int64_t i0 = 0; i0 < ne0; i0++) {
++                    *(float *)((char *)y + i0*nb0) = *(const float *)(xr + i0*xs0);
+                 }
+             }
++            continue;
++        }
++
++        for (int64_t i0 = 0; i0 < ne0; i0++) {
++            const float * x;
++            if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
++                x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
++            } else {
++                x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
++            }
++            *(float *)((char *)y + i0*nb0) = *x;
+         }
+     }
+ }
