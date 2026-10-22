@@ -139,6 +139,34 @@ By input length:
 | Medium (55 words) | **199.2** · 233.1 | **2.60×** | 663.3 · 666.5 | 0.27× |
 | Long (258 words) | **216.4** · 229.9 | **2.61×** | 686.5 · 697.9 | 0.27× |
 
+## Speech synthesis (Phonon)
+
+Phonon 31M and 40M English ([gradium/phonon-31m-en](https://huggingface.co/gradium/phonon-31m-en),
+[gradium/phonon-40m-en](https://huggingface.co/gradium/phonon-40m-en)), streaming, compared with
+the reference runtime [xn-ptts](https://github.com/gradium-ai/xn-ptts).
+
+### RTX A4500
+
+| Model | Engine | Time to first audio (ms)<br>avg · p95 | Throughput (RTFX) | WER |
+|---|---|:---:|:---:|:---:|
+| 31M | NeMo-Speech.cpp (Q8_0) | **1.5** · 2.0 | **211.2×** | 1.23% |
+| 31M | xn-ptts (BF16) | 2.9 · 3.1 | 44.1× | 1.23% |
+| 40M | NeMo-Speech.cpp (Q8_0) | **1.9** · 2.6 | **167.2×** | 1.23% |
+| 40M | xn-ptts (BF16) | 3.6 · 3.7 | 38.7× | 1.23% |
+
+### CPU
+
+AMD Ryzen 9 7900, the RTX A4500 host's CPU. NeMo-Speech.cpp uses its default split (6 threads
+for the flow LM, 12 for the Mimi decoder); xn-ptts uses its fastest setting from a sweep of
+4, 6, 8 and 12 threads (12).
+
+| Model | Engine | Time to first audio (ms)<br>avg · p95 | Throughput (RTFX) | WER |
+|---|---|:---:|:---:|:---:|
+| 31M | NeMo-Speech.cpp (Q8_0) | **7.2** · 8.2 | **51.4×** | 1.23% |
+| 31M | xn-ptts (Q8_0) | 12.8 · 16.5 | 24.5× | 1.23% |
+| 40M | NeMo-Speech.cpp (Q8_0) | **9.6** · 12.6 | **44.2×** | 1.23% |
+| 40M | xn-ptts (Q8_0) | 16.8 · 21.6 | 21.5× | 1.23% |
+
 ## Devices
 
 ### GeForce RTX 4090
@@ -158,6 +186,15 @@ Intel Core i7-11700K, the RTX 4090 host's CPU, with the same build and software,
 |---|---|
 | System | Intel Core i7-11700K (8 cores, 16 threads, AVX-512), 128 GB RAM |
 | Threads | 8 for both engines: `--asr.backend.threads 8` / `--tts.threads 8`; NeMo `torch.set_num_threads(8)` |
+
+### RTX A4500
+
+| | |
+|---|---|
+| System | NVIDIA RTX A4500 (46 SMs, 20 GB), AMD Ryzen 9 7900 (12 cores, 24 threads, AVX-512), 64 GB RAM |
+| Software | Ubuntu 24.04, NVIDIA driver 595.84, CUDA 13.3 |
+| Build | Release, `cuda-tts` preset, `-DCMAKE_CUDA_ARCHITECTURES=86` |
+| xn-ptts | `6f42148`, Rust 1.99, `--features hf` (CPU) and `--features hf,cuda` (CUDA) |
 
 ### DGX Spark (GB10)
 
@@ -213,4 +250,23 @@ nemo-speech bench tts --text-file test_files/tts/ljs_audio_text_test_filelist_sm
 
 nemo-speech bench tts test_files/tts/bench -n 5 \
   --magpie-model magpie.q8_0.gguf --codec-model nanocodec.gguf --tokenizer-dir tokenizer/
+```
+
+### Speech synthesis (Phonon)
+
+| | |
+|---|---|
+| Models | Phonon 31M / 40M English, converted from `model.safetensors` to Q8_0 (`convert_model.py <dir> --outtype q8_0 --voices-dir <phonon-voices>`: flow-LM and flow-head linears Q8_0, Mimi F32); xn-ptts runs `model.q8.gguf` on the CPU and `model.safetensors` (BF16) on CUDA, which supports no other weight format |
+| Synthesis | `en`, voice Easton (`en_us_Easton` from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices)), temperature 0.3, seed 4242424242424242, 24 kHz |
+| Inputs | The first 10 lines of the English MiniMax TTS multilingual test set (46 s of audio), sequential requests, 2 warmup requests, 3 passes |
+| Metrics | Throughput is total audio duration over total generation wall time across the passes; time to first audio runs from the request to the first PCM callback. WER: Whisper large-v3 transcripts scored with the Whisper English normalizer ([`scripts/tts/eval_tts_wer.py`](scripts/tts/eval_tts_wer.py)). On these 10 sentences every configuration of both engines has the same two transcript differences ("comes down *a* simple" heard as "to", "got a" as "gotta"), so WER only shows that neither engine regresses. |
+
+```bash
+nemo-speech bench tts --text-file english-first10.txt --model phonon-31m-en.q8_0.gguf \
+  --voice Easton -n 3 --warmup 2 --device cuda
+
+# Per-utterance WAVs and timings (tools/phonon-tts, built with -DNEMO_SPEECH_BUILD_TOOLS=ON)
+phonon-tts --model phonon-31m-en.q8_0.gguf --input english-first10.txt --voice Easton \
+  --warmup 2 --passes 3 --out-dir audio/ [--cpu]
+python scripts/tts/eval_tts_wer.py --audio-dir audio/ --refs english-first10.txt
 ```
