@@ -8,6 +8,9 @@
 
 #include "phonon/model.h"
 #include "phonon/ops.h"
+#if defined(PHONON_CUDA_STEP)
+#include "phonon/flow_step_cuda.h"
+#endif
 
 namespace nemo_speech::tts::phonon {
 
@@ -128,6 +131,9 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
     bos_.resize(h.ldim);
     ggml_backend_tensor_get(model.weights().bos, bos_.data(), 0, bos_.size() * sizeof(float));
     steps_.resize(capacity_ / kKvAlign);
+#if defined(PHONON_CUDA_STEP)
+    fast_ = make_cuda_flow_step(model, prev_, k_, v_, capacity_);
+#endif
 }
 
 FlowLm::~FlowLm() = default;
@@ -205,6 +211,9 @@ FlowLm::prefill_tokens(const std::vector<int32_t>& tokens, int pos) {
 
 float
 FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
+#if defined(PHONON_CUDA_STEP)
+    if (fast_) return fast_->step(pos, noise, latent);
+#endif
     const Hparams& h = model_.hparams();
     auto& slot = steps_.at(n_kv / kKvAlign - 1);
     if (!slot) {

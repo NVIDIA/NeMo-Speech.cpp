@@ -221,6 +221,8 @@ struct StateBuffer {
 };
 
 // The flow LM's KV cache, previous latent and step graphs. One instance per concurrent stream.
+class CudaFlowStep;
+
 class FlowLm {
    public:
     FlowLm(const Model& model, int capacity);
@@ -251,6 +253,7 @@ class FlowLm {
     ggml_tensor* prev_ = nullptr;
     std::vector<std::unique_ptr<StepGraph>> steps_;
     std::vector<float> bos_;
+    std::unique_ptr<CudaFlowStep> fast_;  // CUDA fused step, when available
 };
 
 // Streaming Mimi decoder state and per-batch-size decode graphs.
