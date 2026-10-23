@@ -6,6 +6,7 @@
 // to first PCM). Also dumps per-frame latents/EOS logits and replays recorded noise for parity
 // checks against the reference runtime.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -152,6 +153,9 @@ main(int argc, char** argv) {
             fprintf(stderr, "warmup %d: TTFA %.2f ms, %.3f s\n", w + 1, st.ttfa_ms, st.total_ms / 1e3);
         }
         std::vector<double> ttfas, rtfxs, pass_rtfx;
+        // Inter-chunk latency: wall time between consecutive PCM callbacks within an utterance.
+        std::vector<double> icls;
+        size_t pcm_calls = 0, pcm_samples = 0;
         double total_audio = 0, total_gen = 0;
         std::string rows;
         for (int p = 0; p < passes; ++p) {
@@ -159,9 +163,23 @@ main(int argc, char** argv) {
             for (size_t li = 0; li < lines.size(); ++li) {
                 std::vector<float> pcm;
                 const bool record = p == 0;
+                std::chrono::steady_clock::time_point last;
+                bool have_last = false;
+                double max_icl = 0.0;
                 auto st = rt.synthesize(
                     lines[li], opts,
                     [&](const float* x, size_t n) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (have_last) {
+                            const double gap =
+                                std::chrono::duration<double, std::milli>(now - last).count();
+                            icls.push_back(gap);
+                            max_icl = std::max(max_icl, gap);
+                        }
+                        last = now;
+                        have_last = true;
+                        ++pcm_calls;
+                        pcm_samples += n;
                         if (record) pcm.insert(pcm.end(), x, x + n);
                         return true;
                     },
@@ -193,9 +211,10 @@ main(int argc, char** argv) {
                 char row[512];
                 snprintf(row, sizeof(row),
                          "%s{\"pass\":%d,\"line\":%zu,\"audio_s\":%.6f,\"generation_s\":%.6f,"
-                         "\"ttfa_ms\":%.4f,\"frames\":%d,\"chunks\":%d,\"text\":\"",
+                         "\"ttfa_ms\":%.4f,\"max_icl_ms\":%.4f,\"frames\":%d,\"chunks\":%d,"
+                         "\"text\":\"",
                          rows.empty() ? "" : ",", p, li + 1, st.audio_seconds, gen, st.ttfa_ms,
-                         st.frames, st.chunks);
+                         max_icl, st.frames, st.chunks);
                 rows += row + json_escape(lines[li]) + "\"}";
             }
             pass_rtfx.push_back(pa / pg);
@@ -209,6 +228,13 @@ main(int argc, char** argv) {
         fprintf(stderr, "aggregate RTFx %.2f (passes:", total_audio / total_gen);
         for (double r : pass_rtfx) fprintf(stderr, " %.2f", r);
         fprintf(stderr, "), TTFA mean %.2f ms p95 %.2f ms\n", tmean, percentile(ttfas, 0.95));
+        double imean = 0;
+        for (double t : icls) imean += t;
+        if (!icls.empty()) imean /= icls.size();
+        if (icls.empty()) icls.push_back(0.0);
+        const double chunk_ms = pcm_calls ? 1e3 * pcm_samples / pcm_calls / rate : 0.0;
+        fprintf(stderr, "ICL mean %.2f ms p95 %.2f ms max %.2f ms, %.1f ms of audio per chunk\n",
+                imean, percentile(icls, 0.95), percentile(icls, 1.0), chunk_ms);
         if (!json_path.empty()) {
             FILE* j = fopen(json_path.c_str(), "w");
             fprintf(j,
@@ -218,10 +244,13 @@ main(int argc, char** argv) {
             for (size_t i = 0; i < pass_rtfx.size(); ++i) fprintf(j, "%s%.6f", i ? "," : "", pass_rtfx[i]);
             fprintf(j,
                     "],\"ttfa_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"min\":%.4f,\"max\":%.4f},"
+                    "\"icl_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"max\":%.4f},"
+                    "\"chunk_audio_ms_mean\":%.3f,"
                     "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,"
                     "\"flow_threads\":%d,\"codec_threads\":%d,\"warmup_runs\":%d},\"rows\":[%s]}\n",
                     tmean, percentile(ttfas, 0.5), percentile(ttfas, 0.95), percentile(ttfas, 0.0),
-                    percentile(ttfas, 1.0), json_escape(cfg.model_path).c_str(),
+                    percentile(ttfas, 1.0), imean, percentile(icls, 0.5), percentile(icls, 0.95),
+                    percentile(icls, 1.0), chunk_ms, json_escape(cfg.model_path).c_str(),
                     cfg.use_gpu ? "gpu" : "cpu", json_escape(opts.voice).c_str(),
                     (unsigned long long)opts.seed, cfg.flow_threads, cfg.codec_threads, warmup,
                     rows.c_str());
