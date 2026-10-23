@@ -6,11 +6,13 @@
 // across chunks, each chunk restarts from the voice-primed KV prefix with a fresh Mimi state.
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nemo_speech::tts::phonon {
@@ -87,6 +89,10 @@ class PhononRuntime {
 
    private:
     void prime_voice(int voice);
+    PhononSynthesisStats synthesize_locked(
+        const std::vector<ChunkPlan>& chunks, const PhononSynthesisOptions& opts,
+        const PcmCallback& on_pcm, const FrameCallback& on_frame);
+    void executor_loop();
 
     PhononRuntimeConfig cfg_;
     std::unique_ptr<Model> model_;
@@ -95,6 +101,15 @@ class PhononRuntime {
     std::mutex mutex_;
     int primed_voice_ = -1;
     int voice_rows_ = 0;
+
+    // CPU only: requests run on this one thread. ggml-cpu's OpenMP thread teams belong to the
+    // calling thread, so a server handing requests to whichever of its threads is free would
+    // otherwise keep switching between cold teams (about 30% slower through riva_server).
+    std::thread executor_;
+    std::mutex executor_mutex_;
+    std::condition_variable executor_cv_;
+    std::function<void()> executor_task_;
+    bool executor_stop_ = false;
 };
 
 }  // namespace nemo_speech::tts::phonon

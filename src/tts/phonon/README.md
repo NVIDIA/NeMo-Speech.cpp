@@ -5,7 +5,9 @@ A ggml port of Gradium's Phonon text-to-speech models (`gradium/phonon-31m-en`,
 [xn-ptts](https://github.com/gradium-ai/xn-ptts) (`ptts`). Phonon GGUFs plug into the
 regular `nemo-speech` TTS paths (`synthesize`, `bench tts`, the HTTP/gRPC servers) through
 `src/tts/synthesizer.cpp`. A Phonon GGUF carries its own codec, tokenizer, and text
-normalization, so it needs no `--codec-model` or `--tokenizer-dir`.
+normalization, so it needs no `--codec-model` or `--tokenizer-dir`. For the Riva gRPC server,
+`riva_server --tts.magpie-model phonon.gguf` is enough; `SynthesizeOnline` streams one message
+per codec decode (the first is a single 80 ms frame), and `voice_name` picks the voice.
 
 ## Architecture
 
@@ -86,6 +88,9 @@ the output does not depend on the seed.
   power-of-two batches of up to 16 frames, while the flow LM keeps stepping. After the first
   audio it waits for a few frames (`codec_min_batch`; default 2 on CPU and 4 on GPU) so each
   decode amortizes its fixed cost.
+- **One synthesis thread on CPU.** ggml-cpu's OpenMP teams belong to the calling thread, so on
+  CPU every request runs on one runtime-owned thread. Servers otherwise call in from whichever
+  handler thread is free; through `riva_server` that cost about 30% of CPU RTFx.
 - **CUDA flow step** (`flow_step_cuda.cu`). The ggml step graph is about 180 small kernels
   per frame. On CUDA it is replaced by one kernel per phase, about 8 per transformer layer plus
   the flow head, captured into CUDA graphs. The GEMVs read q8_0, f16 or f32 weights straight

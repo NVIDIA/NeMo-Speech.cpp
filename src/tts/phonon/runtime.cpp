@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <stdexcept>
 #include <thread>
 
@@ -49,9 +50,33 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
     model_ = Model::load(cfg.model_path, mo);
     flow_ = std::make_unique<FlowLm>(*model_, cfg.kv_capacity);
     mimi_ = std::make_unique<MimiDecoder>(*model_);
+    if (!model_->is_gpu()) executor_ = std::thread([this] { executor_loop(); });
 }
 
-PhononRuntime::~PhononRuntime() = default;
+PhononRuntime::~PhononRuntime() {
+    if (executor_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(executor_mutex_);
+            executor_stop_ = true;
+        }
+        executor_cv_.notify_all();
+        executor_.join();
+    }
+}
+
+void
+PhononRuntime::executor_loop() {
+    std::unique_lock<std::mutex> lk(executor_mutex_);
+    for (;;) {
+        executor_cv_.wait(lk, [&] { return executor_stop_ || executor_task_; });
+        if (!executor_task_) return;
+        auto task = std::move(executor_task_);
+        executor_task_ = nullptr;
+        lk.unlock();
+        task();
+        lk.lock();
+    }
+}
 
 int
 PhononRuntime::sample_rate() const {
@@ -126,6 +151,22 @@ PhononRuntime::synthesize_chunks(
     const std::vector<ChunkPlan>& chunks, const PhononSynthesisOptions& opts,
     const PcmCallback& on_pcm, const FrameCallback& on_frame) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!executor_.joinable()) return synthesize_locked(chunks, opts, on_pcm, on_frame);
+    std::packaged_task<PhononSynthesisStats()> task(
+        [&] { return synthesize_locked(chunks, opts, on_pcm, on_frame); });
+    auto result = task.get_future();
+    {
+        std::lock_guard<std::mutex> lk(executor_mutex_);
+        executor_task_ = [&task] { task(); };
+    }
+    executor_cv_.notify_all();
+    return result.get();
+}
+
+PhononSynthesisStats
+PhononRuntime::synthesize_locked(
+    const std::vector<ChunkPlan>& chunks, const PhononSynthesisOptions& opts,
+    const PcmCallback& on_pcm, const FrameCallback& on_frame) {
     PhononSynthesisStats st;
     const auto t0 = Clock::now();
     const Hparams& h = model_->hparams();

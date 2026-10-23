@@ -136,7 +136,11 @@ asr_configured(const AsrServerConfig& cfg) {
 #if defined(NEMO_SPEECH_BUILD_TTS)
 bool
 tts_configured(const TtsServerConfig& cfg) {
-    return !cfg.server.runtime.magpie_model.empty() && !cfg.server.runtime.codec_model.empty() &&
+    const auto& runtime = cfg.server.runtime;
+    // A Phonon GGUF is self-contained: no codec or tokenizer companions.
+    if (nemo_speech::tts::is_phonon_model(runtime.magpie_model))
+        return true;
+    return !runtime.magpie_model.empty() && !runtime.codec_model.empty() &&
            !cfg.server.tokenizer_model_dir.empty();
 }
 #endif
@@ -168,7 +172,8 @@ print_usage(const char* prog) {
     cfg.Register(parser);
     std::cerr << "Usage: " << prog << " [--asr.model.path ASR.gguf] "
               << "[--tts.magpie-model TTS.gguf --tts.codec-model CODEC.gguf "
-              << "--tts.tokenizer-model-dir DIR] [--bind HOST:PORT] [--config FILE.yaml]\n"
+              << "--tts.tokenizer-model-dir DIR | --tts.magpie-model PHONON.gguf]\n"
+              << "                  [--bind HOST:PORT] [--config FILE.yaml]\n"
               << "                  [--<dotted.key>=VALUE ...] [legacy flags ...]\n\n"
               << "  --bind HOST:PORT   listen address (default 0.0.0.0:50051)\n"
               << "  --config FILE      YAML config file (applied before env and CLI)\n\n"
@@ -327,7 +332,8 @@ main(int argc, char** argv) {
 #if defined(NEMO_SPEECH_BUILD_TTS)
     if (enable_tts && !tts_has_config) {
         std::cerr << "TTS is enabled but --tts.magpie-model, --tts.codec-model, and "
-                     "--tts.tokenizer-model-dir are required\n";
+                     "--tts.tokenizer-model-dir are required (a Phonon GGUF needs only "
+                     "--tts.magpie-model)\n";
         return 1;
     }
 #endif
@@ -385,10 +391,16 @@ main(int argc, char** argv) {
 #if defined(NEMO_SPEECH_BUILD_TTS)
     if (enable_tts) {
         ggml_runtime::keep_cuda_graphs_resident();
-        std::cerr << "[riva_server] loading MagpieTTS model: "
-                  << cfg.tts.server.runtime.magpie_model << "\n";
-        std::cerr << "[riva_server] loading NanoCodec model: " << cfg.tts.server.runtime.codec_model
-                  << "\n";
+        if (nemo_speech::tts::is_phonon_model(cfg.tts.server.runtime.magpie_model)) {
+            std::cerr << "[riva_server] loading Phonon model: "
+                      << cfg.tts.server.runtime.magpie_model << "\n";
+        }
+        else {
+            std::cerr << "[riva_server] loading MagpieTTS model: "
+                      << cfg.tts.server.runtime.magpie_model << "\n";
+            std::cerr << "[riva_server] loading NanoCodec model: "
+                      << cfg.tts.server.runtime.codec_model << "\n";
+        }
         try {
             nemo_speech::tts::SynthesizerConfig synthesizer_config;
             synthesizer_config.runtime = std::move(cfg.tts.server.runtime);
