@@ -83,6 +83,7 @@ struct GemvArgs {
     int in;
     int out;
     int lanes;             // lanes per row (power of two <= 32)
+    int rows_per_warp;     // rows each lane group computes in turn (set per launch)
     const float* bias;     // optional
     float* y;              // output [out] (in place for residual epilogues)
     int y_stride;
@@ -290,14 +291,12 @@ epilogue(const GemvArgs& a, int row, float acc, int b) {
     }
 }
 
-// One row per lane group and G streams per block; the grid covers all rows (x) and stream
-// groups (y).
+// One row per lane group (rows_per_warp of them in turn) and G streams per block; the grid covers
+// all rows (x) and stream groups (y). Several rows per warp amortize the block's prologue (G input
+// vectors) when many streams share the step.
 template <int WT, int EPI, int G>
 __device__ __forceinline__ void
-gemv_rows(const GemvArgs& a, const float* xs, int b0, int ng) {
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int sub = lane % a.lanes, slot = lane / a.lanes;
-    const int row = (blockIdx.x * kWarps + warp) * (32 / a.lanes) + slot;
+gemv_row(const GemvArgs& a, const float* xs, int b0, int ng, int row, int sub) {
     float acc[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) acc[g] = 0.0f;
@@ -310,6 +309,34 @@ gemv_rows(const GemvArgs& a, const float* xs, int b0, int ng) {
 #pragma unroll
         for (int g = 0; g < G; ++g) {
             if (g < ng) epilogue<EPI>(a, row, acc[g], b0 + g);
+        }
+    }
+}
+
+template <int WT, int EPI, int G>
+__device__ __forceinline__ void
+gemv_rows(const GemvArgs& a, const float* xs, int b0, int ng) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int sub = lane % a.lanes, slot = lane / a.lanes;
+    if (a.rows_per_warp == 1) {
+        gemv_row<WT, EPI, G>(a, xs, b0, ng, (blockIdx.x * kWarps + warp) * (32 / a.lanes) + slot, sub);
+        return;
+    }
+    for (int rr = 0; rr < a.rows_per_warp; ++rr) {
+        const int row = ((blockIdx.x * kWarps + warp) * a.rows_per_warp + rr) * (32 / a.lanes) + slot;
+        float acc[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) acc[g] = 0.0f;
+        if (row < a.out) row_dot<WT, G>(a, xs, row, sub, acc);
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            for (int o = a.lanes / 2; o > 0; o >>= 1) acc[g] += __shfl_xor_sync(0xffffffffu, acc[g], o, a.lanes);
+        }
+        if (sub == 0 && row < a.out) {
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                if (g < ng) epilogue<EPI>(a, row, acc[g], b0 + g);
+            }
         }
     }
 }
@@ -467,6 +494,9 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         max_batch_ = std::max(1, std::min(max_batch, kMaxBatch));
         while (bmax_ < max_batch_) bmax_ *= 2;
         for (int b = 1; b <= bmax_; b *= 2) ++n_buckets_;
+        int dev = 0;
+        PHONON_CUDA_CHECK(cudaGetDevice(&dev));
+        PHONON_CUDA_CHECK(cudaDeviceGetAttribute(&sm_count_, cudaDevAttrMultiProcessorCount, dev));
         int lo = 0, hi = 0;
         PHONON_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
         PHONON_CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi));
@@ -763,10 +793,21 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     }
 
     template <int PRO, int EPI>
-    void launch_gemv(const GemvArgs& a, int bcap) {
-        const int rows_per_block = kWarps * (32 / a.lanes);
+    void launch_gemv(GemvArgs a, int bcap) {
         const int g = group_for(a.in, bcap);
-        const dim3 grid((a.out + rows_per_block - 1) / rows_per_block, (bcap + g - 1) / g);
+        const int groups = (bcap + g - 1) / g;
+        // One row per lane group for small batches (as the single-stream step); with 4+ streams,
+        // up to 8 rows while the grid keeps at least two blocks per SM.
+        a.rows_per_warp = 1;
+        if (bcap >= 4) {
+            auto blocks = [&](int r) {
+                const int rpb = kWarps * r * (32 / a.lanes);
+                return (a.out + rpb - 1) / rpb * groups;
+            };
+            while (a.rows_per_warp < 8 && blocks(a.rows_per_warp * 2) >= 2 * sm_count_) a.rows_per_warp *= 2;
+        }
+        const int rows_per_block = kWarps * a.rows_per_warp * (32 / a.lanes);
+        const dim3 grid((a.out + rows_per_block - 1) / rows_per_block, groups);
         const size_t smem = (size_t)g * a.in * sizeof(float);
         switch (g) {
             case 1: gemv_kernel<PRO, EPI, 1><<<grid, kThreads, smem, stream_>>>(a); break;
@@ -835,6 +876,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     int n_buckets_ = 0;
     int ada_rows_ = 0;
     int attn_floats_ = 0;
+    int sm_count_ = 1;
     std::vector<__half*> kc_, vc_;
     cudaStream_t stream_ = nullptr;
     cudaStream_t side_stream_ = nullptr;

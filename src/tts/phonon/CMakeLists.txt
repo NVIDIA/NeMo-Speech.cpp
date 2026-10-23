@@ -7,6 +7,7 @@ add_library(nemo_speech_tts_phonon_obj OBJECT
     normalize.cpp
     rng.cpp
     runtime.cpp
+    scheduler.cpp
     text.cpp
     tokenizer.cpp
 )

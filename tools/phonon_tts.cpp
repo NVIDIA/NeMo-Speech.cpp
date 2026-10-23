@@ -4,8 +4,10 @@
 // Phonon TTS developer tool: synthesize one text or a line-per-utterance file, write WAVs, and
 // report streaming timings (RTFx = audio seconds / generation wall seconds, TTFA = request start
 // to first PCM). Also dumps per-frame latents/EOS logits and replays recorded noise for parity
-// checks against the reference runtime.
+// checks against the reference runtime. With --concurrency N, N requests run at once (in-flight
+// batching on the GPU) and --check-solo verifies that every request matches its line run alone.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -13,10 +15,13 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "phonon/model.h"
 #include "phonon/runtime.h"
 
 using namespace nemo_speech::tts::phonon;
@@ -29,7 +34,8 @@ usage() {
             "usage: phonon-tts --model M.gguf (--text TEXT | --input LINES.txt) [-o out.wav | --out-dir DIR]\n"
             "  [--voice NAME] [--lang en] [--seed N] [--temperature T] [--cpu] [--gpu N]\n"
             "  [--flow-threads N] [--codec-threads N] [--codec-min-batch N] [--warmup N] [--passes N]\n"
-            "  [--dump-frames FILE] [--replay-noise FILE] [--json FILE] [--verbose]\n");
+            "  [--dump-frames FILE] [--replay-noise FILE] [--json FILE] [--verbose]\n"
+            "  [--concurrency N [--requests N] [--max-streams N] [--max-queue N] [--check-solo]]\n");
 }
 
 void
@@ -81,6 +87,183 @@ json_escape(const std::string& s) {
     return o;
 }
 
+using Clock = std::chrono::steady_clock;
+
+double
+ms_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+struct Result {
+    size_t line = 0;
+    PhononSynthesisStats st;
+    std::vector<float> pcm;
+    std::vector<float> latents;  // per frame: latent [ldim] then the EOS logit
+    std::vector<double> gaps;    // ms between consecutive PCM callbacks
+    double min_slack_ms = 1e30;  // playback from the first PCM: audio ahead of the clock
+};
+
+Result
+run_one(PhononRuntime& rt, const std::string& text, const PhononSynthesisOptions& opts, bool keep) {
+    Result r;
+    const int ldim = rt.model().hparams().ldim;
+    const double rate = rt.sample_rate();
+    Clock::time_point first, last;
+    double delivered = 0.0;  // ms of audio received
+    r.st = rt.synthesize(
+        text, opts,
+        [&](const float* x, size_t n) {
+            const auto now = Clock::now();
+            if (delivered == 0.0) {
+                first = now;
+            } else {
+                r.gaps.push_back(ms_between(last, now));
+                r.min_slack_ms = std::min(r.min_slack_ms, delivered - ms_between(first, now));
+            }
+            last = now;
+            delivered += 1e3 * n / rate;
+            if (keep) r.pcm.insert(r.pcm.end(), x, x + n);
+            return true;
+        },
+        [&](int, int, const float* lat, float eos) {
+            if (!keep) return;
+            r.latents.insert(r.latents.end(), lat, lat + ldim);
+            r.latents.push_back(eos);
+        });
+    return r;
+}
+
+double
+snr_db(const std::vector<float>& ref, const std::vector<float>& x) {
+    double sig = 0.0, err = 0.0;
+    for (size_t i = 0; i < ref.size() && i < x.size(); ++i) {
+        sig += (double)ref[i] * ref[i];
+        err += ((double)ref[i] - x[i]) * ((double)ref[i] - x[i]);
+    }
+    return err == 0.0 ? 200.0 : 10.0 * std::log10(sig / err);
+}
+
+// N requests at a time over the input lines (request k synthesizes line k % lines).
+int
+run_concurrent(
+    PhononRuntime& rt, const std::vector<std::string>& lines, const PhononSynthesisOptions& opts, int concurrency,
+    int requests, int warmup, int passes, bool check_solo, const std::string& out_dir, const std::string& json_path,
+    const PhononRuntimeConfig& cfg, const std::string& voice) {
+    const int rate = rt.sample_rate();
+    if (requests <= 0) requests = std::max<int>((int)lines.size(), concurrency);
+    auto pass = [&](bool keep, std::vector<Result>& out) {
+        out.assign(requests, Result{});
+        std::atomic<int> next{0};
+        std::vector<std::thread> workers;
+        std::exception_ptr err;
+        std::mutex err_mu;
+        const auto t0 = Clock::now();
+        for (int w = 0; w < concurrency; ++w) {
+            workers.emplace_back([&] {
+                for (int k; (k = next++) < requests;) {
+                    try {
+                        out[k] = run_one(rt, lines[k % lines.size()], opts, keep);
+                        out[k].line = k % lines.size();
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        err = std::current_exception();
+                    }
+                }
+            });
+        }
+        for (auto& t : workers) t.join();
+        if (err) std::rethrow_exception(err);
+        return ms_between(t0, Clock::now()) / 1e3;
+    };
+    std::vector<Result> res;
+    for (int w = 0; w < warmup; ++w) pass(false, res);
+    std::vector<double> pass_rtfx, ttfa, latency, queue, gaps, stream_rtfx;
+    double audio = 0.0, wall = 0.0, min_slack = 1e30;
+    std::vector<Result> first;
+    for (int p = 0; p < passes; ++p) {
+        const double secs = pass(p == 0, res);
+        double pa = 0.0;
+        for (const Result& r : res) {
+            pa += r.st.audio_seconds;
+            ttfa.push_back(r.st.ttfa_ms);
+            latency.push_back(r.st.total_ms);
+            queue.push_back(r.st.queue_ms);
+            stream_rtfx.push_back(r.st.audio_seconds / (r.st.total_ms / 1e3));
+            gaps.insert(gaps.end(), r.gaps.begin(), r.gaps.end());
+            min_slack = std::min(min_slack, r.min_slack_ms);
+        }
+        pass_rtfx.push_back(pa / secs);
+        audio += pa;
+        wall += secs;
+        if (p == 0) first = std::move(res);
+    }
+    if (gaps.empty()) gaps.push_back(0.0);
+    auto mean = [](const std::vector<double>& v) {
+        double s = 0.0;
+        for (double x : v) s += x;
+        return v.empty() ? 0.0 : s / v.size();
+    };
+    fprintf(stderr,
+            "concurrency %d, %d requests x %d passes: aggregate RTFx %.2f (passes:", concurrency, requests, passes,
+            audio / wall);
+    for (double r : pass_rtfx) fprintf(stderr, " %.2f", r);
+    fprintf(stderr,
+            "), per-stream RTFx %.2f, TTFA mean %.2f ms p95 %.2f ms, queue mean %.2f ms, ICL p95 %.2f ms max "
+            "%.2f ms, min slack %.1f ms\n",
+            mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.95), mean(queue), percentile(gaps, 0.95),
+            percentile(gaps, 1.0), min_slack);
+    if (!out_dir.empty()) {
+        std::vector<bool> written(lines.size(), false);
+        for (const Result& r : first) {
+            if (written[r.line]) continue;
+            written[r.line] = true;
+            char name[32];
+            snprintf(name, sizeof(name), "/%04zu.wav", r.line + 1);
+            write_wav(out_dir + name, r.pcm, rate);
+        }
+    }
+    // Every request against its line synthesized alone (one request at a time).
+    int identical = -1, compared = 0;
+    double worst_snr = 1e9;
+    if (check_solo) {
+        identical = 0;
+        std::vector<Result> solo;
+        for (size_t li = 0; li < lines.size(); ++li) solo.push_back(run_one(rt, lines[li], opts, true));
+        for (const Result& r : first) {
+            const Result& s = solo[r.line];
+            ++compared;
+            identical += r.latents.size() == s.latents.size() &&
+                         std::memcmp(r.latents.data(), s.latents.data(), s.latents.size() * sizeof(float)) == 0 &&
+                         r.pcm.size() == s.pcm.size();
+            if (r.pcm.size() == s.pcm.size()) worst_snr = std::min(worst_snr, snr_db(s.pcm, r.pcm));
+            else worst_snr = -1.0;
+        }
+        fprintf(stderr, "check-solo: %d/%d requests with latents bit-identical to solo, worst PCM SNR %.1f dB\n",
+                identical, compared, worst_snr);
+    }
+    if (!json_path.empty()) {
+        FILE* j = fopen(json_path.c_str(), "w");
+        fprintf(j,
+                "{\"concurrency\":%d,\"requests\":%d,\"passes\":%d,\"utterances\":%zu,\"total_audio_s\":%.6f,"
+                "\"total_wall_s\":%.6f,\"aggregate_rtfx\":%.6f,\"pass_rtfx\":[",
+                concurrency, requests, passes, lines.size(), audio, wall, audio / wall);
+        for (size_t i = 0; i < pass_rtfx.size(); ++i) fprintf(j, "%s%.6f", i ? "," : "", pass_rtfx[i]);
+        fprintf(j,
+                "],\"per_stream_rtfx\":%.4f,\"ttfa_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"max\":%.4f},"
+                "\"latency_ms\":{\"mean\":%.4f,\"p95\":%.4f},\"queue_ms_mean\":%.4f,"
+                "\"icl_ms\":{\"mean\":%.4f,\"p95\":%.4f,\"max\":%.4f},\"min_slack_ms\":%.3f,"
+                "\"max_streams\":%d,\"check_solo\":{\"identical\":%d,\"compared\":%d,\"worst_snr_db\":%.2f},"
+                "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,\"warmup_passes\":%d}}\n",
+                mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.5), percentile(ttfa, 0.95), percentile(ttfa, 1.0),
+                mean(latency), percentile(latency, 0.95), mean(queue), mean(gaps), percentile(gaps, 0.95),
+                percentile(gaps, 1.0), min_slack, rt.max_streams(), identical, compared, worst_snr,
+                json_escape(cfg.model_path).c_str(), cfg.use_gpu ? "gpu" : "cpu", json_escape(voice).c_str(),
+                (unsigned long long)opts.seed, warmup);
+        fclose(j);
+    }
+    return check_solo && identical != compared ? 1 : 0;
+}
+
 }  // namespace
 
 int
@@ -88,7 +271,8 @@ main(int argc, char** argv) {
     PhononRuntimeConfig cfg;
     PhononSynthesisOptions opts;
     std::string text, input, out, out_dir, dump_frames, replay_path, json_path;
-    int warmup = 0, passes = 1;
+    int warmup = 0, passes = 1, concurrency = 0, requests = 0;
+    bool check_solo = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -118,6 +302,11 @@ main(int argc, char** argv) {
         else if (a == "--replay-noise") replay_path = next();
         else if (a == "--json") json_path = next();
         else if (a == "--verbose") cfg.verbose = true;
+        else if (a == "--concurrency") concurrency = std::stoi(next());
+        else if (a == "--requests") requests = std::stoi(next());
+        else if (a == "--max-streams") cfg.max_streams = std::stoi(next());
+        else if (a == "--max-queue") cfg.max_queue = std::stoi(next());
+        else if (a == "--check-solo") check_solo = true;
         else {
             usage();
             return 2;
@@ -147,6 +336,10 @@ main(int argc, char** argv) {
     try {
         PhononRuntime rt(cfg);
         const int rate = rt.sample_rate();
+        if (concurrency > 0 || check_solo) {
+            return run_concurrent(rt, lines, opts, std::max(1, concurrency), requests, warmup, passes, check_solo,
+                                  out_dir, json_path, cfg, opts.voice);
+        }
         FILE* dump = dump_frames.empty() ? nullptr : fopen(dump_frames.c_str(), "wb");
         for (int w = 0; w < warmup; ++w) {
             auto st = rt.synthesize(lines[0], opts, [](const float*, size_t) { return true; });

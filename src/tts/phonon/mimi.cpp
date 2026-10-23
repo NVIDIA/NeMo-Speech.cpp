@@ -29,40 +29,70 @@ pow2_at_least(int n) {
     return p;
 }
 
+// Adds two contiguous tensors of the same shape as flat vectors (ggml's broadcast kernel is slow on
+// the short channel rows of the late SEANet stages).
+ggml_tensor*
+add_flat(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b) {
+    ggml_tensor* y = ggml_add(ctx, ggml_reshape_1d(ctx, a, ggml_nelements(a)), ggml_reshape_1d(ctx, b, ggml_nelements(b)));
+    return ggml_reshape_3d(ctx, y, a->ne[0], a->ne[1], a->ne[2]);
+}
+
 // Batched causal conv (stride 1) over x [Cin, T, B] with the K-1 frame history of each stream in
-// `prev` [Cin, K-1, B]. Each tap is one GEMM over the contiguous padded input; the taps are summed
-// as shifted views. Returns y [Cout, T, B] and, in new_prev, the history to write back (contiguous
-// [Cin * (K-1), B]).
+// `prev` [Cin, K-1, B]. Returns y [Cout, T, B] and, in new_prev, the history to write back
+// (contiguous [Cin * (K-1), B]).
+//
+// Each tap k is one GEMM over all padded frames of all streams, Y_k [Cout, Tp * B] (Tp = T + K-1);
+// y[:, t, b] = sum_k Y_k[:, b * Tp + t + k], so the taps are summed as flat shifted views and the
+// T valid frames of each stream are picked out once, together with the bias. A single output
+// channel (the last conv) takes all taps in one matrix-vector pass over x and skips the padded
+// copy: the history's contribution comes from a small separate product.
 ggml_tensor*
 causal_conv_b(
     ggml_context* ctx, const ConvW& c, ggml_tensor* x, ggml_tensor* prev, ggml_tensor** new_prev) {
     const int64_t T = x->ne[1], B = x->ne[2];
-    ggml_tensor* xp = x;
-    int64_t Tp = T;
-    if (c.k > 1) {
-        xp = ggml_concat(ctx, prev, x, 1);  // [Cin, T + K - 1, B]
-        Tp = T + c.k - 1;
-        ggml_tensor* np = ggml_view_3d(ctx, xp, c.cin, c.k - 1, B, xp->nb[1], xp->nb[2], (size_t)T * xp->nb[1]);
-        *new_prev = ggml_reshape_2d(ctx, ggml_cont(ctx, np), (int64_t)c.cin * (c.k - 1), B);
+    const size_t es = sizeof(float);
+    if (c.k == 1) {
+        ggml_tensor* w = ggml_view_2d(ctx, c.w, c.cin, c.cout, c.w->nb[1], 0);
+        ggml_tensor* y = ggml_add(ctx, ggml_mul_mat(ctx, w, ggml_reshape_2d(ctx, x, c.cin, T * B)), c.b);
+        return ggml_reshape_3d(ctx, y, c.cout, T, B);
     }
+    const int64_t K = c.k, Tp = T + K - 1;
+    if (c.cout == 1) {
+        ggml_tensor* w = c.w->type == GGML_TYPE_F32 ? c.w : ggml_cast(ctx, c.w, GGML_TYPE_F32);
+        ggml_tensor* taps = ggml_view_2d(ctx, w, c.cin, K, w->nb[2], 0);  // [Cin, K]
+        // Z [Tp, B, K]: tap k's response at every padded frame.
+        ggml_tensor* zx = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, x, c.cin, T * B), taps);           // [T*B, K]
+        ggml_tensor* zp = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, prev, c.cin, (K - 1) * B), taps);  // [(K-1)*B, K]
+        ggml_tensor* z = ggml_concat(ctx, ggml_reshape_3d(ctx, zp, K - 1, B, K), ggml_reshape_3d(ctx, zx, T, B, K), 0);
+        ggml_tensor* acc = nullptr;
+        for (int k = 0; k < K; ++k) {
+            ggml_tensor* v = ggml_view_1d(ctx, z, Tp * B - (K - 1), (size_t)k * z->nb[2] + (size_t)k * es);
+            acc = acc ? ggml_add(ctx, acc, v) : v;
+        }
+        ggml_tensor* y = ggml_add(ctx, ggml_view_2d(ctx, acc, T, B, (size_t)Tp * es, 0), c.b);  // [T, B]
+        ggml_tensor* np = ggml_view_3d(ctx, x, c.cin, K - 1, B, x->nb[1], x->nb[2], (size_t)(T - K + 1) * x->nb[1]);
+        *new_prev = ggml_reshape_2d(ctx, ggml_cont(ctx, np), (int64_t)c.cin * (K - 1), B);
+        return ggml_reshape_3d(ctx, y, 1, T, B);
+    }
+    ggml_tensor* xp = ggml_concat(ctx, prev, x, 1);  // [Cin, Tp, B]
+    ggml_tensor* np = ggml_view_3d(ctx, xp, c.cin, K - 1, B, xp->nb[1], xp->nb[2], (size_t)T * xp->nb[1]);
+    *new_prev = ggml_reshape_2d(ctx, ggml_cont(ctx, np), (int64_t)c.cin * (K - 1), B);
     ggml_tensor* x2 = ggml_reshape_2d(ctx, xp, c.cin, Tp * B);
-    ggml_tensor* y = nullptr;
-    const bool mono = c.cout == 1;
-    ggml_tensor* w = mono && c.w->type != GGML_TYPE_F32 ? ggml_cast(ctx, c.w, GGML_TYPE_F32) : c.w;
-    for (int k = 0; k < c.k; ++k) {
-        ggml_tensor* wk = ggml_view_2d(ctx, w, c.cin, c.cout, w->nb[1], (size_t)k * w->nb[2]);
-        // Single output channel: frames are the GEMM rows (as causal_conv_mono).
-        ggml_tensor* yk = mono ? ggml_mul_mat(ctx, x2, wk) : ggml_mul_mat(ctx, wk, x2);  // [Cout, Tp*B]
-        const size_t es = ggml_element_size(yk);
-        ggml_tensor* v = ggml_view_3d(ctx, yk, c.cout, T, B, (size_t)c.cout * es, (size_t)c.cout * Tp * es,
-                                      (size_t)k * c.cout * es);
-        y = y ? ggml_add(ctx, y, v) : ggml_cont(ctx, v);
+    const int64_t n = (int64_t)c.cout * (Tp * B - (K - 1));
+    ggml_tensor* acc = nullptr;
+    for (int k = 0; k < K; ++k) {
+        ggml_tensor* wk = ggml_view_2d(ctx, c.w, c.cin, c.cout, c.w->nb[1], (size_t)k * c.w->nb[2]);
+        ggml_tensor* yk = ggml_mul_mat(ctx, wk, x2);  // [Cout, Tp*B]
+        ggml_tensor* v = ggml_view_1d(ctx, yk, n, (size_t)k * c.cout * es);
+        acc = acc ? ggml_add(ctx, acc, v) : v;
     }
+    ggml_tensor* y = ggml_view_3d(ctx, acc, c.cout, T, B, (size_t)c.cout * es, (size_t)c.cout * Tp * es, 0);
     return ggml_add(ctx, y, c.b);
 }
 
 // Batched transposed conv (kernel 2*stride): z [2*s*Cout, T, B], carry [s*Cout, 1, B]. Returns
-// y [Cout, s*T, B] and the new carry (contiguous [s*Cout, B]).
+// y [Cout, s*T, B] and the new carry (contiguous [s*Cout, B]). The bias is added before the
+// [s*Cout, T] -> [Cout, s*T] reshape, as s repeats over the wider rows.
 ggml_tensor*
 conv_transpose_b(
     ggml_context* ctx, ggml_tensor* z, ggml_tensor* b, int stride, int cout, ggml_tensor* carry,
@@ -77,10 +107,13 @@ conv_transpose_b(
         shifted = ggml_concat(ctx, carry, head, 1);
     }
     ggml_tensor* y = ggml_add(ctx, first, shifted);  // [s*Cout, T, B], contiguous
+    if (b) {
+        ggml_tensor* rep = ggml_repeat(ctx, ggml_reshape_2d(ctx, b, cout, 1), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cout, stride));
+        y = ggml_add(ctx, y, ggml_reshape_1d(ctx, rep, half));
+    }
     ggml_tensor* nc = ggml_view_3d(ctx, z, half, 1, B, z->nb[1], z->nb[2], (size_t)(T - 1) * z->nb[1] + (size_t)half * es);
     *new_carry = ggml_reshape_2d(ctx, ggml_cont(ctx, nc), half, B);
-    y = ggml_reshape_3d(ctx, y, cout, (int64_t)stride * T, B);
-    return b ? ggml_add(ctx, y, b) : y;
+    return ggml_reshape_3d(ctx, y, cout, (int64_t)stride * T, B);
 }
 
 // Gathers the state of the batch's slots from an [elements, slots] arena as [d0, d1, B].
@@ -381,7 +414,7 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
         ggml_tensor* r = causal_conv_b(ctx, st.r1, ggml_elu(ctx, x), sp, &new_prev);
         scatter(stage_prev_[s], new_prev);
         r = causal_conv_b(ctx, st.r2, ggml_elu(ctx, r), nullptr, nullptr);
-        x = ggml_add(ctx, x, r);
+        x = add_flat(ctx, x, r);
     }
     const ConvW& df = w.dec_final;
     x = causal_conv_b(ctx, df, ggml_elu(ctx, x), gather(ctx, final_prev_, dg.slots32, df.cin, df.k - 1), &new_prev);

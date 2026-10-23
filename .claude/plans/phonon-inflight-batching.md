@@ -211,3 +211,28 @@ request threads ──submit Stream──▶ PhononScheduler (one "stepper" thre
   - Report per concurrency: aggregate RTFx, per-stream RTFx, TTFA p50/p95, ICL p95, min slack, GPU memory.
   - Gates: aggregate RTFx at c=8 ≥ 4× c=1; no playback stalls (min slack > 0) at c=16; Whisper WER unchanged on the batched outputs.
 - **Servers:** gRPC concurrent smoke test (16 parallel `SynthesizeOnline` streams), and HTTP with `-c 8` via `bench`, or curl in parallel.
+
+---
+
+## Status (2026-10-23)
+
+Phases 0–5 are implemented. Phase 6 (async prefill, voice-prefix cache, CPU batching) is open.
+
+**Correctness**
+- The batched flow step is bit-identical to solo steps: 16 streams with staggered joins, shuffled slots and order, and pipelining.
+- The scheduler matches the serial runtime bit for bit: 6 concurrent requests on 4 streams, multi-chunk text, mixed voices and seeds.
+- Cancellation, capacity overflow and wait-queue rejection are covered by `test_phonon_batch`.
+- Multi-stream Mimi is as accurate as single-stream Mimi against fp32 CPU, pooled 51 vs 49 dB. It is not bit-identical, because ggml picks other GPU kernels for other shapes.
+- WER is unchanged (1.23%) at 16 concurrent streams.
+
+**Scaling** (31M on RTX A4500, `bench tts`, 30 requests per level)
+- Aggregate throughput: 208× (c=1), 386× (c=4), 467× (c=16).
+- GRPC with 16 streams: 514×.
+- 40M: 162× → 432× at c=16.
+
+**Gates**
+- Concurrency 1 stays within 3% of before (31M −1.7%, 40M −2.8%).
+- No playback stalls at 16 streams.
+- **Missed:** "aggregate RTFX at c=8 ≥ 4× c=1". Measured 2.05× (31M) and 2.29× (40M).
+
+**Why the gate was missed:** the Mimi decoder limits throughput under load. With the decoder skipped, the flow step alone reaches about 880× at 16 streams. The decoder's time is spread over bandwidth-bound passes (GEMMs, elementwise adds, ELU, concats) on 24 kHz activations. Next step: fused CUDA kernels for the SEANet stages, as was done for the flow step.

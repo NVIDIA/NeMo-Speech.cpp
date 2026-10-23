@@ -30,6 +30,19 @@ std::pair<std::string, int> prepare_text_prompt(const std::string& text);
 
 int frame_budget(size_t num_tokens, double frame_rate);
 
+// Post-EOS countdown, as the reference's EosPolicy: after the first EOS frame, `after` more frames.
+struct EosPolicy {
+    int after;
+    int countdown = -1;
+    bool should_stop(bool is_eos) {
+        if (is_eos && countdown < 0) countdown = after;
+        if (countdown < 0) return false;
+        if (countdown == 0) return true;
+        --countdown;
+        return false;
+    }
+};
+
 std::vector<std::string> split_into_best_sentences(
     const UnigramTokenizer& tok, const std::string& text, int max_tokens);
 

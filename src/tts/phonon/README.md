@@ -60,6 +60,14 @@ nemo-speech bench tts --model phonon-31m-en.q8_0.gguf --voice Easton --text "Hel
 phonon-tts --model phonon-31m-en.q8_0.gguf --text "Hello from Phonon." -o hello.wav \
     [--voice NAME] [--lang en|fr|de|es|pt|none] [--seed N] [--temperature T] [--cpu] \
     [--dump-frames FILE] [--replay-noise FILE] [--json FILE]
+
+# Concurrent requests (in-flight batching on the GPU); --check-solo then re-runs every line alone
+# and compares the latents bit for bit
+phonon-tts --model phonon-31m-en.q8_0.gguf --input lines.txt --voice Easton --concurrency 16 \
+    [--max-streams N] [--max-queue N] [--requests N] --check-solo
+
+# Riva gRPC server (SynthesizeOnline streams; concurrent RPCs are batched)
+riva_server --tts.magpie-model phonon-31m-en.q8_0.gguf [--tts.max-streams 16]
 ```
 
 A voice can be given by its full name (`en_us_Easton`) or, when the name is unambiguous, by
@@ -117,6 +125,51 @@ the output does not depend on the seed.
   into its 1x1 output projection. It concatenates the seven adaLN projections of the flow head,
   which all read `silu(y)`, into one matrix.
 
+## In-flight batching (GPU)
+
+On a GPU with the fused CUDA step, concurrent requests share every flow-LM step and every Mimi
+decode (`scheduler.*`). Requests run as streams, each holding one of `max_streams` slots
+(default 16, at most 32; `--tts.max-streams`, `PhononRuntimeConfig::max_streams`). Streams join
+and leave at frame boundaries. Requests beyond the slot count wait in FIFO order;
+`--tts.max-queue N` caps that wait queue and rejects requests past it. `max_streams 1` keeps the
+one-request-at-a-time runtime, and the CPU backend always uses it.
+
+- **Stepper thread.** A request is admitted into a free slot. Each text chunk is prefilled on the
+  single-stream `FlowLm` (the staging sequence, with its voice cache), and its KV rows are copied
+  into the slot on a side stream. Each step then runs every active stream through
+  `FlowBatch`, keeping up to three steps in flight. Every stream draws its own noise, keeps its
+  own EOS countdown and frame budget, and rewinds its own RNG when it stops, exactly as a solo
+  run does.
+- **Batched step kernels.** Each GEMV block loads the inputs of up to 8 streams and reads each
+  weight once for all of them. With 4 or more streams, each warp computes several rows to
+  amortize that load. Every multiply-add is explicitly rounded, and a stream's dot products use
+  the same lane split and reduction tree whatever the group size. A stream's latents and EOS
+  logits are therefore **bit-identical** to running it alone, which `test_phonon_batch` checks
+  against the serial runtime.
+- **Codec thread.** One thread decodes many streams per Mimi call. `MimiDecoder` slots gather
+  each stream's conv/convtr state and KV ring plane, and scatter them back after the call.
+  Streams still waiting for their first audio are decoded first, one frame each; after that, up
+  to 4 frames per stream per call. This audio is not bit-identical to single-stream decoding,
+  because ggml picks other GPU kernels for other shapes. Both are about 50 dB from an fp32 CPU
+  decode.
+- **Delivery.** PCM goes to each request's own thread, which runs its callback, so a slow
+  client cannot stall the shared threads. `ttfa_ms` includes the wait for a slot (`queue_ms`).
+
+**Memory at 16 streams:**
+
+| Part | 31m | 40m |
+|---|---|---|
+| Flow KV slots | 240 MiB | 360 MiB |
+| Mimi slot state | 69 MiB | 69 MiB |
+| Shared Mimi compute buffer | 265 MiB | 265 MiB |
+| Peak GPU memory (whole process) | 0.93 GiB | 1.05 GiB |
+
+For comparison, peak GPU memory with `max_streams 1` is 0.48 GiB.
+
+Under load, throughput is limited by the Mimi decoder. Its kernels (GEMMs, and elementwise
+adds/ELU/concats over 24 kHz activations) take about as much GPU time as the batched flow
+step: with the decoder skipped, 16 streams of 31m reach about 880x RTF.
+
 ## Parity with the reference
 
 - **Normalizer** (`normalize.*`): an exact port of `ptts::preprocess`, with Unicode property
@@ -154,6 +207,7 @@ the output does not depend on the seed.
 | `phonon_normalize_kat` | 868 `normalize_text` known answers (`tests/cpp/tts/data/phonon/normalize_kat.tsv`): every language, the `default`/`all`/`none` rule sets, and invalid UTF-8 |
 | `phonon_text` | `prepare_text_prompt` and `frame_budget` (mirroring the xn-ptts unit tests), and `UnigramTokenizer` on a tiny vocabulary (results verified with HF `tokenizers`) |
 | `phonon_runtime` | Runs only when `NEMO_SPEECH_TEST_PHONON_GGUF` is set (exit 77 skips it otherwise). Checks voice lookup, tokenizer ids against HF, planning, and seeded CPU synthesis: repeatable, finite, non-silent, whole frames, and seed-independent at T=0 |
+| `phonon_batch` | Needs the GGUF variable and a CUDA GPU (exit 77 skips it otherwise). Checks that 16 batched flow streams (staggered joins, shuffled slots and order, pipelined) are bit-identical to solo steps; that multi-stream Mimi is as accurate as single-stream Mimi against fp32 CPU; and that the scheduler matches the serial runtime bit for bit (6 concurrent requests on 4 streams, multi-chunk text, mixed voices and seeds). Also covers cancellation, KV-capacity failures that stay isolated, and wait-queue rejection |
 
 `tests/conversion/phonon_converter_test.py` covers the converter contract: detection, outtypes,
 config validation, conv layouts, `sin_embedding`, and the voice catalog. When

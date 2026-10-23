@@ -7,9 +7,14 @@
 //     each stream alone through the single-stream FlowLm;
 //   * MimiDecoder with slots: several streams decoded per call give the same sample counts as the
 //     single-stream decoder and are as accurate against an fp32 CPU decode of the same latents
-//     (within 3 dB SNR). The audio is not bit-identical: ggml picks other GPU kernels (tensor-core
-//     precision) for other matrix shapes, and the single-stream GPU decode itself is only ~40-55 dB
-//     from fp32.
+//     (pooled SNR within 3 dB, every stream above 40 dB). The audio is not bit-identical: ggml
+//     picks other GPU kernels (tensor-core precision) for other matrix shapes, and either GPU
+//     decode is only ~40-56 dB from fp32, varying by stream;
+//   * the scheduler (PhononRuntime with max_streams > 1): more concurrent requests than streams,
+//     multi-chunk text, mixed voices and seeds give latents bit-identical to the serial runtime
+//     (max_streams = 1) and the same sample counts; a cancelled request stops early without
+//     disturbing the others; a sequence that does not fit the KV capacity fails alone; a full wait
+//     queue rejects requests.
 //
 // Needs a Phonon GGUF (NEMO_SPEECH_TEST_PHONON_GGUF or the first argument) and a CUDA GPU with the
 // fused flow step. Exits 77 (skipped) otherwise.
@@ -24,10 +29,12 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "tts/phonon/model.h"
 #include "tts/phonon/rng.h"
+#include "tts/phonon/runtime.h"
 
 namespace {
 
@@ -58,6 +65,38 @@ prime(const phonon::Model& m, phonon::FlowLm& staging, const Stream& s) {
     const std::vector<float> emb = m.voice_embedding(s.voice);
     staging.prefill_embeddings(emb.data(), m.voice_frames(s.voice), 0);
     staging.prefill_tokens(s.tokens, m.voice_frames(s.voice));
+}
+
+struct Out {
+    std::vector<float> latents;  // per frame: latent then EOS logit
+    size_t samples = 0;
+    phonon::PhononSynthesisStats st;
+    std::string error;
+};
+
+Out
+synth(phonon::PhononRuntime& rt, const std::string& text, const std::string& voice, uint64_t seed,
+      size_t cancel_after = 0) {
+    Out o;
+    phonon::PhononSynthesisOptions opts;
+    opts.voice = voice;
+    opts.seed = seed;
+    const int ldim = rt.model().hparams().ldim;
+    try {
+        o.st = rt.synthesize(
+            text, opts,
+            [&](const float*, size_t n) {
+                o.samples += n;
+                return cancel_after == 0 || o.samples < cancel_after;
+            },
+            [&](int, int, const float* lat, float eos) {
+                o.latents.insert(o.latents.end(), lat, lat + ldim);
+                o.latents.push_back(eos);
+            });
+    } catch (const std::exception& e) {
+        o.error = e.what();
+    }
+    return o;
 }
 
 double
@@ -301,7 +340,9 @@ main(int argc, char** argv) {
     co.use_gpu = false;
     auto cpu_model = phonon::Model::load(path, co);
     phonon::MimiDecoder cpu(*cpu_model);
-    bool lengths = true, accurate = true;
+    bool lengths = true;
+    double floor_db = 1e9;
+    std::vector<float> all_cpu, all_single, all_multi;
     for (int i = 0; i < kMimiStreams; ++i) {
         std::vector<float> want;
         cpu.reset();
@@ -318,10 +359,104 @@ main(int argc, char** argv) {
         std::printf("  mimi stream %d: SNR vs fp32 CPU %.1f dB single-stream, %.1f dB multi-stream; %.1f dB "
                     "between them\n",
                     i, single, many, snr_db(ref[i], got[i]));
-        accurate = accurate && many >= single - 3.0;
+        floor_db = std::min(floor_db, many);
+        all_cpu.insert(all_cpu.end(), want.begin(), want.end());
+        all_single.insert(all_single.end(), ref[i].begin(), ref[i].end());
+        all_multi.insert(all_multi.end(), got[i].begin(), got[i].end());
     }
     expect(lengths, "multi-stream Mimi sample counts match");
-    expect(accurate, "multi-stream Mimi is as accurate as single-stream Mimi (within 3 dB vs fp32 CPU)");
+    const double pooled_single = snr_db(all_cpu, all_single), pooled_multi = snr_db(all_cpu, all_multi);
+    char msg[160];
+    std::snprintf(msg, sizeof(msg),
+                  "multi-stream Mimi is as accurate as single-stream Mimi vs fp32 CPU (pooled %.1f vs %.1f dB, "
+                  "worst stream %.1f dB)",
+                  pooled_multi, pooled_single, floor_db);
+    expect(pooled_multi >= pooled_single - 3.0 && floor_db >= 40.0, msg);
+    // Scheduler vs the serial runtime.
+    {
+        const std::string long_text =
+            "In-flight batching lets many requests share every step of the model. Each stream keeps its "
+            "own slot, position and noise. Streams join and leave at step boundaries, and requests beyond "
+            "the slot count wait in order. The audio of every stream stays the same as when it runs alone.";
+        struct Req {
+            std::string text, voice;
+            uint64_t seed;
+        };
+        const auto& names = model->voice_names();
+        const std::vector<Req> reqs = {
+            {long_text, names[0], 11},           {texts[1], names[1 % names.size()], 12},
+            {texts[3], names[2 % names.size()], 13}, {long_text, names[1 % names.size()], 14},
+            {texts[4], names[0], 15},            {texts[0], names[2 % names.size()], 16},
+        };
+        phonon::PhononRuntimeConfig sc;
+        sc.model_path = path;
+        sc.max_streams = 1;
+        phonon::PhononRuntime serial(sc);
+        sc.max_streams = 4;
+        phonon::PhononRuntime batched(sc);
+        expect(serial.max_streams() == 1 && batched.max_streams() == 4, "runtime stream counts");
+        std::vector<Out> want, got(reqs.size());
+        for (const Req& r : reqs) want.push_back(synth(serial, r.text, r.voice, r.seed));
+        std::vector<std::thread> th;
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            th.emplace_back([&, i] { got[i] = synth(batched, reqs[i].text, reqs[i].voice, reqs[i].seed); });
+        }
+        for (auto& t : th) t.join();
+        int same = 0, chunks = 0;
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            const bool ok = got[i].error.empty() && got[i].latents == want[i].latents && got[i].samples == want[i].samples;
+            if (!ok) {
+                std::printf("  request %zu: error '%s', frames %zu vs %zu, samples %zu vs %zu\n", i, got[i].error.c_str(),
+                            got[i].latents.size(), want[i].latents.size(), got[i].samples, want[i].samples);
+            }
+            same += ok;
+            chunks = std::max(chunks, got[i].st.chunks);
+        }
+        expect(chunks > 1, "a request spans several text chunks (" + std::to_string(chunks) + ")");
+        expect(same == (int)reqs.size(), "6 concurrent requests on 4 streams match the serial runtime bit for bit (" +
+                                             std::to_string(same) + "/6)");
+
+        // Cancellation: one request stops after its first audio; a concurrent one is unaffected.
+        Out cancelled, other;
+        std::thread a([&] { cancelled = synth(batched, long_text, names[0], 11, 1); });
+        std::thread b([&] { other = synth(batched, reqs[1].text, reqs[1].voice, reqs[1].seed); });
+        a.join();
+        b.join();
+        expect(cancelled.error.empty() && cancelled.st.cancelled && cancelled.samples < want[0].samples,
+               "a cancelled request stops early");
+        expect(other.latents == want[1].latents, "a concurrent request is unaffected by the cancellation");
+
+        // KV capacity: the long chunk does not fit 256 rows and fails alone.
+        phonon::PhononRuntimeConfig small = sc;
+        small.kv_capacity = 256;
+        phonon::PhononRuntime tight(small);
+        Out too_long, fits;
+        std::thread c([&] { too_long = synth(tight, long_text, names[0], 1); });
+        std::thread d([&] { fits = synth(tight, "Hi.", names[0], 1); });
+        c.join();
+        d.join();
+        expect(!too_long.error.empty() && fits.error.empty() && fits.samples > 0,
+               "a sequence over the KV capacity fails without failing others (" + too_long.error + ")");
+
+        // Wait queue: 2 streams and 1 waiting request; of 5 concurrent requests at least one is rejected.
+        phonon::PhononRuntimeConfig q = sc;
+        q.max_streams = 2;
+        q.max_queue = 1;
+        phonon::PhononRuntime queued(q);
+        std::vector<Out> outs(5);
+        std::vector<std::thread> qt;
+        for (int i = 0; i < 5; ++i) qt.emplace_back([&, i] { outs[i] = synth(queued, long_text, names[0], 20 + i); });
+        for (auto& t : qt) t.join();
+        int rejected = 0, done = 0;
+        for (const Out& o : outs) {
+            rejected += o.error.find("too many requests") != std::string::npos;
+            done += o.error.empty() && o.samples > 0;
+        }
+        expect(rejected >= 1 && done >= 3 && rejected + done == 5,
+               "a full wait queue rejects requests (" + std::to_string(rejected) + " rejected, " + std::to_string(done) +
+                   " done)");
+    }
+
     std::printf("flow batch state %.1f MiB, Mimi multi-slot state %.1f MiB, compute %.1f MiB\n",
                 batch->state_bytes() / 1048576.0, multi.state_bytes() / 1048576.0,
                 multi.compute_bytes() / 1048576.0);

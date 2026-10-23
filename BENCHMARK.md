@@ -154,6 +154,28 @@ the reference runtime [xn-ptts](https://github.com/gradium-ai/xn-ptts).
 | 40M | NeMo-Speech.cpp (Q8_0) | **1.9** · 2.6 | **167.2×** | 1.23% |
 | 40M | xn-ptts (BF16) | 3.6 · 3.7 | 38.7× | 1.23% |
 
+### Concurrent requests (in-flight batching, RTX A4500)
+
+Concurrent requests share every flow-LM step and Mimi decode, with up to 16 streams by default.
+Every request's latents are bit-identical to running it alone, and every level shows zero
+output mismatches.
+
+| Model | Concurrent requests | Aggregate throughput (RTFX) | Per-request RTFX (mean) | Time to first audio (ms)<br>avg · p95 |
+|---|:---:|:---:|:---:|:---:|
+| 31M | 1 | 208.3× | 208.1× | 1.6 · 2.3 |
+| 31M | 4 | 385.7× | 98.2× | 3.8 · 7.2 |
+| 31M | 16 | **466.7×** | 40.8× | 11.6 · 15.9 |
+| 40M | 1 | 162.0× | 161.7× | 2.0 · 3.0 |
+| 40M | 4 | 316.0× | 80.4× | 4.3 · 8.3 |
+| 40M | 16 | **431.5×** | 30.4× | 14.7 · 20.0 |
+
+Through the Riva gRPC server, with 16 parallel `SynthesizeOnline` streams of 31M measured by the
+client:
+- aggregate throughput 514× RTF;
+- time to first audio 13.1 ms on average;
+- every stream stays ahead of real-time playback (at least 58 ms of slack);
+- WER unchanged at 1.23%.
+
 ### CPU
 
 AMD Ryzen 9 7900, the RTX A4500 host's CPU. NeMo-Speech.cpp uses its default split (6 threads
@@ -269,4 +291,8 @@ nemo-speech bench tts --text-file english-first10.txt --model phonon-31m-en.q8_0
 phonon-tts --model phonon-31m-en.q8_0.gguf --input english-first10.txt --voice Easton \
   --warmup 2 --passes 3 --out-dir audio/ [--cpu]
 python scripts/tts/eval_tts_wer.py --audio-dir audio/ --refs english-first10.txt
+
+# Concurrent requests: 30 requests (the 10 lines x 3) per level
+nemo-speech bench tts --text-file english-first10.txt --model phonon-31m-en.q8_0.gguf \
+  --voice Easton -c 1,4,16 -n 3 --warmup 2 --device cuda
 ```

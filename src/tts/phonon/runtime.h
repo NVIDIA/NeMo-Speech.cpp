@@ -21,6 +21,7 @@ class Model;
 class FlowLm;
 class MimiDecoder;
 struct ChunkPlan;
+class Scheduler;
 
 // True when `path` is a GGUF whose general.architecture is "phonon".
 bool is_phonon_gguf(const std::string& path);
@@ -33,6 +34,10 @@ struct PhononRuntimeConfig {
     int codec_threads = 0;
     int kv_capacity = 1280;
     int codec_min_batch = 0;  // frames per Mimi decode after the first audio; 0 = auto
+    // GPU: concurrent requests stepped together (in-flight batching), up to 32; 1 runs requests
+    // one at a time. Requests beyond it wait for a free stream (max_queue: 0 = no limit).
+    int max_streams = 16;
+    int max_queue = 0;
     bool verbose = false;
 };
 
@@ -47,6 +52,7 @@ struct PhononSynthesisOptions {
 struct PhononSynthesisStats {
     double ttfa_ms = 0.0;
     double total_ms = 0.0;
+    double queue_ms = 0.0;  // in-flight batching: wait for a free stream
     double prep_ms = 0.0;
     double flow_ms = 0.0;
     double codec_ms = 0.0;
@@ -73,6 +79,8 @@ class PhononRuntime {
     const std::vector<std::string>& voice_names() const;
     const std::string& model_name() const;
     const Model& model() const { return *model_; }
+    // Concurrent requests batched together (1 when requests run one at a time).
+    int max_streams() const;
     std::string default_voice() const;
     int find_voice(const std::string& name) const;  // -1 if unknown or ambiguous
     const std::vector<std::string>& languages() const;
@@ -98,6 +106,7 @@ class PhononRuntime {
     std::unique_ptr<Model> model_;
     std::unique_ptr<FlowLm> flow_;
     std::unique_ptr<MimiDecoder> mimi_;
+    std::unique_ptr<Scheduler> scheduler_;  // GPU in-flight batching (uses flow_ for prefill)
     std::mutex mutex_;
     int primed_voice_ = -1;
     int voice_rows_ = 0;

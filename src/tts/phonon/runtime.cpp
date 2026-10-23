@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "phonon/runtime.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <condition_variable>
 #include <deque>
 #include <future>
@@ -12,6 +14,7 @@
 
 #include "phonon/model.h"
 #include "phonon/rng.h"
+#include "phonon/scheduler.h"
 #include "phonon/text.h"
 
 namespace nemo_speech::tts::phonon {
@@ -25,19 +28,6 @@ ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-// Post-EOS countdown, as the reference's EosPolicy.
-struct EosPolicy {
-    int after;
-    int countdown = -1;
-    bool should_stop(bool is_eos) {
-        if (is_eos && countdown < 0) countdown = after;
-        if (countdown < 0) return false;
-        if (countdown == 0) return true;
-        --countdown;
-        return false;
-    }
-};
-
 }  // namespace
 
 PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
@@ -49,7 +39,25 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
     mo.verbose = cfg.verbose;
     model_ = Model::load(cfg.model_path, mo);
     flow_ = std::make_unique<FlowLm>(*model_, cfg.kv_capacity);
-    mimi_ = std::make_unique<MimiDecoder>(*model_);
+    if (model_->is_gpu() && cfg.max_streams > 1) {
+        const int n = std::min(cfg.max_streams, 32);
+        if (auto batch = FlowBatch::create(*model_, cfg.kv_capacity, n)) {
+            auto mimi = std::make_unique<MimiDecoder>(*model_, n);
+            SchedulerConfig sc;
+            sc.max_queue = cfg.max_queue;
+            sc.codec_min_batch = cfg.codec_min_batch > 0 ? cfg.codec_min_batch : 4;
+            sc.verbose = cfg.verbose;
+            if (cfg.verbose) {
+                std::fprintf(stderr,
+                             "phonon: in-flight batching, %d streams: flow KV %.1f MiB, Mimi state %.1f MiB, "
+                             "Mimi compute %.1f MiB\n",
+                             n, batch->state_bytes() / 1048576.0, mimi->state_bytes() / 1048576.0,
+                             mimi->compute_bytes() / 1048576.0);
+            }
+            scheduler_ = std::make_unique<Scheduler>(*model_, *flow_, std::move(batch), std::move(mimi), sc);
+        }
+    }
+    if (!scheduler_) mimi_ = std::make_unique<MimiDecoder>(*model_);
     if (!model_->is_gpu()) executor_ = std::thread([this] { executor_loop(); });
 }
 
@@ -76,6 +84,11 @@ PhononRuntime::executor_loop() {
         task();
         lk.lock();
     }
+}
+
+int
+PhononRuntime::max_streams() const {
+    return scheduler_ ? scheduler_->max_streams() : 1;
 }
 
 int
@@ -150,6 +163,16 @@ PhononSynthesisStats
 PhononRuntime::synthesize_chunks(
     const std::vector<ChunkPlan>& chunks, const PhononSynthesisOptions& opts,
     const PcmCallback& on_pcm, const FrameCallback& on_frame) {
+    if (scheduler_) {
+        const std::string voice_name = opts.voice.empty() ? default_voice() : opts.voice;
+        const int voice = model_->find_voice(voice_name);
+        if (voice < 0) {
+            std::string known;
+            for (const std::string& n : model_->voice_names()) known += (known.empty() ? "" : ", ") + n;
+            throw std::invalid_argument("unknown voice '" + voice_name + "'; known voices: " + known);
+        }
+        return scheduler_->run(chunks, voice, opts, on_pcm, on_frame);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (!executor_.joinable()) return synthesize_locked(chunks, opts, on_pcm, on_frame);
     std::packaged_task<PhononSynthesisStats()> task(

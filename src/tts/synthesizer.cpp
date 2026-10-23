@@ -69,6 +69,8 @@ phonon_config(const MagpieRuntimeConfig& runtime) {
     config.use_gpu = !runtime.magpie_cpu;
     config.flow_threads = runtime.threads;
     config.codec_threads = runtime.codec_threads;
+    config.max_streams = runtime.max_streams;
+    config.max_queue = runtime.max_queue;
     config.verbose = runtime.verbose;
     return config;
 }
