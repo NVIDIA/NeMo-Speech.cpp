@@ -363,7 +363,7 @@ Model::voice_embedding(int index) const {
 }
 
 Graph::~Graph() {
-    if (alloc) ggml_gallocr_free(alloc);
+    if (alloc && owns_alloc) ggml_gallocr_free(alloc);
     if (ctx) ggml_free(ctx);
 }
 
@@ -379,6 +379,18 @@ bool
 Graph::allocate(ggml_backend_t backend) {
     alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     return ggml_gallocr_alloc_graph(alloc, gf);
+}
+
+bool
+Graph::allocate_shared(ggml_gallocr_t shared) {
+    alloc = shared;
+    owns_alloc = false;
+    return ggml_gallocr_alloc_graph(alloc, gf);
+}
+
+size_t
+Graph::buffer_bytes() const {
+    return alloc && owns_alloc ? ggml_gallocr_get_buffer_size(alloc, 0) : 0;
 }
 
 StateBuffer::~StateBuffer() {

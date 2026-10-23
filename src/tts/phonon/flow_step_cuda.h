@@ -7,7 +7,8 @@
 // GEMVs read q8_0/f16/f32 weights straight from the ggml buffers with layer-norm/modulate
 // prologues and bias/residual/activation/gate epilogues, and a per-head attention kernel applies
 // RoPE, appends this frame's K/V to the same f16 cache the ggml prefill fills, and attends over
-// rows [0, pos]. Per step: one graph launch, one synchronization.
+// rows [0, pos]. Per step: one graph launch, one synchronization. One step can serve many
+// independent streams (in-flight batching), each with its own KV slot and position.
 #pragma once
 
 #include <ggml.h>
@@ -22,21 +23,48 @@ class Model;
 class CudaFlowStep {
    public:
     virtual ~CudaFlowStep() = default;
-    // Same contract as FlowLm::step: KV holds rows [0, pos); writes latent [ldim] and returns the
-    // raw EOS logit. The previous latent lives in `prev` (shared with the ggml path).
-    virtual float step(int pos, const float* noise, float* latent) = 0;
-    // Pipelined form: queue a step (conditioned on the latent of the previous queued step, which
-    // stays on the device) and later collect results in submission order. At most slots() steps
-    // may be outstanding.
+    // Steps that may be queued ahead of collection, and streams per step.
     virtual int slots() const = 0;
-    virtual void submit(int pos, const float* noise) = 0;
-    virtual float collect(float* latent) = 0;
+    virtual int max_batch() const = 0;
+    virtual int pending() const = 0;
+    // Queue one step for n streams: stream b samples KV row pos[b] of cache slot slot[b] (the
+    // slot holds rows [0, pos[b])) with the already scaled noise[b * ldim ...], conditioned on the
+    // slot's previous latent, which stays on the device. Slots must be distinct within a step.
+    virtual void submit(int n, const int* slot, const int* pos, const float* noise) = 0;
+    // Results of the oldest queued step, in its stream order: latents [n * ldim] and raw EOS
+    // logits [n]. Returns n.
+    virtual int collect(float* latents, float* eos) = 0;
+    // Start `slot` on a new sequence: KV rows [0, rows) of every layer come from a single-sequence
+    // f16 cache (k/v [head_dim, cap, heads] on the same device) and its next step is conditioned
+    // on the BOS latent. No queued step may still use `slot`. The copies run right away on a side
+    // stream; steps submitted later are ordered after them.
+    virtual void start_slot(
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows) = 0;
+    // Wait for the last start_slot copies (before overwriting their source).
+    virtual void wait_copies() = 0;
+    virtual void synchronize() = 0;
+
+    // Single-stream forms (slot 0), the contract of FlowLm::step / submit / collect.
+    float step(int pos, const float* noise, float* latent) {
+        submit(pos, noise);
+        return collect(latent);
+    }
+    void submit(int pos, const float* noise) {
+        const int slot = 0;
+        submit(1, &slot, &pos, noise);
+    }
+    float collect(float* latent) {
+        float eos = 0.0f;
+        collect(latent, &eos);
+        return eos;
+    }
 };
 
 // nullptr when CUDA is unavailable, the model is not on a CUDA backend, or a weight/cache type is
-// not supported by the fused kernels.
+// not supported by the fused kernels. k/v: per layer [head_dim, capacity, heads, n_slots] f16;
+// prev: [ldim, n_slots] f32.
 std::unique_ptr<CudaFlowStep> make_cuda_flow_step(
     const Model& model, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
-    const std::vector<ggml_tensor*>& v, int capacity);
+    const std::vector<ggml_tensor*>& v, int capacity, int n_slots = 1, int max_batch = 1);
 
 }  // namespace nemo_speech::tts::phonon

@@ -216,3 +216,9 @@ add_executable(test_phonon_runtime test_phonon_runtime.cpp)
 target_link_libraries(test_phonon_runtime PRIVATE nemo_speech_tts)
 add_test(NAME phonon_runtime COMMAND test_phonon_runtime)
 set_tests_properties(phonon_runtime PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+# In-flight batching blocks on the GPU (same GGUF variable; skipped without a model or a GPU).
+add_executable(test_phonon_batch test_phonon_batch.cpp)
+target_link_libraries(test_phonon_batch PRIVATE nemo_speech_tts)
+add_test(NAME phonon_batch COMMAND test_phonon_batch)
+set_tests_properties(phonon_batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)

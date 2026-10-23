@@ -336,4 +336,69 @@ FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
     return eos;
 }
 
+FlowBatch::FlowBatch(const Model& model) : model_(model) {}
+
+std::unique_ptr<FlowBatch>
+FlowBatch::create(const Model& model, int capacity, int n_slots) {
+#if defined(PHONON_CUDA_STEP)
+    if (!model.is_gpu() || n_slots < 1) return nullptr;
+    const Hparams& h = model.hparams();
+    std::unique_ptr<FlowBatch> fb(new FlowBatch(model));
+    fb->capacity_ = (capacity + kKvAlign - 1) / kKvAlign * kKvAlign;
+    fb->n_slots_ = n_slots;
+    fb->state_.init(2 * h.n_layers + 1);
+    for (int l = 0; l < h.n_layers; ++l) {
+        fb->k_.push_back(ggml_new_tensor_4d(fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
+        fb->v_.push_back(ggml_new_tensor_4d(fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
+    }
+    fb->prev_ = ggml_new_tensor_2d(fb->state_.ctx, GGML_TYPE_F32, h.ldim, n_slots);
+    fb->state_.allocate(model.flow_backend());
+    fb->step_ = make_cuda_flow_step(model, fb->prev_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
+    if (!fb->step_) return nullptr;
+    return fb;
+#else
+    (void)model;
+    (void)capacity;
+    (void)n_slots;
+    return nullptr;
+#endif
+}
+
+FlowBatch::~FlowBatch() = default;
+
+int
+FlowBatch::pipeline_depth() const {
+    return step_->slots();
+}
+
+int
+FlowBatch::pending() const {
+    return step_->pending();
+}
+
+void
+FlowBatch::start(int slot, const FlowLm& staging, int rows) {
+    step_->start_slot(slot, staging.k_cache(), staging.v_cache(), rows);
+}
+
+void
+FlowBatch::wait_staging() {
+    step_->wait_copies();
+}
+
+void
+FlowBatch::submit(int n, const int* slot, const int* pos, const float* noise) {
+    step_->submit(n, slot, pos, noise);
+}
+
+int
+FlowBatch::collect(float* latents, float* eos) {
+    return step_->collect(latents, eos);
+}
+
+size_t
+FlowBatch::state_bytes() const {
+    return state_.buffer ? ggml_backend_buffer_get_size(state_.buffer) : 0;
+}
+
 }  // namespace nemo_speech::tts::phonon

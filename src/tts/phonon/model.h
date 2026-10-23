@@ -195,17 +195,22 @@ class Model {
 };
 
 // A ggml graph with its own allocator; fixed-shape graphs are built and allocated once and then
-// recomputed with fresh inputs.
+// recomputed with fresh inputs. A graph may instead use an allocator shared with other graphs
+// (`owns_alloc` false); it must then be re-allocated before each compute that follows another
+// graph's.
 struct Graph {
     ggml_context* ctx = nullptr;
     ggml_cgraph* gf = nullptr;
     ggml_gallocr_t alloc = nullptr;
+    bool owns_alloc = true;
     Graph() = default;
     Graph(const Graph&) = delete;
     Graph& operator=(const Graph&) = delete;
     ~Graph();
     void init(size_t max_nodes);
     bool allocate(ggml_backend_t backend);
+    bool allocate_shared(ggml_gallocr_t shared);
+    size_t buffer_bytes() const;
 };
 
 // Persistent backend tensors owned together (states).
@@ -247,6 +252,9 @@ class FlowLm {
     float collect(float* latent);
     // KV length bucket for a sequence that reaches `needed` rows.
     int bucket(int needed) const;
+    // Per-layer KV caches [head_dim, capacity, heads] (a FlowBatch slot starts from them).
+    const std::vector<ggml_tensor*>& k_cache() const { return k_; }
+    const std::vector<ggml_tensor*>& v_cache() const { return v_; }
 
    private:
     struct StepGraph;
@@ -267,35 +275,93 @@ class FlowLm {
     int sync_pos_ = 0, sync_n_kv_ = 0;
 };
 
-// Streaming Mimi decoder state and per-batch-size decode graphs.
+// The flow-LM state of many concurrent streams on the GPU (in-flight batching): one KV slot and
+// previous latent per stream, stepped together by the fused CUDA step. A stream starts from the
+// voice and text prefix of a single-stream FlowLm (the staging sequence), copied into its slot.
+class FlowBatch {
+   public:
+    // nullptr unless the fused CUDA flow step is available.
+    static std::unique_ptr<FlowBatch> create(const Model& model, int capacity, int n_slots);
+    ~FlowBatch();
+
+    int n_slots() const { return n_slots_; }
+    int capacity() const { return capacity_; }
+    int pipeline_depth() const;
+    int pending() const;
+    // Start `slot` (no queued step may use it) on a sequence whose KV rows [0, rows) are those of
+    // `staging`; its next step is conditioned on BOS.
+    void start(int slot, const FlowLm& staging, int rows);
+    // Wait until the last start() no longer reads the staging caches.
+    void wait_staging();
+    // Queue one step for n streams (distinct slots): stream b samples row pos[b] of slot slot[b]
+    // with noise [b * ldim ...]. collect() returns the oldest step's latents [n * ldim] and EOS
+    // logits [n] in the same order, and n.
+    void submit(int n, const int* slot, const int* pos, const float* noise);
+    int collect(float* latents, float* eos);
+    size_t state_bytes() const;
+
+   private:
+    explicit FlowBatch(const Model& model);
+
+    const Model& model_;
+    int capacity_ = 0;
+    int n_slots_ = 0;
+    StateBuffer state_;
+    std::vector<ggml_tensor*> k_;  // [head_dim, capacity, heads, n_slots]
+    std::vector<ggml_tensor*> v_;
+    ggml_tensor* prev_ = nullptr;  // [ldim, n_slots]
+    std::unique_ptr<CudaFlowStep> step_;
+};
+
+// Streaming Mimi decoder state and decode graphs. With one slot it decodes a single stream, up to
+// kMaxBatch consecutive frames per call. With n_slots > 1 it holds the streaming state of that many
+// independent streams and decodes `frames` (<= kMaxStreamFrames) frames of several streams in one
+// call (in-flight batching); each stream's state is gathered from and scattered back to its slot.
 class MimiDecoder {
    public:
-    explicit MimiDecoder(const Model& model);
+    explicit MimiDecoder(const Model& model, int n_slots = 1);
     ~MimiDecoder();
 
-    void reset();
-    // Decode `frames` latents [frames, ldim] (frame-major) into frames * frame_samples PCM samples.
+    int n_slots() const { return n_slots_; }
+    void reset();  // every slot
+    void reset(int slot);
+    // Single stream (slot 0): decode `frames` latents [frames, ldim] (frame-major) into
+    // frames * frame_samples PCM samples.
     void decode(const float* latents, int frames, float* pcm);
+    // n streams: latents [n][frames][ldim] for slots[0..n), pcm [n][frames * frame_samples].
+    void decode(int n, const int* slots, const float* latents, int frames, float* pcm);
+    size_t state_bytes() const;
+    size_t compute_bytes() const;
     static constexpr int kMaxBatch = 16;
+    static constexpr int kMaxStreamFrames = 4;
 
    private:
     struct DecodeGraph;
     DecodeGraph& graph_for(int frames);
+    DecodeGraph& batch_graph_for(int streams, int frames);
 
     const Model& model_;
+    int n_slots_ = 1;
     StateBuffer state_;
-    std::vector<ggml_tensor*> cache_k_;
+    std::vector<ggml_tensor*> cache_k_;  // [hd, ring, H] or, batched, [hd, ring, H, n_slots + 1]
     std::vector<ggml_tensor*> cache_v_;
+    // Conv/convtr state: one stream's tensors, or, batched, [elements, n_slots + 1] arenas (the
+    // extra slot absorbs padding streams).
     ggml_tensor* up_partial_ = nullptr;
     ggml_tensor* init_prev_ = nullptr;
     std::vector<ggml_tensor*> stage_partial_;
     std::vector<ggml_tensor*> stage_prev_;
     ggml_tensor* final_prev_ = nullptr;
     std::vector<std::unique_ptr<DecodeGraph>> graphs_;
-    int64_t steps_done_ = 0;  // transformer steps decoded since the last reset
-    int ring_ = 0;            // KV ring slots
-    int ring_head_ = 0;
-    std::vector<int64_t> ring_step_;  // step held by each ring slot, -1 if empty
+    std::map<std::pair<int, int>, std::unique_ptr<DecodeGraph>> batch_graphs_;
+    ggml_gallocr_t shared_alloc_ = nullptr;  // batched graphs share one compute buffer
+    size_t shared_bytes_ = 0;
+    int ring_ = 0;  // KV ring slots
+    // Per slot: transformer steps decoded since the last reset, ring head, and the step held by
+    // each ring slot (-1 if empty).
+    std::vector<int64_t> steps_done_;
+    std::vector<int> ring_head_;
+    std::vector<std::vector<int64_t>> ring_step_;
 };
 
 }  // namespace nemo_speech::tts::phonon
