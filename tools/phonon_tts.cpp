@@ -30,18 +30,22 @@ namespace {
 
 void
 usage() {
-    fprintf(stderr,
-            "usage: phonon-tts --model M.gguf (--text TEXT | --input LINES.txt) [-o out.wav | --out-dir DIR]\n"
-            "  [--voice NAME] [--lang en] [--seed N] [--temperature T] [--cpu] [--gpu N]\n"
-            "  [--flow-threads N] [--codec-threads N] [--codec-min-batch N] [--warmup N] [--passes N]\n"
-            "  [--dump-frames FILE] [--replay-noise FILE] [--json FILE] [--verbose]\n"
-            "  [--concurrency N [--requests N] [--max-streams N] [--max-queue N] [--check-solo]]\n");
+    fprintf(
+        stderr,
+        "usage: phonon-tts --model M.gguf (--text TEXT | --input LINES.txt) [-o out.wav | "
+        "--out-dir DIR]\n"
+        "  [--voice NAME] [--lang en] [--seed N] [--temperature T] [--cpu] [--gpu N]\n"
+        "  [--flow-threads N] [--codec-threads N] [--codec-min-batch N] [--warmup N] [--passes N]\n"
+        "  [--dump-frames FILE] [--replay-noise FILE] [--json FILE] [--verbose]\n"
+        "  [--concurrency N [--requests N] [--max-streams N] [--max-queue N] [--check-solo]\n"
+        "   [--riva-compat [--throttle-ms N] [--offset-ms N]]]\n");
 }
 
 void
 write_wav(const std::string& path, const std::vector<float>& pcm, int rate) {
     std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot write " + path);
+    if (!f)
+        throw std::runtime_error("cannot write " + path);
     auto u32 = [&](uint32_t v) { f.write((const char*)&v, 4); };
     auto u16 = [&](uint16_t v) { f.write((const char*)&v, 2); };
     const uint32_t data = (uint32_t)pcm.size() * 2;
@@ -100,7 +104,10 @@ struct Result {
     std::vector<float> pcm;
     std::vector<float> latents;  // per frame: latent [ldim] then the EOS logit
     std::vector<double> gaps;    // ms between consecutive PCM callbacks
+    size_t callbacks = 0;
     double min_slack_ms = 1e30;  // playback from the first PCM: audio ahead of the clock
+    double ttfa_ms = 0.0;     // client side: call to first PCM (includes any wait for the runtime)
+    double latency_ms = 0.0;  // client side: call to return
 };
 
 Result
@@ -110,26 +117,32 @@ run_one(PhononRuntime& rt, const std::string& text, const PhononSynthesisOptions
     const double rate = rt.sample_rate();
     Clock::time_point first, last;
     double delivered = 0.0;  // ms of audio received
+    const auto t0 = Clock::now();
     r.st = rt.synthesize(
         text, opts,
         [&](const float* x, size_t n) {
             const auto now = Clock::now();
             if (delivered == 0.0) {
                 first = now;
+                r.ttfa_ms = ms_between(t0, now);
             } else {
                 r.gaps.push_back(ms_between(last, now));
                 r.min_slack_ms = std::min(r.min_slack_ms, delivered - ms_between(first, now));
             }
             last = now;
+            ++r.callbacks;
             delivered += 1e3 * n / rate;
-            if (keep) r.pcm.insert(r.pcm.end(), x, x + n);
+            if (keep)
+                r.pcm.insert(r.pcm.end(), x, x + n);
             return true;
         },
         [&](int, int, const float* lat, float eos) {
-            if (!keep) return;
+            if (!keep)
+                return;
             r.latents.insert(r.latents.end(), lat, lat + ldim);
             r.latents.push_back(eos);
         });
+    r.latency_ms = ms_between(t0, Clock::now());
     return r;
 }
 
@@ -143,14 +156,36 @@ snr_db(const std::vector<float>& ref, const std::vector<float>& x) {
     return err == 0.0 ? 200.0 : 10.0 * std::log10(sig / err);
 }
 
+// riva_tts_perf_client emulation (nvidia-riva/cpp-clients,
+// riva/clients/tts/riva_tts_perf_client.cc): requests are dealt round-robin to the workers up front
+// (worker w runs requests w, w+N, ... in order), optional per-worker start offset and request
+// throttle, and the client's report format: mean and P90/P95/P99 by its nearest-rank-down rule
+// v[int(p * n)], latencies in seconds, and throughput = all audio / wall time of the whole run.
+struct RivaCompat {
+    bool on = false;
+    int throttle_ms =
+        0;  // --throttle_milliseconds: worker starts request b at (b + 1) * T after its start
+    int offset_ms = 0;  // --offset_milliseconds: worker w starts w * offset after the run starts
+};
+
+double
+riva_percentile(std::vector<double> v, double p) {
+    if (v.empty())
+        return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, (size_t)(p * v.size()))];
+}
+
 // N requests at a time over the input lines (request k synthesizes line k % lines).
 int
 run_concurrent(
-    PhononRuntime& rt, const std::vector<std::string>& lines, const PhononSynthesisOptions& opts, int concurrency,
-    int requests, int warmup, int passes, bool check_solo, const std::string& out_dir, const std::string& json_path,
-    const PhononRuntimeConfig& cfg, const std::string& voice) {
+    PhononRuntime& rt, const std::vector<std::string>& lines, const PhononSynthesisOptions& opts,
+    int concurrency, int requests, int warmup, int passes, bool check_solo,
+    const std::string& out_dir, const std::string& json_path, const PhononRuntimeConfig& cfg,
+    const std::string& voice, const RivaCompat& riva) {
     const int rate = rt.sample_rate();
-    if (requests <= 0) requests = std::max<int>((int)lines.size(), concurrency);
+    if (requests <= 0)
+        requests = std::max<int>((int)lines.size(), concurrency);
     auto pass = [&](bool keep, std::vector<Result>& out) {
         out.assign(requests, Result{});
         std::atomic<int> next{0};
@@ -158,64 +193,122 @@ run_concurrent(
         std::exception_ptr err;
         std::mutex err_mu;
         const auto t0 = Clock::now();
+        auto one = [&](int k) {
+            try {
+                out[k] = run_one(rt, lines[k % lines.size()], opts, keep);
+                out[k].line = k % lines.size();
+            }
+            catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                err = std::current_exception();
+            }
+        };
         for (int w = 0; w < concurrency; ++w) {
-            workers.emplace_back([&] {
-                for (int k; (k = next++) < requests;) {
-                    try {
-                        out[k] = run_one(rt, lines[k % lines.size()], opts, keep);
-                        out[k].line = k % lines.size();
-                    } catch (...) {
-                        std::lock_guard<std::mutex> lk(err_mu);
-                        err = std::current_exception();
+            if (riva.on) {
+                // Static round-robin split, offset and throttle as riva_tts_perf_client does.
+                workers.emplace_back([&, w] {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds((int64_t)w * riva.offset_ms));
+                    const auto start = Clock::now();
+                    int b = 0;
+                    for (int k = w; k < requests; k += concurrency, ++b) {
+                        if (riva.throttle_ms > 0) {
+                            std::this_thread::sleep_until(
+                                start +
+                                std::chrono::milliseconds((int64_t)(b + 1) * riva.throttle_ms));
+                        }
+                        one(k);
                     }
-                }
-            });
+                });
+            } else {
+                workers.emplace_back([&] {
+                    for (int k; (k = next++) < requests;) one(k);
+                });
+            }
         }
         for (auto& t : workers) t.join();
-        if (err) std::rethrow_exception(err);
+        if (err)
+            std::rethrow_exception(err);
         return ms_between(t0, Clock::now()) / 1e3;
     };
     std::vector<Result> res;
     for (int w = 0; w < warmup; ++w) pass(false, res);
-    std::vector<double> pass_rtfx, ttfa, latency, queue, gaps, stream_rtfx;
+    std::vector<double> pass_rtfx, ttfa, ttfa_adm, latency, queue, gaps, stream_rtfx;
     double audio = 0.0, wall = 0.0, min_slack = 1e30;
+    size_t callbacks = 0;
     std::vector<Result> first;
     for (int p = 0; p < passes; ++p) {
         const double secs = pass(p == 0, res);
         double pa = 0.0;
         for (const Result& r : res) {
             pa += r.st.audio_seconds;
-            ttfa.push_back(r.st.ttfa_ms);
-            latency.push_back(r.st.total_ms);
+            ttfa.push_back(r.ttfa_ms);
+            // From slot admission: excludes the wait for a free stream when every slot is busy.
+            ttfa_adm.push_back(std::max(0.0, r.ttfa_ms - r.st.queue_ms));
+            latency.push_back(r.latency_ms);
             queue.push_back(r.st.queue_ms);
-            stream_rtfx.push_back(r.st.audio_seconds / (r.st.total_ms / 1e3));
+            stream_rtfx.push_back(r.st.audio_seconds / (r.latency_ms / 1e3));
             gaps.insert(gaps.end(), r.gaps.begin(), r.gaps.end());
             min_slack = std::min(min_slack, r.min_slack_ms);
+            callbacks += r.callbacks;
         }
         pass_rtfx.push_back(pa / secs);
         audio += pa;
         wall += secs;
-        if (p == 0) first = std::move(res);
+        if (p == 0)
+            first = std::move(res);
     }
-    if (gaps.empty()) gaps.push_back(0.0);
+    const std::vector<double> gaps_raw = gaps;
+    if (gaps.empty())
+        gaps.push_back(0.0);
     auto mean = [](const std::vector<double>& v) {
         double s = 0.0;
         for (double x : v) s += x;
         return v.empty() ? 0.0 : s / v.size();
     };
-    fprintf(stderr,
-            "concurrency %d, %d requests x %d passes: aggregate RTFx %.2f (passes:", concurrency, requests, passes,
-            audio / wall);
+    fprintf(
+        stderr,
+        "concurrency %d, %d requests x %d passes: aggregate RTFx %.2f (passes:", concurrency,
+        requests, passes, audio / wall);
     for (double r : pass_rtfx) fprintf(stderr, " %.2f", r);
-    fprintf(stderr,
-            "), per-stream RTFx %.2f, TTFA mean %.2f ms p95 %.2f ms, queue mean %.2f ms, ICL p95 %.2f ms max "
-            "%.2f ms, min slack %.1f ms\n",
-            mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.95), mean(queue), percentile(gaps, 0.95),
-            percentile(gaps, 1.0), min_slack);
+    fprintf(
+        stderr,
+        "), per-stream RTFx %.2f, TTFA mean %.2f ms p95 %.2f ms (from admission: p50 %.2f p95 %.2f "
+        "ms), queue mean %.2f ms, ICL p95 %.2f ms max "
+        "%.2f ms, min slack %.1f ms\n",
+        mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.95), percentile(ttfa_adm, 0.5),
+        percentile(ttfa_adm, 0.95), mean(queue), percentile(gaps, 0.95), percentile(gaps, 1.0),
+        min_slack);
+    // Per-request TTFA and per-gap ICL pooled over all measured passes, as the Riva client pools
+    // over all requests of all workers. A request with no second chunk adds no chunk latency.
+    double riva_samples = audio * rate;
+    if (riva.on) {
+        std::vector<double> fa_s, ck_s;
+        for (double t : ttfa) fa_s.push_back(t / 1e3);
+        for (double g : gaps_raw) ck_s.push_back(g / 1e3);
+        auto avg = [](const std::vector<double>& v) {
+            double s = 0.0;
+            for (double x : v) s += x;
+            return v.empty() ? 0.0 : s / v.size();
+        };
+        printf("Latencies: \n");
+        printf("First audio - average: %g\n", avg(fa_s));
+        printf("First audio - P90: %g\n", riva_percentile(fa_s, 0.90));
+        printf("First audio - P95: %g\n", riva_percentile(fa_s, 0.95));
+        printf("First audio - P99: %g\n", riva_percentile(fa_s, 0.99));
+        printf("Chunk - average: %g\n", avg(ck_s));
+        printf("Chunk - P90: %g\n", riva_percentile(ck_s, 0.90));
+        printf("Chunk - P95: %g\n", riva_percentile(ck_s, 0.95));
+        printf("Chunk - P99: %g\n", riva_percentile(ck_s, 0.99));
+        printf("Throughput (RTF): %g\n", audio / wall);
+        printf("Total samples: %.0f\n", riva_samples);
+        fflush(stdout);
+    }
     if (!out_dir.empty()) {
         std::vector<bool> written(lines.size(), false);
         for (const Result& r : first) {
-            if (written[r.line]) continue;
+            if (written[r.line])
+                continue;
             written[r.line] = true;
             char name[32];
             snprintf(name, sizeof(name), "/%04zu.wav", r.line + 1);
@@ -228,37 +321,79 @@ run_concurrent(
     if (check_solo) {
         identical = 0;
         std::vector<Result> solo;
-        for (size_t li = 0; li < lines.size(); ++li) solo.push_back(run_one(rt, lines[li], opts, true));
+        for (size_t li = 0; li < lines.size(); ++li)
+            solo.push_back(run_one(rt, lines[li], opts, true));
         for (const Result& r : first) {
             const Result& s = solo[r.line];
             ++compared;
-            identical += r.latents.size() == s.latents.size() &&
-                         std::memcmp(r.latents.data(), s.latents.data(), s.latents.size() * sizeof(float)) == 0 &&
-                         r.pcm.size() == s.pcm.size();
-            if (r.pcm.size() == s.pcm.size()) worst_snr = std::min(worst_snr, snr_db(s.pcm, r.pcm));
-            else worst_snr = -1.0;
+            identical +=
+                r.latents.size() == s.latents.size() &&
+                std::memcmp(r.latents.data(), s.latents.data(), s.latents.size() * sizeof(float)) ==
+                    0 &&
+                r.pcm.size() == s.pcm.size();
+            if (r.pcm.size() == s.pcm.size())
+                worst_snr = std::min(worst_snr, snr_db(s.pcm, r.pcm));
+            else
+                worst_snr = -1.0;
         }
-        fprintf(stderr, "check-solo: %d/%d requests with latents bit-identical to solo, worst PCM SNR %.1f dB\n",
-                identical, compared, worst_snr);
+        fprintf(
+            stderr,
+            "check-solo: %d/%d requests with latents bit-identical to solo, worst PCM SNR %.1f "
+            "dB\n",
+            identical, compared, worst_snr);
+    }
+    std::string riva_json;
+    if (riva.on) {
+        char buf[1024];
+        snprintf(
+            buf, sizeof(buf),
+            "\"riva\":{\"work_split\":\"static_round_robin\",\"throttle_ms\":%d,\"offset_ms\":%d,"
+            "\"first_audio_ms\":{\"mean\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%.4f,\"n\":%zu},"
+            "\"chunk_ms\":{\"mean\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%.4f,\"n\":%zu},"
+            "\"throughput_rtfx\":%.6f,\"total_samples\":%.0f,\"wall_s\":%.6f},",
+            riva.throttle_ms, riva.offset_ms, mean(ttfa), riva_percentile(ttfa, 0.90),
+            riva_percentile(ttfa, 0.95), riva_percentile(ttfa, 0.99), ttfa.size(), mean(gaps_raw),
+            riva_percentile(gaps_raw, 0.90), riva_percentile(gaps_raw, 0.95),
+            riva_percentile(gaps_raw, 0.99), gaps_raw.size(), audio / wall, riva_samples, wall);
+        riva_json = buf;
     }
     if (!json_path.empty()) {
         FILE* j = fopen(json_path.c_str(), "w");
-        fprintf(j,
-                "{\"concurrency\":%d,\"requests\":%d,\"passes\":%d,\"utterances\":%zu,\"total_audio_s\":%.6f,"
-                "\"total_wall_s\":%.6f,\"aggregate_rtfx\":%.6f,\"pass_rtfx\":[",
-                concurrency, requests, passes, lines.size(), audio, wall, audio / wall);
-        for (size_t i = 0; i < pass_rtfx.size(); ++i) fprintf(j, "%s%.6f", i ? "," : "", pass_rtfx[i]);
-        fprintf(j,
-                "],\"per_stream_rtfx\":%.4f,\"ttfa_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"max\":%.4f},"
-                "\"latency_ms\":{\"mean\":%.4f,\"p95\":%.4f},\"queue_ms_mean\":%.4f,"
-                "\"icl_ms\":{\"mean\":%.4f,\"p95\":%.4f,\"max\":%.4f},\"min_slack_ms\":%.3f,"
-                "\"max_streams\":%d,\"check_solo\":{\"identical\":%d,\"compared\":%d,\"worst_snr_db\":%.2f},"
-                "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,\"warmup_passes\":%d}}\n",
-                mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.5), percentile(ttfa, 0.95), percentile(ttfa, 1.0),
-                mean(latency), percentile(latency, 0.95), mean(queue), mean(gaps), percentile(gaps, 0.95),
-                percentile(gaps, 1.0), min_slack, rt.max_streams(), identical, compared, worst_snr,
-                json_escape(cfg.model_path).c_str(), cfg.use_gpu ? "gpu" : "cpu", json_escape(voice).c_str(),
-                (unsigned long long)opts.seed, warmup);
+        fprintf(
+            j,
+            "{\"concurrency\":%d,\"requests\":%d,\"passes\":%d,\"utterances\":%zu,\"total_audio_"
+            "s\":%.6f,"
+            "\"total_wall_s\":%.6f,\"aggregate_rtfx\":%.6f,\"pass_rtfx\":[",
+            concurrency, requests, passes, lines.size(), audio, wall, audio / wall);
+        for (size_t i = 0; i < pass_rtfx.size(); ++i)
+            fprintf(j, "%s%.6f", i ? "," : "", pass_rtfx[i]);
+        fprintf(
+            j,
+            "],\"per_stream_rtfx\":%.4f,\"ttfa_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p90\":%.4f,"
+            "\"p95\":%.4f,\"p99\":%.4f,\"max\":%.4f},"
+            "\"ttfa_admitted_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%."
+            "4f,\"max\":%.4f},"
+            "\"latency_ms\":{\"mean\":%.4f,\"p95\":%.4f},\"queue_ms_mean\":%.4f,"
+            "\"queue_ms\":{\"p50\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%.4f,\"max\":%.4f},"
+            "\"icl_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%.4f,\"max\":"
+            "%.4f,\"n\":%zu},\"chunk_audio_ms_mean\":%.3f,"
+            "\"min_slack_ms\":%.3f,%s"
+            "\"max_streams\":%d,\"check_solo\":{\"identical\":%d,\"compared\":%d,\"worst_snr_db\":%"
+            ".2f},"
+            "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,\"warmup_"
+            "passes\":%d}}\n",
+            mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.5), percentile(ttfa, 0.9),
+            percentile(ttfa, 0.95), percentile(ttfa, 0.99), percentile(ttfa, 1.0), mean(ttfa_adm),
+            percentile(ttfa_adm, 0.5), percentile(ttfa_adm, 0.9), percentile(ttfa_adm, 0.95),
+            percentile(ttfa_adm, 0.99), percentile(ttfa_adm, 1.0), mean(latency),
+            percentile(latency, 0.95), mean(queue), percentile(queue, 0.5), percentile(queue, 0.9),
+            percentile(queue, 0.95), percentile(queue, 0.99), percentile(queue, 1.0), mean(gaps),
+            percentile(gaps, 0.5), percentile(gaps, 0.9), percentile(gaps, 0.95),
+            percentile(gaps, 0.99), percentile(gaps, 1.0), gaps.size(),
+            callbacks ? 1e3 * audio / callbacks : 0.0, min_slack, riva_json.c_str(),
+            rt.max_streams(), identical, compared, worst_snr, json_escape(cfg.model_path).c_str(),
+            cfg.use_gpu ? "gpu" : "cpu", json_escape(voice).c_str(), (unsigned long long)opts.seed,
+            warmup);
         fclose(j);
     }
     return check_solo && identical != compared ? 1 : 0;
@@ -273,6 +408,7 @@ main(int argc, char** argv) {
     std::string text, input, out, out_dir, dump_frames, replay_path, json_path;
     int warmup = 0, passes = 1, concurrency = 0, requests = 0;
     bool check_solo = false;
+    RivaCompat riva;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -282,35 +418,70 @@ main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--model") cfg.model_path = next();
-        else if (a == "--text") text = next();
-        else if (a == "--input") input = next();
-        else if (a == "-o" || a == "--output") out = next();
-        else if (a == "--out-dir") out_dir = next();
-        else if (a == "--voice") opts.voice = next();
-        else if (a == "--lang") opts.language = next();
-        else if (a == "--seed") opts.seed = std::stoull(next());
-        else if (a == "--temperature") opts.temperature = std::stof(next());
-        else if (a == "--cpu") cfg.use_gpu = false;
-        else if (a == "--gpu") cfg.gpu_device = std::stoi(next());
-        else if (a == "--flow-threads") cfg.flow_threads = std::stoi(next());
-        else if (a == "--codec-threads") cfg.codec_threads = std::stoi(next());
-        else if (a == "--codec-min-batch") cfg.codec_min_batch = std::stoi(next());
-        else if (a == "--warmup") warmup = std::stoi(next());
-        else if (a == "--passes") passes = std::stoi(next());
-        else if (a == "--dump-frames") dump_frames = next();
-        else if (a == "--replay-noise") replay_path = next();
-        else if (a == "--json") json_path = next();
-        else if (a == "--verbose") cfg.verbose = true;
-        else if (a == "--concurrency") concurrency = std::stoi(next());
-        else if (a == "--requests") requests = std::stoi(next());
-        else if (a == "--max-streams") cfg.max_streams = std::stoi(next());
-        else if (a == "--max-queue") cfg.max_queue = std::stoi(next());
-        else if (a == "--check-solo") check_solo = true;
+        if (a == "--model")
+            cfg.model_path = next();
+        else if (a == "--text")
+            text = next();
+        else if (a == "--input")
+            input = next();
+        else if (a == "-o" || a == "--output")
+            out = next();
+        else if (a == "--out-dir")
+            out_dir = next();
+        else if (a == "--voice")
+            opts.voice = next();
+        else if (a == "--lang")
+            opts.language = next();
+        else if (a == "--seed")
+            opts.seed = std::stoull(next());
+        else if (a == "--temperature")
+            opts.temperature = std::stof(next());
+        else if (a == "--cpu")
+            cfg.use_gpu = false;
+        else if (a == "--gpu")
+            cfg.gpu_device = std::stoi(next());
+        else if (a == "--flow-threads")
+            cfg.flow_threads = std::stoi(next());
+        else if (a == "--codec-threads")
+            cfg.codec_threads = std::stoi(next());
+        else if (a == "--codec-min-batch")
+            cfg.codec_min_batch = std::stoi(next());
+        else if (a == "--warmup")
+            warmup = std::stoi(next());
+        else if (a == "--passes")
+            passes = std::stoi(next());
+        else if (a == "--dump-frames")
+            dump_frames = next();
+        else if (a == "--replay-noise")
+            replay_path = next();
+        else if (a == "--json")
+            json_path = next();
+        else if (a == "--verbose")
+            cfg.verbose = true;
+        else if (a == "--concurrency")
+            concurrency = std::stoi(next());
+        else if (a == "--requests")
+            requests = std::stoi(next());
+        else if (a == "--max-streams")
+            cfg.max_streams = std::stoi(next());
+        else if (a == "--max-queue")
+            cfg.max_queue = std::stoi(next());
+        else if (a == "--check-solo")
+            check_solo = true;
+        else if (a == "--riva-compat")
+            riva.on = true;
+        else if (a == "--throttle-ms")
+            riva.throttle_ms = std::stoi(next());
+        else if (a == "--offset-ms")
+            riva.offset_ms = std::stoi(next());
         else {
             usage();
             return 2;
         }
+    }
+    if (!riva.on && (riva.throttle_ms || riva.offset_ms)) {
+        fprintf(stderr, "--throttle-ms and --offset-ms need --riva-compat\n");
+        return 2;
     }
     if (cfg.model_path.empty() || (text.empty() == input.empty())) {
         usage();
@@ -322,7 +493,8 @@ main(int argc, char** argv) {
     } else {
         std::ifstream f(input);
         for (std::string l; std::getline(f, l);) {
-            if (l.find_first_not_of(" \t\r") != std::string::npos) lines.push_back(l);
+            if (l.find_first_not_of(" \t\r") != std::string::npos)
+                lines.push_back(l);
         }
     }
     std::vector<float> replay;
@@ -337,13 +509,15 @@ main(int argc, char** argv) {
         PhononRuntime rt(cfg);
         const int rate = rt.sample_rate();
         if (concurrency > 0 || check_solo) {
-            return run_concurrent(rt, lines, opts, std::max(1, concurrency), requests, warmup, passes, check_solo,
-                                  out_dir, json_path, cfg, opts.voice);
+            return run_concurrent(
+                rt, lines, opts, std::max(1, concurrency), requests, warmup, passes, check_solo,
+                out_dir, json_path, cfg, opts.voice, riva);
         }
         FILE* dump = dump_frames.empty() ? nullptr : fopen(dump_frames.c_str(), "wb");
         for (int w = 0; w < warmup; ++w) {
             auto st = rt.synthesize(lines[0], opts, [](const float*, size_t) { return true; });
-            fprintf(stderr, "warmup %d: TTFA %.2f ms, %.3f s\n", w + 1, st.ttfa_ms, st.total_ms / 1e3);
+            fprintf(
+                stderr, "warmup %d: TTFA %.2f ms, %.3f s\n", w + 1, st.ttfa_ms, st.total_ms / 1e3);
         }
         std::vector<double> ttfas, rtfxs, pass_rtfx;
         // Inter-chunk latency: wall time between consecutive PCM callbacks within an utterance.
@@ -373,11 +547,13 @@ main(int argc, char** argv) {
                         have_last = true;
                         ++pcm_calls;
                         pcm_samples += n;
-                        if (record) pcm.insert(pcm.end(), x, x + n);
+                        if (record)
+                            pcm.insert(pcm.end(), x, x + n);
                         return true;
                     },
                     [&](int chunk, int frame, const float* lat, float eos) {
-                        if (!dump || !record) return;
+                        if (!dump || !record)
+                            return;
                         const float hdr[3] = {(float)li, (float)chunk, (float)frame};
                         fwrite(hdr, sizeof(float), 3, dump);
                         fwrite(&eos, sizeof(float), 1, dump);
@@ -388,13 +564,15 @@ main(int argc, char** argv) {
                 pg += gen;
                 ttfas.push_back(st.ttfa_ms);
                 rtfxs.push_back(st.audio_seconds / gen);
-                fprintf(stderr,
-                        "pass %d %03zu/%zu: audio %.2fs, generation %.3fs, RTFx %.2f, TTFA %.2fms, "
-                        "frames %d, chunks %d, flow %.1fms, codec %.1fms\n",
-                        p, li + 1, lines.size(), st.audio_seconds, gen, st.audio_seconds / gen,
-                        st.ttfa_ms, st.frames, st.chunks, st.flow_ms, st.codec_ms);
+                fprintf(
+                    stderr,
+                    "pass %d %03zu/%zu: audio %.2fs, generation %.3fs, RTFx %.2f, TTFA %.2fms, "
+                    "frames %d, chunks %d, flow %.1fms, codec %.1fms\n",
+                    p, li + 1, lines.size(), st.audio_seconds, gen, st.audio_seconds / gen,
+                    st.ttfa_ms, st.frames, st.chunks, st.flow_ms, st.codec_ms);
                 if (record) {
-                    if (!out.empty() && lines.size() == 1) write_wav(out, pcm, rate);
+                    if (!out.empty() && lines.size() == 1)
+                        write_wav(out, pcm, rate);
                     if (!out_dir.empty()) {
                         char name[32];
                         snprintf(name, sizeof(name), "/%04zu.wav", li + 1);
@@ -402,19 +580,21 @@ main(int argc, char** argv) {
                     }
                 }
                 char row[512];
-                snprintf(row, sizeof(row),
-                         "%s{\"pass\":%d,\"line\":%zu,\"audio_s\":%.6f,\"generation_s\":%.6f,"
-                         "\"ttfa_ms\":%.4f,\"max_icl_ms\":%.4f,\"frames\":%d,\"chunks\":%d,"
-                         "\"text\":\"",
-                         rows.empty() ? "" : ",", p, li + 1, st.audio_seconds, gen, st.ttfa_ms,
-                         max_icl, st.frames, st.chunks);
+                snprintf(
+                    row, sizeof(row),
+                    "%s{\"pass\":%d,\"line\":%zu,\"audio_s\":%.6f,\"generation_s\":%.6f,"
+                    "\"ttfa_ms\":%.4f,\"max_icl_ms\":%.4f,\"frames\":%d,\"chunks\":%d,"
+                    "\"text\":\"",
+                    rows.empty() ? "" : ",", p, li + 1, st.audio_seconds, gen, st.ttfa_ms, max_icl,
+                    st.frames, st.chunks);
                 rows += row + json_escape(lines[li]) + "\"}";
             }
             pass_rtfx.push_back(pa / pg);
             total_audio += pa;
             total_gen += pg;
         }
-        if (dump) fclose(dump);
+        if (dump)
+            fclose(dump);
         double tmean = 0;
         for (double t : ttfas) tmean += t;
         tmean /= ttfas.size();
@@ -423,33 +603,41 @@ main(int argc, char** argv) {
         fprintf(stderr, "), TTFA mean %.2f ms p95 %.2f ms\n", tmean, percentile(ttfas, 0.95));
         double imean = 0;
         for (double t : icls) imean += t;
-        if (!icls.empty()) imean /= icls.size();
-        if (icls.empty()) icls.push_back(0.0);
+        if (!icls.empty())
+            imean /= icls.size();
+        if (icls.empty())
+            icls.push_back(0.0);
         const double chunk_ms = pcm_calls ? 1e3 * pcm_samples / pcm_calls / rate : 0.0;
-        fprintf(stderr, "ICL mean %.2f ms p95 %.2f ms max %.2f ms, %.1f ms of audio per chunk\n",
-                imean, percentile(icls, 0.95), percentile(icls, 1.0), chunk_ms);
+        fprintf(
+            stderr, "ICL mean %.2f ms p95 %.2f ms max %.2f ms, %.1f ms of audio per chunk\n", imean,
+            percentile(icls, 0.95), percentile(icls, 1.0), chunk_ms);
         if (!json_path.empty()) {
             FILE* j = fopen(json_path.c_str(), "w");
-            fprintf(j,
-                    "{\"utterances\":%zu,\"passes\":%d,\"total_audio_s\":%.6f,\"total_generation_s\":%.6f,"
-                    "\"aggregate_rtfx\":%.6f,\"pass_rtfx\":[",
-                    lines.size(), passes, total_audio, total_gen, total_audio / total_gen);
-            for (size_t i = 0; i < pass_rtfx.size(); ++i) fprintf(j, "%s%.6f", i ? "," : "", pass_rtfx[i]);
-            fprintf(j,
-                    "],\"ttfa_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"min\":%.4f,\"max\":%.4f},"
-                    "\"icl_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"max\":%.4f},"
-                    "\"chunk_audio_ms_mean\":%.3f,"
-                    "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,"
-                    "\"flow_threads\":%d,\"codec_threads\":%d,\"warmup_runs\":%d},\"rows\":[%s]}\n",
-                    tmean, percentile(ttfas, 0.5), percentile(ttfas, 0.95), percentile(ttfas, 0.0),
-                    percentile(ttfas, 1.0), imean, percentile(icls, 0.5), percentile(icls, 0.95),
-                    percentile(icls, 1.0), chunk_ms, json_escape(cfg.model_path).c_str(),
-                    cfg.use_gpu ? "gpu" : "cpu", json_escape(opts.voice).c_str(),
-                    (unsigned long long)opts.seed, cfg.flow_threads, cfg.codec_threads, warmup,
-                    rows.c_str());
+            fprintf(
+                j,
+                "{\"utterances\":%zu,\"passes\":%d,\"total_audio_s\":%.6f,\"total_generation_s\":%."
+                "6f,"
+                "\"aggregate_rtfx\":%.6f,\"pass_rtfx\":[",
+                lines.size(), passes, total_audio, total_gen, total_audio / total_gen);
+            for (size_t i = 0; i < pass_rtfx.size(); ++i)
+                fprintf(j, "%s%.6f", i ? "," : "", pass_rtfx[i]);
+            fprintf(
+                j,
+                "],\"ttfa_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"min\":%.4f,\"max\":%.4f},"
+                "\"icl_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p95\":%.4f,\"max\":%.4f},"
+                "\"chunk_audio_ms_mean\":%.3f,"
+                "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,"
+                "\"flow_threads\":%d,\"codec_threads\":%d,\"warmup_runs\":%d},\"rows\":[%s]}\n",
+                tmean, percentile(ttfas, 0.5), percentile(ttfas, 0.95), percentile(ttfas, 0.0),
+                percentile(ttfas, 1.0), imean, percentile(icls, 0.5), percentile(icls, 0.95),
+                percentile(icls, 1.0), chunk_ms, json_escape(cfg.model_path).c_str(),
+                cfg.use_gpu ? "gpu" : "cpu", json_escape(opts.voice).c_str(),
+                (unsigned long long)opts.seed, cfg.flow_threads, cfg.codec_threads, warmup,
+                rows.c_str());
             fclose(j);
         }
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception& e) {
         fprintf(stderr, "phonon-tts: error: %s\n", e.what());
         return 1;
     }

@@ -288,6 +288,18 @@ class FlowBatch {
     int capacity() const { return capacity_; }
     int pipeline_depth() const;
     int pending() const;
+    // Batched fused text prefill into slots (see CudaFlowStep::prefill).
+    // Per-layer KV caches [head_dim, capacity, heads, n_slots] (evaluation/debug access).
+    const std::vector<ggml_tensor*>& k_cache() const { return k_; }
+    const std::vector<ggml_tensor*>& v_cache() const { return v_; }
+    bool can_prefill() const;
+    uint64_t prefill(
+        int n_seq, const int* slot, const int* pos0, const int* n_tok,
+        const int32_t* const* tokens);
+    bool prefill_skip_mode() const;
+    bool prefill_done(uint64_t ticket);
+    void prefill_wait(uint64_t ticket);
+
     // Start `slot` (no queued step may use it) on a sequence whose KV rows [0, rows) are those of
     // `staging`; its next step is conditioned on BOS.
     void start(int slot, const FlowLm& staging, int rows);
@@ -354,6 +366,10 @@ class MimiDecoder {
     ggml_tensor* final_prev_ = nullptr;
     std::vector<std::unique_ptr<DecodeGraph>> graphs_;
     std::map<std::pair<int, int>, std::unique_ptr<DecodeGraph>> batch_graphs_;
+    // CUDA SEANet decoder after the ggml transformer (batched GPU decoders; PHONON_MIMI_FAST=0
+    // off).
+    std::unique_ptr<class MimiSeanetCuda> seanet_;
+    bool kv_f16_ = false;                    // batched GPU decoder: KV arena stored as F16
     ggml_gallocr_t shared_alloc_ = nullptr;  // batched graphs share one compute buffer
     size_t shared_bytes_ = 0;
     int ring_ = 0;  // KV ring slots

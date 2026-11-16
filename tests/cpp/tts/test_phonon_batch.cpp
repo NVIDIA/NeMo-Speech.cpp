@@ -20,13 +20,16 @@
 // fused flow step. Exits 77 (skipped) otherwise.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -45,7 +48,8 @@ int failures = 0;
 void
 expect(bool ok, const std::string& what) {
     std::printf("%s: %s\n", ok ? "ok" : "FAIL", what.c_str());
-    if (!ok) ++failures;
+    if (!ok)
+        ++failures;
 }
 
 struct Stream {
@@ -75,8 +79,9 @@ struct Out {
 };
 
 Out
-synth(phonon::PhononRuntime& rt, const std::string& text, const std::string& voice, uint64_t seed,
-      size_t cancel_after = 0) {
+synth(
+    phonon::PhononRuntime& rt, const std::string& text, const std::string& voice, uint64_t seed,
+    size_t cancel_after = 0) {
     Out o;
     phonon::PhononSynthesisOptions opts;
     opts.voice = voice;
@@ -93,7 +98,8 @@ synth(phonon::PhononRuntime& rt, const std::string& text, const std::string& voi
                 o.latents.insert(o.latents.end(), lat, lat + ldim);
                 o.latents.push_back(eos);
             });
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception& e) {
         o.error = e.what();
     }
     return o;
@@ -204,7 +210,8 @@ main(int argc, char** argv) {
         // Admit streams whose join step has come.
         for (int i = 0; i < kSlots; ++i) {
             Stream& s = streams[i];
-            if (s.join != t) continue;
+            if (s.join != t)
+                continue;
             prime(*model, staging, s);
             batch->start(s.slot, staging, s.rows);
             batch->wait_staging();
@@ -214,7 +221,8 @@ main(int argc, char** argv) {
         }
         order.clear();
         for (size_t k = 0; k < live.size(); ++k) {
-            if (live[k]->submitted < streams[live[k]->stream].steps) order.push_back((int)k);
+            if (live[k]->submitted < streams[live[k]->stream].steps)
+                order.push_back((int)k);
         }
         std::shuffle(order.begin(), order.end(), gen);
         if (!order.empty() && batch->pending() < batch->pipeline_depth()) {
@@ -245,37 +253,46 @@ main(int argc, char** argv) {
             for (int b = 0; b < n; ++b) {
                 Live& l = *live[ids[b]];
                 Stream& s = streams[l.stream];
-                std::memcpy(s.batch_lat.data() + (size_t)l.collected * ldim, out_lat.data() + (size_t)b * ldim,
-                            ldim * sizeof(float));
+                std::memcpy(
+                    s.batch_lat.data() + (size_t)l.collected * ldim,
+                    out_lat.data() + (size_t)b * ldim, ldim * sizeof(float));
                 s.batch_eos[l.collected] = out_eos[b];
-                if (++l.collected == s.steps) ++finished;
+                if (++l.collected == s.steps)
+                    ++finished;
             }
         }
         ++t;
-        if (t > 100000) break;
+        if (t > 100000)
+            break;
     }
     int exact = 0;
     for (int i = 0; i < kSlots; ++i) {
         const Stream& s = streams[i];
-        const bool same = s.batch_lat.size() == s.solo_lat.size() &&
-                          std::memcmp(s.batch_lat.data(), s.solo_lat.data(), s.solo_lat.size() * sizeof(float)) == 0 &&
-                          std::memcmp(s.batch_eos.data(), s.solo_eos.data(), s.solo_eos.size() * sizeof(float)) == 0;
+        const bool same =
+            s.batch_lat.size() == s.solo_lat.size() &&
+            std::memcmp(s.batch_lat.data(), s.solo_lat.data(), s.solo_lat.size() * sizeof(float)) ==
+                0 &&
+            std::memcmp(s.batch_eos.data(), s.solo_eos.data(), s.solo_eos.size() * sizeof(float)) ==
+                0;
         if (!same) {
             int first = -1;
             for (int f = 0; f < s.steps && first < 0; ++f) {
-                if (std::memcmp(s.batch_lat.data() + (size_t)f * ldim, s.solo_lat.data() + (size_t)f * ldim,
-                                ldim * sizeof(float)) != 0 ||
+                if (std::memcmp(
+                        s.batch_lat.data() + (size_t)f * ldim, s.solo_lat.data() + (size_t)f * ldim,
+                        ldim * sizeof(float)) != 0 ||
                     s.batch_eos[f] != s.solo_eos[f]) {
                     first = f;
                 }
             }
-            std::printf("  stream %d (slot %d, join %d): first differing frame %d of %d\n", i, s.slot, s.join,
-                        first, s.steps);
+            std::printf(
+                "  stream %d (slot %d, join %d): first differing frame %d of %d\n", i, s.slot,
+                s.join, first, s.steps);
         }
         exact += same;
     }
-    expect(exact == kSlots, "batched flow steps are bit-identical to solo steps (" + std::to_string(exact) + "/" +
-                                std::to_string(kSlots) + " streams)");
+    expect(
+        exact == kSlots, "batched flow steps are bit-identical to solo steps (" +
+                             std::to_string(exact) + "/" + std::to_string(kSlots) + " streams)");
 
     // Mimi: each stream decoded alone (first frame alone, then up to 4 frames per call) vs the
     // streams decoded together in rounds, grouped by frames per call.
@@ -309,12 +326,14 @@ main(int argc, char** argv) {
     for (int round = 0;; ++round) {
         std::map<int, std::vector<int>> by_frames;
         for (int i = 0; i < kMimiStreams; ++i) {
-            if (round >= i && next[i] < plan[i].size()) by_frames[plan[i][next[i]]].push_back(i);
+            if (round >= i && next[i] < plan[i].size())
+                by_frames[plan[i][next[i]]].push_back(i);
         }
         if (by_frames.empty()) {
             bool done = true;
             for (int i = 0; i < kMimiStreams; ++i) done = done && next[i] == plan[i].size();
-            if (done) break;
+            if (done)
+                break;
             continue;
         }
         for (const auto& [f, ids] : by_frames) {
@@ -329,7 +348,9 @@ main(int argc, char** argv) {
             multi.decode((int)ids.size(), sl.data(), lat.data(), f, pcm.data());
             for (size_t b = 0; b < ids.size(); ++b) {
                 const int i = ids[b];
-                got[i].insert(got[i].end(), pcm.begin() + b * (size_t)f * fs, pcm.begin() + (b + 1) * (size_t)f * fs);
+                got[i].insert(
+                    got[i].end(), pcm.begin() + b * (size_t)f * fs,
+                    pcm.begin() + (b + 1) * (size_t)f * fs);
                 at[i] += f;
                 ++next[i];
             }
@@ -354,39 +375,51 @@ main(int argc, char** argv) {
             a += f;
         }
         lengths = lengths && got[i].size() == ref[i].size();
-        if (got[i].size() != ref[i].size()) continue;
+        if (got[i].size() != ref[i].size())
+            continue;
         const double single = snr_db(want, ref[i]), many = snr_db(want, got[i]);
-        std::printf("  mimi stream %d: SNR vs fp32 CPU %.1f dB single-stream, %.1f dB multi-stream; %.1f dB "
-                    "between them\n",
-                    i, single, many, snr_db(ref[i], got[i]));
+        std::printf(
+            "  mimi stream %d: SNR vs fp32 CPU %.1f dB single-stream, %.1f dB multi-stream; %.1f "
+            "dB "
+            "between them\n",
+            i, single, many, snr_db(ref[i], got[i]));
         floor_db = std::min(floor_db, many);
         all_cpu.insert(all_cpu.end(), want.begin(), want.end());
         all_single.insert(all_single.end(), ref[i].begin(), ref[i].end());
         all_multi.insert(all_multi.end(), got[i].begin(), got[i].end());
     }
     expect(lengths, "multi-stream Mimi sample counts match");
-    const double pooled_single = snr_db(all_cpu, all_single), pooled_multi = snr_db(all_cpu, all_multi);
+    const double pooled_single = snr_db(all_cpu, all_single),
+                 pooled_multi = snr_db(all_cpu, all_multi);
     char msg[160];
-    std::snprintf(msg, sizeof(msg),
-                  "multi-stream Mimi is as accurate as single-stream Mimi vs fp32 CPU (pooled %.1f vs %.1f dB, "
-                  "worst stream %.1f dB)",
-                  pooled_multi, pooled_single, floor_db);
+    std::snprintf(
+        msg, sizeof(msg),
+        "multi-stream Mimi is as accurate as single-stream Mimi vs fp32 CPU (pooled %.1f vs %.1f "
+        "dB, "
+        "worst stream %.1f dB)",
+        pooled_multi, pooled_single, floor_db);
     expect(pooled_multi >= pooled_single - 3.0 && floor_db >= 40.0, msg);
     // Scheduler vs the serial runtime.
     {
         const std::string long_text =
-            "In-flight batching lets many requests share every step of the model. Each stream keeps its "
-            "own slot, position and noise. Streams join and leave at step boundaries, and requests beyond "
-            "the slot count wait in order. The audio of every stream stays the same as when it runs alone.";
+            "In-flight batching lets many requests share every step of the model. Each stream "
+            "keeps its "
+            "own slot, position and noise. Streams join and leave at step boundaries, and requests "
+            "beyond "
+            "the slot count wait in order. The audio of every stream stays the same as when it "
+            "runs alone.";
         struct Req {
             std::string text, voice;
             uint64_t seed;
         };
         const auto& names = model->voice_names();
         const std::vector<Req> reqs = {
-            {long_text, names[0], 11},           {texts[1], names[1 % names.size()], 12},
-            {texts[3], names[2 % names.size()], 13}, {long_text, names[1 % names.size()], 14},
-            {texts[4], names[0], 15},            {texts[0], names[2 % names.size()], 16},
+            {long_text, names[0], 11},
+            {texts[1], names[1 % names.size()], 12},
+            {texts[3], names[2 % names.size()], 13},
+            {long_text, names[1 % names.size()], 14},
+            {texts[4], names[0], 15},
+            {texts[0], names[2 % names.size()], 16},
         };
         phonon::PhononRuntimeConfig sc;
         sc.model_path = path;
@@ -399,22 +432,28 @@ main(int argc, char** argv) {
         for (const Req& r : reqs) want.push_back(synth(serial, r.text, r.voice, r.seed));
         std::vector<std::thread> th;
         for (size_t i = 0; i < reqs.size(); ++i) {
-            th.emplace_back([&, i] { got[i] = synth(batched, reqs[i].text, reqs[i].voice, reqs[i].seed); });
+            th.emplace_back(
+                [&, i] { got[i] = synth(batched, reqs[i].text, reqs[i].voice, reqs[i].seed); });
         }
         for (auto& t : th) t.join();
         int same = 0, chunks = 0;
         for (size_t i = 0; i < reqs.size(); ++i) {
-            const bool ok = got[i].error.empty() && got[i].latents == want[i].latents && got[i].samples == want[i].samples;
+            const bool ok = got[i].error.empty() && got[i].latents == want[i].latents &&
+                            got[i].samples == want[i].samples;
             if (!ok) {
-                std::printf("  request %zu: error '%s', frames %zu vs %zu, samples %zu vs %zu\n", i, got[i].error.c_str(),
-                            got[i].latents.size(), want[i].latents.size(), got[i].samples, want[i].samples);
+                std::printf(
+                    "  request %zu: error '%s', frames %zu vs %zu, samples %zu vs %zu\n", i,
+                    got[i].error.c_str(), got[i].latents.size(), want[i].latents.size(),
+                    got[i].samples, want[i].samples);
             }
             same += ok;
             chunks = std::max(chunks, got[i].st.chunks);
         }
         expect(chunks > 1, "a request spans several text chunks (" + std::to_string(chunks) + ")");
-        expect(same == (int)reqs.size(), "6 concurrent requests on 4 streams match the serial runtime bit for bit (" +
-                                             std::to_string(same) + "/6)");
+        expect(
+            same == (int)reqs.size(),
+            "6 concurrent requests on 4 streams match the serial runtime bit for bit (" +
+                std::to_string(same) + "/6)");
 
         // Cancellation: one request stops after its first audio; a concurrent one is unaffected.
         Out cancelled, other;
@@ -422,9 +461,13 @@ main(int argc, char** argv) {
         std::thread b([&] { other = synth(batched, reqs[1].text, reqs[1].voice, reqs[1].seed); });
         a.join();
         b.join();
-        expect(cancelled.error.empty() && cancelled.st.cancelled && cancelled.samples < want[0].samples,
-               "a cancelled request stops early");
-        expect(other.latents == want[1].latents, "a concurrent request is unaffected by the cancellation");
+        expect(
+            cancelled.error.empty() && cancelled.st.cancelled &&
+                cancelled.samples < want[0].samples,
+            "a cancelled request stops early");
+        expect(
+            other.latents == want[1].latents,
+            "a concurrent request is unaffected by the cancellation");
 
         // KV capacity: the long chunk does not fit 256 rows and fails alone.
         phonon::PhononRuntimeConfig small = sc;
@@ -435,30 +478,94 @@ main(int argc, char** argv) {
         std::thread d([&] { fits = synth(tight, "Hi.", names[0], 1); });
         c.join();
         d.join();
-        expect(!too_long.error.empty() && fits.error.empty() && fits.samples > 0,
-               "a sequence over the KV capacity fails without failing others (" + too_long.error + ")");
+        expect(
+            !too_long.error.empty() && fits.error.empty() && fits.samples > 0,
+            "a sequence over the KV capacity fails without failing others (" + too_long.error +
+                ")");
 
-        // Wait queue: 2 streams and 1 waiting request; of 5 concurrent requests at least one is rejected.
+        // Wait queue: 2 streams and 1 waiting request. Two requests take both streams; once both
+        // have a frame, the stepper is held in their frame callback, so no stream frees up and the
+        // queue is not drained. Of 3 more concurrent requests exactly one waits and two are
+        // rejected, whatever order they arrive in; the gate opens once the two have returned.
         phonon::PhononRuntimeConfig q = sc;
         q.max_streams = 2;
         q.max_queue = 1;
         phonon::PhononRuntime queued(q);
+        std::mutex gm;
+        std::condition_variable gcv;
+        int seen[2] = {0, 0}, returned = 0;
+        bool held = false, open = false;
+        auto release = [&] {
+            std::lock_guard<std::mutex> l(gm);
+            open = true;
+            gcv.notify_all();
+        };
         std::vector<Out> outs(5);
         std::vector<std::thread> qt;
-        for (int i = 0; i < 5; ++i) qt.emplace_back([&, i] { outs[i] = synth(queued, long_text, names[0], 20 + i); });
+        for (int i = 0; i < 2; ++i) {
+            qt.emplace_back([&, i] {
+                phonon::PhononSynthesisOptions opts;
+                opts.voice = names[0];
+                opts.seed = 20 + i;
+                try {
+                    outs[i].st = queued.synthesize(
+                        long_text, opts,
+                        [&, i](const float*, size_t n) {
+                            outs[i].samples += n;
+                            return true;
+                        },
+                        [&, i](int, int, const float*, float) {  // stepper thread
+                            std::unique_lock<std::mutex> l(gm);
+                            ++seen[i];
+                            if (seen[0] > 0 && seen[1] > 0 && !open) {
+                                held = true;
+                                gcv.notify_all();
+                                gcv.wait(l, [&] { return open; });
+                            }
+                        });
+                }
+                catch (const std::exception& e) {
+                    outs[i].error = e.what();
+                }
+            });
+        }
+        const auto timeout = std::chrono::seconds(60);
+        bool ok_hold;
+        {
+            std::unique_lock<std::mutex> l(gm);
+            ok_hold = gcv.wait_for(l, timeout, [&] { return held; });
+        }
+        expect(ok_hold, "both streams of the queue test are busy with the stepper held");
+        for (int i = 2; i < 5; ++i) {
+            qt.emplace_back([&, i] {
+                outs[i] = synth(queued, long_text, names[0], 20 + i);
+                std::lock_guard<std::mutex> l(gm);
+                ++returned;
+                gcv.notify_all();
+            });
+        }
+        bool ok_reject;
+        {
+            // Only rejected requests can return while the stepper is held.
+            std::unique_lock<std::mutex> l(gm);
+            ok_reject = gcv.wait_for(l, timeout, [&] { return returned >= 2; });
+        }
+        release();
         for (auto& t : qt) t.join();
         int rejected = 0, done = 0;
         for (const Out& o : outs) {
             rejected += o.error.find("too many requests") != std::string::npos;
             done += o.error.empty() && o.samples > 0;
         }
-        expect(rejected >= 1 && done >= 3 && rejected + done == 5,
-               "a full wait queue rejects requests (" + std::to_string(rejected) + " rejected, " + std::to_string(done) +
-                   " done)");
+        expect(
+            ok_reject && rejected == 2 && done == 3, "a full wait queue rejects requests (" +
+                                                         std::to_string(rejected) + " rejected, " +
+                                                         std::to_string(done) + " done)");
     }
 
-    std::printf("flow batch state %.1f MiB, Mimi multi-slot state %.1f MiB, compute %.1f MiB\n",
-                batch->state_bytes() / 1048576.0, multi.state_bytes() / 1048576.0,
-                multi.compute_bytes() / 1048576.0);
+    std::printf(
+        "flow batch state %.1f MiB, Mimi multi-slot state %.1f MiB, compute %.1f MiB\n",
+        batch->state_bytes() / 1048576.0, multi.state_bytes() / 1048576.0,
+        multi.compute_bytes() / 1048576.0);
     return failures == 0 ? 0 : 1;
 }

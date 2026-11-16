@@ -13,6 +13,7 @@
 
 #include <ggml.h>
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -39,7 +40,26 @@ class CudaFlowStep {
     // on the BOS latent. No queued step may still use `slot`. The copies run right away on a side
     // stream; steps submitted later are ordered after them.
     virtual void start_slot(
-        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows) = 0;
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v,
+        int rows) = 0;
+    // Batched text prefill straight into KV slots (evaluation prototype): sequence s writes KV rows
+    // [pos0[s], pos0[s] + n_tok[s]) of slot[s] from tokens[s], attending to the slot's rows
+    // [0, pos0[s]) (the voice prefix, already copied by start_slot) and its own earlier rows.
+    // Queued on the step stream, so later steps see it. A sequence's KV does not depend on the
+    // others.
+    virtual bool can_prefill() const { return false; }
+    // Runs on its own stream, overlapping queued steps. Returns a ticket. By default steps
+    // submitted after the call wait for it on the GPU; in skip mode (PHONON_PF_OVERLAP=skip) they
+    // do not, and the caller must leave these streams out of steps until prefill_done(ticket).
+    virtual uint64_t prefill(
+        int n_seq, const int* slot, const int* pos0, const int* n_tok,
+        const int32_t* const* tokens) = 0;
+    virtual bool prefill_skip_mode() const { return false; }
+    virtual bool prefill_done(uint64_t ticket) {
+        (void)ticket;
+        return true;
+    }
+    virtual void prefill_wait(uint64_t ticket) { (void)ticket; }
     // Wait for the last start_slot copies (before overwriting their source).
     virtual void wait_copies() = 0;
     virtual void synchronize() = 0;

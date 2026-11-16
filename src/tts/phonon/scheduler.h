@@ -42,8 +42,9 @@ class Scheduler {
    public:
     // `staging` is the single-stream FlowLm used for prefill (the scheduler owns its use from now
     // on); `flow` and `mimi` have one slot per concurrent stream.
-    Scheduler(const Model& model, FlowLm& staging, std::unique_ptr<FlowBatch> flow,
-              std::unique_ptr<MimiDecoder> mimi, const SchedulerConfig& cfg);
+    Scheduler(
+        const Model& model, FlowLm& staging, std::unique_ptr<FlowBatch> flow,
+        std::unique_ptr<MimiDecoder> mimi, const SchedulerConfig& cfg);
     ~Scheduler();
     Scheduler(const Scheduler&) = delete;
     Scheduler& operator=(const Scheduler&) = delete;
@@ -61,6 +62,12 @@ class Scheduler {
     void stepper_loop();
     void codec_loop();
     bool start_chunk(Request& r);
+    // Batched form (fused prefill): voice prefix copies, then one prefill of every stream's text.
+    void start_chunks(std::vector<Request*>& rs);
+    bool fused_prefill_ = false;
+    // Chunk-tail residues (< frames latents, then a marker): 0 = as before, 1 = pad into the
+    // current decode, 2 = decode them first in their own round (PHONON_CODEC_RESIDUE).
+    int codec_residue_ = 0;
     void finish_flow(Request& r);
     void release_slot(Request& r);
     // A worker thread is leaving (error or shutdown); the last one fails every pending request.

@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <future>
 #include <stdexcept>
@@ -40,7 +40,12 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
     model_ = Model::load(cfg.model_path, mo);
     flow_ = std::make_unique<FlowLm>(*model_, cfg.kv_capacity);
     if (model_->is_gpu() && cfg.max_streams > 1) {
-        const int n = std::min(cfg.max_streams, 32);
+        constexpr int kMaxStreams = 256;  // fused flow step kMaxBatch
+        const int n = std::min(cfg.max_streams, kMaxStreams);
+        if (cfg.max_streams > kMaxStreams) {
+            std::fprintf(
+                stderr, "phonon: max_streams %d clamped to %d\n", cfg.max_streams, kMaxStreams);
+        }
         if (auto batch = FlowBatch::create(*model_, cfg.kv_capacity, n)) {
             auto mimi = std::make_unique<MimiDecoder>(*model_, n);
             SchedulerConfig sc;
@@ -48,17 +53,22 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
             sc.codec_min_batch = cfg.codec_min_batch > 0 ? cfg.codec_min_batch : 4;
             sc.verbose = cfg.verbose;
             if (cfg.verbose) {
-                std::fprintf(stderr,
-                             "phonon: in-flight batching, %d streams: flow KV %.1f MiB, Mimi state %.1f MiB, "
-                             "Mimi compute %.1f MiB\n",
-                             n, batch->state_bytes() / 1048576.0, mimi->state_bytes() / 1048576.0,
-                             mimi->compute_bytes() / 1048576.0);
+                std::fprintf(
+                    stderr,
+                    "phonon: in-flight batching, %d streams: flow KV %.1f MiB, Mimi state %.1f "
+                    "MiB, "
+                    "Mimi compute %.1f MiB\n",
+                    n, batch->state_bytes() / 1048576.0, mimi->state_bytes() / 1048576.0,
+                    mimi->compute_bytes() / 1048576.0);
             }
-            scheduler_ = std::make_unique<Scheduler>(*model_, *flow_, std::move(batch), std::move(mimi), sc);
+            scheduler_ =
+                std::make_unique<Scheduler>(*model_, *flow_, std::move(batch), std::move(mimi), sc);
         }
     }
-    if (!scheduler_) mimi_ = std::make_unique<MimiDecoder>(*model_);
-    if (!model_->is_gpu()) executor_ = std::thread([this] { executor_loop(); });
+    if (!scheduler_)
+        mimi_ = std::make_unique<MimiDecoder>(*model_);
+    if (!model_->is_gpu())
+        executor_ = std::thread([this] { executor_loop(); });
 }
 
 PhononRuntime::~PhononRuntime() {
@@ -77,7 +87,8 @@ PhononRuntime::executor_loop() {
     std::unique_lock<std::mutex> lk(executor_mutex_);
     for (;;) {
         executor_cv_.wait(lk, [&] { return executor_stop_ || executor_task_; });
-        if (!executor_task_) return;
+        if (!executor_task_)
+            return;
         auto task = std::move(executor_task_);
         executor_task_ = nullptr;
         lk.unlock();
@@ -115,14 +126,16 @@ std::string
 PhononRuntime::default_voice() const {
     const auto& names = model_->voice_names();
     for (const std::string& n : names) {
-        if (n == "default") return n;
+        if (n == "default")
+            return n;
     }
     return names.empty() ? std::string() : names.front();
 }
 
 void
 PhononRuntime::prime_voice(int voice) {
-    if (voice == primed_voice_) return;
+    if (voice == primed_voice_)
+        return;
     const std::vector<float> emb = model_->voice_embedding(voice);
     const int rows = model_->voice_frames(voice);
     flow_->prefill_embeddings(emb.data(), rows, 0);
@@ -168,13 +181,16 @@ PhononRuntime::synthesize_chunks(
         const int voice = model_->find_voice(voice_name);
         if (voice < 0) {
             std::string known;
-            for (const std::string& n : model_->voice_names()) known += (known.empty() ? "" : ", ") + n;
-            throw std::invalid_argument("unknown voice '" + voice_name + "'; known voices: " + known);
+            for (const std::string& n : model_->voice_names())
+                known += (known.empty() ? "" : ", ") + n;
+            throw std::invalid_argument(
+                "unknown voice '" + voice_name + "'; known voices: " + known);
         }
         return scheduler_->run(chunks, voice, opts, on_pcm, on_frame);
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!executor_.joinable()) return synthesize_locked(chunks, opts, on_pcm, on_frame);
+    if (!executor_.joinable())
+        return synthesize_locked(chunks, opts, on_pcm, on_frame);
     std::packaged_task<PhononSynthesisStats()> task(
         [&] { return synthesize_locked(chunks, opts, on_pcm, on_frame); });
     auto result = task.get_future();
@@ -193,7 +209,8 @@ PhononRuntime::synthesize_locked(
     PhononSynthesisStats st;
     const auto t0 = Clock::now();
     const Hparams& h = model_->hparams();
-    if (chunks.empty()) throw std::invalid_argument("nothing to synthesize: the text is empty");
+    if (chunks.empty())
+        throw std::invalid_argument("nothing to synthesize: the text is empty");
 
     const std::string voice_name = opts.voice.empty() ? default_voice() : opts.voice;
     const int voice = model_->find_voice(voice_name);
@@ -225,8 +242,8 @@ PhononRuntime::synthesize_locked(
     std::exception_ptr codec_error;
     double codec_ms = 0.0;
     uint64_t samples = 0;
-    const size_t min_batch = (size_t)(cfg_.codec_min_batch > 0 ? cfg_.codec_min_batch
-                                                                 : (model_->is_gpu() ? 4 : 2));
+    const size_t min_batch =
+        (size_t)(cfg_.codec_min_batch > 0 ? cfg_.codec_min_batch : (model_->is_gpu() ? 4 : 2));
     std::thread worker([&]() {
         std::vector<float> lat, pcm;
         try {
@@ -237,14 +254,18 @@ PhononRuntime::synthesize_locked(
                     // After the first audio, wait for a few frames (or a chunk end) so each decode
                     // amortizes its fixed cost; the flow LM runs far ahead of real time.
                     qcv.wait(lk, [&] {
-                        if (done || cancelled) return true;
-                        if (queue.empty()) return false;
-                        if (!first_decoded || queue.front().chunk_start) return true;
+                        if (done || cancelled)
+                            return true;
+                        if (queue.empty())
+                            return false;
+                        if (!first_decoded || queue.front().chunk_start)
+                            return true;
                         size_t n = 0;
                         while (n < queue.size() && !queue[n].chunk_start) ++n;
                         return n >= min_batch || n < queue.size();
                     });
-                    if (cancelled || (queue.empty() && done)) break;
+                    if (cancelled || (queue.empty() && done))
+                        break;
                     if (queue.front().chunk_start) {
                         queue.pop_front();
                         mimi_->reset();
@@ -261,7 +282,8 @@ PhononRuntime::synthesize_locked(
                 }
                 lat.resize(batch.size() * ldim);
                 for (size_t i = 0; i < batch.size(); ++i) {
-                    std::copy(batch[i].latent.begin(), batch[i].latent.end(), lat.begin() + i * ldim);
+                    std::copy(
+                        batch[i].latent.begin(), batch[i].latent.end(), lat.begin() + i * ldim);
                 }
                 pcm.resize(batch.size() * frame_samples);
                 const auto tc = Clock::now();
@@ -274,10 +296,12 @@ PhononRuntime::synthesize_locked(
                     first_decoded = true;
                     st.ttfa_ms = ms_since(t0);
                 }
-                if (!keep) cancelled = true;
+                if (!keep)
+                    cancelled = true;
                 qcv.notify_all();
             }
-        } catch (...) {
+        }
+        catch (...) {
             std::lock_guard<std::mutex> lk(qm);
             codec_error = std::current_exception();
             cancelled = true;
@@ -321,7 +345,8 @@ PhononRuntime::synthesize_locked(
                 while (submitted < chunk.frame_budget && submitted - collected < depth) {
                     if (opts.replay_noise && !opts.replay_noise->empty()) {
                         for (int i = 0; i < ldim; ++i) {
-                            noise[i] = (*opts.replay_noise)[replay_index++ % opts.replay_noise->size()];
+                            noise[i] =
+                                (*opts.replay_noise)[replay_index++ % opts.replay_noise->size()];
                         }
                     } else {
                         rng.fill(noise.data(), (size_t)ldim);
@@ -339,7 +364,8 @@ PhononRuntime::synthesize_locked(
                 st.flow_ms += ms_since(tf);
                 const auto after = snaps.front();
                 snaps.pop_front();
-                if (on_frame) on_frame((int)ci, collected, it.latent.data(), logit);
+                if (on_frame)
+                    on_frame((int)ci, collected, it.latent.data(), logit);
                 push(std::move(it));
                 ++collected;
                 ++st.frames;
@@ -349,7 +375,8 @@ PhononRuntime::synthesize_locked(
                     std::unique_lock<std::mutex> lk(qm);
                     qcv.wait(lk, [&] { return first_decoded || cancelled; });
                 }
-                if (is_cancelled()) stop = true;
+                if (is_cancelled())
+                    stop = true;
                 if (eos.should_stop(logit > h.eos_threshold)) {
                     stop = true;
                     rng = after.first;
@@ -363,7 +390,8 @@ PhononRuntime::synthesize_locked(
             }
             ++st.chunks;
         }
-    } catch (...) {
+    }
+    catch (...) {
         {
             std::lock_guard<std::mutex> lk(qm);
             cancelled = true;
@@ -378,7 +406,8 @@ PhononRuntime::synthesize_locked(
         qcv.notify_all();
     }
     worker.join();
-    if (codec_error) std::rethrow_exception(codec_error);
+    if (codec_error)
+        std::rethrow_exception(codec_error);
     st.cancelled = cancelled;
     st.codec_ms = codec_ms;
     st.samples = samples;

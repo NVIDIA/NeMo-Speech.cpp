@@ -18,13 +18,14 @@ target_include_directories(nemo_speech_tts_phonon_obj PUBLIC
 )
 target_link_libraries(nemo_speech_tts_phonon_obj PUBLIC ggml)
 
-# CUDA: fused flow-LM step kernels (raw CUDA on the ggml weight buffers; no ggml patches needed).
+# CUDA: fused flow-LM step kernels and the batched Mimi decoder (raw CUDA, cuBLAS GEMMs; no ggml
+# patches needed).
 if(GGML_CUDA)
     find_package(CUDAToolkit REQUIRED)
     enable_language(CUDA)
-    target_sources(nemo_speech_tts_phonon_obj PRIVATE flow_step_cuda.cu)
+    target_sources(nemo_speech_tts_phonon_obj PRIVATE flow_step_cuda.cu mimi_cuda.cu)
     target_compile_definitions(nemo_speech_tts_phonon_obj PRIVATE PHONON_CUDA_STEP)
-    target_link_libraries(nemo_speech_tts_phonon_obj PUBLIC CUDA::cudart)
+    target_link_libraries(nemo_speech_tts_phonon_obj PUBLIC CUDA::cudart CUDA::cublas)
     set_target_properties(nemo_speech_tts_phonon_obj PROPERTIES
         CUDA_STANDARD 17
         CUDA_STANDARD_REQUIRED ON)

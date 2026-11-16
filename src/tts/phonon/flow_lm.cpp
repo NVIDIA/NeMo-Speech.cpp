@@ -83,7 +83,8 @@ flow_head(ggml_context* ctx, const Model& m, ggml_tensor* h, ggml_tensor* noise)
         ggml_tensor* scale = chunk(1);
         ggml_tensor* gate = chunk(2);
         off += 3 * C * es;
-        ggml_tensor* hh = ops::modulate(ctx, ops::layer_norm(ctx, x, r.ln_w, r.ln_b, 1e-6f), shift, scale);
+        ggml_tensor* hh =
+            ops::modulate(ctx, ops::layer_norm(ctx, x, r.ln_w, r.ln_b, 1e-6f), shift, scale);
         hh = ggml_silu(ctx, ops::linear(ctx, r.mlp0_w, hh, r.mlp0_b));
         hh = ops::linear(ctx, r.mlp2_w, hh, r.mlp2_b);
         x = ggml_add(ctx, x, ggml_mul(ctx, hh, gate));
@@ -134,8 +135,10 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
     capacity_ = (capacity + kKvAlign - 1) / kKvAlign * kKvAlign;
     state_.init(2 * h.n_layers + 1);
     for (int l = 0; l < h.n_layers; ++l) {
-        k_.push_back(ggml_new_tensor_3d(state_.ctx, model.kv_type(), h.head_dim(), capacity_, h.n_heads));
-        v_.push_back(ggml_new_tensor_3d(state_.ctx, model.kv_type(), h.head_dim(), capacity_, h.n_heads));
+        k_.push_back(
+            ggml_new_tensor_3d(state_.ctx, model.kv_type(), h.head_dim(), capacity_, h.n_heads));
+        v_.push_back(
+            ggml_new_tensor_3d(state_.ctx, model.kv_type(), h.head_dim(), capacity_, h.n_heads));
     }
     prev_ = ggml_new_tensor_1d(state_.ctx, GGML_TYPE_F32, h.ldim);
     state_.allocate(model.flow_backend());
@@ -152,7 +155,8 @@ FlowLm::~FlowLm() = default;
 int
 FlowLm::pipeline_depth() const {
 #if defined(PHONON_CUDA_STEP)
-    if (fast_) return fast_->slots();
+    if (fast_)
+        return fast_->slots();
 #endif
     return 1;
 }
@@ -160,7 +164,8 @@ FlowLm::pipeline_depth() const {
 void
 FlowLm::submit(int pos, int n_kv, const float* noise) {
 #if defined(PHONON_CUDA_STEP)
-    if (fast_) return fast_->submit(pos, noise);
+    if (fast_)
+        return fast_->submit(pos, noise);
 #endif
     sync_noise_.assign(noise, noise + model_.hparams().ldim);
     sync_pos_ = pos;
@@ -170,7 +175,8 @@ FlowLm::submit(int pos, int n_kv, const float* noise) {
 float
 FlowLm::collect(float* latent) {
 #if defined(PHONON_CUDA_STEP)
-    if (fast_) return fast_->collect(latent);
+    if (fast_)
+        return fast_->collect(latent);
 #endif
     return step(sync_pos_, sync_n_kv_, sync_noise_.data(), latent);
 }
@@ -178,7 +184,8 @@ FlowLm::collect(float* latent) {
 int
 FlowLm::bucket(int needed) const {
     const int n = (std::max(needed, 1) + kKvAlign - 1) / kKvAlign * kKvAlign;
-    if (n > capacity_) throw std::runtime_error("phonon: sequence exceeds the KV capacity");
+    if (n > capacity_)
+        throw std::runtime_error("phonon: sequence exceeds the KV capacity");
     return n;
 }
 
@@ -189,7 +196,8 @@ FlowLm::reset_latent() {
 
 void
 FlowLm::run_prefill(const float* x, const std::vector<int32_t>* tokens, int rows, int pos) {
-    if (rows <= 0) return;
+    if (rows <= 0)
+        return;
     const Hparams& h = model_.hparams();
     const int n_kv = bucket(pos + rows);
     Graph g;
@@ -213,7 +221,8 @@ FlowLm::run_prefill(const float* x, const std::vector<int32_t>* tokens, int rows
         ggml_set_input(emb);
     }
     backbone(ctx, g.gf, model_, emb, in, k_, v_, n_kv, false);
-    if (!g.allocate(model_.flow_backend())) throw std::runtime_error("phonon: prefill alloc failed");
+    if (!g.allocate(model_.flow_backend()))
+        throw std::runtime_error("phonon: prefill alloc failed");
 
     std::vector<int32_t> pos_v(rows);
     std::vector<int64_t> row_v(rows);
@@ -244,7 +253,8 @@ FlowLm::prefill_embeddings(const float* x, int rows, int pos) {
 void
 FlowLm::prefill_tokens(const std::vector<int32_t>& tokens, int pos) {
     const int n = (int)tokens.size();
-    if (n <= 0) return;
+    if (n <= 0)
+        return;
     constexpr int kPad = 16;
     const int rows = (n + kPad - 1) / kPad * kPad;
     const int n_kv = bucket(pos + rows);
@@ -261,7 +271,8 @@ FlowLm::prefill_tokens(const std::vector<int32_t>& tokens, int pos) {
         for (ggml_tensor* t : {p.in.pos, p.in.rows, p.in.mask, p.ids}) ggml_set_input(t);
         ggml_tensor* emb = ggml_get_rows(ctx, model_.weights().text_embd, p.ids);
         backbone(ctx, p.g.gf, model_, emb, p.in, k_, v_, n_kv, false);
-        if (!p.g.allocate(model_.flow_backend())) throw std::runtime_error("phonon: prefill alloc failed");
+        if (!p.g.allocate(model_.flow_backend()))
+            throw std::runtime_error("phonon: prefill alloc failed");
         p.ids_host.resize(rows);
         p.pos_host.resize(rows);
         p.rows_host.resize(rows);
@@ -286,7 +297,8 @@ FlowLm::prefill_tokens(const std::vector<int32_t>& tokens, int pos) {
 float
 FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
 #if defined(PHONON_CUDA_STEP)
-    if (fast_) return fast_->step(pos, noise, latent);
+    if (fast_)
+        return fast_->step(pos, noise, latent);
 #endif
     const Hparams& h = model_.hparams();
     auto& slot = steps_.at(n_kv / kKvAlign - 1);
@@ -303,7 +315,8 @@ FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
         s.noise_host.resize(h.ldim);
         for (ggml_tensor* t : {s.in.pos, s.in.rows, s.in.mask, s.noise}) ggml_set_input(t);
         const Weights& w = model_.weights();
-        ggml_tensor* x = ops::linear(ctx, w.input_w, ggml_reshape_2d(ctx, prev_, h.ldim, 1), w.input_b);
+        ggml_tensor* x =
+            ops::linear(ctx, w.input_w, ggml_reshape_2d(ctx, prev_, h.ldim, 1), w.input_b);
         x = backbone(ctx, s.g.gf, model_, x, s.in, k_, v_, n_kv, true);
         ggml_tensor* hid = ops::layer_norm(ctx, x, w.out_norm_w, w.out_norm_b, 1e-5f);
         s.eos = ops::linear(ctx, w.eos_w, hid, w.eos_b);
@@ -312,7 +325,8 @@ FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
         ggml_set_output(s.latent);
         ggml_build_forward_expand(s.g.gf, s.eos);
         ggml_build_forward_expand(s.g.gf, ggml_cpy(ctx, s.latent, prev_));
-        if (!s.g.allocate(model_.flow_backend())) throw std::runtime_error("phonon: step alloc failed");
+        if (!s.g.allocate(model_.flow_backend()))
+            throw std::runtime_error("phonon: step alloc failed");
     }
     StepGraph& s = *slot;
     ggml_backend_t be = model_.flow_backend();
@@ -341,20 +355,25 @@ FlowBatch::FlowBatch(const Model& model) : model_(model) {}
 std::unique_ptr<FlowBatch>
 FlowBatch::create(const Model& model, int capacity, int n_slots) {
 #if defined(PHONON_CUDA_STEP)
-    if (!model.is_gpu() || n_slots < 1) return nullptr;
+    if (!model.is_gpu() || n_slots < 1)
+        return nullptr;
     const Hparams& h = model.hparams();
     std::unique_ptr<FlowBatch> fb(new FlowBatch(model));
     fb->capacity_ = (capacity + kKvAlign - 1) / kKvAlign * kKvAlign;
     fb->n_slots_ = n_slots;
     fb->state_.init(2 * h.n_layers + 1);
     for (int l = 0; l < h.n_layers; ++l) {
-        fb->k_.push_back(ggml_new_tensor_4d(fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
-        fb->v_.push_back(ggml_new_tensor_4d(fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
+        fb->k_.push_back(ggml_new_tensor_4d(
+            fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
+        fb->v_.push_back(ggml_new_tensor_4d(
+            fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
     }
     fb->prev_ = ggml_new_tensor_2d(fb->state_.ctx, GGML_TYPE_F32, h.ldim, n_slots);
     fb->state_.allocate(model.flow_backend());
-    fb->step_ = make_cuda_flow_step(model, fb->prev_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
-    if (!fb->step_) return nullptr;
+    fb->step_ =
+        make_cuda_flow_step(model, fb->prev_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
+    if (!fb->step_)
+        return nullptr;
     return fb;
 #else
     (void)model;
@@ -374,6 +393,32 @@ FlowBatch::pipeline_depth() const {
 int
 FlowBatch::pending() const {
     return step_->pending();
+}
+
+bool
+FlowBatch::can_prefill() const {
+    return step_->can_prefill();
+}
+
+uint64_t
+FlowBatch::prefill(
+    int n_seq, const int* slot, const int* pos0, const int* n_tok, const int32_t* const* tokens) {
+    return step_->prefill(n_seq, slot, pos0, n_tok, tokens);
+}
+
+bool
+FlowBatch::prefill_skip_mode() const {
+    return step_->prefill_skip_mode();
+}
+
+bool
+FlowBatch::prefill_done(uint64_t ticket) {
+    return step_->prefill_done(ticket);
+}
+
+void
+FlowBatch::prefill_wait(uint64_t ticket) {
+    step_->prefill_wait(ticket);
 }
 
 void

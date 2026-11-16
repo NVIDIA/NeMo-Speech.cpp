@@ -6,12 +6,34 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "phonon/model.h"
 #include "phonon/rng.h"
 #include "phonon/text.h"
+
+// NVTX ranges for phase profiling under nsys (no-ops when no tool is attached).
+#ifdef PHONON_CUDA_STEP
+#include <nvtx3/nvToolsExt.h>
+namespace {
+struct NvtxRange {
+    template <typename... A>
+    explicit NvtxRange(const char* fmt, A... a) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), fmt, a...);
+        nvtxRangePushA(buf);
+    }
+    ~NvtxRange() { nvtxRangePop(); }
+};
+}  // namespace
+#define PHN_NVTX(...) NvtxRange phn_nvtx_range_(__VA_ARGS__)
+#else
+#define PHN_NVTX(...)
+#endif
 
 namespace nemo_speech::tts::phonon {
 
@@ -25,6 +47,20 @@ ms_since(Clock::time_point t0) {
 }
 
 enum ItemKind { kLatent = 0, kChunkStart = 1, kEnd = 2 };
+
+const char*
+icl_trace_path() {
+    static const char* p = std::getenv("PHONON_ICL_TRACE");
+    return p && *p ? p : nullptr;
+}
+std::mutex g_trace_mu;
+FILE* g_trace = nullptr;
+std::atomic<int> g_trace_id{0};
+const Clock::time_point g_trace_t0 = Clock::now();
+double
+us(Clock::time_point t) {
+    return std::chrono::duration<double, std::micro>(t - g_trace_t0).count();
+}
 
 }  // namespace
 
@@ -49,15 +85,27 @@ struct Scheduler::Request {
     int collected = 0;
     EosPolicy eos{1};
     std::deque<std::pair<NormalRng, size_t>> snaps;  // RNG state after each queued step's draw
-    bool needs_start = true;  // the current chunk still needs its prefill and slot copy
-    bool chunk_done = false;  // stopped; speculative steps may still be in flight
+    bool needs_start = true;      // the current chunk still needs its prefill and slot copy
+    uint64_t prefill_ticket = 0;  // skip mode: fused prefill not yet known complete
+    bool chunk_done = false;      // stopped; speculative steps may still be in flight
     int in_flight = 0;
 
     // Shared (Scheduler::mu_).
     struct Item {
         int kind = kLatent;
         std::vector<float> latent;
+        Clock::time_point t{};  // ICL trace: when the flow collected this frame
+        int chunk = 0;
+        int step_n = 0;  // streams in the flow step that produced it
     };
+    // ICL trace (PHONON_ICL_TRACE): one record per Mimi decode of this stream, in delivery order.
+    struct Dec {
+        Clock::time_point ready_first, ready_last, start, end, deliver;
+        int chunk, frames, nbatch, step_n_max;
+        bool first;
+    };
+    std::vector<Dec> decs;  // codec thread appends under mu_; deliver set by the request thread
+    size_t delivered = 0;
     std::deque<Item> codec_q;
     bool first_audio = false;  // codec: the stream's first decode is done
     int slot_refs = 0;         // flow + codec
@@ -71,14 +119,25 @@ struct Scheduler::Request {
 };
 
 Scheduler::Scheduler(
-    const Model& model, FlowLm& staging, std::unique_ptr<FlowBatch> flow, std::unique_ptr<MimiDecoder> mimi,
-    const SchedulerConfig& cfg)
+    const Model& model, FlowLm& staging, std::unique_ptr<FlowBatch> flow,
+    std::unique_ptr<MimiDecoder> mimi, const SchedulerConfig& cfg)
     : model_(model), staging_(staging), flow_(std::move(flow)), mimi_(std::move(mimi)), cfg_(cfg) {
     if (!flow_ || !mimi_ || mimi_->n_slots() < flow_->n_slots()) {
         throw std::invalid_argument("phonon: scheduler needs flow and Mimi slots");
     }
     cfg_.codec_min_batch = std::clamp(cfg_.codec_min_batch, 1, MimiDecoder::kMaxStreamFrames);
     for (int s = flow_->n_slots() - 1; s >= 0; --s) free_slots_.push_back(s);
+    {
+        const char* e = std::getenv("PHONON_FUSED_PREFILL");  // evaluation toggle; default on
+        fused_prefill_ = flow_->can_prefill() && !(e && std::atoi(e) == 0);
+        if (cfg_.verbose)
+            std::fprintf(
+                stderr, "phonon: fused batched prefill %s\n", fused_prefill_ ? "on" : "off");
+        const char* c =
+            std::getenv("PHONON_CODEC_RESIDUE");  // evaluation toggle: off | pad | first
+        const std::string cs = c ? c : "off";
+        codec_residue_ = cs == "pad" ? 1 : cs == "first" ? 2 : 0;
+    }
     running_ = 2;
     stepper_ = std::thread([this] { stepper_loop(); });
     codec_ = std::thread([this] { codec_loop(); });
@@ -91,8 +150,10 @@ Scheduler::~Scheduler() {
     }
     step_cv_.notify_all();
     codec_cv_.notify_all();
-    if (stepper_.joinable()) stepper_.join();
-    if (codec_.joinable()) codec_.join();
+    if (stepper_.joinable())
+        stepper_.join();
+    if (codec_.joinable())
+        codec_.join();
 }
 
 int
@@ -104,7 +165,8 @@ PhononSynthesisStats
 Scheduler::run(
     const std::vector<ChunkPlan>& chunks, int voice, const PhononSynthesisOptions& opts,
     const PhononRuntime::PcmCallback& on_pcm, const PhononRuntime::FrameCallback& on_frame) {
-    if (chunks.empty()) throw std::invalid_argument("nothing to synthesize: the text is empty");
+    if (chunks.empty())
+        throw std::invalid_argument("nothing to synthesize: the text is empty");
     const Hparams& h = model_.hparams();
     const float temperature = opts.temperature < 0.0f ? h.default_temperature : opts.temperature;
     Request r(temperature, opts.seed);
@@ -115,8 +177,10 @@ Scheduler::run(
     r.t0 = Clock::now();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (broken_) std::rethrow_exception(broken_);
-        if (stop_) throw std::runtime_error("phonon: the scheduler is shutting down");
+        if (broken_)
+            std::rethrow_exception(broken_);
+        if (stop_)
+            throw std::runtime_error("phonon: the scheduler is shutting down");
         if (cfg_.max_queue > 0 && free_slots_.empty() && (int)waiting_.size() >= cfg_.max_queue) {
             throw std::runtime_error("phonon: too many requests waiting for a stream slot");
         }
@@ -129,18 +193,45 @@ Scheduler::run(
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
         r.out_cv.wait(lk, [&] { return !r.pcm.empty() || r.finished; });
-        if (r.pcm.empty()) break;
+        if (r.pcm.empty())
+            break;
         std::vector<float> chunk = std::move(r.pcm.front());
         r.pcm.pop_front();
+        if (icl_trace_path() && r.delivered < r.decs.size())
+            r.decs[r.delivered++].deliver = Clock::now();
         lk.unlock();
         if (!r.cancelled.load()) {
-            if (ttfa == 0.0) ttfa = ms_since(r.t0);
-            if (on_pcm && !on_pcm(chunk.data(), chunk.size())) r.cancelled = true;
+            if (ttfa == 0.0)
+                ttfa = ms_since(r.t0);
+            if (on_pcm && !on_pcm(chunk.data(), chunk.size()))
+                r.cancelled = true;
         }
         lk.lock();
     }
     lk.unlock();
-    if (r.error) std::rethrow_exception(r.error);
+    if (icl_trace_path() && !r.decs.empty()) {
+        std::lock_guard<std::mutex> tl(g_trace_mu);
+        if (!g_trace) {
+            g_trace = std::fopen(icl_trace_path(), "w");
+            if (g_trace)
+                std::fprintf(
+                    g_trace,
+                    "req,idx,chunk,first,frames,nbatch,step_n,ready_first,ready_last,start,end,"
+                    "deliver\n");
+        }
+        const int id = g_trace_id++;
+        for (size_t i = 0; g_trace && i < r.delivered; ++i) {
+            const Request::Dec& d = r.decs[i];
+            std::fprintf(
+                g_trace, "%d,%zu,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f\n", id, i, d.chunk,
+                d.first, d.frames, d.nbatch, d.step_n_max, us(d.ready_first), us(d.ready_last),
+                us(d.start), us(d.end), us(d.deliver));
+        }
+        if (g_trace)
+            std::fflush(g_trace);
+    }
+    if (r.error)
+        std::rethrow_exception(r.error);
     PhononSynthesisStats st = r.st;
     st.ttfa_ms = ttfa;
     st.total_ms = ms_since(r.t0);
@@ -171,7 +262,8 @@ Scheduler::start_chunk(Request& r) {
         staging_.prefill_tokens(c.tokens, staging_rows_);
         flow_->start(r.slot, staging_, rows);
         r.pos0 = rows;
-    } catch (...) {
+    }
+    catch (...) {
         r.error = std::current_exception();
         return false;
     }
@@ -189,6 +281,79 @@ Scheduler::start_chunk(Request& r) {
     }
     codec_cv_.notify_one();
     return true;
+}
+
+void
+Scheduler::start_chunks(std::vector<Request*>& rs) {
+    const auto t = Clock::now();
+    // Group by voice: the staging FlowLm holds one voice prefix at a time.
+    std::stable_sort(rs.begin(), rs.end(), [](const Request* a, const Request* b) {
+        return a->voice < b->voice;
+    });
+    std::vector<int> slot, pos0, ntok;
+    std::vector<const int32_t*> toks;
+    std::vector<Request*> ok;
+    for (Request* r : rs) {
+        const ChunkPlan& c = (*r->chunks)[r->chunk];
+        try {
+            if (staging_voice_ != r->voice) {
+                flow_->wait_staging();  // earlier copies read the old prefix
+                const std::vector<float> emb = model_.voice_embedding(r->voice);
+                staging_voice_ = -1;
+                staging_rows_ = model_.voice_frames(r->voice);
+                staging_.prefill_embeddings(emb.data(), staging_rows_, 0);
+                staging_voice_ = r->voice;
+            }
+            const int rows = staging_rows_ + (int)c.tokens.size();
+            if (rows + c.frame_budget > flow_->capacity()) {
+                throw std::runtime_error("phonon: sequence exceeds the KV capacity");
+            }
+            flow_->start(r->slot, staging_, staging_rows_);  // voice prefix + BOS
+            r->pos0 = rows;
+        }
+        catch (...) {
+            r->error = std::current_exception();
+            finish_flow(*r);
+            continue;
+        }
+        slot.push_back(r->slot);
+        pos0.push_back(staging_rows_);
+        ntok.push_back((int)c.tokens.size());
+        toks.push_back(c.tokens.data());
+        ok.push_back(r);
+    }
+    if (ok.empty())
+        return;
+    uint64_t ticket = 0;
+    try {
+        ticket = flow_->prefill((int)ok.size(), slot.data(), pos0.data(), ntok.data(), toks.data());
+    }
+    catch (...) {
+        const std::exception_ptr e = std::current_exception();
+        for (Request* r : ok) {
+            r->error = e;
+            finish_flow(*r);
+        }
+        return;
+    }
+    const double share = ms_since(t) / ok.size();
+    for (Request* r : ok) {
+        const ChunkPlan& c = (*r->chunks)[r->chunk];
+        r->submitted = 0;
+        r->collected = 0;
+        r->eos = EosPolicy{c.frames_after_eos};
+        r->snaps.clear();
+        r->needs_start = false;
+        r->chunk_done = false;
+        r->prefill_ticket = flow_->prefill_skip_mode() ? ticket : 0;
+        r->st.text_tokens += (int)c.tokens.size();
+        r->st.prep_ms += share;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            r->codec_q.push_back({kChunkStart, {}});
+        }
+    }
+    codec_cv_.notify_one();
 }
 
 void
@@ -215,16 +380,20 @@ Scheduler::finish_flow(Request& r) {
 void
 Scheduler::thread_exit(std::exception_ptr e) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (e && !broken_) broken_ = e;
+    if (e && !broken_)
+        broken_ = e;
     stop_ = true;
     step_cv_.notify_all();
     codec_cv_.notify_all();
-    if (--running_ > 0) return;
+    if (--running_ > 0)
+        return;
     // Both threads are gone: fail every request still waiting or in progress.
     std::exception_ptr err =
-        broken_ ? broken_ : std::make_exception_ptr(std::runtime_error("phonon: the scheduler stopped"));
+        broken_ ? broken_
+                : std::make_exception_ptr(std::runtime_error("phonon: the scheduler stopped"));
     auto fail = [&](Request* r) {
-        if (!r->error) r->error = err;
+        if (!r->error)
+            r->error = err;
         r->finished = true;
         r->out_cv.notify_all();
     };
@@ -251,7 +420,8 @@ Scheduler::stepper_loop() {
                     return stop_ || !active_.empty() || !in_flight_.empty() ||
                            (!waiting_.empty() && !free_slots_.empty());
                 });
-                if (stop_) break;
+                if (stop_)
+                    break;
                 while (!waiting_.empty() && !free_slots_.empty()) {
                     Request* r = waiting_.front();
                     waiting_.pop_front();
@@ -264,6 +434,19 @@ Scheduler::stepper_loop() {
                 }
             }
             // Start chunks of streams with no step in flight.
+            if (fused_prefill_) {
+                std::vector<Request*> starts;
+                for (Request* r : active_) {
+                    if (r->needs_start && r->in_flight == 0)
+                        starts.push_back(r);
+                }
+                if (!starts.empty()) {
+                    int toks = 0;
+                    for (Request* r : starts) toks += (int)(*r->chunks)[r->chunk].tokens.size();
+                    PHN_NVTX("prefill n=%d tokens=%d", (int)starts.size(), toks);
+                    start_chunks(starts);
+                }
+            }
             for (size_t i = 0; i < active_.size();) {
                 Request* r = active_[i];
                 if (r->needs_start && r->in_flight == 0 && !start_chunk(*r)) {
@@ -279,12 +462,23 @@ Scheduler::stepper_loop() {
                 b_slot.clear();
                 b_pos.clear();
                 b_noise.resize((size_t)active_.size() * ldim);
+                uint64_t oldest_pending = 0;
                 for (Request* r : active_) {
                     const ChunkPlan& c = (*r->chunks)[r->chunk];
-                    if (r->needs_start || r->chunk_done || r->submitted >= c.frame_budget) continue;
+                    if (r->needs_start || r->chunk_done || r->submitted >= c.frame_budget)
+                        continue;
+                    if (r->prefill_ticket) {  // skip mode: join steps once its prefill is complete
+                        if (!flow_->prefill_done(r->prefill_ticket)) {
+                            if (!oldest_pending || r->prefill_ticket < oldest_pending)
+                                oldest_pending = r->prefill_ticket;
+                            continue;
+                        }
+                        r->prefill_ticket = 0;
+                    }
                     float* noise = b_noise.data() + batch.size() * ldim;
                     if (r->replay) {
-                        for (int i = 0; i < ldim; ++i) noise[i] = (*r->replay)[r->replay_index++ % r->replay->size()];
+                        for (int i = 0; i < ldim; ++i)
+                            noise[i] = (*r->replay)[r->replay_index++ % r->replay->size()];
                     } else {
                         r->rng.fill(noise, (size_t)ldim);
                     }
@@ -295,8 +489,12 @@ Scheduler::stepper_loop() {
                     ++r->in_flight;
                     batch.push_back(r);
                 }
+                if (batch.empty() && oldest_pending && in_flight_.empty()) {
+                    flow_->prefill_wait(oldest_pending);  // nothing else to do: block, don't spin
+                }
                 if (!batch.empty()) {
                     const auto t = Clock::now();
+                    PHN_NVTX("step_submit n=%d", (int)batch.size());
                     flow_->submit((int)batch.size(), b_slot.data(), b_pos.data(), b_noise.data());
                     const double share = ms_since(t) / batch.size();
                     for (Request* r : batch) r->st.flow_ms += share;
@@ -305,25 +503,33 @@ Scheduler::stepper_loop() {
                 }
             }
             // Collect the oldest step once the pipeline is full or nothing more can be queued.
-            if (!in_flight_.empty() && (!submitted || flow_->pending() >= flow_->pipeline_depth())) {
+            if (!in_flight_.empty() &&
+                (!submitted || flow_->pending() >= flow_->pipeline_depth())) {
                 std::vector<Request*> step = std::move(in_flight_.front());
                 in_flight_.pop_front();
                 lat.resize(step.size() * ldim);
                 eos.resize(step.size());
                 const auto t = Clock::now();
-                flow_->collect(lat.data(), eos.data());
+                {
+                    PHN_NVTX("step_collect n=%d", (int)step.size());
+                    flow_->collect(lat.data(), eos.data());
+                }
                 const double share = ms_since(t) / step.size();
                 std::vector<std::pair<Request*, std::vector<float>>> out;
+                std::vector<int> out_chunk;
                 for (size_t b = 0; b < step.size(); ++b) {
                     Request& r = *step[b];
                     --r.in_flight;
                     r.st.flow_ms += share;
-                    if (r.chunk_done) continue;  // speculative step past the stop: dropped
+                    if (r.chunk_done)
+                        continue;  // speculative step past the stop: dropped
                     const float* latent = lat.data() + b * ldim;
                     const auto after = r.snaps.front();
                     r.snaps.pop_front();
-                    if (r.on_frame) (*r.on_frame)((int)r.chunk, r.collected, latent, eos[b]);
+                    if (r.on_frame)
+                        (*r.on_frame)((int)r.chunk, r.collected, latent, eos[b]);
                     out.emplace_back(&r, std::vector<float>(latent, latent + ldim));
+                    out_chunk.push_back((int)r.chunk);
                     ++r.collected;
                     ++r.st.frames;
                     bool stop = r.cancelled.load();
@@ -333,7 +539,8 @@ Scheduler::stepper_loop() {
                         r.rng = after.first;
                         r.replay_index = after.second;
                     }
-                    if (r.collected >= (*r.chunks)[r.chunk].frame_budget) stop = true;
+                    if (r.collected >= (*r.chunks)[r.chunk].frame_budget)
+                        stop = true;
                     if (stop) {
                         r.chunk_done = true;
                         ++r.st.chunks;
@@ -341,7 +548,12 @@ Scheduler::stepper_loop() {
                 }
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    for (auto& [r, l] : out) r->codec_q.push_back({kLatent, std::move(l)});
+                    const auto tc = Clock::now();
+                    for (size_t o = 0; o < out.size(); ++o) {
+                        out[o].first->codec_q.push_back(
+                            {kLatent, std::move(out[o].second), tc, out_chunk[o],
+                             (int)step.size()});
+                    }
                 }
                 codec_cv_.notify_one();
             }
@@ -360,7 +572,8 @@ Scheduler::stepper_loop() {
                 ++i;
             }
         }
-    } catch (...) {
+    }
+    catch (...) {
         err = std::current_exception();
     }
     thread_exit(err);
@@ -386,13 +599,16 @@ Scheduler::codec_loop() {
     // end) follows them.
     auto ready = [&](const Request* r) {
         const size_t n = avail(r);
-        if (n == 0) return false;
-        if (r->cancelled.load()) return true;
+        if (n == 0)
+            return false;
+        if (r->cancelled.load())
+            return true;
         return !r->first_audio || n >= min_batch || n < r->codec_q.size();
     };
     auto has_work = [&] {
         for (const Request* r : codec_streams_) {
-            if (!r->codec_q.empty() && (r->codec_q.front().kind != kLatent || ready(r))) return true;
+            if (!r->codec_q.empty() && (r->codec_q.front().kind != kLatent || ready(r)))
+                return true;
         }
         return false;
     };
@@ -400,7 +616,8 @@ Scheduler::codec_loop() {
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
             codec_cv_.wait(lk, [&] { return stop_ || has_work(); });
-            if (stop_) break;
+            if (stop_)
+                break;
             // Markers at the front of each queue.
             for (size_t i = 0; i < codec_streams_.size();) {
                 Request* r = codec_streams_[i];
@@ -431,32 +648,92 @@ Scheduler::codec_loop() {
             size_t frames = 0;
             for (Request* r : codec_streams_) {
                 if (r->cancelled.load()) {
-                    while (!r->codec_q.empty() && r->codec_q.front().kind == kLatent) r->codec_q.pop_front();
+                    while (!r->codec_q.empty() && r->codec_q.front().kind == kLatent)
+                        r->codec_q.pop_front();
                 }
             }
+            // A residue: the chunk's last latents (fewer than a full decode), a marker behind them.
+            auto residue = [&](const Request* r) {
+                const size_t n = avail(r);
+                return n > 0 && n < r->codec_q.size() && n < min_batch && r->first_audio;
+            };
+            std::vector<int> take;  // latents taken per batch entry (< frames: padded, PCM trimmed)
             for (Request* r : codec_streams_) {
-                if (ready(r) && !r->first_audio) batch.push_back(r);
+                if (ready(r) && !r->first_audio)
+                    batch.push_back(r);
             }
             if (!batch.empty()) {
                 frames = 1;
+            } else if (
+                codec_residue_ == 2 &&
+                std::any_of(codec_streams_.begin(), codec_streams_.end(), residue)) {
+                // Residues first: every residue stream, with the largest power of two all of them
+                // have.
+                size_t least = MimiDecoder::kMaxStreamFrames;
+                for (Request* r : codec_streams_) {
+                    if (residue(r))
+                        least = std::min(least, avail(r));
+                }
+                frames = 1;
+                while (frames * 2 <= least) frames *= 2;
+                for (Request* r : codec_streams_) {
+                    if (residue(r))
+                        batch.push_back(r);
+                }
             } else {
                 size_t most = 0;
                 for (Request* r : codec_streams_) {
-                    if (ready(r)) most = std::max(most, avail(r));
+                    if (ready(r))
+                        most = std::max(most, avail(r));
                 }
-                if (most == 0) continue;
+                if (most == 0)
+                    continue;
                 frames = 1;
-                while (frames * 2 <= std::min(most, (size_t)MimiDecoder::kMaxStreamFrames)) frames *= 2;
+                while (frames * 2 <= std::min(most, (size_t)MimiDecoder::kMaxStreamFrames))
+                    frames *= 2;
                 for (Request* r : codec_streams_) {
-                    if (ready(r) && avail(r) >= frames) batch.push_back(r);
+                    if (ready(r) && avail(r) >= frames)
+                        batch.push_back(r);
+                }
+                if (codec_residue_ == 1) {
+                    // Pad residues into this decode: the Mimi state is reset at the marker, and
+                    // decoding is causal, so the padding frames only produce PCM that is dropped.
+                    for (Request* r : codec_streams_) {
+                        if (ready(r) && avail(r) < frames && residue(r))
+                            batch.push_back(r);
+                    }
                 }
             }
+            take.clear();
+            for (Request* r : batch) take.push_back((int)std::min(frames, avail(r)));
             slots.clear();
             lat.resize(batch.size() * frames * ldim);
+            const bool tracing = icl_trace_path() != nullptr;
+            const bool first_dec = frames == 1 && !batch.empty() && !batch[0]->first_audio;
             for (size_t b = 0; b < batch.size(); ++b) {
                 Request* r = batch[b];
                 slots.push_back(r->slot);
+                if (tracing) {
+                    Request::Dec d{};
+                    d.ready_first = r->codec_q.front().t;
+                    d.chunk = r->codec_q.front().chunk;
+                    d.frames = (int)frames;
+                    d.nbatch = (int)batch.size();
+                    d.first = first_dec;
+                    d.frames = take[b];
+                    for (size_t f = 0; f < (size_t)take[b]; ++f) {
+                        d.ready_last = std::max(d.ready_last, r->codec_q[f].t);
+                        d.step_n_max = std::max(d.step_n_max, r->codec_q[f].step_n);
+                    }
+                    r->decs.push_back(d);
+                }
                 for (size_t f = 0; f < frames; ++f) {
+                    if ((int)f >= take[b]) {  // padding: repeat the last real latent
+                        std::copy_n(
+                            lat.begin() + (b * frames + f - 1) * ldim, ldim,
+                            lat.begin() + (b * frames + f) * ldim);
+                        continue;
+                    }
                     const std::vector<float>& l = r->codec_q.front().latent;
                     std::copy(l.begin(), l.end(), lat.begin() + (b * frames + f) * ldim);
                     r->codec_q.pop_front();
@@ -465,20 +742,33 @@ Scheduler::codec_loop() {
             lk.unlock();
             pcm.resize(batch.size() * frames * fs);
             const auto t = Clock::now();
-            mimi_->decode((int)batch.size(), slots.data(), lat.data(), (int)frames, pcm.data());
+            {
+                PHN_NVTX(
+                    "mimi_decode n=%d frames=%d first=%d", (int)batch.size(), (int)frames,
+                    (int)first_dec);
+                mimi_->decode((int)batch.size(), slots.data(), lat.data(), (int)frames, pcm.data());
+            }
+            const auto t_end = Clock::now();
             const double share = ms_since(t) / batch.size();
             lk.lock();
+            if (tracing) {
+                for (Request* r : batch) {
+                    r->decs.back().start = t;
+                    r->decs.back().end = t_end;
+                }
+            }
             for (size_t b = 0; b < batch.size(); ++b) {
                 Request* r = batch[b];
                 const float* p = pcm.data() + b * frames * fs;
-                r->pcm.emplace_back(p, p + frames * fs);
+                r->pcm.emplace_back(p, p + take[b] * fs);
                 r->first_audio = true;
-                r->st.samples += frames * fs;
+                r->st.samples += take[b] * fs;
                 r->st.codec_ms += share;
                 r->out_cv.notify_one();
             }
         }
-    } catch (...) {
+    }
+    catch (...) {
         err = std::current_exception();
     }
     thread_exit(err);
