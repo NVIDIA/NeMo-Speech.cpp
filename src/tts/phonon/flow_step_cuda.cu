@@ -65,7 +65,7 @@ enum Epi {
 };
 enum Kind { K_GEMV = 0, K_ATTN = 1 };
 
-constexpr int kMaxBatch = 512;        // streams per step
+constexpr int kMaxBatch = 2048;       // streams per step
 constexpr int kMaxGroup = 8;          // streams per GEMV block
 constexpr int kGemvSmem = 48 * 1024;  // dynamic shared memory for the group's input vectors
 

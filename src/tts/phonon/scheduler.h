@@ -68,6 +68,8 @@ class Scheduler {
     // Chunk-tail residues (< frames latents, then a marker): 0 = as before, 1 = pad into the
     // current decode, 2 = decode them first in their own round (PHONON_CODEC_RESIDUE).
     int codec_residue_ = 0;
+    int codec_first_ = 1;  // frames of a stream's first decode (PHONON_CODEC_FIRST)
+    int codec_ramp_ = 2;   // frames of a stream's second decode (PHONON_CODEC_RAMP; 0 = off)
     // PHONON_SCHED_SPLIT_LOCK=1: each request's PCM queue has its own mutex, so request threads
     // never take mu_ after admission; the codec builds PCM outside every lock, and the stepper
     // queues a prefill batch's chunk starts under one lock.

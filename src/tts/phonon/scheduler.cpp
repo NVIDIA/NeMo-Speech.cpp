@@ -111,6 +111,7 @@ struct Scheduler::Request {
     size_t delivered = 0;
     std::deque<Item> codec_q;
     bool first_audio = false;  // codec: the stream's first decode is done
+    int ndec = 0;              // codec: decodes done (the startup ramp keys on it)
     int slot_refs = 0;         // flow + codec
     // Output, under the output lock: mu_, or out_mu with split_lock_ (lock order mu_ -> out_mu).
     // The thread that sets `finished` notifies while still holding the lock: the request thread
@@ -144,6 +145,17 @@ Scheduler::Scheduler(
             std::getenv("PHONON_CODEC_RESIDUE");  // evaluation toggle: off | pad | first
         const std::string cs = c ? c : "off";
         codec_residue_ = cs == "pad" ? 1 : cs == "first" ? 2 : 0;
+        // Startup ramp (PHONON_CODEC_RAMP = frames of a stream's second decode, default 2; 0 =
+        // off): the first decode is one frame (80 ms of audio), so the second must land within
+        // 80 ms of it; waiting for a full codec_min_batch of frames there set the run's worst
+        // slack (headroom -3 ms at 512 streams on H100, +19 ms with the ramp).
+        const char* cr = std::getenv("PHONON_CODEC_RAMP");
+        codec_ramp_ = std::clamp(cr ? std::atoi(cr) : 2, 0, cfg_.codec_min_batch);
+        // First audio (PHONON_CODEC_FIRST = frames of a stream's first decode, default 1): more
+        // frames raise TTFA by about one per-stream step interval each and add 80 ms of audio to
+        // the first delivery, which is what the next delivery has to beat (headroom).
+        const char* cf = std::getenv("PHONON_CODEC_FIRST");
+        codec_first_ = std::clamp(cf ? std::atoi(cf) : 1, 1, MimiDecoder::kMaxStreamFrames);
         const char* sl = std::getenv("PHONON_SCHED_SPLIT_LOCK");  // evaluation toggle
         split_lock_ = sl && std::atoi(sl) != 0;
         if (cfg_.verbose)
@@ -638,7 +650,14 @@ Scheduler::codec_loop() {
             return false;
         if (r->cancelled.load())
             return true;
-        return !r->first_audio || n >= min_batch || n < r->codec_q.size();
+        const size_t need = r->ndec == 1 && codec_ramp_ > 0 ? (size_t)codec_ramp_ : min_batch;
+        if (!r->first_audio)  // a short chunk (marker behind) goes with what it has
+            return n >= (size_t)codec_first_ || n < r->codec_q.size();
+        return n >= need || n < r->codec_q.size();
+    };
+    // In the ramp: first audio delivered, second decode pending, its ramp frames queued.
+    auto ramping = [&](const Request* r) {
+        return codec_ramp_ > 0 && r->first_audio && r->ndec == 1 && avail(r) >= (size_t)codec_ramp_;
     };
     auto has_work = [&] {
         for (const Request* r : codec_streams_) {
@@ -701,7 +720,17 @@ Scheduler::codec_loop() {
                     batch.push_back(r);
             }
             if (!batch.empty()) {
-                frames = 1;
+                // First audio: codec_first_ frames (a stream short of them has a marker behind
+                // its latents: padded, PCM trimmed, and the Mimi state is reset at the marker).
+                frames = (size_t)codec_first_;
+            } else if (std::any_of(codec_streams_.begin(), codec_streams_.end(), ramping)) {
+                // Second decodes next, codec_ramp_ frames each (as first audio: ahead of the
+                // steady-state decodes, which a stream with fewer frames could not join).
+                frames = (size_t)codec_ramp_;
+                for (Request* r : codec_streams_) {
+                    if (ramping(r))
+                        batch.push_back(r);
+                }
             } else if (
                 codec_residue_ == 2 &&
                 std::any_of(codec_streams_.begin(), codec_streams_.end(), residue)) {
@@ -747,7 +776,7 @@ Scheduler::codec_loop() {
             slots.clear();
             lat.resize(batch.size() * frames * ldim);
             const bool tracing = icl_trace_path() != nullptr;
-            const bool first_dec = frames == 1 && !batch.empty() && !batch[0]->first_audio;
+            const bool first_dec = !batch.empty() && !batch[0]->first_audio;
             for (size_t b = 0; b < batch.size(); ++b) {
                 Request* r = batch[b];
                 slots.push_back(r->slot);
@@ -800,6 +829,7 @@ Scheduler::codec_loop() {
                     const float* p = pcm.data() + b * frames * fs;
                     std::vector<float> chunk(p, p + take[b] * fs);
                     r->first_audio = true;
+                    ++r->ndec;
                     r->st.samples += take[b] * fs;
                     r->st.codec_ms += share;
                     {
@@ -827,6 +857,7 @@ Scheduler::codec_loop() {
                 const float* p = pcm.data() + b * frames * fs;
                 r->pcm.emplace_back(p, p + take[b] * fs);
                 r->first_audio = true;
+                ++r->ndec;
                 r->st.samples += take[b] * fs;
                 r->st.codec_ms += share;
                 r->out_cv.notify_one();

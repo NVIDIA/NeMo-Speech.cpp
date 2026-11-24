@@ -44,7 +44,7 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
     model_ = Model::load(cfg.model_path, mo);
     flow_ = std::make_unique<FlowLm>(*model_, cfg.kv_capacity);
     if (model_->is_gpu() && cfg.max_streams > 1) {
-        constexpr int kMaxStreams = 512;  // fused flow step kMaxBatch
+        constexpr int kMaxStreams = 2048;  // fused flow step kMaxBatch
         const int n = std::min(cfg.max_streams, kMaxStreams);
         if (cfg.max_streams > kMaxStreams) {
             std::fprintf(
