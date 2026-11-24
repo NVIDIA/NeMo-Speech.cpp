@@ -104,6 +104,21 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_magpietts_cached_attention test_magpietts_cached_attention.cpp)
     target_link_libraries(test_magpietts_cached_attention PRIVATE nemo_speech_tts_magpietts)
     add_test(NAME magpietts_cached_attention COMMAND test_magpietts_cached_attention)
+
+    add_executable(test_phonon_window_attention test_phonon_window_attention.cpp)
+    target_link_libraries(test_phonon_window_attention PRIVATE nemo_speech_tts)
+    add_test(NAME phonon_window_attention COMMAND test_phonon_window_attention)
+    set_tests_properties(phonon_window_attention PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_phonon_batch_invariant test_phonon_batch_invariant.cpp)
+    target_link_libraries(test_phonon_batch_invariant PRIVATE nemo_speech_tts)
+    add_test(NAME phonon_batch_invariant COMMAND test_phonon_batch_invariant)
+    set_tests_properties(phonon_batch_invariant PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_phonon_slot_attention test_phonon_slot_attention.cpp)
+    target_link_libraries(test_phonon_slot_attention PRIVATE nemo_speech_tts)
+    add_test(NAME phonon_slot_attention COMMAND test_phonon_slot_attention)
+    set_tests_properties(phonon_slot_attention PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Synthesizes with MagpieTTS and transcribes the result, so it needs both

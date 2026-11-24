@@ -1,0 +1,896 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml: streaming 1-D convolution op with per-slot state
+
+A batched streaming audio decoder (such as the SEANet decoder of the
+Mimi codec) runs many independent streams, each decoding a few new steps
+per call and keeping, per conv layer, its last K - 1 input steps (or, per
+transposed conv, its overlap carry). Built from stock ops every conv is
+a gather of the history, a concat, K GEMMs or an im2col, shifted adds, a
+separate activation and a scatter of the new history.
+
+Add GGML_OP_CONV1D_STREAM (CUDA only) with two modes:
+
+- ggml_conv1d_stream(): causal conv over [Cin, T, n] activations as an
+  implicit GEMM on tensor cores (WMMA, F16 inputs, F32 accumulation).
+  Each output column reads its stream's [hist[slot] | x] window in place
+  (the window is contiguous along tap-major K, so the source is chosen
+  per 8-channel load without packing), with an optional activation of
+  the input as it is read, and bias, residual, output activation and the
+  F16/F32 conversion in the epilogue. A small kernel then moves the last
+  K - 1 window steps into the slot's F16 history row. Convs with one
+  output channel use a direct kernel (padded shared-memory rows, 16-byte
+  reads; specialized for Cin 64, K 3).
+- ggml_conv_transpose1d_stream(): transposed conv with kernel 2 * stride
+  as overlap-add of per-step products (from a K = 1 conv, or depthwise,
+  formed on the fly), with the slot's carry for the first step and the
+  bias; optionally a second, activated output plane so that consumers of
+  the raw and the activated values each read a contiguous view. A second
+  kernel saves the new carry.
+
+The arena updates are side effects that run after the op's reads, so
+padding streams may share a spare slot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 2693bb30d3ff5f4454e3c95d6b00c983fb85db62..907d5e2bea41ff2ce482840671b536c7a61c7577 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -611,6 +611,7 @@ extern "C" {
+         GGML_OP_CONV_STEM,
+         GGML_OP_CONV_POINTWISE,
+         GGML_OP_STFT_POWER,
++        GGML_OP_CONV1D_STREAM,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -2805,6 +2806,64 @@ extern "C" {
+             bool                  residual_shared);
+ 
+ 
++    // Streaming 1-D convolutions over the channel-major activations of n independent streams,
++    // each with its own state in a per-slot arena (CUDA only; the arenas are updated in place as a
++    // side effect, after the op has read them). op_params[0] of the GGML_OP_CONV1D_STREAM node:
++#define GGML_CONV1D_STREAM_CONV      0
++#define GGML_CONV1D_STREAM_TRANSPOSE 1
++#define GGML_CONV1D_STREAM_ACT_NONE  0
++#define GGML_CONV1D_STREAM_ACT_ELU   1
++
++    // Causal convolution, kernel K:
++    //   y[co, t, b] = act_out(bias[co] (+ res[co, t, b]) + sum_{k, ci} w[k*Cin + ci, co] * act(xw[ci, t + k, b]))
++    // where xw = [hist[slot b] | x[:, :, b]] along time (hist holds the last K - 1 activated input
++    // steps of the slot; NULL when K == 1). Afterwards hist[slot b] holds the last K - 1
++    // activated steps of xw.
++    //   x:     [Cin, T, n] F32 or F16, contiguous
++    //   w:     F16 [K * Cin, Cout] (tap-major rows: element k * Cin + ci of row co)
++    //   hist:  F16 [(K - 1) * Cin, n_slots] (step-major: element s * Cin + ci) or NULL
++    //   slots: I32 [n]; bias: F32 [Cout] or NULL; res: [Cout, T, n] F16 or F32, or NULL
++    //   act:   GGML_CONV1D_STREAM_ACT_* applied to x as it is read (once per read: prefer act_out of
++    //          the producer when no consumer needs the raw values)
++    //   act_out: GGML_CONV1D_STREAM_ACT_* applied to the result
++    // Result [Cout, T, n] of type out_type (F16 or F32).
++    GGML_API struct ggml_tensor * ggml_conv1d_stream(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * w,
++            struct ggml_tensor  * hist,
++            struct ggml_tensor  * slots,
++            struct ggml_tensor  * bias,
++            struct ggml_tensor  * res,
++            int                   kernel,
++            int                   act,
++            int                   act_out,
++            enum ggml_type        out_type);
++
++    // Transposed convolution with kernel 2 * stride and stride `stride`, as overlap-add of per-step
++    // products z[:, t, b] = [z0 | z1] (2 * stride * Cout values; element j * Cout + c of each half
++    // is output step j, channel c):
++    //   y[c, t*stride + j, b] = z0[j*Cout + c, t, b] + (t > 0 ? z1[j*Cout + c, t - 1, b]
++    //                           : carry[j*Cout + c, slot b]) + bias[c]
++    // Afterwards carry[slot b] = z1[:, T - 1, b]. With dw (F32 [Cout, 2 * stride], depthwise) z is
++    // instead the input x [Cout, T, n] and the products are z[e, t] = x[e % Cout, t] * dw[e].
++    //   z: [2 * stride * Cout, T, n] (or [Cout, T, n] with dw) F16 or F32, contiguous
++    //   carry: [stride * Cout, n_slots] F16 or F32; slots: I32 [n]; bias: F32 [Cout] or NULL
++    // Result [Cout, stride * T, n] of type out_type (F16 or F32). With act_copy (a
++    // GGML_CONV1D_STREAM_ACT_* other than NONE) the result is [Cout, stride * T, n, 2]: y, then
++    // act_copy(y), so consumers of either take a contiguous view and the activation runs once.
++    GGML_API struct ggml_tensor * ggml_conv_transpose1d_stream(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * z,
++            struct ggml_tensor  * dw,
++            struct ggml_tensor  * carry,
++            struct ggml_tensor  * slots,
++            struct ggml_tensor  * bias,
++            int                   stride,
++            int                   cout,
++            int                   act_copy,
++            enum ggml_type        out_type);
++
+     // TODO: needs to be adapted to ggml_flash_attn_ext
+     GGML_API struct ggml_tensor * ggml_flash_attn_back(
+            struct ggml_context * ctx,
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 600982cfa440c743725cef10964924bea110313c..70be61b52c586fc8df5e854a88b80b259f218def 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2070,6 +2070,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 GGML_ABORT("STFT_POWER has no CPU path (CUDA-only)");
+             } break;
++        case GGML_OP_CONV1D_STREAM:
++            {
++                GGML_ABORT("CONV1D_STREAM has no CPU path (CUDA-only)");
++            } break;
+         case GGML_OP_FLASH_ATTN_BACK:
+             {
+                 int32_t t = ggml_get_op_params_i32(tensor, 0);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 19882c85d79045d7f21bd750a433337a9a654148..dab1a19aea430e62d5fc7c815670eeb51c6e7bdc 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -449,6 +449,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_CONV_STEM:
+         case GGML_OP_CONV_POINTWISE:
+         case GGML_OP_STFT_POWER:
++        case GGML_OP_CONV1D_STREAM:
+             return false;  // CUDA-only; CPU falls back to the unfused graph
+         case GGML_OP_FUSED_ATTN:
+             if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) != 0) {
+diff --git a/ggml/src/ggml-cuda/conv1d-stream.cu b/ggml/src/ggml-cuda/conv1d-stream.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..73993436e0d976f296c5161a2bf037df15377093
+--- /dev/null
++++ b/ggml/src/ggml-cuda/conv1d-stream.cu
+@@ -0,0 +1,602 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++//
++// Streaming 1-D convolutions (GGML_OP_CONV1D_STREAM), as used by a batched audio decoder (for
++// example the SEANet decoder of the Mimi codec): n independent streams decode T new steps each,
++// and every stream's causal-conv history (the last K - 1 input steps) or transposed-conv carry
++// lives in its row of a per-slot arena.
++//
++// Causal conv (GGML_CONV1D_STREAM_CONV): an implicit GEMM on tensor cores. Output column
++// n = b * T + t (stream b, step t) has the im2col vector [act(xw[t]), ..., act(xw[t + K - 1])] of
++// the stream's window xw = [hist[slot] | x]; the kernel reads it in place (tap by tap, from the
++// arena row or from x), so no window is ever packed. F16 inputs, F32 accumulation (WMMA), then
++// bias, residual and the output conversion in the epilogue. After the GEMM a small kernel moves
++// the last K - 1 window steps into the arena. Convs with one output channel run a direct kernel.
++//
++// Transposed conv (GGML_CONV1D_STREAM_TRANSPOSE, kernel 2 * stride): the per-step products come
++// from a K = 1 conv (or, depthwise, are formed on the fly); one kernel overlap-adds consecutive
++// steps (the first step with the slot's carry) and adds the bias, a second saves the new carry.
++//
++// The GEMM tile and the overlap-add follow Phonon's CUDA Mimi decoder (mimi_cuda.cu).
++#include "conv1d-stream.cuh"
++
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include <mma.h>
++#define GGML_CONV1D_STREAM_WMMA 1
++#endif
++
++namespace {
++
++constexpr int kBM = 64, kBN = 128, kBK = 32, kThreads = 256;
++constexpr int kLA = kBK + 8, kLB = kBK + 8, kLC = kBM + 4;
++constexpr int kConvSmem = (2 * (kBM * kLA + kBN * kLB) * 2) > (kBN * kLC * 4) ? (2 * (kBM * kLA + kBN * kLB) * 2)
++                                                                              : (kBN * kLC * 4);
++constexpr int kDirectOut = 256;  // outputs per block of the one-channel conv
++constexpr int kDirectSmem = 48 * 1024;
++
++__device__ __forceinline__ float elu(float v) {
++    return v > 0.0f ? v : expm1f(v);
++}
++
++template <int ACT> __device__ __forceinline__ float act_of(float v) {
++    return ACT == GGML_CONV1D_STREAM_ACT_ELU ? elu(v) : v;
++}
++
++__device__ __forceinline__ float to_f(float v) { return v; }
++__device__ __forceinline__ float to_f(half v) { return __half2float(v); }
++template <typename T> __device__ __forceinline__ T from_f(float v);
++template <> __device__ __forceinline__ float from_f<float>(float v) { return v; }
++template <> __device__ __forceinline__ half from_f<half>(float v) { return __float2half(v); }
++
++// 8 consecutive activated inputs as halves (16 bytes).
++template <typename XT, int ACT> __device__ __forceinline__ uint4 load8(const XT * p) {
++    uint4 r;
++    half2 * h = (half2 *) &r;
++    if constexpr (std::is_same<XT, half>::value) {
++        r = *(const uint4 *) p;
++        if (ACT != GGML_CONV1D_STREAM_ACT_NONE) {
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const float2 f = __half22float2(h[q]);
++                h[q] = __floats2half2_rn(act_of<ACT>(f.x), act_of<ACT>(f.y));
++            }
++        }
++    } else {
++        const float4 a = *(const float4 *) p, b = *(const float4 *) (p + 4);
++        h[0] = __floats2half2_rn(act_of<ACT>(a.x), act_of<ACT>(a.y));
++        h[1] = __floats2half2_rn(act_of<ACT>(a.z), act_of<ACT>(a.w));
++        h[2] = __floats2half2_rn(act_of<ACT>(b.x), act_of<ACT>(b.y));
++        h[3] = __floats2half2_rn(act_of<ACT>(b.z), act_of<ACT>(b.w));
++    }
++    return r;
++}
++
++struct ConvArgs {
++    const char *    x;    // [Cin, T, n]
++    const half *    w;    // row co at w + co * w_row (halves)
++    int64_t         w_row;
++    const half *    hist; // [(K-1) * Cin] per slot, or null
++    const int32_t * slots;
++    const float *   bias; // or null
++    const void *    res;  // [Cout, T, n] or null
++    bool            res_f16;
++    void *          out;  // [Cout, T, n]
++    int Cin, Cout, K, T, N;
++};
++
++template <typename XT, int ACT, int AO, typename OT, bool HIST>
++static __global__ void __launch_bounds__(kThreads) conv_gemm(const ConvArgs a) {
++#if defined(GGML_CONV1D_STREAM_WMMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
++    using namespace nvcuda;
++    extern __shared__ __align__(16) unsigned char smem[];
++    half * As = (half *) smem;
++    half * Bs = As + 2 * kBM * kLA;
++    const int o0 = blockIdx.x * kBM, n0 = blockIdx.y * kBN;
++    const int tid = threadIdx.x, warp = tid >> 5;
++    const int wm = warp & 1, wn = warp >> 1;  // 2 x 4 warps of 32 x 32
++    const int lr = tid >> 2, lk = (tid & 3) * 8;
++    const int KC = a.K * a.Cin, H = a.K - 1;
++    const XT * x = (const XT *) a.x;
++    const bool arow = o0 + lr < a.Cout;
++    const half * ap = a.w + (size_t) (arow ? o0 + lr : 0) * a.w_row + lk;
++    // The window of column (b, t) is contiguous along k = tap * Cin + ci: element k is
++    // x[(b*T + t - H) * Cin + k] once k >= (H - t) * Cin, else hist[slot b][t * Cin + k].
++    bool cv[2];
++    int  kx[2];  // first k read from x
++    const XT *   xcol[2];
++    const half * hcol[2];
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const int n = n0 + lr + 64 * j;
++        cv[j] = n < a.N;
++        const int b = cv[j] ? n / a.T : 0, t = cv[j] ? n - b * a.T : 0;
++        kx[j]   = HIST ? max(H - t, 0) * a.Cin : 0;
++        xcol[j] = x + ((int64_t) b * a.T + t - H) * a.Cin + lk;
++        hcol[j] = HIST ? a.hist + ((size_t) a.slots[b] * H + t) * a.Cin + lk : nullptr;
++    }
++    uint4 ra, rb[2];
++    auto gload = [&](int k0) {
++        ra = arow ? *(const uint4 *) (ap + k0) : make_uint4(0, 0, 0, 0);
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            rb[j] = !cv[j]                     ? make_uint4(0, 0, 0, 0)
++                  : !HIST || k0 + lk >= kx[j] ? load8<XT, ACT>(xcol[j] + k0)
++                                              : *(const uint4 *) (hcol[j] + k0);
++        }
++    };
++    auto sstore = [&](int buf) {
++        *(uint4 *) (As + buf * kBM * kLA + lr * kLA + lk) = ra;
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            *(uint4 *) (Bs + buf * kBN * kLB + (lr + 64 * j) * kLB + lk) = rb[j];
++        }
++    };
++    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            wmma::fill_fragment(acc[i][j], 0.0f);
++        }
++    }
++    gload(0);
++    sstore(0);
++    __syncthreads();
++    const int nk = KC / kBK;
++    for (int kt = 0; kt < nk; ++kt) {
++        const int cur = kt & 1;
++        if (kt + 1 < nk) {
++            gload((kt + 1) * kBK);
++        }
++        const half * A = As + cur * kBM * kLA;
++        const half * B = Bs + cur * kBN * kLB;
++#pragma unroll
++        for (int kk = 0; kk < kBK; kk += 16) {
++            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
++            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                wmma::load_matrix_sync(fa[i], A + (wm * 32 + i * 16) * kLA + kk, kLA);
++            }
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                wmma::load_matrix_sync(fb[j], B + (wn * 32 + j * 16) * kLB + kk, kLB);
++            }
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++#pragma unroll
++                for (int j = 0; j < 2; ++j) {
++                    wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
++                }
++            }
++        }
++        if (kt + 1 < nk) {
++            sstore(cur ^ 1);
++        }
++        __syncthreads();
++    }
++    float * Cs = (float *) smem;  // [kBN][kLC]: column n, channels contiguous
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            wmma::store_matrix_sync(Cs + (wn * 32 + j * 16) * kLC + wm * 32 + i * 16, acc[i][j], kLC,
++                                    wmma::mem_col_major);
++        }
++    }
++    __syncthreads();
++    // 8 channels per thread (Cout % 8 == 0).
++    for (int idx = tid; idx < kBN * (kBM / 8); idx += kThreads) {
++        const int nl = idx / (kBM / 8), ol = (idx - nl * (kBM / 8)) * 8;
++        const int n = n0 + nl, o = o0 + ol;
++        if (n >= a.N || o >= a.Cout) {
++            continue;
++        }
++        float v[8];
++#pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            v[q] = Cs[nl * kLC + ol + q];
++        }
++        if (a.bias) {
++#pragma unroll
++            for (int q = 0; q < 8; ++q) {
++                v[q] += a.bias[o + q];
++            }
++        }
++        const size_t off = (size_t) n * a.Cout + o;
++        if (a.res) {
++            if (a.res_f16) {
++                const uint4 r = *(const uint4 *) ((const half *) a.res + off);
++                const half2 * rh = (const half2 *) &r;
++#pragma unroll
++                for (int q = 0; q < 4; ++q) {
++                    const float2 f = __half22float2(rh[q]);
++                    v[2 * q] += f.x;
++                    v[2 * q + 1] += f.y;
++                }
++            } else {
++#pragma unroll
++                for (int q = 0; q < 8; ++q) {
++                    v[q] += ((const float *) a.res)[off + q];
++                }
++            }
++        }
++#pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            v[q] = act_of<AO>(v[q]);
++        }
++        OT * y = (OT *) a.out + off;
++        if constexpr (std::is_same<OT, half>::value) {
++            uint4 wv;
++            half2 * wh = (half2 *) &wv;
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                wh[q] = __floats2half2_rn(v[2 * q], v[2 * q + 1]);
++            }
++            *(uint4 *) y = wv;
++        } else {
++#pragma unroll
++            for (int q = 0; q < 8; ++q) {
++                y[q] = v[q];
++            }
++        }
++    }
++#else
++    GGML_UNUSED(a);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// One output channel: a block computes kDirectOut consecutive steps of one stream from the
++// staged window rows (F16 in shared memory, rows padded by 8 halves against bank conflicts;
++// Cin % 8 == 0), with the weights in F32. Each thread reads its K rows as 16-byte vectors.
++template <typename XT, int ACT, int AO, typename OT, int CIN, int KK>
++static __global__ void __launch_bounds__(kDirectOut) conv_direct(const ConvArgs a) {
++    extern __shared__ __align__(16) unsigned char smem[];
++    const int Cin = CIN ? CIN : a.Cin, K = KK ? KK : a.K;  // compile-time when given
++    const int KC = K * Cin, H = K - 1, C8 = Cin / 8, LD = Cin + 8;
++    half *  xs = (half *) smem;                                    // [kDirectOut + H][LD]
++    float * ws = (float *) (smem + (size_t) (kDirectOut + H) * LD * sizeof(half));
++    for (int i = threadIdx.x; i < KC; i += blockDim.x) {
++        ws[i] = __half2float(a.w[i]);
++    }
++    const XT * x = (const XT *) a.x;
++    const int tiles = (a.T + kDirectOut - 1) / kDirectOut;
++    for (int blk = blockIdx.x; blk < (a.N / a.T) * tiles; blk += gridDim.x) {
++        const int b = blk / tiles, t0 = (blk - b * tiles) * kDirectOut;
++        const int rows = min(kDirectOut + H, a.T - t0 + H);
++        const half * hrow = a.hist ? a.hist + (size_t) a.slots[b] * H * Cin : nullptr;
++        __syncthreads();
++        for (int i = threadIdx.x; i < rows * C8; i += blockDim.x) {  // 8 channels per thread
++            const int r = i / C8, c = (i - r * C8) * 8;
++            const int s = t0 + r - H;  // step in x, or (s < 0) in the history
++            *(uint4 *) (xs + (size_t) r * LD + c) =
++                s >= 0 ? load8<XT, ACT>(x + ((size_t) b * a.T + s) * Cin + c)
++                       : *(const uint4 *) (hrow + (size_t) (t0 + r) * Cin + c);
++        }
++        __syncthreads();
++        const int t = t0 + threadIdx.x;
++        if (t < a.T) {
++            float acc0 = 0.0f, acc1 = 0.0f;
++            for (int k = 0; k < K; ++k) {
++                const uint4 * row = (const uint4 *) (xs + (size_t) (threadIdx.x + k) * LD);
++                const float * wk  = ws + k * Cin;
++#pragma unroll
++                for (int c8 = 0; c8 < (CIN ? CIN / 8 : 1); ++c8) {
++                    if (!CIN && c8 >= C8) {
++                        break;
++                    }
++                    const uint4   v  = row[c8];
++                    const half2 * h2 = (const half2 *) &v;
++#pragma unroll
++                    for (int q = 0; q < 4; ++q) {
++                        const float2 f = __half22float2(h2[q]);
++                        acc0 += f.x * wk[c8 * 8 + 2 * q];
++                        acc1 += f.y * wk[c8 * 8 + 2 * q + 1];
++                    }
++                }
++                if (!CIN) {
++                    for (int c8 = 1; c8 < C8; ++c8) {
++                        const uint4   v  = row[c8];
++                        const half2 * h2 = (const half2 *) &v;
++#pragma unroll
++                        for (int q = 0; q < 4; ++q) {
++                            const float2 f = __half22float2(h2[q]);
++                            acc0 += f.x * wk[c8 * 8 + 2 * q];
++                            acc1 += f.y * wk[c8 * 8 + 2 * q + 1];
++                        }
++                    }
++                }
++            }
++            float acc = acc0 + acc1 + (a.bias ? a.bias[0] : 0.0f);
++            const size_t off = (size_t) b * a.T + t;
++            if (a.res) {
++                acc += a.res_f16 ? __half2float(((const half *) a.res)[off]) : ((const float *) a.res)[off];
++            }
++            ((OT *) a.out)[off] = from_f<OT>(act_of<AO>(acc));
++        }
++    }
++}
++
++// hist[slot b] <- the last K - 1 steps of [hist[slot b] | act(x)] (ascending, so a step still
++// to be read is never overwritten first, even when T < K - 1).
++template <typename XT, int ACT>
++static __global__ void hist_update(const ConvArgs a) {
++    const int H = a.K - 1, n = a.N / a.T;
++    const XT * x = (const XT *) a.x;
++    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n * a.Cin; i += gridDim.x * blockDim.x) {
++        const int b = i / a.Cin, ci = i - b * a.Cin;
++        half * hrow = (half *) a.hist + (size_t) a.slots[b] * H * a.Cin;
++        for (int s = 0; s < H; ++s) {
++            const int w = s + a.T;  // window step
++            hrow[(size_t) s * a.Cin + ci] =
++                w >= H ? __float2half(act_of<ACT>(to_f(x[((size_t) b * a.T + w - H) * a.Cin + ci])))
++                       : hrow[(size_t) w * a.Cin + ci];
++        }
++    }
++}
++
++struct OaArgs {
++    const void *    z;      // [2h, T, n], or [Cout, T, n] with dw
++    const float *   dw;     // [2h] or null
++    void *          carry;  // [h] per slot
++    const int32_t * slots;
++    const float *   bias;   // [Cout] or null
++    void *          out;    // [Cout, s * T, n] (then the act_copy plane)
++    int Cout, h, T, n, act_copy;
++};
++
++template <typename ZT, bool DW>
++__device__ __forceinline__ float zval(const OaArgs & a, int b, int t, int e) {
++    const ZT * z = (const ZT *) a.z;
++    if (DW) {
++        return to_f(z[((size_t) b * a.T + t) * a.Cout + e % a.Cout]) * a.dw[e];
++    }
++    return to_f(z[((size_t) b * a.T + t) * 2 * a.h + e]);
++}
++
++// One block per input step of one stream: output steps t*s .. t*s + s - 1.
++template <typename ZT, typename CT, typename OT, bool DW, int AC>
++static __global__ void overlap_add(const OaArgs a) {
++    const size_t plane = (size_t) a.n * a.T * a.h;  // the act_copy plane
++    for (int col = blockIdx.x; col < a.n * a.T; col += gridDim.x) {
++        const int b = col / a.T, t = col - b * a.T;
++        const CT * carry = (const CT *) a.carry + (size_t) a.slots[b] * a.h;
++        OT *       y     = (OT *) a.out + (size_t) col * a.h;
++        // Two channels per thread (h and Cout are even; see supports).
++        for (int e = 2 * threadIdx.x; e < a.h; e += 2 * blockDim.x) {
++            float v[2];
++#pragma unroll
++            for (int q = 0; q < 2; ++q) {
++                v[q] = zval<ZT, DW>(a, b, t, e + q) +
++                       (t ? zval<ZT, DW>(a, b, t - 1, a.h + e + q) : to_f(carry[e + q]));
++                if (a.bias) {
++                    v[q] += a.bias[(e + q) % a.Cout];
++                }
++            }
++            if constexpr (std::is_same<OT, half>::value) {
++                *(half2 *) (y + e) = __floats2half2_rn(v[0], v[1]);
++                if (AC != GGML_CONV1D_STREAM_ACT_NONE) {
++                    *(half2 *) (y + plane + e) = __floats2half2_rn(act_of<AC>(v[0]), act_of<AC>(v[1]));
++                }
++            } else {
++                *(float2 *) (y + e) = make_float2(v[0], v[1]);
++                if (AC != GGML_CONV1D_STREAM_ACT_NONE) {
++                    *(float2 *) (y + plane + e) = make_float2(act_of<AC>(v[0]), act_of<AC>(v[1]));
++                }
++            }
++        }
++    }
++}
++
++template <typename ZT, typename CT, bool DW>
++static __global__ void save_carry(const OaArgs a) {
++    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < a.n * a.h; i += gridDim.x * blockDim.x) {
++        const int b = i / a.h, e = i - b * a.h;
++        ((CT *) a.carry)[(size_t) a.slots[b] * a.h + e] = from_f<CT>(zval<ZT, DW>(a, b, a.T - 1, a.h + e));
++    }
++}
++
++unsigned grid_for(size_t total, int threads = 256) {
++    return (unsigned) std::min<size_t>((total + threads - 1) / threads, 65535);
++}
++
++bool contiguous_f(const ggml_tensor * t) {
++    return t && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && ggml_is_contiguous(t);
++}
++
++size_t direct_smem(int K, int Cin) {
++    return (size_t) K * Cin * sizeof(float) + (size_t) (kDirectOut + K - 1) * (Cin + 8) * sizeof(half);
++}
++
++template <typename XT, int ACT, int AO, typename OT>
++void conv_launch(const ConvArgs & a, cudaStream_t stream) {
++    if (a.Cout == 1) {
++        const int    tiles = (a.T + kDirectOut - 1) / kDirectOut;
++        const size_t smem  = direct_smem(a.K, a.Cin);
++        const int    blocks = std::min((a.N / a.T) * tiles, 65535);
++        if (a.Cin == 64 && a.K == 3) {  // SEANet's last conv
++            conv_direct<XT, ACT, AO, OT, 64, 3><<<blocks, kDirectOut, smem, stream>>>(a);
++        } else {
++            conv_direct<XT, ACT, AO, OT, 0, 0><<<blocks, kDirectOut, smem, stream>>>(a);
++        }
++    } else {
++        const dim3 grid((a.Cout + kBM - 1) / kBM, (a.N + kBN - 1) / kBN);
++        if (a.hist) {
++            conv_gemm<XT, ACT, AO, OT, true><<<grid, kThreads, kConvSmem, stream>>>(a);
++        } else {
++            conv_gemm<XT, ACT, AO, OT, false><<<grid, kThreads, kConvSmem, stream>>>(a);
++        }
++    }
++    if (a.hist) {
++        hist_update<XT, ACT><<<grid_for((size_t) (a.N / a.T) * a.Cin), 256, 0, stream>>>(a);
++    }
++}
++
++template <typename XT, int ACT, int AO>
++void conv_launch(const ConvArgs & a, cudaStream_t stream, bool out_f16) {
++    if (out_f16) {
++        conv_launch<XT, ACT, AO, half>(a, stream);
++    } else {
++        conv_launch<XT, ACT, AO, float>(a, stream);
++    }
++}
++
++template <typename XT, int ACT>
++void conv_launch(const ConvArgs & a, cudaStream_t stream, int act_out, bool out_f16) {
++    if (act_out == GGML_CONV1D_STREAM_ACT_ELU) {
++        conv_launch<XT, ACT, GGML_CONV1D_STREAM_ACT_ELU>(a, stream, out_f16);
++    } else {
++        conv_launch<XT, ACT, GGML_CONV1D_STREAM_ACT_NONE>(a, stream, out_f16);
++    }
++}
++
++template <typename XT>
++void conv_launch(const ConvArgs & a, cudaStream_t stream, int act, int act_out, bool out_f16) {
++    if (act == GGML_CONV1D_STREAM_ACT_ELU) {
++        conv_launch<XT, GGML_CONV1D_STREAM_ACT_ELU>(a, stream, act_out, out_f16);
++    } else {
++        conv_launch<XT, GGML_CONV1D_STREAM_ACT_NONE>(a, stream, act_out, out_f16);
++    }
++}
++
++void run_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * w = dst->src[1];
++    ConvArgs a{};
++    a.x       = (const char *) x->data;
++    a.w       = (const half *) w->data;
++    a.w_row   = w->nb[1] / sizeof(half);
++    a.hist    = dst->src[2] ? (const half *) dst->src[2]->data : nullptr;
++    a.slots   = (const int32_t *) dst->src[3]->data;
++    a.bias    = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
++    a.res     = dst->src[5] ? dst->src[5]->data : nullptr;
++    a.res_f16 = dst->src[5] && dst->src[5]->type == GGML_TYPE_F16;
++    a.out     = dst->data;
++    a.Cin     = (int) x->ne[0];
++    a.T       = (int) x->ne[1];
++    a.N       = (int) (x->ne[1] * x->ne[2]);
++    a.Cout    = (int) w->ne[1];
++    a.K       = ggml_get_op_params_i32(dst, 1);
++    if (a.N == 0) {
++        return;
++    }
++    const int  act     = ggml_get_op_params_i32(dst, 2);
++    const int  act_out = ggml_get_op_params_i32(dst, 3);
++    const bool out_f16 = dst->type == GGML_TYPE_F16;
++    if (x->type == GGML_TYPE_F16) {
++        conv_launch<half>(a, ctx.stream(), act, act_out, out_f16);
++    } else {
++        conv_launch<float>(a, ctx.stream(), act, act_out, out_f16);
++    }
++}
++
++template <typename ZT, typename CT, typename OT, bool DW>
++void oa_launch(const OaArgs & a, cudaStream_t stream) {
++    if (a.act_copy == GGML_CONV1D_STREAM_ACT_ELU) {
++        overlap_add<ZT, CT, OT, DW, GGML_CONV1D_STREAM_ACT_ELU><<<std::min(a.n * a.T, 65535), 256, 0, stream>>>(a);
++    } else {
++        overlap_add<ZT, CT, OT, DW, GGML_CONV1D_STREAM_ACT_NONE><<<std::min(a.n * a.T, 65535), 256, 0, stream>>>(a);
++    }
++    save_carry<ZT, CT, DW><<<grid_for((size_t) a.n * a.h), 256, 0, stream>>>(a);
++}
++
++template <typename ZT, typename CT, typename OT>
++void oa_launch(const OaArgs & a, cudaStream_t stream) {
++    if (a.dw) {
++        oa_launch<ZT, CT, OT, true>(a, stream);
++    } else {
++        oa_launch<ZT, CT, OT, false>(a, stream);
++    }
++}
++
++template <typename ZT, typename CT>
++void oa_launch(const OaArgs & a, cudaStream_t stream, bool out_f16) {
++    if (out_f16) {
++        oa_launch<ZT, CT, half>(a, stream);
++    } else {
++        oa_launch<ZT, CT, float>(a, stream);
++    }
++}
++
++template <typename ZT>
++void oa_launch(const OaArgs & a, cudaStream_t stream, bool carry_f16, bool out_f16) {
++    if (carry_f16) {
++        oa_launch<ZT, half>(a, stream, out_f16);
++    } else {
++        oa_launch<ZT, float>(a, stream, out_f16);
++    }
++}
++
++void run_transpose(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * z     = dst->src[0];
++    const ggml_tensor * carry = dst->src[2];
++    const int           s     = ggml_get_op_params_i32(dst, 1);
++    OaArgs a{};
++    a.z     = z->data;
++    a.dw    = dst->src[1] ? (const float *) dst->src[1]->data : nullptr;
++    a.carry = carry->data;
++    a.slots = (const int32_t *) dst->src[3]->data;
++    a.bias  = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
++    a.out   = dst->data;
++    a.Cout  = (int) dst->ne[0];
++    a.h     = s * a.Cout;
++    a.T     = (int) z->ne[1];
++    a.n     = (int) z->ne[2];
++    a.act_copy = ggml_get_op_params_i32(dst, 2);
++    if (a.n * a.T == 0) {
++        return;
++    }
++    const bool carry_f16 = carry->type == GGML_TYPE_F16, out_f16 = dst->type == GGML_TYPE_F16;
++    if (z->type == GGML_TYPE_F16) {
++        oa_launch<half>(a, ctx.stream(), carry_f16, out_f16);
++    } else {
++        oa_launch<float>(a, ctx.stream(), carry_f16, out_f16);
++    }
++}
++
++}  // namespace
++
++bool ggml_cuda_conv1d_stream_supported(const ggml_tensor * op, int cc) {
++    const ggml_tensor * x = op->src[0];
++    const ggml_tensor * slots = op->src[3];
++    if (!contiguous_f(x) || !slots || !ggml_is_contiguous(slots) || !ggml_is_contiguous(op)) {
++        return false;
++    }
++    if (x->ne[1] * x->ne[2] > INT_MAX) {
++        return false;
++    }
++    if (ggml_get_op_params_i32(op, 0) == GGML_CONV1D_STREAM_TRANSPOSE) {
++        return contiguous_f(op->src[2]) && (!op->src[1] || ggml_is_contiguous(op->src[1])) && op->ne[0] % 2 == 0;
++    }
++    const ggml_tensor * w = op->src[1];
++    const ggml_tensor * hist = op->src[2];
++    const ggml_tensor * res = op->src[5];
++    const int64_t cin = x->ne[0], cout = w->ne[1], K = ggml_get_op_params_i32(op, 1);
++    if (w->nb[0] != sizeof(half) || w->nb[1] % 16 != 0 || ((uintptr_t) w->data) % 16 != 0 ||
++        (hist && !ggml_is_contiguous(hist)) || (res && !contiguous_f(res))) {
++        return false;
++    }
++    if (cin % 8 != 0) {
++        return false;
++    }
++    if (cout == 1) {
++        return direct_smem((int) K, (int) cin) <= kDirectSmem;
++    }
++#if defined(GGML_CONV1D_STREAM_WMMA)
++    return cc >= GGML_CUDA_CC_VOLTA && GGML_CUDA_CC_IS_NVIDIA(cc) && cout % 8 == 0 && (K * cin) % kBK == 0 &&
++           (x->ne[1] * x->ne[2] + kBN - 1) / kBN <= 65535;
++#else
++    GGML_UNUSED(cc);
++    return false;
++#endif
++}
++
++void ggml_cuda_op_conv1d_stream(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, 0) == GGML_CONV1D_STREAM_TRANSPOSE) {
++        run_transpose(ctx, dst);
++    } else {
++        run_conv(ctx, dst);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/conv1d-stream.cuh b/ggml/src/ggml-cuda/conv1d-stream.cuh
+new file mode 100644
+index 0000000000000000000000000000000000000000..769123991ac13cd77fa216fc7b00c8b7bfa03c93
+--- /dev/null
++++ b/ggml/src/ggml-cuda/conv1d-stream.cuh
+@@ -0,0 +1,11 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++#include "common.cuh"
++
++// GGML_OP_CONV1D_STREAM (ggml_conv1d_stream, ggml_conv_transpose1d_stream): streaming 1-D
++// convolutions over the channel-major activations of many streams, each keeping its conv history
++// or transposed-conv carry in a per-slot arena. See conv1d-stream.cu.
++
++bool ggml_cuda_conv1d_stream_supported(const ggml_tensor * op, int cc);
++
++void ggml_cuda_op_conv1d_stream(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4472006470952e7221436af251d66fd37dd41960..3333679bc076b9cc437f55d6e2416315d27212d8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -31,6 +31,7 @@
+ #include "ggml-cuda/fwht.cuh"
+ #include "ggml-cuda/fused-attention.cuh"
+ #include "ggml-cuda/conv1d-fused.cuh"
++#include "ggml-cuda/conv1d-stream.cuh"
+ #include "ggml-cuda/getrows.cuh"
+ #include "ggml-cuda/im2col.cuh"
+ #include "ggml-cuda/mmf.cuh"
+@@ -2652,6 +2653,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_STFT_POWER:
+             ggml_cuda_op_stft_power(ctx, dst);
+             break;
++        case GGML_OP_CONV1D_STREAM:
++            ggml_cuda_op_conv1d_stream(ctx, dst);
++            break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -6907,6 +6911,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return true;
+         case GGML_OP_STFT_POWER:
+             return op->ne[1] <= INT_MAX && op->ne[2] <= INT_MAX;
++        case GGML_OP_CONV1D_STREAM:
++            return ggml_cuda_conv1d_stream_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+         case GGML_OP_OPT_STEP_ADAMW:
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 5859d8483c750143ebb3ec06b413ab192efb2239..deaaf69c47c5018adc4a5ce1189acdf6595f555e 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1109,9 +1109,9 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "CONV_STEM",
+     "CONV_POINTWISE",
+     "STFT_POWER",
++    "CONV1D_STREAM",
+ };
+-
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1234,9 +1234,9 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "conv_stem(x,w)",
+     "conv_pointwise(x,w)",
+     "stft_power(x,w)",
++    "conv1d_stream(x,w)",
+ };
+-
+-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
++static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -6009,6 +6009,73 @@ struct ggml_tensor * ggml_conv1d_fused(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_conv1d_stream(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * w,
++        struct ggml_tensor  * hist,
++        struct ggml_tensor  * slots,
++        struct ggml_tensor  * bias,
++        struct ggml_tensor  * res,
++        int                   kernel,
++        int                   act,
++        int                   act_out,
++        enum ggml_type        out_type) {
++    const int64_t cin = x->ne[0], T = x->ne[1], n = x->ne[2];
++    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16);
++    GGML_ASSERT(w->type == GGML_TYPE_F16 && w->ne[0] == kernel * cin && w->ne[2] == 1 && w->ne[3] == 1);
++    GGML_ASSERT(kernel >= 1 && x->ne[3] == 1);
++    GGML_ASSERT(slots->type == GGML_TYPE_I32 && ggml_nelements(slots) == n);
++    GGML_ASSERT((hist == NULL) == (kernel == 1));
++    GGML_ASSERT(hist == NULL || (hist->type == GGML_TYPE_F16 && hist->ne[0] == (kernel - 1) * cin));
++    GGML_ASSERT(bias == NULL || (bias->type == GGML_TYPE_F32 && ggml_nelements(bias) == w->ne[1]));
++    GGML_ASSERT(out_type == GGML_TYPE_F32 || out_type == GGML_TYPE_F16);
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, out_type, w->ne[1], T, n);
++    GGML_ASSERT(res == NULL || ggml_are_same_shape(res, result));
++    int32_t params[4] = { GGML_CONV1D_STREAM_CONV, kernel, act, act_out };
++    ggml_set_op_params(result, params, sizeof(params));
++    result->op     = GGML_OP_CONV1D_STREAM;
++    result->src[0] = x;
++    result->src[1] = w;
++    result->src[2] = hist;
++    result->src[3] = slots;
++    result->src[4] = bias;
++    result->src[5] = res;
++    return result;
++}
++
++struct ggml_tensor * ggml_conv_transpose1d_stream(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * z,
++        struct ggml_tensor  * dw,
++        struct ggml_tensor  * carry,
++        struct ggml_tensor  * slots,
++        struct ggml_tensor  * bias,
++        int                   stride,
++        int                   cout,
++        int                   act_copy,
++        enum ggml_type        out_type) {
++    const int64_t h = (int64_t) stride * cout, T = z->ne[1], n = z->ne[2];
++    GGML_ASSERT(z->type == GGML_TYPE_F32 || z->type == GGML_TYPE_F16);
++    GGML_ASSERT(z->ne[0] == (dw ? cout : 2 * h) && z->ne[3] == 1);
++    GGML_ASSERT(dw == NULL || (dw->type == GGML_TYPE_F32 && ggml_nelements(dw) == 2 * h));
++    GGML_ASSERT((carry->type == GGML_TYPE_F32 || carry->type == GGML_TYPE_F16) && carry->ne[0] == h);
++    GGML_ASSERT(slots->type == GGML_TYPE_I32 && ggml_nelements(slots) == n);
++    GGML_ASSERT(bias == NULL || (bias->type == GGML_TYPE_F32 && ggml_nelements(bias) == cout));
++    GGML_ASSERT(out_type == GGML_TYPE_F32 || out_type == GGML_TYPE_F16);
++    struct ggml_tensor * result = ggml_new_tensor_4d(
++        ctx, out_type, cout, stride * T, n, act_copy != GGML_CONV1D_STREAM_ACT_NONE ? 2 : 1);
++    int32_t params[4] = { GGML_CONV1D_STREAM_TRANSPOSE, stride, act_copy, 0 };
++    ggml_set_op_params(result, params, sizeof(params));
++    result->op     = GGML_OP_CONV1D_STREAM;
++    result->src[0] = z;
++    result->src[1] = dw;
++    result->src[2] = carry;
++    result->src[3] = slots;
++    result->src[4] = bias;
++    return result;
++}
++
+ struct ggml_tensor * ggml_conv1d_fused_grouped(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,

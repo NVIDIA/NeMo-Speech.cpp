@@ -68,6 +68,10 @@ class Scheduler {
     // Chunk-tail residues (< frames latents, then a marker): 0 = as before, 1 = pad into the
     // current decode, 2 = decode them first in their own round (PHONON_CODEC_RESIDUE).
     int codec_residue_ = 0;
+    // PHONON_SCHED_SPLIT_LOCK=1: each request's PCM queue has its own mutex, so request threads
+    // never take mu_ after admission; the codec builds PCM outside every lock, and the stepper
+    // queues a prefill batch's chunk starts under one lock.
+    bool split_lock_ = false;
     void finish_flow(Request& r);
     void release_slot(Request& r);
     // A worker thread is leaving (error or shutdown); the last one fails every pending request.

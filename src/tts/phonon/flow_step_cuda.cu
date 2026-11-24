@@ -65,7 +65,7 @@ enum Epi {
 };
 enum Kind { K_GEMV = 0, K_ATTN = 1 };
 
-constexpr int kMaxBatch = 256;        // streams per step
+constexpr int kMaxBatch = 512;        // streams per step
 constexpr int kMaxGroup = 8;          // streams per GEMV block
 constexpr int kGemvSmem = 48 * 1024;  // dynamic shared memory for the group's input vectors
 
@@ -508,6 +508,35 @@ wtype_of(const ggml_tensor* t) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Voice-prefix start of one slot in one launch: every layer's K and V prefix rows (all heads) and
+// the BOS latent. Replaces one cudaMemcpy2DAsync per layer and K/V (G4).
+constexpr int kMaxKvCopies = 64;  // 2 x layers
+
+struct KvPrefixCopy {
+    const char* src[kMaxKvCopies];  // head h at src + h * src_head (bytes)
+    char* dst[kMaxKvCopies];        // head h at dst + h * dst_head
+    size_t src_head[kMaxKvCopies];
+    size_t dst_head;
+    int n_copies;
+    int units;  // 16-byte units per head: rows * row_bytes / 16
+    const float* bos;
+    float* prev;
+    int ldim;
+};
+
+// grid (heads, copies); 16-byte copies, alignment checked by the caller.
+__global__ void
+kv_prefix_copy_kernel(const KvPrefixCopy a) {
+    const int h = blockIdx.x, c = blockIdx.y;
+    const int4* src = (const int4*)(a.src[c] + (size_t)h * a.src_head[c]);
+    int4* dst = (int4*)(a.dst[c] + (size_t)h * a.dst_head);
+    for (int i = threadIdx.x; i < a.units; i += blockDim.x) dst[i] = src[i];
+    if (h == 0 && c == 0) {
+        for (int i = threadIdx.x; i < a.ldim; i += blockDim.x) a.prev[i] = a.bos[i];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Batched text prefill (EVALUATION PROTOTYPE). The rows of many sequences go through the backbone
 // together, ~5 kernels per layer, writing each row's K/V straight into its stream's KV slot (the
 // voice prefix is already there). Every output element accumulates in a fixed order that does not
@@ -905,7 +934,9 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         int lo = 0, hi = 0;
         PHONON_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
         PHONON_CUDA_CHECK(cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi));
-        PHONON_CUDA_CHECK(cudaStreamCreateWithFlags(&side_stream_, cudaStreamNonBlocking));
+        // The slot-start copy kernel (G4) runs here and the next step waits for it: at the step
+        // stream's priority, or a saturated GPU (codec work) delays it and with it every stream.
+        PHONON_CUDA_CHECK(cudaStreamCreateWithPriority(&side_stream_, cudaStreamNonBlocking, hi));
         ada_rows_ = (int)m.weights().fn_ada_w->ne[1];
         attn_floats_ = h.n_heads * kAttnSplit * (h.head_dim() + 2);
         auto round4 = [](size_t n) { return (n + 3) / 4 * 4; };
@@ -1050,22 +1081,59 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         // No queued step uses this slot, so the copies run right away on the side stream and
         // later steps wait for them.
         const size_t row_bytes = (size_t)hd * sizeof(__half);
+        const int ldim = h.ldim;
+        KvPrefixCopy a{};
+        // One kernel for all layers when everything is 16-byte aligned (always, for ggml
+        // allocations and hd a multiple of 8); otherwise one 2-D copy per layer and K/V.
+        static const bool copy_kernel = [] {  // PHONON_KV_COPY_KERNEL=0: 2-D copies (A/B)
+            const char* e = std::getenv("PHONON_KV_COPY_KERNEL");
+            return !(e && *e == '0');
+        }();
+        bool one_launch = copy_kernel && 2 * kc_.size() <= (size_t)kMaxKvCopies &&
+                          (rows * row_bytes) % 16 == 0 && ((size_t)cap_ * row_bytes) % 16 == 0 &&
+                          slot_stride_ * sizeof(__half) % 16 == 0;
         for (size_t l = 0; l < kc_.size(); ++l) {
             for (int kv = 0; kv < 2; ++kv) {
                 const ggml_tensor* src = kv ? v[l] : k[l];
                 if (src->type != GGML_TYPE_F16 || src->ne[0] != hd || src->ne[1] < rows) {
                     throw std::runtime_error("phonon CUDA: KV prefix source layout");
                 }
-                __half* dst = (kv ? vc_[l] : kc_[l]) + (size_t)slot * slot_stride_;
-                PHONON_CUDA_CHECK(cudaMemcpy2DAsync(
-                    dst, (size_t)cap_ * row_bytes, src->data, src->nb[2], rows * row_bytes,
-                    h.n_heads, cudaMemcpyDeviceToDevice, side_stream_));
+                one_launch = one_launch && (uintptr_t)src->data % 16 == 0 && src->nb[2] % 16 == 0 &&
+                             src->nb[1] == row_bytes;
             }
         }
-        const int ldim = h.ldim;
-        PHONON_CUDA_CHECK(cudaMemcpyAsync(
-            prev_ + (size_t)slot * ldim, m_.weights().bos->data, ldim * sizeof(float),
-            cudaMemcpyDeviceToDevice, side_stream_));
+        if (one_launch) {
+            for (size_t l = 0; l < kc_.size(); ++l) {
+                for (int kv = 0; kv < 2; ++kv) {
+                    const ggml_tensor* src = kv ? v[l] : k[l];
+                    const int c = (int)(2 * l + kv);
+                    a.src[c] = (const char*)src->data;
+                    a.src_head[c] = src->nb[2];
+                    a.dst[c] = (char*)((kv ? vc_[l] : kc_[l]) + (size_t)slot * slot_stride_);
+                }
+            }
+            a.dst_head = (size_t)cap_ * row_bytes;
+            a.n_copies = (int)(2 * kc_.size());
+            a.units = (int)(rows * row_bytes / 16);
+            a.bos = (const float*)m_.weights().bos->data;
+            a.prev = prev_ + (size_t)slot * ldim;
+            a.ldim = ldim;
+            kv_prefix_copy_kernel<<<dim3(h.n_heads, a.n_copies), 256, 0, side_stream_>>>(a);
+            PHONON_CUDA_CHECK(cudaGetLastError());
+        } else {
+            for (size_t l = 0; l < kc_.size(); ++l) {
+                for (int kv = 0; kv < 2; ++kv) {
+                    const ggml_tensor* src = kv ? v[l] : k[l];
+                    __half* dst = (kv ? vc_[l] : kc_[l]) + (size_t)slot * slot_stride_;
+                    PHONON_CUDA_CHECK(cudaMemcpy2DAsync(
+                        dst, (size_t)cap_ * row_bytes, src->data, src->nb[2], rows * row_bytes,
+                        h.n_heads, cudaMemcpyDeviceToDevice, side_stream_));
+                }
+            }
+            PHONON_CUDA_CHECK(cudaMemcpyAsync(
+                prev_ + (size_t)slot * ldim, m_.weights().bos->data, ldim * sizeof(float),
+                cudaMemcpyDeviceToDevice, side_stream_));
+        }
         PHONON_CUDA_CHECK(cudaEventRecord(copied_, side_stream_));
         PHONON_CUDA_CHECK(cudaStreamWaitEvent(stream_, copied_, 0));
     }
@@ -1098,7 +1166,8 @@ class CudaFlowStepImpl final : public CudaFlowStep {
             pf_h_ = pf_a_ + (size_t)kPfMaxRows * d;
             pf_p_ = pf_h_ + (size_t)kPfMaxRows * F;
             PHONON_CUDA_CHECK(cudaMalloc(&pf_meta_, 3 * kPfMaxRows * sizeof(int)));
-            PHONON_CUDA_CHECK(cudaMallocHost(&pf_meta_host_, 3 * kPfMaxRows * sizeof(int)));
+            PHONON_CUDA_CHECK(
+                cudaMallocHost(&pf_meta_host_, (size_t)kPfMetaRing * 3 * kPfMaxRows * sizeof(int)));
             int lo = 0, hi = 0;
             PHONON_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
             // Priority (PHONON_PF_PRIO = hi | mid | lo; default lo): below the decode steps, so the
@@ -1138,10 +1207,20 @@ class CudaFlowStepImpl final : public CudaFlowStep {
             while (s1 < n_seq && R + n_tok[s1] <= kPfMaxRows) R += n_tok[s1++];
             if (s1 == s0)
                 throw std::runtime_error("phonon CUDA: prefill sequence too long");
-            if (pf_ticket_ > 0)
-                PHONON_CUDA_CHECK(
-                    cudaEventSynchronize(pf_event(pf_ticket_)));  // pinned metadata reuse
-            int* hs = pf_meta_host_;
+            // Pinned metadata ring (G3): launch t fills host buffer t % kPfMetaRing, so the host
+            // waits only for launch t - kPfMetaRing (not the previous one, which on the step
+            // stream sits behind every queued step).
+            // PHONON_PF_RING (1..kPfMetaRing, default kPfMetaRing): launches in flight; 1 is the
+            // old behaviour (wait for the previous launch).
+            static const int ring = [] {
+                const char* e = std::getenv("PHONON_PF_RING");
+                const int r = e ? std::atoi(e) : kPfMetaRing;
+                return std::max(1, std::min(r, kPfMetaRing));
+            }();
+            const uint64_t t = pf_ticket_ + 1;
+            if (t > (uint64_t)ring)
+                PHONON_CUDA_CHECK(cudaEventSynchronize(pf_event(t - ring)));
+            int* hs = pf_meta_host_ + (size_t)(t % ring) * 3 * kPfMaxRows;
             int r = 0;
             for (int s = s0; s < s1; ++s) {
                 if (slot[s] < 0 || slot[s] >= n_slots_ || pos0[s] < 0 ||
@@ -1157,6 +1236,11 @@ class CudaFlowStepImpl final : public CudaFlowStep {
             s0 = s1;
             if (R == 0)
                 continue;
+            // The device metadata and scratch are shared by all launches: a launch on the other
+            // stream than the previous one waits for it on the GPU.
+            if (pf_ticket_ > 0 && ps != pf_last_stream_)
+                PHONON_CUDA_CHECK(cudaStreamWaitEvent(ps, pf_event(pf_ticket_), 0));
+            pf_last_stream_ = ps;
             PHONON_CUDA_CHECK(cudaMemcpyAsync(
                 pf_meta_, hs, 3 * kPfMaxRows * sizeof(int), cudaMemcpyHostToDevice, ps));
             const PfMeta meta{pf_meta_, pf_meta_ + kPfMaxRows, pf_meta_ + 2 * kPfMaxRows};
@@ -1535,6 +1619,8 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     int* pf_meta_ = nullptr;
     int* pf_meta_host_ = nullptr;
     static constexpr uint64_t kPfEvents = 64;  // ring of per-launch prefill events
+    static constexpr int kPfMetaRing = 8;      // pinned metadata buffers (<= kPfEvents)
+    cudaStream_t pf_last_stream_ = nullptr;    // stream of the last prefill launch
     cudaStream_t pf_stream_ = nullptr;
     cudaEvent_t pf_events_[kPfEvents] = {};
     uint64_t pf_ticket_ = 0;  // launches so far; ticket t uses pf_events_[t % kPfEvents]

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Flow LM: KV-cache prefill (voice prompt, text tokens) and the per-frame sampling step
 // (backbone + EOS logit + one-step flow-matching head).
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -10,6 +12,12 @@
 #include "phonon/ops.h"
 #if defined(PHONON_CUDA_STEP)
 #include "phonon/flow_step_cuda.h"
+#endif
+#include <map>
+
+#include "ggml-backend.h"
+#if defined(GGML_USE_CUDA)
+#include "ggml-cuda.h"
 #endif
 
 namespace nemo_speech::tts::phonon {
@@ -130,6 +138,16 @@ struct FlowLm::StepGraph {
     int64_t p64 = 0;
 };
 
+#if defined(PHONON_CUDA_STEP) && defined(NEMO_SPEECH_GGML_PATCHED)
+namespace {
+bool use_ggml_flow_step();
+// The ggml flow step (below); pad_slot is where padding rows run.
+std::unique_ptr<CudaFlowStep> make_ggml_flow_step(
+    const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+    const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int pad_slot);
+}  // namespace
+#endif
+
 FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
     const Hparams& h = model.hparams();
     capacity_ = (capacity + kKvAlign - 1) / kKvAlign * kKvAlign;
@@ -146,7 +164,14 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
     ggml_backend_tensor_get(model.weights().bos, bos_.data(), 0, bos_.size() * sizeof(float));
     steps_.resize(capacity_ / kKvAlign);
 #if defined(PHONON_CUDA_STEP)
-    fast_ = make_cuda_flow_step(model, prev_, k_, v_, capacity_);
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+    // One stream; padding (warm-up only) runs on its own slot 0, which every sequence start
+    // rewrites (prefill, reset_latent).
+    if (model.is_gpu() && use_ggml_flow_step())
+        fast_ = make_ggml_flow_step(model, prev_, k_, v_, capacity_, 1, 0);
+    else
+#endif
+        fast_ = make_cuda_flow_step(model, prev_, k_, v_, capacity_);
 #endif
 }
 
@@ -350,6 +375,635 @@ FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
     return eos;
 }
 
+#if defined(PHONON_CUDA_STEP) && defined(NEMO_SPEECH_GGML_PATCHED)
+namespace {
+
+// The flow-LM step and slot starts of many streams as ggml graphs (phase 8 of the ggml port):
+// batch-invariant matmuls (ggml_mul_mat_set_batch_invariant) and the slot-cache attention
+// (ggml_fused_attn_slot), so a stream's latents do not depend on the batch. Implements the
+// CudaFlowStep interface, so FlowBatch and the scheduler use it unchanged.
+//
+// Also serves the single-stream FlowLm (one slot), so solo and batched steps run the same code.
+// One graph per batch bucket, all built and run once at construction. Steps queue on the flow
+// backend's stream: inputs go up from pinned host slots, the graph runs, the outputs come back to
+// pinned host slots and an event marks the step; collect() waits for the oldest event. Up to
+// kDepth steps are in flight. Rows past the batch are padding on the extra slot n_slots
+// (pad_slot, position 0, zero noise); their results are discarded.
+class GgmlFlowStep final : public CudaFlowStep {
+   public:
+    static constexpr int kDepth = 3;
+
+    GgmlFlowStep(
+        const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+        const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int pad_slot,
+        bool own_streams)
+        : m_(m), prev_(prev), k_(k), v_(v), cap_(capacity), n_slots_(n_slots), pad_slot_(pad_slot) {
+        const Hparams& h = m.hparams();
+        ggml_backend_dev_t dev = ggml_backend_get_device(m.flow_backend());
+        // With own streams (the batched step), steps and slot starts each get a backend instance
+        // (a CUDA stream) of their own: the staging prefill on the flow backend does not wait
+        // behind queued steps, and a slot start does not wait behind them either. A step waits
+        // for the last start on the GPU (event).
+        if (own_streams) {
+            be_ = ggml_backend_dev_init(dev, nullptr);
+            copy_be_ = ggml_backend_dev_init(dev, nullptr);
+            // The batched text prefill: a stream of its own at the default (lowest) priority, so
+            // it fills the SMs the steps leave idle.
+            pf_be_ = ggml_backend_dev_init(dev, nullptr);
+            if (!be_ || !copy_be_ || !pf_be_)
+                throw std::runtime_error("phonon: cannot create the ggml flow step streams");
+            owns_backends_ = true;
+#if defined(GGML_USE_CUDA)
+            if (ggml_backend_is_cuda(be_)) {
+                ggml_backend_cuda_set_stream_priority(be_, -100);
+                ggml_backend_cuda_set_stream_priority(copy_be_, -100);
+            }
+#endif
+            copied_ = ggml_backend_event_new(dev);
+        } else {
+            be_ = copy_be_ = m.flow_backend();
+        }
+        const Weights& w = m.weights();
+        consts_.init(2);
+        inv_freq_ = ggml_new_tensor_1d(consts_.ctx, GGML_TYPE_F32, h.head_dim() / 2);
+        ada_b_ = ggml_new_tensor_1d(consts_.ctx, GGML_TYPE_F32, ggml_nelements(w.fn_ada_b));
+        consts_.allocate(be_);
+        // Constants count as weights (the matmul fusions recognize a bias by its buffer).
+        ggml_backend_buffer_set_usage(consts_.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<float> inv(h.head_dim() / 2);
+        for (int i = 0; i < h.head_dim() / 2; ++i)
+            inv[i] = std::pow(h.max_period, -2.0f * i / (float)h.head_dim());
+        ggml_backend_tensor_set(inv_freq_, inv.data(), 0, inv.size() * sizeof(float));
+        // adaLN projection bias with 1 added to every scale chunk, so the modulation
+        // x * (1 + scale) + shift is x * scale' + shift. Chunks: [shift, scale, gate] per
+        // res-block, then [shift, scale] for the final layer.
+        std::vector<float> ab(ggml_nelements(w.fn_ada_b));
+        ggml_backend_tensor_get(w.fn_ada_b, ab.data(), 0, ab.size() * sizeof(float));
+        const int C = h.flow_dim, nres = (int)w.fn_res.size();
+        for (int r = 0; r <= nres; ++r)
+            for (int c = 0; c < C; ++c) ab[(size_t)(3 * r + 1) * C + c] += 1.0f;
+        ggml_backend_tensor_set(ada_b_, ab.data(), 0, ab.size() * sizeof(float));
+        // Pinned host slots: inputs (slots, positions, noise) and outputs (latents, EOS logits).
+        const int B = bucket(n_slots_);
+        io_floats_ = (size_t)B * (2 + h.ldim) + (size_t)B * (h.ldim + 1);
+        ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
+        if (!hbt)
+            throw std::runtime_error("phonon: no pinned host buffer type for the ggml flow step");
+        host_ = ggml_backend_buft_alloc_buffer(hbt, kDepth * io_floats_ * sizeof(float));
+        for (int i = 0; i < kDepth; ++i) ev_[i] = ggml_backend_event_new(dev);
+        // Build and run every bucket's graph once (graph build, allocation and CUDA graph capture
+        // stay out of the serving path).
+        for (int b = 1; b <= B; b = bucket(b) + 1) {
+            const int bb = bucket(b);
+            for (int rep = 0; rep < 2; ++rep) {
+                submit(0, nullptr, nullptr, nullptr, bb);
+                collect(nullptr, nullptr);
+            }
+        }
+        if (pf_be_) {
+            init_prefill();
+        }
+    }
+
+    ~GgmlFlowStep() override {
+        synchronize();
+        for (ggml_backend_event_t e : ev_)
+            if (e)
+                ggml_backend_event_free(e);
+        for (ggml_backend_event_t e : pf_ev_)
+            if (e)
+                ggml_backend_event_free(e);
+        for (ggml_backend_event_t e : start_ev_)
+            if (e)
+                ggml_backend_event_free(e);
+        if (start_host_)
+            ggml_backend_buffer_free(start_host_);
+        if (pf_host_)
+            ggml_backend_buffer_free(pf_host_);
+        pfs_.clear();
+        if (copied_)
+            ggml_backend_event_free(copied_);
+        if (host_)
+            ggml_backend_buffer_free(host_);
+        steps_.clear();
+        starts_.clear();
+        if (owns_backends_) {
+            ggml_backend_free(be_);
+            ggml_backend_free(copy_be_);
+            ggml_backend_free(pf_be_);
+        }
+    }
+
+    int slots() const override { return kDepth; }
+    int max_batch() const override { return n_slots_; }
+    int pending() const override { return pending_; }
+
+    void submit(int n, const int* slot, const int* pos, const float* noise) override {
+        submit(n, slot, pos, noise, 0);
+    }
+
+    int collect(float* latents, float* eos) override {
+        if (pending_ == 0)
+            throw std::runtime_error("phonon: collect without a queued step");
+        const int i = (head_ + kDepth - pending_) % kDepth;
+        ggml_backend_event_synchronize(ev_[i]);
+        const int ldim = m_.hparams().ldim, n = n_[i];
+        const float* lat = out_lat(i);
+        const float* e = out_eos(i);
+        if (latents)
+            std::memcpy(latents, lat, (size_t)n * ldim * sizeof(float));
+        if (eos)
+            std::memcpy(eos, e, (size_t)n * sizeof(float));
+        --pending_;
+        return n;
+    }
+
+    void start_slot(
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v,
+        int rows) override {
+        if (slot < 0 || slot >= n_slots_ || rows <= 0 || rows > cap_ || k.size() != k_.size())
+            throw std::runtime_error("phonon: bad KV prefix copy");
+        // Rows copied in multiples of 64 (the rows past `rows` are overwritten by the stream's
+        // steps before any query reads them).
+        const int src_cap = (int)k[0]->ne[1];
+        const int padded = std::min({(rows + 63) / 64 * 64, cap_, src_cap});
+        auto& g = starts_[{k[0], padded}];
+        if (!g)
+            g = build_start(k, v, padded);
+        const int H = m_.hparams().n_heads;
+        // Indices from a ring of pinned host blocks, uploaded on the copy stream (ordered with the
+        // earlier starts, which share the graph's index tensors); a block is reused once the start
+        // that last used it is done.
+        if (!start_host_) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(copy_be_);
+            start_block_ = (size_t)H * cap_ + 1;
+            start_host_ = ggml_backend_buft_alloc_buffer(
+                ggml_backend_dev_host_buffer_type(dev),
+                kStartRing * start_block_ * sizeof(int32_t));
+            for (ggml_backend_event_t& e : start_ev_) e = ggml_backend_event_new(dev);
+        }
+        const uint64_t ri = start_n_ % kStartRing;
+        if (start_n_ >= kStartRing)
+            ggml_backend_event_synchronize(start_ev_[ri]);
+        int32_t* idx = (int32_t*)ggml_backend_buffer_get_base(start_host_) + ri * start_block_;
+        for (int hh = 0; hh < H; ++hh)
+            for (int j = 0; j < padded; ++j)
+                idx[hh * padded + j] = (int32_t)((int64_t)cap_ * (H * slot + hh) + j);
+        idx[H * padded] = slot;
+        ggml_backend_tensor_set_async(
+            copy_be_, g->idx, idx, 0, (size_t)H * padded * sizeof(int32_t));
+        ggml_backend_tensor_set_async(
+            copy_be_, g->pidx, idx + (size_t)H * padded, 0, sizeof(int32_t));
+        if (ggml_backend_graph_compute_async(copy_be_, g->g.gf) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("phonon: slot start failed");
+        ggml_backend_event_record(start_ev_[ri], copy_be_);
+        ++start_n_;
+        if (copied_) {
+            ggml_backend_event_record(copied_, copy_be_);
+            start_pending_ = true;
+        }
+    }
+
+    // Batched text prefill (the batched step only): the rows of many sequences go through the
+    // backbone as one ggml graph, each row writing its K/V into its stream's slot at its position
+    // (ggml_fused_attn_slot) and attending to the slot's rows [0, pos]. The products use the
+    // batch-invariant GEMM form, so a sequence's KV does not depend on the others.
+    bool can_prefill() const override { return pf_be_ != nullptr; }
+
+    uint64_t prefill(
+        int n_seq, const int* slot, const int* pos0, const int* n_tok,
+        const int32_t* const* tokens) override {
+        if (!pf_be_)
+            throw std::runtime_error("phonon: no batched prefill on this flow step");
+        // auto: overlap (own stream, ordered by an event) while the steps are small, else the step
+        // stream: at high load the overlap competes with the steps and the codec.
+        const bool same =
+            pf_mode_ == PfMode::Same || (pf_mode_ == PfMode::Auto && last_batch_ >= pf_auto_n_);
+        ggml_backend_t pb = same ? be_ : pf_be_;
+        if (start_pending_) {
+            ggml_backend_event_wait(pb, copied_);  // the voice prefixes the rows attend to
+            if (same)
+                start_pending_ = false;
+        }
+        int s0 = 0;
+        while (s0 < n_seq) {
+            // Whole sequences per launch, up to kPfMaxRows rows.
+            int s1 = s0, R = 0;
+            while (s1 < n_seq && R + n_tok[s1] <= kPfMaxRows) R += n_tok[s1++];
+            if (s1 == s0)
+                throw std::runtime_error("phonon: prefill sequence too long");
+            for (int s = s0; s < s1; ++s) {
+                if (slot[s] < 0 || slot[s] >= n_slots_ || pos0[s] < 0 || pos0[s] + n_tok[s] > cap_)
+                    throw std::runtime_error("phonon: prefill slot or rows out of range");
+            }
+            if (R > 0) {
+                const int Rb = pf_bucket(R);
+                int32_t* tok = acquire_meta();
+                int32_t* sl = tok + kPfMaxRows;
+                int32_t* ps = sl + kPfMaxRows;
+                int r = 0;
+                for (int s = s0; s < s1; ++s) {
+                    for (int t = 0; t < n_tok[s]; ++t, ++r) {
+                        tok[r] = tokens[s][t];
+                        sl[r] = slot[s];
+                        ps[r] = pos0[s] + t;
+                    }
+                }
+                launch_prefill(pb, Rb, R);
+            }
+            s0 = s1;
+        }
+        // Steps queued from now on wait for the prefill (steps already queued do not).
+        if (!same && pf_ticket_ > 0)
+            ggml_backend_event_wait(be_, pf_ev_[(pf_ticket_ - 1) % kPfRing]);
+        return pf_ticket_;
+    }
+
+    void prefill_wait(uint64_t ticket) override {
+        if (ticket == 0 || ticket + kPfRing <= pf_ticket_)
+            return;
+        ggml_backend_event_synchronize(pf_ev_[(ticket - 1) % kPfRing]);
+    }
+    // Without own streams, copies and steps share the flow backend's stream, which orders them.
+    void wait_copies() override {
+        if (copied_)
+            ggml_backend_event_synchronize(copied_);
+    }
+    void synchronize() override {
+        ggml_backend_synchronize(be_);
+        if (copy_be_ != be_)
+            ggml_backend_synchronize(copy_be_);
+        if (pf_be_)
+            ggml_backend_synchronize(pf_be_);
+    }
+
+   private:
+    struct StepG {
+        Graph g;
+        int B = 0;
+        ggml_tensor *slots = nullptr, *pos = nullptr, *noise = nullptr;
+        ggml_tensor *latent = nullptr, *eos = nullptr;
+    };
+    struct StartG {
+        Graph g;
+        ggml_tensor *idx = nullptr, *pidx = nullptr;
+    };
+    struct PrefillG {
+        Graph g;
+        ggml_tensor *tok = nullptr, *slots = nullptr, *pos = nullptr;
+    };
+    enum class PfMode { Auto, Event, Same };
+    static constexpr int kPfMaxRows = 2048;
+    static constexpr uint64_t kPfRing = 4;  // launches in flight (pinned metadata, events)
+
+    // Prefill row buckets: about 1.5x apart, from 16 to kPfMaxRows.
+    static const std::vector<int>& pf_buckets() {
+        static const std::vector<int> b = {16,  32,  48,  64,  96,   128,  192,
+                                           256, 384, 512, 768, 1024, 1536, 2048};
+        return b;
+    }
+    static int pf_bucket(int R) {
+        for (int b : pf_buckets())
+            if (R <= b)
+                return b;
+        throw std::runtime_error("phonon: prefill rows out of range");
+    }
+    int32_t* pf_meta(uint64_t ticket) {
+        return (int32_t*)ggml_backend_buffer_get_base(pf_host_) +
+               (ticket % kPfRing) * 3 * kPfMaxRows;
+    }
+    // The next launch's pinned metadata, once the launch that last used it is done.
+    int32_t* acquire_meta() {
+        if (pf_ticket_ >= kPfRing)
+            ggml_backend_event_synchronize(pf_ev_[pf_ticket_ % kPfRing]);
+        return pf_meta(pf_ticket_);
+    }
+
+    void init_prefill() {
+        const char* mode = std::getenv("PHONON_PF_OVERLAP");  // auto (default) | event | same
+        const std::string m = mode ? mode : "auto";
+        pf_mode_ = m == "same" ? PfMode::Same : m == "event" ? PfMode::Event : PfMode::Auto;
+        const char* an = std::getenv("PHONON_PF_AUTO_N");
+        pf_auto_n_ = an ? std::atoi(an) : 8;
+        ggml_backend_dev_t dev = ggml_backend_get_device(be_);
+        pf_host_ = ggml_backend_buft_alloc_buffer(
+            ggml_backend_dev_host_buffer_type(dev), kPfRing * 3 * kPfMaxRows * sizeof(int32_t));
+        for (ggml_backend_event_t& e : pf_ev_) e = ggml_backend_event_new(dev);
+        // Build every bucket's graph and run it twice on both streams (padding rows only): graph
+        // allocation and CUDA graph capture stay out of the serving path.
+        for (int Rb : pf_buckets()) {
+            for (ggml_backend_t b : {pf_be_, be_}) {
+                for (int rep = 0; rep < 2; ++rep) {
+                    acquire_meta();
+                    launch_prefill(b, Rb, 0);
+                }
+            }
+        }
+        synchronize();
+    }
+
+    std::unique_ptr<PrefillG> build_prefill(int R) {
+        const Hparams& h = m_.hparams();
+        const Weights& w = m_.weights();
+        const int d = h.d_model, H = h.n_heads, hd = h.head_dim();
+        const size_t es = sizeof(float);
+        auto p = std::make_unique<PrefillG>();
+        p->g.init(kMaxNodes);
+        ggml_context* ctx = p->g.ctx;
+        p->tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
+        p->slots = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
+        p->pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, R);
+        for (ggml_tensor* t : {p->tok, p->slots, p->pos}) ggml_set_input(t);
+        auto gemm = [&](ggml_tensor* wt, ggml_tensor* x) {
+            ggml_tensor* y = ggml_mul_mat(ctx, wt, x);
+            ggml_mul_mat_set_batch_invariant_gemm(y);
+            return y;
+        };
+        ggml_tensor* x = ggml_get_rows(ctx, w.text_embd, p->tok);  // F32 [d, R]
+        for (int l = 0; l < h.n_layers; ++l) {
+            const TfLayer& L = w.lm[l];
+            ggml_tensor* y = ops::layer_norm(ctx, x, L.ln1_w, L.ln1_b, 1e-5f);
+            ggml_tensor* qkv = gemm(L.qkv, y);  // [3d, R]
+            auto part = [&](int i) {
+                return ggml_view_3d(ctx, qkv, hd, H, R, hd * es, qkv->nb[1], (size_t)i * d * es);
+            };
+            ggml_tensor* a = ggml_fused_attn_slot(
+                ctx, part(0), part(1), part(2), k_[l], v_[l], p->slots, p->pos, inv_freq_,
+                1.0f / std::sqrt((float)hd));
+            if (l == h.n_layers - 1) {
+                ggml_build_forward_expand(p->g.gf, a);  // the last layer only needs its K/V
+                break;
+            }
+            x = ggml_add(ctx, x, gemm(L.out, a));
+            y = ops::layer_norm(ctx, x, L.ln2_w, L.ln2_b, 1e-5f);
+            x = ggml_add(ctx, x, gemm(L.ff2, ggml_gelu_erf(ctx, gemm(L.ff1, y))));
+        }
+        if (!p->g.allocate(be_))
+            throw std::runtime_error("phonon: ggml prefill alloc failed");
+        return p;
+    }
+
+    // One launch of the bucket-Rb graph on backend b: the first R rows of this ticket's metadata
+    // (acquire_meta()), the rest padding (the pad slot, row 0).
+    void launch_prefill(ggml_backend_t b, int Rb, int R) {
+        auto& pg = pfs_[Rb];
+        if (!pg)
+            pg = build_prefill(Rb);
+        if (pf_ticket_ > 0)  // launches share graphs across both streams: keep them in order
+            ggml_backend_event_wait(b, pf_ev_[(pf_ticket_ - 1) % kPfRing]);
+        int32_t* tok = pf_meta(pf_ticket_);
+        int32_t* sl = tok + kPfMaxRows;
+        int32_t* ps = sl + kPfMaxRows;
+        for (int r = R; r < Rb; ++r) {
+            tok[r] = 0;
+            sl[r] = pad_slot_;
+            ps[r] = 0;
+        }
+        ggml_backend_tensor_set_async(b, pg->tok, tok, 0, (size_t)Rb * sizeof(int32_t));
+        ggml_backend_tensor_set_async(b, pg->slots, sl, 0, (size_t)Rb * sizeof(int32_t));
+        ggml_backend_tensor_set_async(b, pg->pos, ps, 0, (size_t)Rb * sizeof(int32_t));
+        if (ggml_backend_graph_compute_async(b, pg->g.gf) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("phonon: ggml prefill failed");
+        ggml_backend_event_record(pf_ev_[pf_ticket_ % kPfRing], b);
+        ++pf_ticket_;
+    }
+
+    // Batch buckets: powers of two up to 16, then multiples of 16.
+    static int bucket(int n) {
+        n = std::max(n, 1);
+        if (n <= 16) {
+            int b = 1;
+            while (b < n) b *= 2;
+            return b;
+        }
+        return (n + 15) / 16 * 16;
+    }
+
+    float* in_ptr(int i) {
+        return (float*)ggml_backend_buffer_get_base(host_) + (size_t)i * io_floats_;
+    }
+    float* out_lat(int i) {
+        const int B = bucket(n_slots_);
+        return in_ptr(i) + (size_t)B * (2 + m_.hparams().ldim);
+    }
+    float* out_eos(int i) { return out_lat(i) + (size_t)bucket(n_slots_) * m_.hparams().ldim; }
+
+    ggml_tensor* lin(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b = nullptr) {
+        ggml_tensor* y = ggml_mul_mat(ctx, w, x);
+        // The step's matmuls use the tensor-core GEMM form for Q8_0 weights (the F32 ones keep the
+        // GEMV form). Batch-invariant, but rounds activations to F16, so latents differ slightly
+        // from the GEMV form. PHONON_STEP_TC=0 selects the GEMV form throughout.
+        static const bool step_tc = [] {
+            const char* e = std::getenv("PHONON_STEP_TC");
+            return !(e && *e == '0');
+        }();
+        if (step_tc)
+            ggml_mul_mat_set_batch_invariant_gemm(y);
+        else
+            ggml_mul_mat_set_batch_invariant(y);
+        return b ? ggml_add(ctx, y, b) : y;
+    }
+
+    std::unique_ptr<StepG> build_step(int B) {
+        const Hparams& h = m_.hparams();
+        const Weights& w = m_.weights();
+        const int d = h.d_model, H = h.n_heads, hd = h.head_dim(), C = h.flow_dim;
+        const size_t es = sizeof(float);
+        auto s = std::make_unique<StepG>();
+        s->B = B;
+        s->g.init(kMaxNodes);
+        ggml_context* ctx = s->g.ctx;
+        s->slots = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        s->pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        s->noise = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h.ldim, B);
+        for (ggml_tensor* t : {s->slots, s->pos, s->noise}) ggml_set_input(t);
+        ggml_tensor* x = lin(ctx, w.input_w, ggml_get_rows(ctx, prev_, s->slots), w.input_b);
+        for (int l = 0; l < h.n_layers; ++l) {
+            const TfLayer& L = w.lm[l];
+            ggml_tensor* y = ops::layer_norm(ctx, x, L.ln1_w, L.ln1_b, 1e-5f);
+            ggml_tensor* qkv = lin(ctx, L.qkv, y);  // [3d, B]
+            auto part = [&](int i) {
+                return ggml_view_3d(ctx, qkv, hd, H, B, hd * es, qkv->nb[1], (size_t)i * d * es);
+            };
+            ggml_tensor* a = ggml_fused_attn_slot(
+                ctx, part(0), part(1), part(2), k_[l], v_[l], s->slots, s->pos, inv_freq_,
+                1.0f / std::sqrt((float)hd));
+            x = ggml_add(ctx, x, lin(ctx, L.out, a));
+            y = ops::layer_norm(ctx, x, L.ln2_w, L.ln2_b, 1e-5f);
+            x = ggml_add(ctx, x, lin(ctx, L.ff2, ggml_gelu_erf(ctx, lin(ctx, L.ff1, y))));
+        }
+        ggml_tensor* hid = ops::layer_norm(ctx, x, w.out_norm_w, w.out_norm_b, 1e-5f);
+        s->eos = lin(ctx, w.eos_w, hid, w.eos_b);
+        // One-step LSD flow head (as flow_head(), with [C, B] modulation views).
+        ggml_tensor* yc = lin(ctx, w.fn_cond_w, hid, w.fn_cond_b);
+        // yc -> SiLU -> adaLN projection; the bias has the modulation's 1 folded in (ada_b_).
+        ggml_tensor* ada = lin(ctx, w.fn_ada_w, ggml_silu(ctx, yc), ada_b_);
+        ggml_tensor* xf = lin(ctx, w.fn_in_w, s->noise, w.fn_in_b);
+        // Every chunk view is added to the graph here, ahead of its uses, so the nodes of each
+        // LayerNorm -> modulation -> matmul -> bias/gate/residual chain stay consecutive (the
+        // batch-invariant matmul fusions match consecutive nodes).
+        std::vector<ggml_tensor*> chunks;
+        for (size_t i = 0; i < 3 * w.fn_res.size() + 2; ++i) {
+            chunks.push_back(ggml_view_2d(ctx, ada, C, B, ada->nb[1], i * C * es));
+            ggml_build_forward_expand(s->g.gf, chunks.back());
+        }
+        auto modulate = [&](ggml_tensor* t, ggml_tensor* shift, ggml_tensor* scale1) {
+            return ggml_add(ctx, ggml_mul(ctx, t, scale1), shift);
+        };
+        size_t ci = 0;
+        for (const ResBlockW& r : w.fn_res) {
+            ggml_tensor* shift = chunks[ci];
+            ggml_tensor* scale1 = chunks[ci + 1];
+            ggml_tensor* gate = chunks[ci + 2];
+            ci += 3;
+            ggml_tensor* hh =
+                modulate(ops::layer_norm(ctx, xf, r.ln_w, r.ln_b, 1e-6f), shift, scale1);
+            hh = ggml_silu(ctx, lin(ctx, r.mlp0_w, hh, r.mlp0_b));
+            hh = lin(ctx, r.mlp2_w, hh, r.mlp2_b);
+            xf = ggml_add(ctx, xf, ggml_mul(ctx, hh, gate));
+        }
+        ggml_tensor* hh = modulate(ggml_norm(ctx, xf, 1e-6f), chunks[ci], chunks[ci + 1]);
+        s->latent = ggml_add(ctx, s->noise, lin(ctx, w.fn_final_w, hh, w.fn_final_b));
+        ggml_set_output(s->latent);
+        ggml_set_output(s->eos);
+        ggml_build_forward_expand(s->g.gf, s->eos);
+        ggml_build_forward_expand(s->g.gf, s->latent);
+        ggml_build_forward_expand(s->g.gf, ggml_set_rows(ctx, prev_, s->latent, s->slots));
+        if (!s->g.allocate(be_))
+            throw std::runtime_error("phonon: ggml flow step alloc failed");
+        return s;
+    }
+
+    std::unique_ptr<StartG> build_start(
+        const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows) {
+        const Hparams& h = m_.hparams();
+        const int H = h.n_heads, hd = h.head_dim();
+        auto s = std::make_unique<StartG>();
+        s->g.init(8 * k.size() + 16);
+        ggml_context* ctx = s->g.ctx;
+        s->idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t)rows * H);
+        s->pidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_input(s->idx);
+        ggml_set_input(s->pidx);
+        // The slot caches [hd, cap, H, n_slots + 1] as one list of rows: row j of head h of slot s
+        // is row cap * (H * s + h) + j. The source rows [hd, rows, H] are packed head-major and
+        // scattered to those rows (the index list).
+        for (size_t l = 0; l < k.size(); ++l) {
+            for (int kv = 0; kv < 2; ++kv) {
+                ggml_tensor* dst = kv ? v_[l] : k_[l];
+                const ggml_tensor* src = kv ? v[l] : k[l];
+                ggml_tensor* d2 = ggml_reshape_2d(ctx, dst, hd, ggml_nelements(dst) / hd);
+                ggml_tensor* s3 = ggml_view_3d(
+                    ctx, const_cast<ggml_tensor*>(src), hd, rows, H, src->nb[1], src->nb[2], 0);
+                ggml_tensor* s2 = ggml_reshape_2d(ctx, ggml_cont(ctx, s3), hd, (int64_t)rows * H);
+                ggml_build_forward_expand(s->g.gf, ggml_set_rows(ctx, d2, s2, s->idx));
+            }
+        }
+        ggml_tensor* bos = ggml_reshape_2d(ctx, m_.weights().bos, h.ldim, 1);
+        ggml_build_forward_expand(s->g.gf, ggml_set_rows(ctx, prev_, bos, s->pidx));
+        if (!s->g.allocate(copy_be_))
+            throw std::runtime_error("phonon: ggml slot start alloc failed");
+        return s;
+    }
+
+    // force_bucket > 0: warm-up of that bucket with padding rows only.
+    void submit(int n, const int* slot, const int* pos, const float* noise, int force_bucket) {
+        if (pending_ >= kDepth)
+            throw std::runtime_error("phonon: too many queued steps");
+        if (n < 0 || n > n_slots_)
+            throw std::runtime_error("phonon: bad step batch");
+        const Hparams& h = m_.hparams();
+        const int B = force_bucket > 0 ? force_bucket : bucket(n);
+        auto& sg = steps_[B];
+        if (!sg)
+            sg = build_step(B);
+        const int i = head_;
+        float* in = in_ptr(i);
+        int32_t* hs = (int32_t*)in;
+        int32_t* hp = hs + B;
+        float* hn = in + 2 * (size_t)B;
+        for (int b = 0; b < B; ++b) {
+            const bool real = b < n;
+            hs[b] = real ? slot[b] : pad_slot_;
+            hp[b] = real ? pos[b] : 0;
+            if (real)
+                std::memcpy(
+                    hn + (size_t)b * h.ldim, noise + (size_t)b * h.ldim, h.ldim * sizeof(float));
+            else
+                std::memset(hn + (size_t)b * h.ldim, 0, h.ldim * sizeof(float));
+        }
+        if (start_pending_) {
+            ggml_backend_event_wait(be_, copied_);  // the step reads slots the starts wrote
+            start_pending_ = false;
+        }
+        ggml_backend_tensor_set_async(be_, sg->slots, hs, 0, (size_t)B * sizeof(int32_t));
+        ggml_backend_tensor_set_async(be_, sg->pos, hp, 0, (size_t)B * sizeof(int32_t));
+        ggml_backend_tensor_set_async(be_, sg->noise, hn, 0, (size_t)B * h.ldim * sizeof(float));
+        if (ggml_backend_graph_compute_async(be_, sg->g.gf) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("phonon: ggml flow step failed");
+        ggml_backend_tensor_get_async(
+            be_, sg->latent, out_lat(i), 0, (size_t)B * h.ldim * sizeof(float));
+        ggml_backend_tensor_get_async(be_, sg->eos, out_eos(i), 0, (size_t)B * sizeof(float));
+        ggml_backend_event_record(ev_[i], be_);
+        n_[i] = n;
+        last_batch_ = n;
+        head_ = (head_ + 1) % kDepth;
+        ++pending_;
+    }
+
+    const Model& m_;
+    ggml_tensor* prev_;
+    std::vector<ggml_tensor*> k_, v_;
+    int cap_, n_slots_, pad_slot_;
+    ggml_backend_t be_ = nullptr;       // steps
+    ggml_backend_t copy_be_ = nullptr;  // slot starts
+    ggml_backend_t pf_be_ = nullptr;    // batched prefill (batched step only)
+    bool owns_backends_ = false;
+    PfMode pf_mode_ = PfMode::Auto;
+    int pf_auto_n_ = 8;
+    int last_batch_ = 0;
+    ggml_backend_buffer_t pf_host_ = nullptr;
+    ggml_backend_event_t pf_ev_[kPfRing] = {};
+    uint64_t pf_ticket_ = 0;  // launches so far; launch t uses pf_ev_[t % kPfRing]
+    std::map<int, std::unique_ptr<PrefillG>> pfs_;
+    ggml_backend_event_t copied_ = nullptr;
+    bool start_pending_ = false;
+    StateBuffer consts_;
+    ggml_tensor* inv_freq_ = nullptr;
+    ggml_tensor* ada_b_ = nullptr;
+    ggml_backend_buffer_t host_ = nullptr;
+    size_t io_floats_ = 0;
+    ggml_backend_event_t ev_[kDepth] = {};
+    int n_[kDepth] = {};
+    int head_ = 0, pending_ = 0;
+    std::map<int, std::unique_ptr<StepG>> steps_;
+    std::map<std::pair<const ggml_tensor*, int>, std::unique_ptr<StartG>> starts_;
+    static constexpr uint64_t kStartRing = 8;
+    ggml_backend_buffer_t start_host_ = nullptr;
+    size_t start_block_ = 0;  // int32 per ring block
+    ggml_backend_event_t start_ev_[kStartRing] = {};
+    uint64_t start_n_ = 0;
+};
+
+// The ggml step graph is the default (tensor-core step, 30-40% faster than the fused CUDA step
+// from 128 streams up); PHONON_FLOW_GGML=0 selects the fused CUDA step.
+bool
+use_ggml_flow_step() {
+    const char* e = std::getenv("PHONON_FLOW_GGML");
+    return !(e && std::atoi(e) == 0);
+}
+
+std::unique_ptr<CudaFlowStep>
+make_ggml_flow_step(
+    const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+    const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int pad_slot) {
+    // The batched step (more than one slot) gets streams of its own.
+    return std::make_unique<GgmlFlowStep>(m, prev, k, v, capacity, n_slots, pad_slot, n_slots > 1);
+}
+
+}  // namespace
+#endif
+
 FlowBatch::FlowBatch(const Model& model) : model_(model) {}
 
 std::unique_ptr<FlowBatch>
@@ -361,15 +1015,29 @@ FlowBatch::create(const Model& model, int capacity, int n_slots) {
     std::unique_ptr<FlowBatch> fb(new FlowBatch(model));
     fb->capacity_ = (capacity + kKvAlign - 1) / kKvAlign * kKvAlign;
     fb->n_slots_ = n_slots;
+    bool ggml_step = false;
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+    ggml_step = use_ggml_flow_step();
+#endif
+    // The ggml step pads its batch on one extra slot.
+    const int alloc_slots = n_slots + (ggml_step ? 1 : 0);
     fb->state_.init(2 * h.n_layers + 1);
     for (int l = 0; l < h.n_layers; ++l) {
         fb->k_.push_back(ggml_new_tensor_4d(
-            fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
+            fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, alloc_slots));
         fb->v_.push_back(ggml_new_tensor_4d(
-            fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, n_slots));
+            fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, alloc_slots));
     }
-    fb->prev_ = ggml_new_tensor_2d(fb->state_.ctx, GGML_TYPE_F32, h.ldim, n_slots);
+    fb->prev_ = ggml_new_tensor_2d(fb->state_.ctx, GGML_TYPE_F32, h.ldim, alloc_slots);
     fb->state_.allocate(model.flow_backend());
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+    if (ggml_step) {
+        fb->state_.clear();
+        fb->step_ =
+            make_ggml_flow_step(model, fb->prev_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
+        return fb;
+    }
+#endif
     fb->step_ =
         make_cuda_flow_step(model, fb->prev_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
     if (!fb->step_)

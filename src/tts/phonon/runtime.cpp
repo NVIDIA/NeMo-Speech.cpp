@@ -17,6 +17,10 @@
 #include "phonon/scheduler.h"
 #include "phonon/text.h"
 
+#ifdef PHONON_CUDA_STEP
+#include <nvtx3/nvToolsExt.h>  // phase range for nsys (no-op without a tool)
+#endif
+
 namespace nemo_speech::tts::phonon {
 
 namespace {
@@ -40,7 +44,7 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
     model_ = Model::load(cfg.model_path, mo);
     flow_ = std::make_unique<FlowLm>(*model_, cfg.kv_capacity);
     if (model_->is_gpu() && cfg.max_streams > 1) {
-        constexpr int kMaxStreams = 256;  // fused flow step kMaxBatch
+        constexpr int kMaxStreams = 512;  // fused flow step kMaxBatch
         const int n = std::min(cfg.max_streams, kMaxStreams);
         if (cfg.max_streams > kMaxStreams) {
             std::fprintf(
@@ -163,10 +167,17 @@ PhononRuntime::synthesize(
     const std::string& text, const PhononSynthesisOptions& opts, const PcmCallback& on_pcm,
     const FrameCallback& on_frame) {
     const auto t0 = Clock::now();
+#ifdef PHONON_CUDA_STEP
+    nvtxRangePushA("plan");
+#endif
     const std::vector<ChunkPlan> chunks = plan(text, opts.language);
+#ifdef PHONON_CUDA_STEP
+    nvtxRangePop();
+#endif
     const double plan_ms = ms_since(t0);
     PhononSynthesisStats st = synthesize_chunks(chunks, opts, on_pcm, on_frame);
     st.prep_ms += plan_ms;
+    st.plan_ms = plan_ms;
     st.ttfa_ms += plan_ms;
     st.total_ms += plan_ms;
     return st;

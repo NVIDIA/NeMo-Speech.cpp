@@ -1,0 +1,425 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml: slot-cache attention mode for the fused attention op
+
+ggml_fused_attn_slot() is causal attention over persistent per-sequence
+F16 K/V caches, one query row per (slot, position). It serves the decoder
+step of many independent streams (one row each, any slots) and the
+prefill of several sequences at once (consecutive positions each) with one
+op and one cache layout: k_cache/v_cache [d_k, cap, n_head, n_slots].
+
+Three kernels: the first rotates k (RoPE on interleaved pairs, with the
+caller's inverse frequencies; none when q/k are already rotated) and
+writes every row's k/v at its (slot, pos), so a prefill row sees the rows
+of its own sequence written in the same call. The second runs one block
+per (key split, head, row) over the row's keys [0, pos], split in 4 equal
+chunks fixed by pos alone, and writes unnormalized softmax partials; the
+third merges them. A row reads only its own slot, so its result does not
+depend on the other rows: the op is batch-invariant. The arithmetic
+follows the attention of Phonon's CUDA flow step.
+
+d_k <= 64 (multiple of 8), cache capacity <= 8188. op_params[GGML_FUSED_ATTN_PARAM_MODE] (slot 7) =
+GGML_FUSED_ATTN_MODE_SLOT; srcs: q, k, v, v_cache (3), inv_freq (4,
+optional), k_cache (7), slot_ids (8), pos (9). CUDA only.
+
+Tests: Phonon's test_phonon_slot_attention (host reference over prefill
+and decode calls on shuffled slots, strided QKV views, with and without
+RoPE; every call's last row recomputed alone must be bit-identical).
+
+Upstream: no (Phonon-specific).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 51e16eccd0e798675f6c40bf420eb4d63dbf3817..6f766d8d9677eb059f6e12cec30fb645f86db837 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2691,10 +2691,11 @@ extern "C" {
+             int                   p0,
+             enum ggml_stft_algo   algo);
+ 
+-    // op_params[GGML_FUSED_ATTN_PARAM_MODE] of a GGML_OP_FUSED_ATTN node built by ggml_fused_attn_window()
++    // op_params[GGML_FUSED_ATTN_PARAM_MODE] of a GGML_OP_FUSED_ATTN node built by ggml_fused_attn_window() or ggml_fused_attn_slot()
+     // (slots 0-2 are the scale, the cache length and the tensor-core request)
+ #define GGML_FUSED_ATTN_PARAM_MODE  7
+ #define GGML_FUSED_ATTN_MODE_WINDOW 1
++#define GGML_FUSED_ATTN_MODE_SLOT   2
+ 
+     // Windowed causal attention over a persistent per-stream K/V ring, for streaming transformers
+     // with a fixed attention context (Phonon's Mimi decoder). CUDA only (Volta+ device code).
+@@ -2722,6 +2723,31 @@ extern "C" {
+             float                 scale,
+             float                 rope_base);
+ 
++    // Causal attention over persistent per-sequence F16 K/V caches, one query row per (slot,
++    // position): the decoder step of many independent streams (one row each), or the prefill of
++    // several sequences (consecutive positions each). CUDA only.
++    //   q, k, v:  F32 [d_k, n_head, R]; each d_k-wide row contiguous, otherwise any strides (e.g.
++    //             views of a fused QKV projection). d_k <= 64, d_k % 8 == 0.
++    //   k_cache, v_cache: F16 [d_k, cap, n_head, n_slots], contiguous; cap <= 8188.
++    //   slot_ids, pos: I32 [R]; row r writes its k/v at row pos[r] of slot slot_ids[r], then
++    //             attends rows [0, pos[r]] of that slot. Rows must write distinct (slot, pos).
++    //   inv_freq: F32 [d_k / 2] or NULL. Rotates q and k by their position (RoPE on interleaved
++    //             pairs: pair i turns by pos * inv_freq[i]); NULL when they are already rotated.
++    // Every row's result depends only on its own slot's cache, never on the other rows, so the op
++    // is batch-invariant. Output: F32 [d_k * n_head, R] (heads merged). The caches are written as
++    // a side effect.
++    GGML_API struct ggml_tensor * ggml_fused_attn_slot(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * v,
++            struct ggml_tensor  * k_cache,
++            struct ggml_tensor  * v_cache,
++            struct ggml_tensor  * slot_ids,
++            struct ggml_tensor  * pos,
++            struct ggml_tensor  * inv_freq,
++            float                 scale);
++
+     // Fused causal 1-D convolution over [T, C] activations (T contiguous, CUDA only):
+     //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
+     // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
+diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
+index d67065293603e86dbe82a192b8399f73a72d39e9..cb69f992b8e3698fd8d8cb4fcdd0b848f69a6016 100644
+--- a/ggml/src/ggml-cuda/fused-attention.cu
++++ b/ggml/src/ggml-cuda/fused-attention.cu
+@@ -1721,11 +1721,261 @@ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
+            fused_attn_window::smem_bytes(kp) <= ggml_cuda_info().devices[device].smpbo;
+ }
+ 
++// Causal attention over persistent per-sequence F16 K/V caches (ggml_fused_attn_slot).
++//
++// Row r has slot s = slot_ids[r] and position p = pos[r]. Three kernels:
++//   kv_write: rotates k (when inv_freq is given) and stores k/v at row p of slot s, for every row
++//             first, so a prefill row sees the rows of its own sequence written by this call;
++//   attn:     one block per (key split, head, row) over keys [j0, j1) of [0, p], with the split
++//             fixed by p alone (kSplit equal chunks), writing an unnormalized softmax partial
++//             (values, max, sum);
++//   merge:    combines a row's kSplit partials per head.
++// A row reads only its own slot, so its result does not depend on the other rows. The arithmetic
++// (RoPE, scores, softmax and the partial merge) follows the attention of Phonon's CUDA flow step.
++namespace fused_attn_slot {
++
++constexpr int kThreads = 256, kWarps = kThreads / 32, kSplit = 4, kMaxChunk = 2048, kMaxHd = 64;
++
++struct args {
++    const float * q;
++    int64_t qs1, qs2;  // elements: head, row
++    const float * k;
++    int64_t ks1, ks2;
++    const float * v;
++    int64_t vs1, vs2;
++    half * kc;
++    half * vc;
++    int64_t slot_stride;  // elements per slot
++    int cap, hd, H, R;
++    const int32_t * slots;
++    const int32_t * pos;
++    const float * inv_freq;  // may be null
++    float scale;
++    float * part;  // [R][H][kSplit][hd + 2]
++    float * out;   // [R][H * hd]
++};
++
++static __global__ void kv_write(args a) {
++    const int r = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, hd = a.hd;
++    const int p = a.pos[r];
++    const size_t base = (size_t) a.slots[r] * a.slot_stride + (size_t) h * a.cap * hd + (size_t) p * hd;
++    const float * kh = a.k + r * a.ks2 + h * a.ks1;
++    const float * vh = a.v + r * a.vs2 + h * a.vs1;
++    if (tid < hd / 2) {
++        const float k0 = kh[2 * tid], k1 = kh[2 * tid + 1];
++        if (a.inv_freq) {
++            float sn, cs;
++            sincosf((float) p * a.inv_freq[tid], &sn, &cs);
++            a.kc[base + 2 * tid]     = __float2half(k0 * cs - k1 * sn);
++            a.kc[base + 2 * tid + 1] = __float2half(k0 * sn + k1 * cs);
++        } else {
++            a.kc[base + 2 * tid]     = __float2half(k0);
++            a.kc[base + 2 * tid + 1] = __float2half(k1);
++        }
++    }
++    for (int d = tid; d < hd; d += kThreads) {
++        a.vc[base + d] = __float2half(vh[d]);
++    }
++}
++
++static __device__ float block_sum(float v, float * red) {
++    for (int o = 16; o > 0; o >>= 1) {
++        v += __shfl_xor_sync(0xffffffffu, v, o);
++    }
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    __syncthreads();
++    if (lane == 0) {
++        red[warp] = v;
++    }
++    __syncthreads();
++    float s = 0.0f;
++    for (int i = 0; i < kWarps; ++i) {
++        s += red[i];
++    }
++    return s;
++}
++
++static __global__ void __launch_bounds__(kThreads) attn(args a) {
++    __shared__ __align__(16) float scores[kMaxChunk];
++    __shared__ float q[kMaxHd];
++    __shared__ float partial[2 * kThreads];
++    __shared__ float red[2 * kWarps];
++    const int sp = blockIdx.x, h = blockIdx.y, r = blockIdx.z;
++    const int tid = threadIdx.x, hd = a.hd;
++    const int pos = a.pos[r];
++    const int chunk = (pos + kSplit) / kSplit;
++    const int j0 = sp * chunk, j1 = min(pos + 1, j0 + chunk);
++    float * res = a.part + (((size_t) r * a.H + h) * kSplit + sp) * (hd + 2);
++    if (j0 >= j1) {
++        for (int d = tid; d < hd + 2; d += kThreads) {
++            res[d] = d == hd ? -INFINITY : 0.0f;
++        }
++        return;
++    }
++    const float * qh = a.q + r * a.qs2 + h * a.qs1;
++    const size_t base = (size_t) a.slots[r] * a.slot_stride + (size_t) h * a.cap * hd;
++    const half * kcache = a.kc + base;
++    const half * vcache = a.vc + base;
++    if (tid < hd / 2) {
++        const float q0 = qh[2 * tid], q1 = qh[2 * tid + 1];
++        if (a.inv_freq) {
++            float sn, cs;
++            sincosf((float) pos * a.inv_freq[tid], &sn, &cs);
++            q[2 * tid]     = q0 * cs - q1 * sn;
++            q[2 * tid + 1] = q0 * sn + q1 * cs;
++        } else {
++            q[2 * tid]     = q0;
++            q[2 * tid + 1] = q1;
++        }
++    }
++    __syncthreads();
++    // Scores: one thread per key, each reading its whole (contiguous) key row.
++    float mx = -INFINITY;
++    for (int j = j0 + tid; j < j1; j += kThreads) {
++        const uint4 * kr = (const uint4 *) (kcache + (size_t) j * hd);
++        float s = 0.0f;
++        for (int c = 0; c < hd / 8; ++c) {
++            const uint4 raw = kr[c];
++            const half2 * hv = (const half2 *) &raw;
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const float2 f = __half22float2(hv[e]);
++                s += f.x * q[c * 8 + 2 * e] + f.y * q[c * 8 + 2 * e + 1];
++            }
++        }
++        s *= a.scale;
++        scores[j - j0] = s;
++        mx = fmaxf(mx, s);
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++    }
++    const int lane = tid % 32, warp = tid / 32;
++    __syncthreads();
++    if (lane == 0) {
++        red[warp] = mx;
++    }
++    __syncthreads();
++    mx = -INFINITY;
++    for (int i = 0; i < kWarps; ++i) {
++        mx = fmaxf(mx, red[i]);
++    }
++    __syncthreads();
++    float sum = 0.0f;
++    for (int j = tid; j < j1 - j0; j += kThreads) {
++        const float e = __expf(scores[j] - mx);
++        scores[j] = e;
++        sum += e;
++    }
++    const float denom = block_sum(sum, red);
++    __syncthreads();
++    // Weighted values: lane = dim pair (coalesced half2 row reads), warp = key group.
++    float2 acc = make_float2(0.0f, 0.0f);
++    if (lane < hd / 2) {
++        for (int j = j0 + warp; j < j1; j += kWarps) {
++            const float p = scores[j - j0];
++            const float2 vv = __half22float2(((const half2 *) (vcache + (size_t) j * hd))[lane]);
++            acc.x += p * vv.x;
++            acc.y += p * vv.y;
++        }
++    }
++    partial[2 * (warp * 32 + lane)] = acc.x;
++    partial[2 * (warp * 32 + lane) + 1] = acc.y;
++    __syncthreads();
++    if (tid < hd) {
++        const int pr = tid / 2, e = tid % 2;
++        float s = 0.0f;
++        for (int w = 0; w < kWarps; ++w) {
++            s += partial[2 * (w * 32 + pr) + e];
++        }
++        res[tid] = s;
++    }
++    if (tid == 0) {
++        res[hd] = mx;
++        res[hd + 1] = denom;
++    }
++}
++
++// Merges a row's per-split partials: stride hd + 2 = [acc..., max, sum].
++static __global__ void merge(args a) {
++    const int r = blockIdx.x, hd = a.hd, n = a.H * hd, stride = hd + 2;
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        const int hh = i / hd, d = i % hd;
++        const float * p = a.part + ((size_t) r * a.H + hh) * kSplit * stride;
++        float m = -INFINITY;
++        for (int sp = 0; sp < kSplit; ++sp) {
++            m = fmaxf(m, p[sp * stride + hd]);
++        }
++        float num = 0.0f, den = 0.0f;
++        for (int sp = 0; sp < kSplit; ++sp) {
++            const float * q = p + sp * stride;
++            const float e = q[hd + 1] > 0.0f ? __expf(q[hd] - m) : 0.0f;
++            num += e * q[d];
++            den += e * q[hd + 1];
++        }
++        a.out[(size_t) r * n + i] = num / den;
++    }
++}
++
++static void run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    ggml_tensor * vc = dst->src[3];
++    const ggml_tensor * inv_freq = dst->src[4];
++    ggml_tensor * kc = dst->src[7];
++    args a{};
++    a.hd = (int) q->ne[0];
++    a.H = (int) q->ne[1];
++    a.R = (int) q->ne[2];
++    if (a.R == 0) {
++        return;
++    }
++    a.q = (const float *) q->data;
++    a.qs1 = q->nb[1] / sizeof(float);
++    a.qs2 = q->nb[2] / sizeof(float);
++    a.k = (const float *) k->data;
++    a.ks1 = k->nb[1] / sizeof(float);
++    a.ks2 = k->nb[2] / sizeof(float);
++    a.v = (const float *) v->data;
++    a.vs1 = v->nb[1] / sizeof(float);
++    a.vs2 = v->nb[2] / sizeof(float);
++    a.kc = (half *) kc->data;
++    a.vc = (half *) vc->data;
++    a.cap = (int) kc->ne[1];
++    a.slot_stride = kc->nb[3] / sizeof(half);
++    a.slots = (const int32_t *) dst->src[8]->data;
++    a.pos = (const int32_t *) dst->src[9]->data;
++    a.inv_freq = inv_freq ? (const float *) inv_freq->data : nullptr;
++    memcpy(&a.scale, dst->op_params, sizeof(float));
++    a.out = (float *) dst->data;
++    ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) a.R * a.H * kSplit * (a.hd + 2));
++    a.part = part.get();
++    cudaStream_t stream = ctx.stream();
++    kv_write<<<dim3(a.R, a.H), 64, 0, stream>>>(a);
++    attn<<<dim3(kSplit, a.H, a.R), kThreads, 0, stream>>>(a);
++    merge<<<a.R, 256, 0, stream>>>(a);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++}  // namespace fused_attn_slot
++
++bool ggml_cuda_fused_attn_slot_supported(const ggml_tensor * op) {
++    const ggml_tensor * q = op->src[0];
++    const ggml_tensor * kc = op->src[7];
++    return q->ne[0] <= fused_attn_slot::kMaxHd && q->ne[0] % 8 == 0 && q->ne[2] <= 65535 &&
++           kc->ne[1] <= (int64_t) fused_attn_slot::kSplit * fused_attn_slot::kMaxChunk - fused_attn_slot::kSplit;
++}
++
+ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     if (ggml_get_op_params_i32(dst, GGML_FUSED_ATTN_PARAM_MODE) == GGML_FUSED_ATTN_MODE_WINDOW) {
+         fused_attn_window::run(ctx, dst);
+         return;
+     }
++    if (ggml_get_op_params_i32(dst, GGML_FUSED_ATTN_PARAM_MODE) == GGML_FUSED_ATTN_MODE_SLOT) {
++        fused_attn_slot::run(ctx, dst);
++        return;
++    }
+     const ggml_tensor * q      = dst->src[0];
+     const ggml_tensor * k      = dst->src[1];
+     const ggml_tensor * v      = dst->src[2];
+diff --git a/ggml/src/ggml-cuda/fused-attention.cuh b/ggml/src/ggml-cuda/fused-attention.cuh
+index e40c106b8fb1ee522d8695e8c7f0fd818c45f78b..2f842941e55f4ddafd6ccd3eb30359cbfbe65f5b 100644
+--- a/ggml/src/ggml-cuda/fused-attention.cuh
++++ b/ggml/src/ggml-cuda/fused-attention.cuh
+@@ -6,3 +6,6 @@ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+ // Windowed mode (ggml_fused_attn_window): d_k 64, F16 ring arena, enough opt-in shared memory.
+ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device);
++
++// Slot mode (ggml_fused_attn_slot): d_k <= 64, cache capacity <= 8188.
++bool ggml_cuda_fused_attn_slot_supported(const ggml_tensor * op);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4d681425d327c9e1d315914ab8fa7b8923ffd64b..a3b83075c660353353042d9a85f1ca7d300f28dd 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6703,6 +6703,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) == GGML_FUSED_ATTN_MODE_WINDOW) {
+                 return ggml_cuda_fused_attn_window_supported(op, dev_ctx->device);
+             }
++            if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) == GGML_FUSED_ATTN_MODE_SLOT) {
++                return ggml_cuda_fused_attn_slot_supported(op);
++            }
+             return (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0 &&  // d_k power of two
+                    op->src[1]->type == op->src[2]->type &&
+                    (!op->src[3] || op->src[3]->type == op->src[1]->type);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index a6454d0ee6e3804903d3d756b025d307f771e9ec..44f1f993f9a8df7060154e22a1e21b6b8ba2b8a3 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5913,6 +5913,49 @@ struct ggml_tensor * ggml_fused_attn_window(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_fused_attn_slot(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * v,
++        struct ggml_tensor  * k_cache,
++        struct ggml_tensor  * v_cache,
++        struct ggml_tensor  * slot_ids,
++        struct ggml_tensor  * pos,
++        struct ggml_tensor  * inv_freq,
++        float                 scale) {
++    const int64_t d_k = q->ne[0], n_head = q->ne[1], R = q->ne[2];
++    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
++    GGML_ASSERT(d_k <= 64 && d_k % 8 == 0 && q->ne[3] == 1);
++    GGML_ASSERT(ggml_are_same_shape(q, k) && ggml_are_same_shape(q, v));
++    GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float));
++    GGML_ASSERT(k_cache->type == GGML_TYPE_F16 && ggml_is_contiguous(k_cache));
++    GGML_ASSERT(v_cache->type == GGML_TYPE_F16 && ggml_is_contiguous(v_cache));
++    GGML_ASSERT(ggml_are_same_shape(k_cache, v_cache));
++    GGML_ASSERT(k_cache->ne[0] == d_k && k_cache->ne[2] == n_head);
++    GGML_ASSERT(slot_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_ids) && slot_ids->ne[0] == R);
++    GGML_ASSERT(pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos) && pos->ne[0] == R);
++    GGML_ASSERT(inv_freq == NULL ||
++                (inv_freq->type == GGML_TYPE_F32 && ggml_is_contiguous(inv_freq) && inv_freq->ne[0] == d_k / 2));
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_k * n_head, R);
++    ggml_set_op_params(result, &scale, sizeof(scale));
++    ggml_set_op_params_i32(result, 1, 0);
++    ggml_set_op_params_i32(result, GGML_FUSED_ATTN_PARAM_MODE, GGML_FUSED_ATTN_MODE_SLOT);
++
++    result->op     = GGML_OP_FUSED_ATTN;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = v;
++    result->src[3] = v_cache;
++    result->src[4] = inv_freq;
++    result->src[7] = k_cache;
++    result->src[8] = slot_ids;
++    result->src[9] = pos;
++
++    return result;
++}
++
+ struct ggml_tensor * ggml_conv1d_fused(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,

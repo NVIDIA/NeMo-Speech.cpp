@@ -22,6 +22,15 @@ if(NEMO_SPEECH_BUILD_TTS)
     add_executable(phonon-tts phonon_tts.cpp)
     target_link_libraries(phonon-tts PRIVATE nemo_speech_tts)
 
+    add_executable(phonon-mimi-bench phonon_mimi_bench.cpp)
+    target_link_libraries(phonon-mimi-bench PRIVATE nemo_speech_tts)
+
+    if(GGML_CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        add_executable(phonon-flow-bench phonon_flow_bench.cpp)
+        target_link_libraries(phonon-flow-bench PRIVATE nemo_speech_tts CUDA::cudart)
+    endif()
+
     add_executable(nanocodec nanocodec.cpp)
     target_link_libraries(nanocodec PRIVATE nemo_speech_tts_nanocodec_obj)
     if(GGML_CUDA)

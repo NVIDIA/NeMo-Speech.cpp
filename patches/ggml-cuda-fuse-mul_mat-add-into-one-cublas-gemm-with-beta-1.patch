@@ -1,0 +1,268 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cuda: fuse MUL_MAT + ADD into one cuBLAS GEMM with beta = 1
+
+A transformer's residual projections (attention output, FFN down) are a
+MUL_MAT whose result is only added to the residual stream. When the product
+goes to cuBLAS anyway, run the pair as one GEMM that accumulates into the
+ADD's buffer (beta = 1): the product's own output and the separate add pass
+disappear. With ggml_add_inplace(residual, mul_mat(W, x)) nothing else runs;
+otherwise the residual is first copied into the ADD's buffer. 16-bit compute
+types keep an F32 output so the accumulation stays in place.
+
+Conditions: F32 product, residual and output with identical shapes, all
+contiguous; the ADD's buffer must not overlap the GEMM inputs and may alias
+the residual only exactly. ggml_cuda_mul_mat_uses_cublas() mirrors
+ggml_cuda_mul_mat's dispatch, so the MMVF/MMF/MMVQ/MMQ/skinny paths and
+their own fusions are unchanged. GGML_CUDA_MUL_MAT_ADD=0 disables it.
+
+Phonon's batched Mimi transformer (4 residual GEMMs per decode, 8,192 tokens
+at 128 streams): the 4 add kernels per decode are gone, about 62 us less GPU
+time per decode on H100.
+
+Tests: MUL_MAT_ADD cases in test-backend-ops (F32/F16/Q8_0 weights, in place
+or not, either add operand order, batched, and a shape that does not use
+cuBLAS).
+
+Upstream: candidate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 843e046fc9be6a68f53cd2b9015df9a71ed8ebf6..74e5f89467f77bd11d073971927651ca5cf8168e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1501,7 +1501,9 @@ static bool ggml_cuda_cublas_f16_uses_f32_output(const int cc) {
+ }
+ 
+ template<ggml_type compute_type>
+-static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++// acc != nullptr: write into acc (same shape as dst, contiguous F32), which already holds the
++// addend, with beta = 1 (acc += src0^T src1). dst still supplies the shape and parameters.
++static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, ggml_tensor * acc = nullptr) {
+     using traits = batched_mul_mat_traits<compute_type>;
+     using cuda_t = typename traits::cuda_type;
+ 
+@@ -1528,7 +1530,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     int64_t s12 = nb12 / src1_ts;
+     int64_t s13 = nb13 / src1_ts;
+ 
+-    float * dst_ddf = (float *) dst->data;
++    float * dst_ddf = (float *) (acc ? acc->data : dst->data);
+ 
+     const cuda_t * src0_ptr = nullptr;
+     const cuda_t * src1_ptr = nullptr;
+@@ -1608,6 +1610,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     } else if (compute_type == GGML_TYPE_BF16) {
+         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+     }
++    // Accumulating needs the F32 output in place: no 16-bit temporary and conversion.
++    prefer_f32_output = prefer_f32_output || (acc != nullptr && compute_type != GGML_TYPE_F32);
+ 
+     if (prefer_f32_output) {
+         dst_ptr = (char *) dst_ddf;
+@@ -1625,6 +1629,11 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+         }
+     }
+ 
++    static const float one_f32 = 1.0f;
++    if (acc != nullptr) {
++        beta = &one_f32;  // F32 output in either branch above
++    }
++
+     GGML_ASSERT(ne12 % ne02 == 0);
+     GGML_ASSERT(ne13 % ne03 == 0);
+ 
+@@ -1747,7 +1756,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     }
+ }
+ 
+-static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, ggml_tensor * acc = nullptr) {
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     ggml_type compute_type = src0->type;
+     if (ggml_is_quantized(compute_type)) {
+@@ -1785,13 +1794,13 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+ 
+     switch (compute_type) {
+         case GGML_TYPE_F32:
+-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
++            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst, acc);
+             break;
+         case GGML_TYPE_BF16:
+-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
++            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst, acc);
+             break;
+         case GGML_TYPE_F16:
+-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
++            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst, acc);
+             break;
+         default:
+             GGML_ABORT("fatal error");
+@@ -2045,6 +2054,77 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+ }
+ 
++// True when ggml_cuda_mul_mat sends this product to cuBLAS (its fallback), following the same
++// checks in the same order. If the two ever drift, a caller that relies on this still computes
++// the same product, only with cuBLAS instead of the kernel ggml_cuda_mul_mat would have chosen.
++static bool ggml_cuda_mul_mat_uses_cublas(const ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
++        return false;
++    }
++    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
++        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
++    if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return true;
++    }
++    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
++    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
++    const int64_t ne01 = src0->ne[1];
++    const int64_t ne11 = src1->ne[1];
++    if (ggml_cuda_skinny_q8_supported(src0, src1, dst) ||
++        ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
++        return false;
++    }
++    if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1
++            && src0->type == GGML_TYPE_F32
++            && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
++            && ggml_cuda_should_use_mmvf(src1->type, cc, src1->ne, src1->nb, /*ne11 =*/ 1)) {
++        return false;
++    }
++    return !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) &&
++           !ggml_cuda_should_use_mmvq(src0->type, cc, ne11) &&
++           !ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
++}
++
++// Residual projection: add = residual + mul_mat(W, x) as one cuBLAS GEMM with beta = 1, when the
++// product would go to cuBLAS anyway. The GEMM writes straight into add's buffer; when add is in
++// place on the residual (ggml_add_inplace) nothing else runs, otherwise the residual is copied
++// in first. This drops the product's own output and the add pass. GGML_CUDA_MUL_MAT_ADD=0
++// disables it.
++static bool ggml_cuda_try_fuse_mul_mat_add(ggml_backend_cuda_context & ctx, ggml_tensor * mm, ggml_tensor * add) {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_MUL_MAT_ADD");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    if (!enabled || mm->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD) {
++        return false;
++    }
++    const ggml_tensor * res = add->src[0] == mm ? add->src[1] : add->src[1] == mm ? add->src[0] : nullptr;
++    if (res == nullptr || res == mm || mm->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
++            res->type != GGML_TYPE_F32 || !ggml_are_same_shape(mm, add) || !ggml_are_same_shape(res, add) ||
++            !ggml_is_contiguous(mm) || !ggml_is_contiguous(add) || !ggml_is_contiguous(res) ||
++            !ggml_cuda_mul_mat_uses_cublas(ctx, mm)) {
++        return false;
++    }
++    // add is written before the GEMM reads its inputs: it must not overlap them, and may alias
++    // the residual only exactly (in place).
++    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
++        const char * a0 = (const char *) a->data;
++        const char * b0 = (const char *) b->data;
++        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
++    };
++    if (overlaps(add, mm->src[0]) || overlaps(add, mm->src[1]) ||
++            (overlaps(add, res) && add->data != res->data)) {
++        return false;
++    }
++    if (add->data != res->data) {
++        CUDA_CHECK(cudaMemcpyAsync(add->data, res->data, ggml_nbytes(add), cudaMemcpyDeviceToDevice, ctx.stream()));
++    }
++    ggml_cuda_mul_mat_cublas(ctx, mm->src[0], mm->src[1], mm, add);
++    return true;
++}
++
+ // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+ // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+@@ -5111,6 +5191,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         return 2;
+     }
+ 
++    if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD }) &&
++            ggml_cuda_try_fuse_mul_mat_add(*cuda_ctx, node, cgraph->nodes[i + 1])) {
++        return 1;
++    }
++
+     return 0;
+ }
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8402fcfe0f19148d8671cffebba1f9111bb6f346..be0e67b9ddf5ecb536ce4bcab3d70fabb9e7ce19 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4129,6 +4129,53 @@ struct test_unary_mul : public test_case {
+ // SNAKE activation fusion: y = x + sin(a*x)^2 * inv_b
+ // CUDA backend matches the naive 5-op chain (mul, sin, sqr, mul, add)
+ // and dispatches a single fused kernel.
++// out = residual + mul_mat(w, x): the residual projection of a transformer layer. CUDA runs it as
++// one cuBLAS GEMM with beta = 1 when the product goes to cuBLAS (in place or not, either operand
++// order of the add).
++struct test_mul_mat_add : public test_case {
++    const ggml_type type_w;
++    const int64_t m, n, k, b;  // w [k, m], x [k, n, b]
++    const bool inplace;
++    const bool swap;           // ggml_add(mm, residual) instead of ggml_add(residual, mm)
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MUL_MAT_ADD";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override { return 5e-4; }
++
++    std::string vars() override {
++        return VARS_TO_STR7(type_w, m, n, k, b, inplace, swap);
++    }
++
++    test_mul_mat_add(ggml_type type_w = GGML_TYPE_F32, int64_t m = 512, int64_t n = 1024, int64_t k = 512,
++            int64_t b = 1, bool inplace = true, bool swap = false)
++        : type_w(type_w), m(m), n(n), k(k), b(b), inplace(inplace), swap(swap) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, k, m);
++        ggml_set_param(w);
++        ggml_set_name(w, "w");
++        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, b);
++        ggml_set_name(x, "x");
++        ggml_tensor * r0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m, n, b);
++        ggml_set_name(r0, "r0");
++        // The residual is computed in the graph, as in a model (an in-place add needs a
++        // non-input destination).
++        ggml_tensor * res = ggml_scale(ctx, r0, 0.5f);
++        ggml_set_name(res, "res");
++        ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
++        ggml_set_name(mm, "mm");
++        ggml_tensor * out = inplace ? (swap ? ggml_add_inplace(ctx, mm, res) : ggml_add_inplace(ctx, res, mm))
++                                    : (swap ? ggml_add(ctx, mm, res) : ggml_add(ctx, res, mm));
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_snake_fuse : public test_case {
+     const ggml_type type;
+     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
+@@ -11079,6 +11126,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // residual projection: MUL_MAT + ADD
++    for (ggml_type tw : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
++        for (bool inplace : { true, false }) {
++            for (bool swap : { false, true }) {
++                test_cases.emplace_back(new test_mul_mat_add(tw, 512, 1024, 512, 1, inplace, swap));
++            }
++        }
++        test_cases.emplace_back(new test_mul_mat_add(tw, 512, 4096, 2048, 1, true, false));  // FF2
++        test_cases.emplace_back(new test_mul_mat_add(tw, 512, 256, 512, 4, true, false));    // batched
++        test_cases.emplace_back(new test_mul_mat_add(tw, 64, 3, 128, 1, true, false));       // not cuBLAS
++    }
++    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_Q8_0, 512, 1024, 512, 1, true, false));
++
+     return test_cases;
+ }
+ #ifdef _MSC_VER

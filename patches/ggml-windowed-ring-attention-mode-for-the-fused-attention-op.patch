@@ -1,0 +1,436 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml: windowed ring attention mode for the fused attention op
+
+Adds ggml_fused_attn_window(): causal attention with a fixed context over a
+persistent per-stream F16 K/V ring, for streaming transformers such as
+Phonon's Mimi decoder. It is a GGML_OP_FUSED_ATTN node with
+op_params[GGML_FUSED_ATTN_PARAM_MODE] (slot 7) = GGML_FUSED_ATTN_MODE_WINDOW.
+
+- Inputs: q, k, v F32 [64, n_head, T, B] with any strides (views of a fused
+  QKV projection work), the ring arena F16 [64, ring, n_head, 2 * n_slots]
+  (K plane 2s, V plane 2s + 1 for slot s), and per-stream I32 slot ids and
+  step counts.
+- One launch writes this call's K/V into ring rows step % ring (rotating k
+  with RoPE when rope_base > 0); a second runs one block per (64-query tile,
+  head, stream) that reads the tile's window [q0 - ctx, q0 + 64) from the
+  ring into shared memory, rotates q while loading it, and computes
+  S = QK^T and O = PV on WMMA tensor cores (F16 in, F32 accumulate) with an
+  F32 softmax. The window comes from each stream's step count: no mask
+  tensor, no row tables, no gather of whole K/V planes.
+- Output F32 [64 * n_head, T, B], heads merged for the output projection.
+
+Requires Volta+ device code, T % 16 == 0, ring >= ctx + T, and enough
+opt-in shared memory for ctx + 64 keys per tile (about 185 KB for Mimi's
+ctx 250); supports_op checks all of it.
+
+Phonon's Mimi transformer at 128 streams x 4 frames on H100: replaces the
+K/V scatter, the per-stream plane gather, the host-built mask, flash
+attention and the 4 RoPE passes; the ggml decoder goes from 1.21x to 1.06x
+the time of Phonon's standalone CUDA decoder.
+
+Tests: tests/cpp/tts/test_phonon_window_attention.cpp in NeMo-Speech.cpp
+compares against a host reference over 14 calls (ring wrap-around, a stream
+reset, non-contiguous slots, with and without RoPE). There is no CPU
+implementation, so test-backend-ops has no case.
+
+Upstream: not planned (model-specific).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index e8ed256d826b930294d36127b862bbd2cde37acb..34bdda9edb42fc43440c724777ee354c4de6dbde 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2680,6 +2680,37 @@ extern "C" {
+             int                   p0,
+             enum ggml_stft_algo   algo);
+ 
++    // op_params[GGML_FUSED_ATTN_PARAM_MODE] of a GGML_OP_FUSED_ATTN node built by ggml_fused_attn_window()
++    // (slots 0-2 are the scale, the cache length and the tensor-core request)
++#define GGML_FUSED_ATTN_PARAM_MODE  7
++#define GGML_FUSED_ATTN_MODE_WINDOW 1
++
++    // Windowed causal attention over a persistent per-stream K/V ring, for streaming transformers
++    // with a fixed attention context (Phonon's Mimi decoder). CUDA only (Volta+ device code).
++    //   q, k, v: F32 [64, n_head, T, B]; each 64-wide row contiguous, otherwise any strides
++    //            (e.g. views of a fused QKV projection). T % 16 == 0.
++    //   kv:      F16 [64, ring, n_head, 2 * n_slots] persistent arena: slot s keeps K in plane
++    //            2s and V in plane 2s + 1; step p of a stream is ring row p % ring.
++    //   slot_ids: I32 [B] arena slot of each stream; done: I32 [B] steps each stream decoded
++    //            before this call (0 after a reset).
++    //   rope_base: > 0 rotates q and k by their step (RoPE on interleaved pairs, as ggml_rope
++    //            mode 0 with freq_base rope_base); 0 when q and k are already rotated.
++    // Writes this call's k/v (steps done .. done + T - 1) into the ring, then query step
++    // q = done + t attends key steps [max(0, q - ctx), q]. Needs ring >= ctx + T. No mask.
++    // Output: F32 [64 * n_head, T, B] (heads merged, ready for the output projection).
++    // The op writes kv as a side effect: the caller advances done after the graph runs.
++    GGML_API struct ggml_tensor * ggml_fused_attn_window(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * v,
++            struct ggml_tensor  * kv,
++            struct ggml_tensor  * slot_ids,
++            struct ggml_tensor  * done,
++            int                   ctx_len,
++            float                 scale,
++            float                 rope_base);
++
+     // Fused causal 1-D convolution over [T, C] activations (T contiguous, CUDA only):
+     //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
+     // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 46926ca42b040dbdd4d8a9ebb644737d3ece29d3..19882c85d79045d7f21bd750a433337a9a654148 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -451,6 +451,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_STFT_POWER:
+             return false;  // CUDA-only; CPU falls back to the unfused graph
+         case GGML_OP_FUSED_ATTN:
++            if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) != 0) {
++                return false;  // the window and slot-cache modes are CUDA-only
++            }
+             return (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16) &&
+                    op->src[2]->type == op->src[1]->type &&
+                    (!op->src[3] || op->src[3]->type == op->src[1]->type);
+diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
+index 60ada2357913e6e756f3d4c683fb514c905b39eb..d67065293603e86dbe82a192b8399f73a72d39e9 100644
+--- a/ggml/src/ggml-cuda/fused-attention.cu
++++ b/ggml/src/ggml-cuda/fused-attention.cu
+@@ -3,6 +3,7 @@
+ #include "fused-attention.cuh"
+ 
+ #include <atomic>
++#include <mma.h>
+ #include <cstdlib>
+ #include <type_traits>
+ 
+@@ -1480,7 +1481,251 @@ static bool relpos_attention_tensor_cores(
+     return true;
+ }
+ 
++// ---------------------------------------------------------------------------
++// Windowed causal attention over a per-stream F16 K/V ring (ggml_fused_attn_window).
++//
++// Stream b owns arena slot s = slot_ids[b] and has done[b] steps before this call. Step p lives in
++// ring row p % ring of the slot's K and V planes: arena [d_k, ring, n_head, 2 * n_slots], with
++// plane 2s holding K and 2s + 1 holding V, i.e. per slot [K then V][head][ring][d_k] F16. The op
++// first writes this call's T steps of k/v into the ring, then query step q = done + t attends key
++// steps [q - ctx, q]. ring >= ctx + T, so the write never overwrites a key a query still sees.
++// With rope_base > 0, q and k are rotated here by their step (ggml_rope mode 0: pair i of a head
++// turns by step * rope_base^(-2i/64)), so no separate RoPE pass runs.
++//
++// One block per (query tile of up to 64 steps, head, stream): the tile's keys [q0 - ctx, q0 + QT)
++// are read in place from the ring into shared memory, S = Q K^T and O = P V run on tensor cores
++// (F16 in, F32 accumulate), softmax in F32. No mask tensor and no gather of the whole ring.
++namespace fused_attn_window {
++
++constexpr int kHd = 64, kQT = 64, kLd = kHd + 8, kMaxPer = 12;  // keys per lane: kp <= 384
++
++static size_t smem_bytes(int kp) {
++    return (size_t) (kQT * kLd + 2 * kp * kLd) * sizeof(half) + (size_t) kQT * (kp + 8) * sizeof(float);
++}
++
++// keys a tile can see: ctx before its first query plus the tile itself, padded to 16
++static int keys_per_tile(int ctx, int T) {
++    return (ctx + (T < kQT ? T : kQT) + 15) / 16 * 16;
++}
++
++struct strides {
++    int64_t s1, s2, s3;  // elements; dim 0 is contiguous
++};
++
++// Pair i of a 64-wide head at step pos, rotated (theta_scale = rope_base^(-2/64); 0: no rotation).
++static __device__ __forceinline__ float2 rotate(float2 x, int64_t pos, int i, float theta_scale) {
++    if (theta_scale == 0.0f) {
++        return x;
++    }
++    float sn, cs;
++    sincosf((float) pos * powf(theta_scale, (float) i), &sn, &cs);
++    return make_float2(x.x * cs - x.y * sn, x.x * sn + x.y * cs);
++}
++
++static __global__ void kv_write(
++        const float * k, const float * v, strides ks, strides vs, int H, int T, int B,
++        const int32_t * slots, const int32_t * done, half * arena, int64_t slot_stride, int ring,
++        float theta_scale) {
++    const int64_t total = (int64_t) B * T * H * (kHd / 2);
++    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x * blockDim.x) {
++        const int p = (int) (i % (kHd / 2));
++        const int h = (int) ((i / (kHd / 2)) % H);
++        const int64_t tok = i / ((int64_t) (kHd / 2) * H);
++        const int b = (int) (tok / T), t = (int) (tok % T);
++        const int64_t pos = (int64_t) done[b] + t;
++        const float2 kk = rotate(*(const float2 *) (k + h * ks.s1 + t * ks.s2 + b * ks.s3 + 2 * p), pos, p, theta_scale);
++        const float2 vv = *(const float2 *) (v + h * vs.s1 + t * vs.s2 + b * vs.s3 + 2 * p);
++        half * kb = arena + (int64_t) slots[b] * slot_stride + ((int64_t) h * ring + pos % ring) * kHd + 2 * p;
++        *(half2 *) kb = __floats2half2_rn(kk.x, kk.y);
++        *(half2 *) (kb + (int64_t) H * ring * kHd) = __floats2half2_rn(vv.x, vv.y);
++    }
++}
++
++static __global__ void __launch_bounds__(256) attn(
++        const float * q, strides qs, const half * arena, int64_t slot_stride, const int32_t * slots,
++        const int32_t * done, int T, int H, int ring, int ctx, int kp, float scale, float theta_scale,
++        float * out) {
++#if defined(GGML_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA)
++    GGML_UNUSED_VARS(q, qs, arena, slot_stride, slots, done, T, H, ring, ctx, kp, scale, theta_scale, out);
++    NO_DEVICE_CODE;  // unreachable: ggml_cuda_fused_attn_window_supported() requires Volta+ code
++#else
++    using namespace nvcuda;
++    extern __shared__ __align__(128) unsigned char smem[];
++    half * Qs = (half *) smem;
++    half * Ks = Qs + kQT * kLd;
++    half * Vs = Ks + (size_t) kp * kLd;
++    float * Sm = (float *) (Vs + (size_t) kp * kLd);
++    const int SL = kp + 8;  // floats per score row; as F16 probabilities, 2 * SL halves
++    const int C = H * kHd;
++    const int b = blockIdx.z, h = blockIdx.y, t0 = blockIdx.x * kQT;
++    const int QT = min(kQT, T - t0);  // multiple of 16 (T is)
++    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
++    const int64_t q0 = (int64_t) done[b] + t0;
++    const int64_t kbeg = q0 - ctx > 0 ? q0 - ctx : 0;
++    const int nk = (int) (q0 + QT - kbeg), nkp = (nk + 15) / 16 * 16;
++    const half * Kg = arena + (int64_t) slots[b] * slot_stride + (int64_t) h * ring * kHd;
++    const half * Vg = Kg + (int64_t) H * ring * kHd;
++    for (int i = tid; i < kQT * (kHd / 2); i += blockDim.x) {
++        const int r = i / (kHd / 2), c = i % (kHd / 2);
++        half2 qq = __floats2half2_rn(0.0f, 0.0f);
++        if (r < QT) {
++            const float2 f = rotate(*(const float2 *) (q + h * qs.s1 + (int64_t) (t0 + r) * qs.s2 + b * qs.s3 + 2 * c),
++                                    q0 + r, c, theta_scale);
++            qq = __floats2half2_rn(f.x, f.y);
++        }
++        *(half2 *) (Qs + r * kLd + 2 * c) = qq;
++    }
++    const uint4 zero = make_uint4(0, 0, 0, 0);
++    for (int i = tid; i < nkp * (kHd / 8); i += blockDim.x) {
++        const int r = i / (kHd / 8), c = i % (kHd / 8);
++        uint4 kk = zero, vv = zero;
++        if (r < nk) {
++            const int64_t row = ((kbeg + r) % ring) * kHd + c * 8;
++            kk = *(const uint4 *) (Kg + row);
++            vv = *(const uint4 *) (Vg + row);
++        }
++        *(uint4 *) (Ks + r * kLd + c * 8) = kk;
++        *(uint4 *) (Vs + r * kLd + c * 8) = vv;
++    }
++    __syncthreads();
++    const int ntq = QT / 16, ntk = nkp / 16;
++    for (int tile = warp; tile < ntq * ntk; tile += 8) {
++        const int ti = tile / ntk, tj = tile % ntk;
++        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
++        wmma::fill_fragment(acc, 0.0f);
++#pragma unroll
++        for (int k = 0; k < kHd; k += 16) {
++            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
++            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
++            wmma::load_matrix_sync(fa, Qs + ti * 16 * kLd + k, kLd);
++            wmma::load_matrix_sync(fb, Ks + tj * 16 * kLd + k, kLd);
++            wmma::mma_sync(acc, fa, fb, acc);
++        }
++        wmma::store_matrix_sync(Sm + ti * 16 * SL + tj * 16, acc, SL, wmma::mem_row_major);
++    }
++    __syncthreads();
++    // Softmax per row (one warp per row); the F16 probabilities overwrite the row in place once
++    // the warp holds the row's scores in registers.
++    for (int r = warp; r < QT; r += 8) {
++        const int64_t qp = q0 + r;
++        float sv[kMaxPer];
++        float m = -INFINITY;
++#pragma unroll
++        for (int u = 0; u < kMaxPer; ++u) {
++            const int j = lane + 32 * u;
++            float sc = -INFINITY;
++            if (j < nk) {
++                const int64_t ks = kbeg + j;
++                if (ks <= qp && ks >= qp - ctx) {
++                    sc = Sm[r * SL + j] * scale;
++                }
++            }
++            sv[u] = sc;
++            m = fmaxf(m, sc);
++        }
++        for (int o = 16; o; o >>= 1) {
++            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++        }
++        float sum = 0.0f;
++#pragma unroll
++        for (int u = 0; u < kMaxPer; ++u) {
++            sv[u] = sv[u] == -INFINITY ? 0.0f : __expf(sv[u] - m);
++            sum += sv[u];
++        }
++        for (int o = 16; o; o >>= 1) {
++            sum += __shfl_xor_sync(0xffffffffu, sum, o);
++        }
++        const float inv = 1.0f / sum;
++        __syncwarp();
++        half * P = (half *) (Sm + r * SL);
++#pragma unroll
++        for (int u = 0; u < kMaxPer; ++u) {
++            const int j = lane + 32 * u;
++            if (j < nkp) {
++                P[j] = __float2half(sv[u] * inv);
++            }
++        }
++    }
++    __syncthreads();
++    const half * P = (const half *) Sm;
++    for (int tile = warp; tile < ntq * (kHd / 16); tile += 8) {
++        const int ti = tile / (kHd / 16), td = tile % (kHd / 16);
++        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
++        wmma::fill_fragment(acc, 0.0f);
++        for (int k = 0; k < ntk; ++k) {
++            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
++            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;
++            wmma::load_matrix_sync(fa, P + (size_t) ti * 16 * 2 * SL + k * 16, 2 * SL);
++            wmma::load_matrix_sync(fb, Vs + k * 16 * kLd + td * 16, kLd);
++            wmma::mma_sync(acc, fa, fb, acc);
++        }
++        wmma::store_matrix_sync(out + ((int64_t) b * T + t0 + ti * 16) * C + h * kHd + td * 16, acc, C,
++                                wmma::mem_row_major);
++    }
++#endif
++}
++
++static strides strides_of(const ggml_tensor * t) {
++    return { (int64_t) (t->nb[1] / sizeof(float)), (int64_t) (t->nb[2] / sizeof(float)), (int64_t) (t->nb[3] / sizeof(float)) };
++}
++
++static void run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * q        = dst->src[0];
++    const ggml_tensor * k        = dst->src[1];
++    const ggml_tensor * v        = dst->src[2];
++    ggml_tensor *       arena    = dst->src[7];
++    const ggml_tensor * slot_ids = dst->src[8];
++    const ggml_tensor * done     = dst->src[9];
++    const int H = (int) q->ne[1], T = (int) q->ne[2], B = (int) q->ne[3];
++    const int ring = (int) arena->ne[1];
++    const int ctx_len = ggml_get_op_params_i32(dst, 3);
++    float scale;
++    memcpy(&scale, dst->op_params, sizeof(scale));
++    const float rope_base = ggml_get_op_params_f32(dst, 4);
++    const float theta_scale = rope_base > 0.0f ? powf(rope_base, -2.0f / kHd) : 0.0f;
++    const int64_t slot_stride = 2 * (int64_t) H * ring * kHd;
++    cudaStream_t stream = ctx.stream();
++
++    const int64_t pairs = (int64_t) B * T * H * (kHd / 2);
++    const int blocks = (int) std::min<int64_t>((pairs + 255) / 256, 65535);
++    kv_write<<<blocks, 256, 0, stream>>>(
++        (const float *) k->data, (const float *) v->data, strides_of(k), strides_of(v), H, T, B,
++        (const int32_t *) slot_ids->data, (const int32_t *) done->data, (half *) arena->data, slot_stride, ring,
++        theta_scale);
++
++    const int kp = keys_per_tile(ctx_len, T);
++    const size_t smem = smem_bytes(kp);
++    static std::atomic<size_t> smem_set[GGML_CUDA_MAX_DEVICES] = {};
++    if (smem_set[ctx.device].load() < smem) {
++        CUDA_CHECK(cudaFuncSetAttribute(attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
++        smem_set[ctx.device].store(smem);
++    }
++    attn<<<dim3((T + kQT - 1) / kQT, H, B), 256, smem, stream>>>(
++        (const float *) q->data, strides_of(q), (const half *) arena->data, slot_stride,
++        (const int32_t *) slot_ids->data, (const int32_t *) done->data, T, H, ring, ctx_len, kp, scale,
++        theta_scale, (float *) dst->data);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++}  // namespace fused_attn_window
++
++bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
++    const int cc = ggml_cuda_info().devices[device].cc;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
++        return false;
++    }
++    const ggml_tensor * q = op->src[0];
++    const int ctx_len = ggml_get_op_params_i32(op, 3);
++    const int kp = fused_attn_window::keys_per_tile(ctx_len, (int) q->ne[2]);
++    return q->ne[0] == fused_attn_window::kHd && kp <= 32 * fused_attn_window::kMaxPer &&
++           fused_attn_window::smem_bytes(kp) <= ggml_cuda_info().devices[device].smpbo;
++}
++
+ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, GGML_FUSED_ATTN_PARAM_MODE) == GGML_FUSED_ATTN_MODE_WINDOW) {
++        fused_attn_window::run(ctx, dst);
++        return;
++    }
+     const ggml_tensor * q      = dst->src[0];
+     const ggml_tensor * k      = dst->src[1];
+     const ggml_tensor * v      = dst->src[2];
+diff --git a/ggml/src/ggml-cuda/fused-attention.cuh b/ggml/src/ggml-cuda/fused-attention.cuh
+index 48e23c673ca7cb6b27b238fc44eaf038660e3a99..e40c106b8fb1ee522d8695e8c7f0fd818c45f78b 100644
+--- a/ggml/src/ggml-cuda/fused-attention.cuh
++++ b/ggml/src/ggml-cuda/fused-attention.cuh
+@@ -3,3 +3,6 @@
+ #include "common.cuh"
+ 
+ void ggml_cuda_op_fused_attention(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Windowed mode (ggml_fused_attn_window): d_k 64, F16 ring arena, enough opt-in shared memory.
++bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 74e5f89467f77bd11d073971927651ca5cf8168e..65d6eacab5f51b0fb99a35fea6403269fa836dc7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6687,6 +6687,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_FLASH_ATTN_EXT:
+             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+         case GGML_OP_FUSED_ATTN:
++            if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) == GGML_FUSED_ATTN_MODE_WINDOW) {
++                return ggml_cuda_fused_attn_window_supported(op, dev_ctx->device);
++            }
+             return (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0 &&  // d_k power of two
+                    op->src[1]->type == op->src[2]->type &&
+                    (!op->src[3] || op->src[3]->type == op->src[1]->type);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 0aa5b7b5e02e13de92c0e37b6d2a47e57d13236f..5dd585acab1686b4a9a4c7ac8979213facb7b08f 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5860,6 +5860,47 @@ struct ggml_tensor * ggml_stft_power(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_fused_attn_window(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * v,
++        struct ggml_tensor  * kv,
++        struct ggml_tensor  * slot_ids,
++        struct ggml_tensor  * done,
++        int                   ctx_len,
++        float                 scale,
++        float                 rope_base) {
++    const int64_t d_k = q->ne[0], n_head = q->ne[1], T = q->ne[2], B = q->ne[3];
++    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
++    GGML_ASSERT(d_k == 64 && ggml_are_same_shape(q, k) && ggml_are_same_shape(q, v));
++    GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float));
++    GGML_ASSERT(T % 16 == 0);
++    GGML_ASSERT(kv->type == GGML_TYPE_F16 && ggml_is_contiguous(kv));
++    GGML_ASSERT(kv->ne[0] == d_k && kv->ne[2] == n_head && kv->ne[3] % 2 == 0);
++    GGML_ASSERT(ctx_len >= 0 && kv->ne[1] >= ctx_len + T);
++    GGML_ASSERT(rope_base >= 0.0f);
++    GGML_ASSERT(slot_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_ids) && slot_ids->ne[0] == B);
++    GGML_ASSERT(done->type == GGML_TYPE_I32 && ggml_is_contiguous(done) && done->ne[0] == B);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_k * n_head, T, B);
++    ggml_set_op_params(result, &scale, sizeof(scale));
++    ggml_set_op_params_i32(result, 1, 0);
++    ggml_set_op_params_i32(result, GGML_FUSED_ATTN_PARAM_MODE, GGML_FUSED_ATTN_MODE_WINDOW);
++    ggml_set_op_params_i32(result, 3, ctx_len);
++    ggml_set_op_params_f32(result, 4, rope_base);
++
++    result->op     = GGML_OP_FUSED_ATTN;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = v;
++    result->src[7] = kv;
++    result->src[8] = slot_ids;
++    result->src[9] = done;
++
++    return result;
++}
++
+ struct ggml_tensor * ggml_conv1d_fused(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,

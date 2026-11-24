@@ -42,7 +42,7 @@ struct PhononRuntimeConfig {
 };
 
 struct PhononSynthesisOptions {
-    std::string voice;         // empty = "default" voice, else the first
+    std::string voice;  // empty = "default" voice, else the first
     std::string language = "en";
     float temperature = -1.0f;  // < 0: model default (0.3)
     uint64_t seed = 4242424242424242ULL;
@@ -54,6 +54,7 @@ struct PhononSynthesisStats {
     double total_ms = 0.0;
     double queue_ms = 0.0;  // in-flight batching: wait for a free stream
     double prep_ms = 0.0;
+    double plan_ms = 0.0;  // text planning in synthesize() (part of prep_ms and ttfa_ms)
     double flow_ms = 0.0;
     double codec_ms = 0.0;
     double audio_seconds = 0.0;

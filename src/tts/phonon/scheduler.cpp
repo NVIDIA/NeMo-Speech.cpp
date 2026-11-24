@@ -75,6 +75,8 @@ struct Scheduler::Request {
     size_t replay_index = 0;
     const PhononRuntime::FrameCallback* on_frame = nullptr;
     Clock::time_point t0;
+    // ICL trace: slot admission and the first chunk's prefill (stepper thread).
+    Clock::time_point t_admit{}, t_pf_start{}, t_pf_end{};
     std::atomic<bool> cancelled{false};
 
     // Stepper thread.
@@ -104,11 +106,16 @@ struct Scheduler::Request {
         int chunk, frames, nbatch, step_n_max;
         bool first;
     };
-    std::vector<Dec> decs;  // codec thread appends under mu_; deliver set by the request thread
+    std::vector<Dec> decs;  // codec thread appends under the output lock; deliver set by the
+                            // request thread
     size_t delivered = 0;
     std::deque<Item> codec_q;
     bool first_audio = false;  // codec: the stream's first decode is done
     int slot_refs = 0;         // flow + codec
+    // Output, under the output lock: mu_, or out_mu with split_lock_ (lock order mu_ -> out_mu).
+    // The thread that sets `finished` notifies while still holding the lock: the request thread
+    // may destroy this Request as soon as it sees `finished`.
+    std::mutex out_mu;
     std::deque<std::vector<float>> pcm;
     bool finished = false;
     std::exception_ptr error;
@@ -137,6 +144,10 @@ Scheduler::Scheduler(
             std::getenv("PHONON_CODEC_RESIDUE");  // evaluation toggle: off | pad | first
         const std::string cs = c ? c : "off";
         codec_residue_ = cs == "pad" ? 1 : cs == "first" ? 2 : 0;
+        const char* sl = std::getenv("PHONON_SCHED_SPLIT_LOCK");  // evaluation toggle
+        split_lock_ = sl && std::atoi(sl) != 0;
+        if (cfg_.verbose)
+            std::fprintf(stderr, "phonon: split scheduler lock %s\n", split_lock_ ? "on" : "off");
     }
     running_ = 2;
     stepper_ = std::thread([this] { stepper_loop(); });
@@ -186,11 +197,15 @@ Scheduler::run(
         }
         waiting_.push_back(&r);
     }
-    step_cv_.notify_all();
+    // Only the stepper waits on step_cv_.
+    if (split_lock_)
+        step_cv_.notify_one();
+    else
+        step_cv_.notify_all();
 
     // Deliver PCM on this thread until the scheduler is done with the request.
     double ttfa = 0.0;
-    std::unique_lock<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(split_lock_ ? r.out_mu : mu_);
     for (;;) {
         r.out_cv.wait(lk, [&] { return !r.pcm.empty() || r.finished; });
         if (r.pcm.empty())
@@ -217,15 +232,16 @@ Scheduler::run(
                 std::fprintf(
                     g_trace,
                     "req,idx,chunk,first,frames,nbatch,step_n,ready_first,ready_last,start,end,"
-                    "deliver\n");
+                    "deliver,t0,admit,pf_start,pf_end\n");
         }
         const int id = g_trace_id++;
         for (size_t i = 0; g_trace && i < r.delivered; ++i) {
             const Request::Dec& d = r.decs[i];
             std::fprintf(
-                g_trace, "%d,%zu,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f\n", id, i, d.chunk,
-                d.first, d.frames, d.nbatch, d.step_n_max, us(d.ready_first), us(d.ready_last),
-                us(d.start), us(d.end), us(d.deliver));
+                g_trace, "%d,%zu,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", id,
+                i, d.chunk, d.first, d.frames, d.nbatch, d.step_n_max, us(d.ready_first),
+                us(d.ready_last), us(d.start), us(d.end), us(d.deliver), us(r.t0), us(r.t_admit),
+                us(r.t_pf_start), us(r.t_pf_end));
         }
         if (g_trace)
             std::fflush(g_trace);
@@ -275,6 +291,10 @@ Scheduler::start_chunk(Request& r) {
     r.chunk_done = false;
     r.st.text_tokens += (int)c.tokens.size();
     r.st.prep_ms += ms_since(t);
+    if (r.chunk == 0) {
+        r.t_pf_start = t;
+        r.t_pf_end = Clock::now();
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         r.codec_q.push_back({kChunkStart, {}});
@@ -348,10 +368,18 @@ Scheduler::start_chunks(std::vector<Request*>& rs) {
         r->prefill_ticket = flow_->prefill_skip_mode() ? ticket : 0;
         r->st.text_tokens += (int)c.tokens.size();
         r->st.prep_ms += share;
-        {
+        if (r->chunk == 0) {
+            r->t_pf_start = t;
+            r->t_pf_end = Clock::now();  // submitted; fused prefill may still run on the GPU
+        }
+        if (!split_lock_) {
             std::lock_guard<std::mutex> lk(mu_);
             r->codec_q.push_back({kChunkStart, {}});
         }
+    }
+    if (split_lock_) {  // one lock for the whole batch
+        std::lock_guard<std::mutex> lk(mu_);
+        for (Request* r : ok) r->codec_q.push_back({kChunkStart, {}});
     }
     codec_cv_.notify_one();
 }
@@ -361,7 +389,10 @@ Scheduler::release_slot(Request& r) {
     // mu_ held.
     if (--r.slot_refs == 0) {
         free_slots_.push_back(r.slot);
-        step_cv_.notify_all();
+        if (split_lock_)
+            step_cv_.notify_one();
+        else
+            step_cv_.notify_all();
     }
 }
 
@@ -392,6 +423,9 @@ Scheduler::thread_exit(std::exception_ptr e) {
         broken_ ? broken_
                 : std::make_exception_ptr(std::runtime_error("phonon: the scheduler stopped"));
     auto fail = [&](Request* r) {
+        std::unique_lock<std::mutex> ol(r->out_mu, std::defer_lock);
+        if (split_lock_)
+            ol.lock();
         if (!r->error)
             r->error = err;
         r->finished = true;
@@ -429,6 +463,7 @@ Scheduler::stepper_loop() {
                     free_slots_.pop_back();
                     r->slot_refs = 2;
                     r->st.queue_ms = ms_since(r->t0);
+                    r->t_admit = Clock::now();
                     codec_streams_.push_back(r);
                     active_.push_back(r);
                 }
@@ -635,8 +670,11 @@ Scheduler::codec_loop() {
                 if (ended) {
                     codec_streams_.erase(codec_streams_.begin() + i);
                     release_slot(*r);
+                    std::unique_lock<std::mutex> ol(r->out_mu, std::defer_lock);
+                    if (split_lock_)
+                        ol.lock();
                     r->finished = true;
-                    r->out_cv.notify_all();
+                    r->out_cv.notify_all();  // under the output lock: r may be gone after it
                     continue;
                 }
                 ++i;
@@ -725,6 +763,9 @@ Scheduler::codec_loop() {
                         d.ready_last = std::max(d.ready_last, r->codec_q[f].t);
                         d.step_n_max = std::max(d.step_n_max, r->codec_q[f].step_n);
                     }
+                    std::unique_lock<std::mutex> ol(r->out_mu, std::defer_lock);
+                    if (split_lock_)
+                        ol.lock();
                     r->decs.push_back(d);
                 }
                 for (size_t f = 0; f < frames; ++f) {
@@ -750,6 +791,30 @@ Scheduler::codec_loop() {
             }
             const auto t_end = Clock::now();
             const double share = ms_since(t) / batch.size();
+            if (split_lock_) {
+                // Copy each stream's PCM outside every lock, then hand it over under the stream's
+                // own lock only; mu_ is retaken just to wait for the next round. Every request in
+                // the batch is still unfinished (only this thread sets `finished`).
+                for (size_t b = 0; b < batch.size(); ++b) {
+                    Request* r = batch[b];
+                    const float* p = pcm.data() + b * frames * fs;
+                    std::vector<float> chunk(p, p + take[b] * fs);
+                    r->first_audio = true;
+                    r->st.samples += take[b] * fs;
+                    r->st.codec_ms += share;
+                    {
+                        std::lock_guard<std::mutex> ol(r->out_mu);
+                        if (tracing) {
+                            r->decs.back().start = t;
+                            r->decs.back().end = t_end;
+                        }
+                        r->pcm.push_back(std::move(chunk));
+                    }
+                    r->out_cv.notify_one();
+                }
+                lk.lock();
+                continue;
+            }
             lk.lock();
             if (tracing) {
                 for (Request* r : batch) {

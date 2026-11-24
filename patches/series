@@ -56,3 +56,11 @@ ggml-cuda-keep-mul-mat-batch-dimensions.patch
 ggml-guard-batched-attention-and-frontend-kernels.patch
 ggml-cpu-vectorize-elu.patch
 ggml-cpu-parallelize-f32-concat-over-rows.patch
+ggml-cuda-fuse-mul_mat-add-into-one-cublas-gemm-with-beta-1.patch
+ggml-windowed-ring-attention-mode-for-the-fused-attention-op.patch
+ggml-cuda-batch-invariant-mul_mat-for-f32-activations.patch
+ggml-slot-cache-attention-mode-for-the-fused-attention-op.patch
+ggml-cuda-fuse-prologues-and-epilogues-into-the-batch-invariant-mul_mat.patch
+ggml-cuda-tensor-core-gemm-form-of-the-batch-invariant-mul_mat.patch
+ggml-streaming-1-d-convolution-op-with-per-slot-state.patch
+ggml-cuda-all-fusions-cluster-split-k-and-pipelined-staging-in-the-tensor-core-batch-inv.patch

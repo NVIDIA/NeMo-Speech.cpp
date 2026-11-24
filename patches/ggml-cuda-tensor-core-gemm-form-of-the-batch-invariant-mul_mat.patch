@@ -1,0 +1,512 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cuda: tensor-core GEMM form of the batch-invariant MUL_MAT
+
+The batch-invariant mat-vec kernel reads every weight once per group of
+eight columns, which is fine for a decoder step but slow for a prompt
+prefill of thousands of rows. Add a GEMM form for such products:
+
+- ggml_mul_mat_set_batch_invariant_gemm() flags a MUL_MAT node (op
+  param 2 = 2); ggml_mul_mat_is_batch_invariant() covers both forms.
+- ggml-cuda runs it on tensor cores (WMMA, F16 inputs, F32 accumulation)
+  for Q8_0 weights, in tiles of 64 columns x 64 rows. The K range is
+  split into parts fixed by the weight shape (at most 8, at least 128
+  values each); the parts' partials are summed in part order by a
+  second kernel. A column's arithmetic never involves the other columns,
+  so the result is batch-invariant.
+- The LayerNorm prologue and the store, residual and GELU epilogues of
+  the existing fusions run in the GEMM form too. Other weight types and
+  fusions, non-contiguous columns and pre-Volta devices fall back to the
+  mat-vec form (a choice made by the graph and device alone).
+
+test-backend-ops: 44 MUL_MAT_BI cases for the GEMM form (Q8_0 and F16
+weights, every fusion mode, 1-300 columns, 8 K parts, ragged tiles,
+strided columns).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 6f766d8d9677eb059f6e12cec30fb645f86db837..2693bb30d3ff5f4454e3c95d6b00c983fb85db62 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1523,6 +1523,15 @@ extern "C" {
+     GGML_API bool ggml_mul_mat_is_batch_invariant(
+             const struct ggml_tensor * a);
+ 
++    // batch-invariant too, for many columns (such as a prompt prefill): ggml-cuda runs a
++    // tensor-core GEMM with F16 inputs and a K split fixed by the shape of a. Its results differ
++    // slightly from ggml_mul_mat_set_batch_invariant()'s, but are just as batch-invariant.
++    GGML_API void ggml_mul_mat_set_batch_invariant_gemm(
++            struct ggml_tensor * a);
++
++    GGML_API bool ggml_mul_mat_is_batch_invariant_gemm(
++            const struct ggml_tensor * a);
++
+     // change the hint of a matrix multiplication
+     GGML_API void ggml_mul_mat_set_hint(
+             struct ggml_tensor * a,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4cab9eba61e99214ec7410dd90baf893e3a1e929..4472006470952e7221436af251d66fd37dd41960 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4176,6 +4176,7 @@ static int ggml_cuda_try_fuse_mmv_bi(ggml_backend_cuda_context & ctx, ggml_cgrap
+         overlaps(dst, f.mod_shift) || overlaps(dst, f.gate) || (overlaps(dst, f.res) && dst->data != f.res->data)) {
+         return 0;
+     }
++    f.gemm = ggml_mul_mat_is_batch_invariant_gemm(mm);
+     ggml_cuda_mul_mat_bi_fused(ctx, mm->src[0], x_in, f, dst);
+     return last - i;
+ }
+diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
+index dc6eafd206bd5b90a7c8660f6c07f0ef90460e2f..a415b227ae905d084de585aa71531d10513d4c7d 100644
+--- a/ggml/src/ggml-cuda/mmv-bi.cu
++++ b/ggml/src/ggml-cuda/mmv-bi.cu
+@@ -17,8 +17,20 @@
+ // in the unrolled column loop cost occupancy).
+ //
+ // The dot products follow the GEMV of Phonon's CUDA flow step (flow_step_cuda.cu).
++//
++// GEMM form (ggml_mul_mat_set_batch_invariant_gemm(), for many columns such as a prefill):
++// tensor-core tiles of 64 columns x 64 rows, F16 inputs with F32 accumulation, Q8_0 weights.
++// The K range is split into a number of parts fixed by the weight shape (never by the column
++// count); each part writes partials that a second kernel sums in part order. A column's tile
++// arithmetic does not involve the other columns of the tile, so this form is batch-invariant
++// too. It rounds activations to F16, so it differs (slightly) from the GEMV form.
+ #include "mmv-bi.cuh"
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++#include <mma.h>
++#define GGML_MMV_BI_TC 1
++#endif
++
+ namespace {
+ 
+ constexpr int kThreads  = 256;
+@@ -352,6 +364,284 @@ void launch(const BiArgs & a, int g, dim3 grid, size_t smem, cudaStream_t stream
+     }
+ }
+ 
++// ---- GEMM form (tensor cores) ----
++constexpr int kTcCols = 64, kTcOuts = 64, kTcK = 32, kTcLd = kTcK + 8;
++
++struct TcArgs {
++    const float * x;  // [n][in], contiguous columns
++    const float * ln_w;
++    const float * ln_b;
++    float         eps;
++    const char *  w;  // Q8_0 rows
++    size_t        row_bytes;
++    int           in, out, n, ksplit;
++    const float * res;  // [n][out] or null
++    float *       y;    // [n][out]
++    float *       part; // [ksplit][n][out] when ksplit > 1
++};
++
++template <int EPI>
++__device__ __forceinline__ float tc_epilogue(float v, const TcArgs & a, size_t i) {
++    if (EPI == EPI_RES) {
++        return __fadd_rn(a.res[i], v);
++    }
++    if (EPI == EPI_GELU) {
++        return gelu_erf(v);
++    }
++    return v;
++}
++
++template <bool LN, int EPI>
++static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
++#if defined(GGML_MMV_BI_TC) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
++    using namespace nvcuda;
++    __shared__ __align__(32) half as[kTcCols][kTcLd];
++    __shared__ __align__(32) half bs[kTcOuts][kTcLd];
++    __shared__ __align__(32) float cs[kTcCols][kTcOuts + 4];
++    __shared__ float mean_s[kTcCols], inv_s[kTcCols];
++    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
++    const int o0 = blockIdx.x * kTcOuts, c0 = blockIdx.y * kTcCols;
++    const int in = a.in, klen = in / a.ksplit, kb = blockIdx.z * klen;
++    if (LN) {
++        for (int cc = warp; cc < kTcCols; cc += 4) {
++            const int c = c0 + cc;
++            float s = 0.0f;
++            if (c < a.n) {
++                for (int k = lane; k < in; k += 32) {
++                    s += a.x[(size_t) c * in + k];
++                }
++            }
++            for (int o = 16; o > 0; o >>= 1) {
++                s += __shfl_xor_sync(0xffffffffu, s, o);
++            }
++            const float mean = s / in;
++            float v = 0.0f;
++            if (c < a.n) {
++                for (int k = lane; k < in; k += 32) {
++                    const float t = a.x[(size_t) c * in + k] - mean;
++                    v = __fmaf_rn(t, t, v);
++                }
++            }
++            for (int o = 16; o > 0; o >>= 1) {
++                v += __shfl_xor_sync(0xffffffffu, v, o);
++            }
++            if (lane == 0) {
++                mean_s[cc] = mean;
++                inv_s[cc]  = rsqrtf(v / in + a.eps);
++            }
++        }
++    }
++    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            wmma::fill_fragment(acc[i][j], 0.0f);
++        }
++    }
++    const int wr = warp / 2, wc = warp % 2;
++    for (int k0 = kb; k0 < kb + klen; k0 += kTcK) {
++        __syncthreads();
++        {  // inputs: 64 columns x 32 -> 16 values per thread
++            const int cc = tid / 2, kk = (tid % 2) * 16;
++            const int c  = c0 + cc;
++#pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const int k = k0 + kk + 4 * q;
++                float     e[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++                if (c < a.n) {
++                    const float4 v = *(const float4 *) (a.x + (size_t) c * in + k);
++                    e[0] = v.x; e[1] = v.y; e[2] = v.z; e[3] = v.w;
++                    if (LN) {
++                        const float m = mean_s[cc], iv = inv_s[cc];
++#pragma unroll
++                        for (int t = 0; t < 4; ++t) {
++                            float u = __fmul_rn(e[t] - m, iv);
++                            if (a.ln_w) {
++                                u = __fmul_rn(u, a.ln_w[k + t]);
++                            }
++                            if (a.ln_b) {
++                                u = __fadd_rn(u, a.ln_b[k + t]);
++                            }
++                            e[t] = u;
++                        }
++                    }
++                }
++#pragma unroll
++                for (int t = 0; t < 4; ++t) {
++                    as[cc][kk + 4 * q + t] = __float2half(e[t]);
++                }
++            }
++        }
++        {  // weights: 64 rows x one q8_0 block -> 16 quants per thread
++            const int o = tid / 2, half_blk = tid % 2;
++            const int row = o0 + o;
++            if (row < a.out) {
++                const char * blk = a.w + (size_t) row * a.row_bytes + (size_t) (k0 / kQ8Block) * kQ8Bytes;
++                const half   dsc = *(const half *) blk;
++                const char * qp  = blk + 2 + half_blk * 16;
++#pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    bs[o][half_blk * 16 + i] = __hmul(dsc, __int2half_rn((int) (signed char) qp[i]));
++                }
++            } else {
++#pragma unroll
++                for (int i = 0; i < 16; ++i) {
++                    bs[o][half_blk * 16 + i] = __float2half(0.0f);
++                }
++            }
++        }
++        __syncthreads();
++#pragma unroll
++        for (int kk = 0; kk < kTcK; kk += 16) {
++            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
++            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                wmma::load_matrix_sync(fa[i], &as[wr * 32 + 16 * i][kk], kTcLd);
++            }
++#pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                wmma::load_matrix_sync(fb[j], &bs[wc * 32 + 16 * j][kk], kTcLd);
++            }
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++#pragma unroll
++                for (int j = 0; j < 2; ++j) {
++                    wmma::mma_sync(acc[i][j], fa[i], fb[j], acc[i][j]);
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            wmma::store_matrix_sync(&cs[wr * 32 + 16 * i][wc * 32 + 16 * j], acc[i][j], kTcOuts + 4,
++                                    wmma::mem_row_major);
++        }
++    }
++    __syncthreads();
++    for (int e = tid; e < kTcCols * kTcOuts; e += 128) {
++        const int cc = e / kTcOuts, oo = e % kTcOuts;
++        const int c = c0 + cc, o = o0 + oo;
++        if (c >= a.n || o >= a.out) {
++            continue;
++        }
++        const float  v = cs[cc][oo];
++        const size_t i = (size_t) c * a.out + o;
++        if (a.ksplit > 1) {
++            a.part[(size_t) blockIdx.z * a.n * a.out + i] = v;
++        } else {
++            a.y[i] = tc_epilogue<EPI>(v, a, i);
++        }
++    }
++#else
++    GGML_UNUSED(a);
++    NO_DEVICE_CODE;
++#endif
++}
++
++// Sums the K parts in part order, then the epilogue.
++template <int EPI>
++static __global__ void mmv_bi_tc_reduce(const TcArgs a) {
++    const size_t n = (size_t) a.n * a.out;
++    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
++        float v = 0.0f;
++        for (int z = 0; z < a.ksplit; ++z) {
++            v += a.part[(size_t) z * n + i];
++        }
++        a.y[i] = tc_epilogue<EPI>(v, a, i);
++    }
++}
++
++// K parts for a weight shape: at least 128 values each, at most 8 parts.
++int tc_ksplit(int in) {
++    int s = 1;
++    while (s < 8 && in % (2 * s * kTcK) == 0 && in / (2 * s) >= 128) {
++        s *= 2;
++    }
++    return s;
++}
++
++int tc_epi(int epi) {
++    return epi == EPI_STORE || epi == EPI_RES || epi == EPI_GELU ? epi : -1;
++}
++
++template <bool LN, int EPI>
++void tc_launch(const TcArgs & a, cudaStream_t stream) {
++    const dim3 grid((a.out + kTcOuts - 1) / kTcOuts, (a.n + kTcCols - 1) / kTcCols, a.ksplit);
++    mmv_bi_tc_kernel<LN, EPI><<<grid, 128, 0, stream>>>(a);
++    if (a.ksplit > 1) {
++        const size_t total = (size_t) a.n * a.out;
++        mmv_bi_tc_reduce<EPI><<<(unsigned) std::min<size_t>(4096, (total + 255) / 256), 256, 0, stream>>>(a);
++    }
++}
++
++template <bool LN>
++void tc_launch(const TcArgs & a, cudaStream_t stream, int epi) {
++    switch (epi) {
++        case EPI_RES:  tc_launch<LN, EPI_RES>(a, stream); break;
++        case EPI_GELU: tc_launch<LN, EPI_GELU>(a, stream); break;
++        default:       tc_launch<LN, EPI_STORE>(a, stream); break;
++    }
++}
++
++// True when the GEMM form runs this product (shape and fusion); otherwise the GEMV form does.
++bool tc_eligible(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_cuda_mmv_bi_fusion & f,
++                 const ggml_tensor * dst, int device) {
++#if defined(GGML_MMV_BI_TC)
++    if (!f.gemm || src0->type != GGML_TYPE_Q8_0 || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_VOLTA ||
++        f.mod_scale || tc_epi(epi_of(f)) < 0) {
++        return false;
++    }
++    const int64_t in = src0->ne[0], out = src0->ne[1];
++    size_t        xs, ys, rs;
++    if (in % kTcK != 0 || !flat_columns(src1, xs) || !flat_columns(dst, ys) || xs != in * sizeof(float) ||
++        ys != out * sizeof(float) || ((uintptr_t) src1->data) % 16 != 0) {
++        return false;
++    }
++    if (f.res && (!flat_columns(f.res, rs) || rs != out * sizeof(float))) {
++        return false;
++    }
++    return ggml_nrows(src1) <= (int64_t) 65535 * kTcCols;
++#else
++    GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(f); GGML_UNUSED(dst); GGML_UNUSED(device);
++    return false;
++#endif
++}
++
++void tc_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++            const ggml_cuda_mmv_bi_fusion & f, ggml_tensor * dst) {
++    TcArgs a{};
++    a.x         = (const float *) src1->data;
++    a.ln_w      = f.ln_w ? (const float *) f.ln_w->data : nullptr;
++    a.ln_b      = f.ln_b ? (const float *) f.ln_b->data : nullptr;
++    a.eps       = f.eps;
++    a.w         = (const char *) src0->data;
++    a.row_bytes = src0->nb[1];
++    a.in        = (int) src0->ne[0];
++    a.out       = (int) src0->ne[1];
++    a.n         = (int) ggml_nrows(src1);
++    a.ksplit    = tc_ksplit(a.in);
++    a.res       = f.res ? (const float *) f.res->data : nullptr;
++    a.y         = (float *) dst->data;
++    if (a.n == 0) {
++        return;
++    }
++    ggml_cuda_pool_alloc<float> part(ctx.pool());
++    if (a.ksplit > 1) {
++        a.part = part.alloc((size_t) a.ksplit * a.n * a.out);
++    }
++    const int epi = epi_of(f);
++    if (f.ln) {
++        tc_launch<true>(a, ctx.stream(), epi);
++    } else {
++        tc_launch<false>(a, ctx.stream(), epi);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ }  // namespace
+ 
+ bool ggml_cuda_mmv_bi_supported(const ggml_tensor * dst) {
+@@ -392,12 +682,18 @@ bool ggml_cuda_mmv_bi_columns_ok(const ggml_tensor * t) {
+ void ggml_cuda_mul_mat_bi(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                           ggml_tensor * dst) {
+     GGML_ASSERT(ggml_cuda_mmv_bi_supported(dst));
+-    ggml_cuda_mul_mat_bi_fused(ctx, src0, src1, ggml_cuda_mmv_bi_fusion{}, dst);
++    ggml_cuda_mmv_bi_fusion f;
++    f.gemm = ggml_mul_mat_is_batch_invariant_gemm(dst);
++    ggml_cuda_mul_mat_bi_fused(ctx, src0, src1, f, dst);
+ }
+ 
+ void ggml_cuda_mul_mat_bi_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                                 const ggml_cuda_mmv_bi_fusion & f, ggml_tensor * dst) {
+     GGML_ASSERT(ggml_cuda_mmv_bi_fusion_supported(f));
++    if (tc_eligible(src0, src1, f, dst, ctx.device)) {
++        tc_run(ctx, src0, src1, f, dst);
++        return;
++    }
+     BiArgs a{};
+     a.w         = (const char *) src0->data;
+     a.row_bytes = src0->nb[1];
+diff --git a/ggml/src/ggml-cuda/mmv-bi.cuh b/ggml/src/ggml-cuda/mmv-bi.cuh
+index 6b9a6576e21d1234732e4c98cb8b8e90fe457ec6..5cebecf9d8e8eb9f8a7b9ddb013517524ebce583 100644
+--- a/ggml/src/ggml-cuda/mmv-bi.cuh
++++ b/ggml/src/ggml-cuda/mmv-bi.cuh
+@@ -6,7 +6,10 @@
+ // ggml_mul_mat_set_batch_invariant(): Q8_0, F16 or F32 weights times F32 activations
+ // (not quantized), where every output element is reduced in an order fixed by the weight
+ // shape alone. A column's result is therefore bit-identical whatever the number of columns
+-// and whichever other columns share the launch. See mmv-bi.cu.
++// and whichever other columns share the launch. Nodes flagged with
++// ggml_mul_mat_set_batch_invariant_gemm() run a tensor-core GEMM form instead (Q8_0 weights; the
++// LayerNorm prologue and the store, residual and GELU epilogues), with the same guarantee.
++// See mmv-bi.cu.
+ 
+ // True when the kernel handles this node (types, shapes, strides).
+ bool ggml_cuda_mmv_bi_supported(const ggml_tensor * dst);
+@@ -29,6 +32,7 @@ struct ggml_cuda_mmv_bi_fusion {
+     int                 act       = -1;       // ggml_unary_op: GELU_ERF or SILU, -1 none
+     const ggml_tensor * gate      = nullptr;  // F32, dst's shape (with bias and res)
+     const ggml_tensor * res       = nullptr;  // F32, dst's shape
++    bool                gemm      = false;    // the product node asks for the GEMM form
+ };
+ 
+ // True when the kernel has this combination of prologue and epilogue.
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 44f1f993f9a8df7060154e22a1e21b6b8ba2b8a3..5859d8483c750143ebb3ec06b413ab192efb2239 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -3405,7 +3405,19 @@ void ggml_mul_mat_set_batch_invariant(
+ 
+ bool ggml_mul_mat_is_batch_invariant(
+         const struct ggml_tensor * a) {
+-    return a->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(a, 2) == 1;
++    return a->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(a, 2) != 0;
++}
++
++void ggml_mul_mat_set_batch_invariant_gemm(
++        struct ggml_tensor * a) {
++    GGML_ASSERT(a->op == GGML_OP_MUL_MAT);
++
++    ggml_set_op_params_i32(a, 2, 2);
++}
++
++bool ggml_mul_mat_is_batch_invariant_gemm(
++        const struct ggml_tensor * a) {
++    return a->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(a, 2) == 2;
+ }
+ 
+ void ggml_mul_mat_set_hint(
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 33d8c38b163e3d319e68534597c1384d11954a2a..a2c9cfc06bd580e1fe0d274afe229587fe0c8480 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4184,7 +4184,8 @@ struct test_mul_mat_bi : public test_case {
+     const ggml_type type_w;
+     const int64_t m, n, k, b;  // w [k, m], x [k, n, b]
+     const int64_t pad;         // extra elements between columns of x
+-    const int mode;
++    const int mode;            // 0 bias, 1 residual, 2 GELU, 3 LN + modulation + residual, 4 LN, 5 none
++    const bool gemm;           // the GEMM form
+ 
+     std::string op_desc(ggml_tensor * t) override {
+         GGML_UNUSED(t);
+@@ -4196,12 +4197,12 @@ struct test_mul_mat_bi : public test_case {
+     double max_nmse_err() override { return 5e-4; }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR7(type_w, m, n, k, b, pad, mode);
++        return VARS_TO_STR8(type_w, m, n, k, b, pad, mode, gemm);
+     }
+ 
+     test_mul_mat_bi(ggml_type type_w = GGML_TYPE_Q8_0, int64_t m = 512, int64_t n = 8, int64_t k = 512,
+-            int64_t b = 1, int64_t pad = 0, int mode = 0)
+-        : type_w(type_w), m(m), n(n), k(k), b(b), pad(pad), mode(mode) {}
++            int64_t b = 1, int64_t pad = 0, int mode = 0, bool gemm = false)
++        : type_w(type_w), m(m), n(n), k(k), b(b), pad(pad), mode(mode), gemm(gemm) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, k, m);
+@@ -4219,9 +4220,15 @@ struct test_mul_mat_bi : public test_case {
+             // operand order puts the views ahead of the norm in the graph, so norm, mul, add and
+             // the product are consecutive nodes (as the fusion needs)
+             x = ggml_add(ctx, shift, ggml_mul(ctx, scale, ggml_norm(ctx, ggml_scale(ctx, x, 1.0f), 1e-6f)));
++        } else if (mode == 4) {
++            x = ggml_norm(ctx, ggml_scale(ctx, x, 1.0f), 1e-5f);
+         }
+         ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+-        ggml_mul_mat_set_batch_invariant(mm);
++        if (gemm) {
++            ggml_mul_mat_set_batch_invariant_gemm(mm);
++        } else {
++            ggml_mul_mat_set_batch_invariant(mm);
++        }
+         ggml_set_name(mm, "mm");
+         ggml_tensor * out;
+         if (mode == 0) {
+@@ -4230,6 +4237,8 @@ struct test_mul_mat_bi : public test_case {
+             out = ggml_add(ctx, mm, bias);
+         } else if (mode == 2) {
+             out = ggml_gelu_erf(ctx, mm);
++        } else if (mode == 4 || mode == 5) {
++            out = mm;
+         } else {
+             ggml_tensor * r0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m, n, b);
+             ggml_set_name(r0, "r0");
+@@ -11220,6 +11229,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             }
+         }
+     }
++    // GEMM form (Q8_0 weights run on tensor cores; others fall back to the GEMV form)
++    for (ggml_type tw : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
++        for (int mode : { 0, 1, 2, 3, 4, 5 }) {
++            for (int64_t n : { 1, 70, 300 }) {
++                test_cases.emplace_back(new test_mul_mat_bi(tw, 1536, n, 512, 1, 0, mode, true));  // QKV
++            }
++        }
++        test_cases.emplace_back(new test_mul_mat_bi(tw, 512, 130, 2048, 1, 0, 1, true));  // FF2, 8 K parts
++        test_cases.emplace_back(new test_mul_mat_bi(tw, 2048, 65, 512, 1, 0, 2, true));  // FF1
++        test_cases.emplace_back(new test_mul_mat_bi(tw, 100, 33, 96, 1, 0, 5, true));    // ragged tiles
++        test_cases.emplace_back(new test_mul_mat_bi(tw, 512, 40, 512, 1, 64, 5, true));  // strided x: GEMV
++    }
+ 
+     return test_cases;
+ }

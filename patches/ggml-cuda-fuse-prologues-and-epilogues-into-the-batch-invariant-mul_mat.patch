@@ -1,0 +1,751 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cuda: fuse prologues and epilogues into the batch-invariant MUL_MAT
+
+A batch-invariant decoder step built from plain ggml ops runs about twice
+the kernels of a hand-fused one: every bias, residual, activation, adaLN
+modulation and LayerNorm is its own launch. Fold them into the
+batch-invariant mat-vec kernel:
+
+- prologue, applied to each input column while it is staged: NORM, then
+  optionally MUL/ADD by weight vectors (gamma, beta), then optionally
+  MUL/ADD by per-column tensors (adaLN scale, shift);
+- epilogue: ADD a bias, then GELU_ERF or SILU, or MUL by a per-column
+  gate and ADD a residual, or ADD a residual; or ADD a residual alone; or
+  GELU_ERF/SILU alone.
+
+Prologue and epilogue kinds are template parameters (runtime branches in
+the unrolled column loop cost occupancy: at 128 columns they made the
+fused product slower than the unfused graph). Each epilogue step rounds
+separately (__fadd_rn/__fmul_rn), as the unfused ops would.
+
+The matcher walks consecutive graph nodes from a NORM or a flagged
+MUL_MAT. Its conditions depend on the graph only, never on the column
+count, so every batch size takes the same path: a bias is told from a
+residual by its buffer (weights), not its shape, since with one column a
+residual has a bias's shape. dst must not overlap anything the kernel
+reads (a residual may be dst itself).
+
+The same hazard existed in the NORM + MUL (+ ADD) fusion: with one row,
+a computed [ne0, rows] operand (an adaLN scale) passes its row-vector
+check, so it fused only for single-row batches and a row's result changed
+with the row count. It now requires gamma and beta to be parameters
+(leaves or views of leaves).
+
+GGML_CUDA_MMV_BI_FUSION=0 disables the fusions, GGML_CUDA_MMV_BI_LN=0 the
+prologue alone.
+
+Phonon's flow-LM step as a ggml graph on H100, ms per step (pipelined),
+vs its hand-fused CUDA step: 1 stream 0.275 vs 0.266, 16 streams 0.667
+vs 0.684, 128 streams 1.626 vs 1.766; unfused it was 0.393 / 0.766 /
+1.569. Latents stay bit-identical solo and batched.
+
+Tests: MUL_MAT_BI cases with a residual, GELU, and LayerNorm + per-column
+modulation into the product + residual, at 1 and 13 columns. Bias forms
+need a weights buffer, which test-backend-ops does not create; Phonon's
+phonon-flow-bench covers them (teacher-forced against the CUDA step, and
+solo vs batched bit for bit).
+
+Upstream: candidate, with the batch-invariant MUL_MAT.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a3b83075c660353353042d9a85f1ca7d300f28dd..4cab9eba61e99214ec7410dd90baf893e3a1e929 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3715,12 +3715,21 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+             gamma->ne[0] != norm->ne[0] || !ggml_is_contiguous(gamma)) {
+             return false;
+         }
++        // gamma/beta must be parameters (leaves or views of leaves), not computed per row: a
++        // computed [ne0, rows] operand has a row vector's shape when there is one row, and fusing
++        // only then would make a row's result depend on the row count.
++        auto computed = [](const ggml_tensor * t) {
++            return (t->view_src ? t->view_src : t)->op != GGML_OP_NONE;
++        };
++        if (computed(gamma)) {
++            return false;
++        }
+ 
+         if (add) {
+             const ggml_tensor * beta =
+                 add->src[0] == mul ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
+-            if (beta == nullptr || beta->type != GGML_TYPE_F32 || !ggml_is_vector(beta) ||
+-                beta->ne[0] != norm->ne[0] || !ggml_is_contiguous(beta)) {
++            if (beta == nullptr || beta->type != GGML_TYPE_F32 ||
++                ggml_nelements(beta) != norm->ne[0] || !ggml_is_contiguous(beta) || computed(beta)) {
+                 return false;
+             }
+         }
+@@ -3997,6 +4006,180 @@ static int ggml_cuda_try_fuse_half_snake(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ 
+ // try and fuse nodes and return the number of nodes to skip
++// Batch-invariant MUL_MAT fusions. Prologue (nodes feeding the product's input): NORM, then
++// optionally MUL by a weight vector (gamma) and ADD a weight vector (beta), then optionally MUL by
++// and ADD per-column tensors (adaLN modulation: scale, shift). Epilogue (nodes consuming the
++// product): ADD a weight vector (bias), then GELU_ERF/SILU, or MUL by a per-column gate and ADD a
++// residual, or ADD a residual; or ADD a residual alone; or GELU_ERF/SILU alone.
++// Weight vectors are told apart from computed operands by their buffer (weights), never by shape:
++// with one column a residual has a bias's shape. So the conditions depend on the graph only,
++// never on the number of columns, every batch size takes the same path, and a column's result
++// stays batch-invariant. GGML_CUDA_MMV_BI_FUSION=0 disables them. Returns the number of extra
++// nodes consumed, 0 when nothing fuses.
++static int ggml_cuda_try_fuse_mmv_bi(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = [] {
++        const char * e = getenv("GGML_CUDA_MMV_BI_FUSION");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    if (!enabled) {
++        return 0;
++    }
++    auto node    = [&](int j) -> ggml_tensor * { return j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr; };
++    auto one_use = [&](int j) { return ggml_node_has_n_uses(cgraph, j, 1); };
++    auto other   = [](const ggml_tensor * t, const ggml_tensor * x) -> const ggml_tensor * {
++        return t->src[0] == x ? t->src[1] : (t->src[1] == x ? t->src[0] : nullptr);
++    };
++    auto is_op = [](const ggml_tensor * t, ggml_op op) {
++        return t && t->op == op && t->type == GGML_TYPE_F32 && (t->flags & GGML_TENSOR_FLAG_COMPUTE);
++    };
++    auto weight_vec = [](const ggml_tensor * t, int64_t n) {
++        return t && t->type == GGML_TYPE_F32 && ggml_nelements(t) == n && ggml_is_contiguous(t) && t->buffer &&
++               ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++    };
++    auto computed = [](const ggml_tensor * t, const ggml_tensor * like) {
++        return t && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, like) && ggml_cuda_mmv_bi_columns_ok(t) &&
++               !(t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    };
++    auto act_of = [](const ggml_tensor * t) {
++        const ggml_unary_op u = ggml_get_unary_op(t);
++        return u == GGML_UNARY_OP_GELU_ERF || u == GGML_UNARY_OP_SILU ? (int) u : -1;
++    };
++    static const bool ln_prologue = [] {
++        const char * e = getenv("GGML_CUDA_MMV_BI_LN");
++        return e == nullptr || atoi(e) != 0;
++    }();
++
++    ggml_cuda_mmv_bi_fusion f;
++    const ggml_tensor * x_in = nullptr;  // the product's input before the prologue
++    int j = i;
++    ggml_tensor * n0 = node(i);
++    if (is_op(n0, GGML_OP_NORM)) {
++        if (!ln_prologue || !ggml_cuda_mmv_bi_columns_ok(n0->src[0])) {
++            return 0;
++        }
++        f.ln = true;
++        memcpy(&f.eps, n0->op_params, sizeof(float));
++        x_in = n0->src[0];
++        const int64_t d = n0->ne[0];
++        ggml_tensor * prev = n0;
++        j = i + 1;
++        auto step = [&](ggml_op op, auto ok) -> const ggml_tensor * {
++            ggml_tensor * t = node(j);
++            if (!is_op(t, op) || !one_use(j - 1) || !ggml_are_same_shape(t, prev)) {
++                return nullptr;
++            }
++            const ggml_tensor * o = other(t, prev);
++            if (!o || !ok(o)) {
++                return nullptr;
++            }
++            prev = t;
++            ++j;
++            return o;
++        };
++        auto wv = [&](const ggml_tensor * o) { return weight_vec(o, d); };
++        auto cv = [&](const ggml_tensor * o) { return computed(o, n0); };
++        f.ln_w = step(GGML_OP_MUL, wv);
++        if (f.ln_w) {
++            f.ln_b = step(GGML_OP_ADD, wv);
++        }
++        f.mod_scale = step(GGML_OP_MUL, cv);
++        if (f.mod_scale) {
++            f.mod_shift = step(GGML_OP_ADD, cv);
++            if (!f.mod_shift) {
++                return 0;
++            }
++        }
++        ggml_tensor * mm = node(j);
++        if (!mm || mm->op != GGML_OP_MUL_MAT || !ggml_mul_mat_is_batch_invariant(mm) || mm->src[1] != prev ||
++            !one_use(j - 1) || !ggml_are_same_shape(x_in, prev)) {
++            return 0;
++        }
++    } else if (n0->op == GGML_OP_MUL_MAT && ggml_mul_mat_is_batch_invariant(n0)) {
++        x_in = n0->src[1];
++    } else {
++        return 0;
++    }
++    const int     m  = j;
++    ggml_tensor * mm = node(m);
++    if (!ggml_cuda_mmv_bi_supported(mm)) {
++        return 0;
++    }
++
++    // Epilogue.
++    int           last = m;
++    ggml_tensor * prev = mm;
++    auto          next = [&](ggml_op op) -> ggml_tensor * {
++        ggml_tensor * t = node(last + 1);
++        if (!is_op(t, op) || !one_use(last) || !ggml_are_same_shape(t, mm) ||
++            (t->src[0] != prev && (op == GGML_OP_UNARY || t->src[1] != prev))) {
++            return nullptr;
++        }
++        return t;
++    };
++    if (ggml_tensor * t = next(GGML_OP_ADD)) {
++        const ggml_tensor * o = other(t, prev);
++        if (weight_vec(o, mm->ne[0])) {
++            f.bias = o;
++            prev   = t;
++            ++last;
++            if (ggml_tensor * u = next(GGML_OP_UNARY); u && act_of(u) >= 0) {
++                f.act = act_of(u);
++                prev  = u;
++                ++last;
++            } else if (ggml_tensor * g = next(GGML_OP_MUL); g && computed(other(g, prev), mm)) {
++                const ggml_tensor * gate = other(g, prev);
++                ggml_tensor *       save = prev;
++                prev                     = g;
++                ++last;
++                ggml_tensor * r = next(GGML_OP_ADD);
++                if (r && computed(other(r, prev), mm)) {
++                    f.gate = gate;
++                    f.res  = other(r, prev);
++                    prev   = r;
++                    ++last;
++                } else {
++                    prev = save;  // gate without residual: stop at the bias
++                    --last;
++                }
++            } else if (ggml_tensor * r = next(GGML_OP_ADD); r && computed(other(r, prev), mm)) {
++                f.res = other(r, prev);
++                prev  = r;
++                ++last;
++            }
++        } else if (computed(o, mm)) {
++            f.res = o;
++            prev  = t;
++            ++last;
++        }
++    } else if (ggml_tensor * u = next(GGML_OP_UNARY); u && act_of(u) >= 0) {
++        f.act = act_of(u);
++        prev  = u;
++        ++last;
++    }
++    if (last == i || !ggml_cuda_mmv_bi_fusion_supported(f)) {
++        return 0;  // a plain product: the MUL_MAT op itself runs it
++    }
++    ggml_tensor * dst = node(last);
++    if (!ggml_cuda_mmv_bi_columns_ok(dst)) {
++        return 0;
++    }
++    // Other blocks write outputs while a block still stages its inputs: dst must not overlap
++    // anything the kernel reads (a residual may only be dst itself, read and written per element).
++    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
++        if (!b) {
++            return false;
++        }
++        const char *a0 = (const char *) a->data, *b0 = (const char *) b->data;
++        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
++    };
++    if (overlaps(dst, x_in) || overlaps(dst, mm->src[0]) || overlaps(dst, f.mod_scale) ||
++        overlaps(dst, f.mod_shift) || overlaps(dst, f.gate) || (overlaps(dst, f.res) && dst->data != f.res->data)) {
++        return 0;
++    }
++    ggml_cuda_mul_mat_bi_fused(ctx, mm->src[0], x_in, f, dst);
++    return last - i;
++}
++
+ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+ 
+     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+@@ -4005,6 +4188,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+     }
+ 
+     ggml_tensor * node = cgraph->nodes[i];
++    if (node->op == GGML_OP_NORM || ggml_mul_mat_is_batch_invariant(node)) {
++        if (const int n = ggml_cuda_try_fuse_mmv_bi(*cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
+     if (ggml_mul_mat_is_batch_invariant(node)) {
+         // the matmul fusions below would replace the batch-invariant kernel
+         return 0;
+diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
+index fa58551452d33c3b90a01b9b10ba46202908b22d..dc6eafd206bd5b90a7c8660f6c07f0ef90460e2f 100644
+--- a/ggml/src/ggml-cuda/mmv-bi.cu
++++ b/ggml/src/ggml-cuda/mmv-bi.cu
+@@ -11,8 +11,12 @@
+ // number of rows a warp computes in turn, nor the column count changes that sequence, so a
+ // column's output does not depend on the batch. Activations stay F32 (no q8_1 quantization).
+ //
+-// The arithmetic matches the GEMV of Phonon's CUDA flow step (flow_step_cuda.cu), so a ggml graph
+-// built from these products reproduces that step bit for bit where the surrounding ops agree.
++// Fused forms (ggml_cuda_mul_mat_bi_fused) add a per-column prologue while staging (LayerNorm,
++// then an adaLN modulation) and an epilogue (bias, activation, gate, residual). Both are
++// per-column too, and the prologue and epilogue kinds are template parameters (runtime branches
++// in the unrolled column loop cost occupancy).
++//
++// The dot products follow the GEMV of Phonon's CUDA flow step (flow_step_cuda.cu).
+ #include "mmv-bi.cuh"
+ 
+ namespace {
+@@ -25,12 +29,32 @@ constexpr int kQ8Block  = 32;
+ constexpr int kQ8Bytes  = 34;  // half scale + 32 int8
+ 
+ enum { W_F32 = 0, W_F16 = 1, W_Q8 = 2 };
++enum { PRO_NONE = 0, PRO_LN = 1, PRO_LN_MOD = 2 };
++enum {
++    EPI_STORE          = 0,
++    EPI_BIAS           = 1,
++    EPI_BIAS_GELU      = 2,
++    EPI_BIAS_SILU      = 3,
++    EPI_RES            = 4,
++    EPI_GELU           = 5,
++    EPI_SILU           = 6,
++    EPI_BIAS_RES       = 7,
++    EPI_BIAS_GATE_RES  = 8,
++};
++
++struct col {  // F32 columns at p + c * stride (bytes)
++    const char * p;
++    size_t       stride;
++
++    __device__ __forceinline__ const float * operator[](int c) const {
++        return (const float *) (p + (size_t) c * stride);
++    }
++};
+ 
+ struct BiArgs {
+     const char * w;  // row r at w + r * row_bytes
+     size_t       row_bytes;
+-    const char * x;  // column c at x + c * x_stride (bytes), F32
+-    size_t       x_stride;
++    col          x;
+     char *       y;  // column c at y + c * y_stride (bytes), F32
+     size_t       y_stride;
+     int          in;
+@@ -38,8 +62,93 @@ struct BiArgs {
+     int          n;      // columns
+     int          lanes;  // lanes per row (power of two <= 32)
+     int          rows_per_warp;
++    const float * ln_w;  // prologue (may be null)
++    const float * ln_b;
++    float         eps;
++    col           mod_scale, mod_shift;
++    const float * bias;  // epilogue
++    col           gate, res;
+ };
+ 
++__device__ __forceinline__ float gelu_erf(float v) {
++    return 0.5f * v * (1.0f + erff(v * 0.70710678118654752440084436210484f));
++}
++
++__device__ __forceinline__ float silu(float v) {
++    return v / (1.0f + expf(-v));
++}
++
++__device__ __forceinline__ float2 block_sum2(float a, float b, float * red) {
++    for (int o = 16; o > 0; o >>= 1) {
++        a += __shfl_xor_sync(0xffffffffu, a, o);
++        b += __shfl_xor_sync(0xffffffffu, b, o);
++    }
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    __syncthreads();
++    if (lane == 0) {
++        red[warp]          = a;
++        red[kWarps + warp] = b;
++    }
++    __syncthreads();
++    float2 r = make_float2(0.0f, 0.0f);
++    for (int i = 0; i < kWarps; ++i) {
++        r.x += red[i];
++        r.y += red[kWarps + i];
++    }
++    return r;
++}
++
++// Prologue of one staged column c in place (every block of the launch does this for its columns).
++template <int PRO>
++__device__ void prologue(const BiArgs & a, float * xs, float * red, int c) {
++    const int tid = threadIdx.x;
++    float     s = 0.0f, q = 0.0f;
++    for (int i = tid; i < a.in; i += kThreads) {
++        s += xs[i];
++        q += xs[i] * xs[i];
++    }
++    const float2  sq    = block_sum2(s, q, red);
++    const float   mean  = sq.x / a.in;
++    const float   inv   = rsqrtf(fmaxf(sq.y / a.in - mean * mean, 0.0f) + a.eps);
++    const float * scale = PRO == PRO_LN_MOD ? a.mod_scale[c] : nullptr;
++    const float * shift = PRO == PRO_LN_MOD ? a.mod_shift[c] : nullptr;
++    for (int i = tid; i < a.in; i += kThreads) {
++        float v = __fmul_rn(xs[i] - mean, inv);
++        if (a.ln_w) {
++            v = __fmul_rn(v, a.ln_w[i]);
++        }
++        if (a.ln_b) {
++            v = __fadd_rn(v, a.ln_b[i]);
++        }
++        if (PRO == PRO_LN_MOD) {
++            v = __fadd_rn(__fmul_rn(v, scale[i]), shift[i]);
++        }
++        xs[i] = v;
++    }
++}
++
++// Each epilogue step rounds separately, as the unfused ops would.
++template <int EPI>
++__device__ __forceinline__ float epilogue(const BiArgs & a, float acc, int row, int c) {
++    float v = acc;
++    if (EPI == EPI_BIAS || EPI == EPI_BIAS_GELU || EPI == EPI_BIAS_SILU || EPI == EPI_BIAS_RES ||
++        EPI == EPI_BIAS_GATE_RES) {
++        v = __fadd_rn(v, a.bias[row]);
++    }
++    if (EPI == EPI_BIAS_GELU || EPI == EPI_GELU) {
++        v = gelu_erf(v);
++    } else if (EPI == EPI_BIAS_SILU || EPI == EPI_SILU) {
++        v = silu(v);
++    }
++    if (EPI == EPI_BIAS_GATE_RES) {
++        v = __fmul_rn(v, a.gate[c][row]);
++    }
++    if (EPI == EPI_RES || EPI == EPI_BIAS_RES || EPI == EPI_BIAS_GATE_RES) {
++        v = __fadd_rn(a.res[c][row], v);
++    }
++    return v;
++}
++
+ template <int WT, int G>
+ __device__ __forceinline__ void row_dot(const BiArgs & a, const float * xs, int row, int sub, float (&acc)[G]) {
+     const char * base = a.w + (size_t) row * a.row_bytes;
+@@ -86,7 +195,7 @@ __device__ __forceinline__ void row_dot(const BiArgs & a, const float * xs, int
+     }
+ }
+ 
+-template <int WT, int G>
++template <int WT, int G, int EPI>
+ __device__ __forceinline__ void one_row(const BiArgs & a, const float * xs, int c0, int ng, int row, int sub) {
+     float acc[G];
+ #pragma unroll
+@@ -106,33 +215,38 @@ __device__ __forceinline__ void one_row(const BiArgs & a, const float * xs, int
+ #pragma unroll
+         for (int g = 0; g < G; ++g) {
+             if (g < ng) {
+-                ((float *) (a.y + (size_t) (c0 + g) * a.y_stride))[row] = acc[g];
++                ((float *) (a.y + (size_t) (c0 + g) * a.y_stride))[row] = epilogue<EPI>(a, acc[g], row, c0 + g);
+             }
+         }
+     }
+ }
+ 
+-template <int WT, int G>
++template <int WT, int G, int PRO, int EPI>
+ __global__ void __launch_bounds__(kThreads) mmv_bi_kernel(BiArgs a) {
+     extern __shared__ float4 dyn_smem[];
+-    float *   xs = reinterpret_cast<float *>(dyn_smem);
+-    const int c0 = blockIdx.y * G;
++    float *          xs = reinterpret_cast<float *>(dyn_smem);
++    __shared__ float red[2 * kWarps];
++    const int        c0 = blockIdx.y * G;
+     if (c0 >= a.n) {
+         return;
+     }
+     const int ng = min(G, a.n - c0);
+     for (int g = 0; g < ng; ++g) {
+-        const float * x = (const float *) (a.x + (size_t) (c0 + g) * a.x_stride);
++        const float * x = a.x[c0 + g];
+         for (int i = threadIdx.x; i < a.in; i += kThreads) {
+             xs[g * a.in + i] = x[i];
+         }
++        if (PRO != PRO_NONE) {
++            __syncthreads();
++            prologue<PRO>(a, xs + g * a.in, red, c0 + g);
++        }
+     }
+     __syncthreads();
+     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+     const int sub = lane % a.lanes, slot = lane / a.lanes;
+     for (int rr = 0; rr < a.rows_per_warp; ++rr) {
+         const int row = ((blockIdx.x * kWarps + warp) * a.rows_per_warp + rr) * (32 / a.lanes) + slot;
+-        one_row<WT, G>(a, xs, c0, ng, row, sub);
++        one_row<WT, G, EPI>(a, xs, c0, ng, row, sub);
+     }
+ }
+ 
+@@ -165,24 +279,79 @@ bool flat_columns(const ggml_tensor * t, size_t & stride) {
+            t->nb[3] == t->ne[2] * t->nb[2];
+ }
+ 
+-template <int WT>
++col col_of(const ggml_tensor * t) {
++    col c{ nullptr, 0 };
++    if (t) {
++        c.p = (const char *) t->data;
++        flat_columns(t, c.stride);
++    }
++    return c;
++}
++
++int pro_of(const ggml_cuda_mmv_bi_fusion & f) {
++    return f.mod_scale ? PRO_LN_MOD : f.ln ? PRO_LN : PRO_NONE;
++}
++
++// -1 when the combination has no kernel.
++int epi_of(const ggml_cuda_mmv_bi_fusion & f) {
++    const bool gelu = f.act == GGML_UNARY_OP_GELU_ERF, silu = f.act == GGML_UNARY_OP_SILU;
++    if (f.act >= 0 && !gelu && !silu) {
++        return -1;
++    }
++    if (f.gate) {
++        return f.bias && f.res && f.act < 0 ? EPI_BIAS_GATE_RES : -1;
++    }
++    if (f.res) {
++        return f.act >= 0 ? -1 : f.bias ? EPI_BIAS_RES : EPI_RES;
++    }
++    if (f.bias) {
++        return gelu ? EPI_BIAS_GELU : silu ? EPI_BIAS_SILU : EPI_BIAS;
++    }
++    return gelu ? EPI_GELU : silu ? EPI_SILU : EPI_STORE;
++}
++
++template <int WT, int PRO, int EPI>
+ void launch(const BiArgs & a, int g, dim3 grid, size_t smem, cudaStream_t stream) {
+     switch (g) {
+         case 1:
+-            mmv_bi_kernel<WT, 1><<<grid, kThreads, smem, stream>>>(a);
++            mmv_bi_kernel<WT, 1, PRO, EPI><<<grid, kThreads, smem, stream>>>(a);
+             break;
+         case 2:
+-            mmv_bi_kernel<WT, 2><<<grid, kThreads, smem, stream>>>(a);
++            mmv_bi_kernel<WT, 2, PRO, EPI><<<grid, kThreads, smem, stream>>>(a);
+             break;
+         case 4:
+-            mmv_bi_kernel<WT, 4><<<grid, kThreads, smem, stream>>>(a);
++            mmv_bi_kernel<WT, 4, PRO, EPI><<<grid, kThreads, smem, stream>>>(a);
+             break;
+         default:
+-            mmv_bi_kernel<WT, 8><<<grid, kThreads, smem, stream>>>(a);
++            mmv_bi_kernel<WT, 8, PRO, EPI><<<grid, kThreads, smem, stream>>>(a);
+             break;
+     }
+ }
+ 
++template <int WT, int PRO>
++void launch(const BiArgs & a, int g, dim3 grid, size_t smem, cudaStream_t stream, int epi) {
++    switch (epi) {
++        case EPI_BIAS:          launch<WT, PRO, EPI_BIAS>(a, g, grid, smem, stream); break;
++        case EPI_BIAS_GELU:     launch<WT, PRO, EPI_BIAS_GELU>(a, g, grid, smem, stream); break;
++        case EPI_BIAS_SILU:     launch<WT, PRO, EPI_BIAS_SILU>(a, g, grid, smem, stream); break;
++        case EPI_RES:           launch<WT, PRO, EPI_RES>(a, g, grid, smem, stream); break;
++        case EPI_GELU:          launch<WT, PRO, EPI_GELU>(a, g, grid, smem, stream); break;
++        case EPI_SILU:          launch<WT, PRO, EPI_SILU>(a, g, grid, smem, stream); break;
++        case EPI_BIAS_RES:      launch<WT, PRO, EPI_BIAS_RES>(a, g, grid, smem, stream); break;
++        case EPI_BIAS_GATE_RES: launch<WT, PRO, EPI_BIAS_GATE_RES>(a, g, grid, smem, stream); break;
++        default:                launch<WT, PRO, EPI_STORE>(a, g, grid, smem, stream); break;
++    }
++}
++
++template <int WT>
++void launch(const BiArgs & a, int g, dim3 grid, size_t smem, cudaStream_t stream, int pro, int epi) {
++    switch (pro) {
++        case PRO_LN:     launch<WT, PRO_LN>(a, g, grid, smem, stream, epi); break;
++        case PRO_LN_MOD: launch<WT, PRO_LN_MOD>(a, g, grid, smem, stream, epi); break;
++        default:         launch<WT, PRO_NONE>(a, g, grid, smem, stream, epi); break;
++    }
++}
++
+ }  // namespace
+ 
+ bool ggml_cuda_mmv_bi_supported(const ggml_tensor * dst) {
+@@ -208,19 +377,44 @@ bool ggml_cuda_mmv_bi_supported(const ggml_tensor * dst) {
+     return ggml_nrows(src1) <= (int64_t) 65535 * kMaxGroup && src0->ne[1] <= INT_MAX;
+ }
+ 
++bool ggml_cuda_mmv_bi_fusion_supported(const ggml_cuda_mmv_bi_fusion & f) {
++    if (f.mod_scale && (!f.ln || !f.mod_shift)) {
++        return false;
++    }
++    return epi_of(f) >= 0;
++}
++
++bool ggml_cuda_mmv_bi_columns_ok(const ggml_tensor * t) {
++    size_t stride;
++    return t->type == GGML_TYPE_F32 && flat_columns(t, stride) && stride % 4 == 0;
++}
++
+ void ggml_cuda_mul_mat_bi(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                           ggml_tensor * dst) {
+     GGML_ASSERT(ggml_cuda_mmv_bi_supported(dst));
++    ggml_cuda_mul_mat_bi_fused(ctx, src0, src1, ggml_cuda_mmv_bi_fusion{}, dst);
++}
++
++void ggml_cuda_mul_mat_bi_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++                                const ggml_cuda_mmv_bi_fusion & f, ggml_tensor * dst) {
++    GGML_ASSERT(ggml_cuda_mmv_bi_fusion_supported(f));
+     BiArgs a{};
+     a.w         = (const char *) src0->data;
+     a.row_bytes = src0->nb[1];
+-    a.x         = (const char *) src1->data;
++    a.x         = col_of(src1);
+     a.y         = (char *) dst->data;
+-    flat_columns(src1, a.x_stride);
+     flat_columns(dst, a.y_stride);
+-    a.in    = (int) src0->ne[0];
+-    a.out   = (int) src0->ne[1];
+-    a.n     = (int) ggml_nrows(src1);
++    a.ln_w      = f.ln_w ? (const float *) f.ln_w->data : nullptr;
++    a.ln_b      = f.ln_b ? (const float *) f.ln_b->data : nullptr;
++    a.eps       = f.eps;
++    a.mod_scale = col_of(f.mod_scale);
++    a.mod_shift = col_of(f.mod_shift);
++    a.bias      = f.bias ? (const float *) f.bias->data : nullptr;
++    a.gate      = col_of(f.gate);
++    a.res       = col_of(f.res);
++    a.in        = (int) src0->ne[0];
++    a.out       = (int) src0->ne[1];
++    a.n         = (int) ggml_nrows(src1);
+     const int wt    = wtype_of(src0->type);
+     const int units = wt == W_Q8 ? a.in / 4 : (wt == W_F16 ? a.in / 2 : a.in);
+     a.lanes         = 32;
+@@ -246,15 +440,16 @@ void ggml_cuda_mul_mat_bi(ggml_backend_cuda_context & ctx, const ggml_tensor * s
+     const dim3   grid((a.out + rows_per_block - 1) / rows_per_block, groups);
+     const size_t smem   = (size_t) g * a.in * sizeof(float);
+     cudaStream_t stream = ctx.stream();
++    const int    pro = pro_of(f), epi = epi_of(f);
+     switch (wt) {
+         case W_Q8:
+-            launch<W_Q8>(a, g, grid, smem, stream);
++            launch<W_Q8>(a, g, grid, smem, stream, pro, epi);
+             break;
+         case W_F16:
+-            launch<W_F16>(a, g, grid, smem, stream);
++            launch<W_F16>(a, g, grid, smem, stream, pro, epi);
+             break;
+         default:
+-            launch<W_F32>(a, g, grid, smem, stream);
++            launch<W_F32>(a, g, grid, smem, stream, pro, epi);
+             break;
+     }
+     CUDA_CHECK(cudaGetLastError());
+diff --git a/ggml/src/ggml-cuda/mmv-bi.cuh b/ggml/src/ggml-cuda/mmv-bi.cuh
+index 8b324b65ca4b5269860db2cef20d065d60d486fe..6b9a6576e21d1234732e4c98cb8b8e90fe457ec6 100644
+--- a/ggml/src/ggml-cuda/mmv-bi.cuh
++++ b/ggml/src/ggml-cuda/mmv-bi.cuh
+@@ -13,3 +13,31 @@ bool ggml_cuda_mmv_bi_supported(const ggml_tensor * dst);
+ 
+ void ggml_cuda_mul_mat_bi(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                           ggml_tensor * dst);
++
++// Prologue and epilogue fused into the product (all optional):
++//   x'[k, c] = src1[k, c], or with ln: LayerNorm(src1[:, c])[k] * ln_w[k] + ln_b[k],
++//              then with mod_scale: x'[k, c] * mod_scale[k, c] + mod_shift[k, c];
++//   v[r, c]  = sum_k src0[k, r] * x'[k, c] (+ bias[r]), then act(v) or * gate[r, c], then + res[r, c].
++struct ggml_cuda_mmv_bi_fusion {
++    bool                ln        = false;
++    const ggml_tensor * ln_w      = nullptr;  // F32 [ne00], may be null
++    const ggml_tensor * ln_b      = nullptr;  // F32 [ne00], may be null
++    float               eps       = 0.0f;
++    const ggml_tensor * mod_scale = nullptr;  // F32, src1's shape (needs ln)
++    const ggml_tensor * mod_shift = nullptr;  // F32, src1's shape (with mod_scale)
++    const ggml_tensor * bias      = nullptr;  // F32 [ne01]
++    int                 act       = -1;       // ggml_unary_op: GELU_ERF or SILU, -1 none
++    const ggml_tensor * gate      = nullptr;  // F32, dst's shape (with bias and res)
++    const ggml_tensor * res       = nullptr;  // F32, dst's shape
++};
++
++// True when the kernel has this combination of prologue and epilogue.
++bool ggml_cuda_mmv_bi_fusion_supported(const ggml_cuda_mmv_bi_fusion & f);
++
++// True when t is F32 with evenly spaced columns (a valid operand or dst of the fused product).
++bool ggml_cuda_mmv_bi_columns_ok(const ggml_tensor * t);
++
++// src0, src1 as for ggml_cuda_mul_mat_bi (the MUL_MAT node must pass ggml_cuda_mmv_bi_supported);
++// dst is the last fused node.
++void ggml_cuda_mul_mat_bi_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
++                                const ggml_cuda_mmv_bi_fusion & f, ggml_tensor * dst);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7baed34f51f9bebddc52db4e73540e4df47a6d63..33d8c38b163e3d319e68534597c1384d11954a2a 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4176,12 +4176,15 @@ struct test_mul_mat_add : public test_case {
+     }
+ };
+ 
+-// Batch-invariant MUL_MAT (ggml_mul_mat_set_batch_invariant), followed by a bias add that the
+-// matmul fusions must leave alone. x can be a strided view (columns spaced wider than k).
++// Batch-invariant MUL_MAT (ggml_mul_mat_set_batch_invariant) in the graph patterns ggml-cuda
++// fuses into it: 0: product + bias input (not a weight: stays unfused); 1: + residual;
++// 2: GELU; 3: LayerNorm -> * scale + shift (per-column) -> product + residual. x can be a
++// strided view (columns spaced wider than k).
+ struct test_mul_mat_bi : public test_case {
+     const ggml_type type_w;
+     const int64_t m, n, k, b;  // w [k, m], x [k, n, b]
+     const int64_t pad;         // extra elements between columns of x
++    const int mode;
+ 
+     std::string op_desc(ggml_tensor * t) override {
+         GGML_UNUSED(t);
+@@ -4193,12 +4196,12 @@ struct test_mul_mat_bi : public test_case {
+     double max_nmse_err() override { return 5e-4; }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR6(type_w, m, n, k, b, pad);
++        return VARS_TO_STR7(type_w, m, n, k, b, pad, mode);
+     }
+ 
+     test_mul_mat_bi(ggml_type type_w = GGML_TYPE_Q8_0, int64_t m = 512, int64_t n = 8, int64_t k = 512,
+-            int64_t b = 1, int64_t pad = 0)
+-        : type_w(type_w), m(m), n(n), k(k), b(b), pad(pad) {}
++            int64_t b = 1, int64_t pad = 0, int mode = 0)
++        : type_w(type_w), m(m), n(n), k(k), b(b), pad(pad), mode(mode) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, k, m);
+@@ -4206,12 +4209,32 @@ struct test_mul_mat_bi : public test_case {
+         ggml_tensor * xs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k + pad, n, b);
+         ggml_set_name(xs, "xs");
+         ggml_tensor * x = pad ? ggml_view_3d(ctx, xs, k, n, b, xs->nb[1], xs->nb[2], 0) : xs;
+-        ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+-        ggml_set_name(bias, "bias");
++        if (mode == 3) {
++            // computed per-column modulation, as an adaLN head: scale/shift are views of one tensor
++            ggml_tensor * ada = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * k, n, b);
++            ggml_set_name(ada, "ada");
++            ggml_tensor * ad = ggml_scale(ctx, ada, 0.5f);
++            ggml_tensor * scale = ggml_view_3d(ctx, ad, k, n, b, ad->nb[1], ad->nb[2], 0);
++            ggml_tensor * shift = ggml_view_3d(ctx, ad, k, n, b, ad->nb[1], ad->nb[2], k * sizeof(float));
++            // operand order puts the views ahead of the norm in the graph, so norm, mul, add and
++            // the product are consecutive nodes (as the fusion needs)
++            x = ggml_add(ctx, shift, ggml_mul(ctx, scale, ggml_norm(ctx, ggml_scale(ctx, x, 1.0f), 1e-6f)));
++        }
+         ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+         ggml_mul_mat_set_batch_invariant(mm);
+         ggml_set_name(mm, "mm");
+-        ggml_tensor * out = ggml_add(ctx, mm, bias);
++        ggml_tensor * out;
++        if (mode == 0) {
++            ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
++            ggml_set_name(bias, "bias");
++            out = ggml_add(ctx, mm, bias);
++        } else if (mode == 2) {
++            out = ggml_gelu_erf(ctx, mm);
++        } else {
++            ggml_tensor * r0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m, n, b);
++            ggml_set_name(r0, "r0");
++            out = ggml_add(ctx, ggml_scale(ctx, r0, 0.5f), mm);  // a computed residual
++        }
+         ggml_set_name(out, "out");
+         return out;
+     }
+@@ -11191,6 +11214,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_bi(tw, 64, 9, 64));         // short rows
+         test_cases.emplace_back(new test_mul_mat_bi(tw, 512, 6, 512, 1, 64)); // strided x
+         test_cases.emplace_back(new test_mul_mat_bi(tw, 512, 4, 512, 3));    // 3-D x
++        for (int mode : { 1, 2, 3 }) {                                      // fused forms
++            for (int64_t n : { 1, 13 }) {
++                test_cases.emplace_back(new test_mul_mat_bi(tw, 512, n, 512, 1, 0, mode));
++            }
++        }
+     }
+ 
+     return test_cases;

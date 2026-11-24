@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -244,6 +246,38 @@ overlap_add_kernel(
         }
     }
 }
+// As overlap_add_kernel, 8 channels (16 bytes) per thread over a flat (column, channel-group)
+// range: no idle threads when h / 2 is not a multiple of the block size. Same arithmetic.
+__global__ void
+overlap_add_v8_kernel(
+    const __half* Z, const __half* carry, const int* slots, const float* bias, int Cout, int h,
+    int T, int n, __half* x, __half* xr, int Hr) {
+    const int sT = T * (h / Cout), h8 = h / 8;
+    const size_t total = (size_t)n * T * h8;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const int col = (int)(i / h8), e = (int)(i - (size_t)col * h8) * 8;
+        const int b = col / T, t = col - b * T;
+        const uint4 zv = *(const uint4*)(Z + (size_t)col * 2 * h + e);
+        const uint4 pw = t ? *(const uint4*)(Z + (size_t)(col - 1) * 2 * h + h + e)
+                           : *(const uint4*)(carry + (size_t)slots[b] * h + e);
+        const __half2* zh = (const __half2*)&zv;
+        const __half2* ph = (const __half2*)&pw;
+        uint4 xw, ew;
+        __half2* xh = (__half2*)&xw;
+        __half2* eh = (__half2*)&ew;
+        const int c0 = e % Cout;  // 8 channels never straddle a step (Cout % 8 == 0)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float2 a = __half22float2(zh[q]), p = __half22float2(ph[q]);
+            const float v0 = a.x + p.x + bias[c0 + 2 * q], v1 = a.y + p.y + bias[c0 + 2 * q + 1];
+            xh[q] = __floats2half2_rn(v0, v1);
+            eh[q] = __floats2half2_rn(elu(v0), elu(v1));
+        }
+        *(uint4*)(x + (size_t)col * h + e) = xw;
+        *(uint4*)(xr + ((size_t)b * (Hr + sT) + Hr) * Cout + (size_t)t * h + e) = ew;
+    }
+}
 __global__ void
 save_carry_kernel(__half* carry, const __half* Z, const int* slots, int h, int T, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n * h; i += gridDim.x * blockDim.x) {
@@ -282,6 +316,313 @@ __launch_bounds__(256)
             }
             pcm[(size_t)b * T + t] = acc;
         }
+    }
+}
+
+
+// ---- Fused last stage (PHONON_SEANET_FUSE, default on). One block per (stream, 128 output steps):
+// overlap-add + bias -> ELU -> r1 (k 3, 64 -> 32) + bias -> ELU -> r2 (1x1, 32 -> 64) + bias +
+// residual -> ELU -> final conv (k 3, 64 -> 1) -> PCM, all in shared memory. Replaces
+// overlap_add, two conv_gemm launches, final_conv and the history gathers/scatters of the stage,
+// and their HBM round trips. Bit-identical to the unfused kernels by construction: the same
+// tensor-core tiles (16 x 16 x 16) in the same K order as conv_gemm_kernel, the same F16 roundings
+// of every intermediate, the same final-conv loop.
+//
+// PHONON_SEANET_FUSE=2 (opt-in) also folds in the stage's up conv (128 -> 512, the transposed
+// conv's two taps): the block computes the Z rows it needs (r0 - 2 .. r0 + L/4 - 1) on tensor
+// cores from the stage input, with conv_gemm_kernel's tiles, K order and F16 rounding, so Z never
+// goes to HBM; the last tile writes the new carry. =1 (default) reads Z from the up conv's
+// conv_gemm.
+//
+// Window rows: XE / XS hold ELU(x) / x for steps t0 - 4 .. t0 + L - 1 (row i = step t0 - 4 + i);
+// r1 / r2 run for 144 columns n = steps t0 - 2 + n (the first L + 2 are used); YE holds ELU(y) for
+// steps t0 - 2 + n (it reuses XE's memory once r1 is done). The 4-step halo before t0 is one input
+// row of Z, recomputed here; tile 0 takes the 2-step histories from hin instead.
+// 120 output steps per block: the up conv then needs 30 + 2 Z rows (2 tensor-core column tiles)
+// and r1 / r2 run 128 columns; 120 divides the 1920 steps of a frame.
+constexpr int kFL = 120;
+constexpr int kFC = 64, kFR = 32;              // stage channels, r1 channels
+constexpr int kFN = (kFL + 2 + 15) / 16 * 16;  // r1 / r2 columns (L + 2, rounded up to 16)
+constexpr int kFRows = kFN + 2;                // window rows read by the k = 3 tiles
+constexpr int kFR1 = kFR + 8;                  // r1 output row stride
+constexpr int kFW1 = 3 * kFC + 8;              // r1 weight row stride (halves)
+constexpr int kFW2 = kFR + 8;                  // r2 weight row stride
+// ELU(x) window row stride: a multiple of 16 halves (tensor-core tiles start at any row, 32-byte
+// aligned), padded so the 8 rows of a tile phase do not all hit the same banks. The r1 tiles
+// read it tap by tap (rows n + tap), in the same K order as the im2col (tap * 64 + channel).
+constexpr int kFX = kFC + 16;
+// ELU(y) row stride for the final conv: an odd number of 32-bit words, so the 32 lanes (one
+// output step each) read 32 different banks.
+constexpr int kFY = kFC + 2;
+constexpr int kFUpIn = 128;                     // up conv input channels
+constexpr int kFZ = 2 * 4 * kFC;                // Z row: both taps, 4 steps x 64 channels
+constexpr int kFZRows = kFL / 4 + 2;            // Z rows a block needs (2 rows of halo)
+constexpr int kFZN = (kFZRows + 15) / 16 * 16;  // up conv columns
+constexpr int kFZL = kFZ + 8;                   // Z row stride in shared memory
+constexpr int kFEL = kFUpIn + 8;          // up conv input row stride (17 x 16 bytes: no conflicts)
+constexpr int kFHin = 4 * kFC + kFZ / 2;  // per stream: r1 history, final history, carry
+// Region 0 holds Z during the up conv and overlap-add, then the r1 / r2 weights and r1 outputs.
+constexpr int kFR0 = std::max(kFZRows * kFZL, kFR* kFW1 + kFC * kFW2 + kFN * kFR1);
+constexpr int kFWup = 64;  // up conv weight rows staged per chunk
+static_assert(
+    kFZN * kFEL + kFWup * kFEL <= kFRows * kFX + kFRows * kFC,
+    "the up conv input and a weight chunk fit in the XE / XS windows");
+static_assert(kFZN / 16 * (kFWup / 16) == 8, "one up conv tile per warp and chunk");
+constexpr size_t kFusedSmem = (size_t)(kFR0 + kFRows * kFX + kFRows * kFC) * sizeof(__half) +
+                              (size_t)8 * 256 * sizeof(float) +
+                              (size_t)(3 * kFC + kFR + kFC + kFC) * sizeof(float);
+
+// Per stream [r1 history 2 x 64 | final history 2 x 64 | carry 256] before the call: tile 0 reads
+// these while the last tile writes the new values.
+__global__ void
+gather_fused_hist_kernel(
+    __half* hin, const __half* hist_r1, const __half* hist_final, const __half* carry,
+    const int* slots, int n) {
+    constexpr int per = 2 * kFC, h = kFZ / 2;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n * kFHin;
+         i += gridDim.x * blockDim.x) {
+        const int b = i / kFHin, e = i - b * kFHin;
+        const size_t s = (size_t)slots[b];
+        hin[i] = e < per       ? hist_r1[s * per + e]
+                 : e < 2 * per ? hist_final[s * per + e - per]
+                               : carry[s * h + e - 2 * per];
+    }
+}
+
+struct FusedArgs {
+    const __half* Z;    // [n * T1][2h], h = 4 * 64 (FUSE=1)
+    const __half* E;    // up conv input [n * T1][128] (FUSE=2)
+    const __half* Wup;  // up conv weights [512][128] (FUSE=2)
+    __half* carry;      // per slot [h] (FUSE=2: written by the last tile)
+    const int* slots;
+    const float* up_b;  // [64]
+    const __half* W1;   // [64 (padded)][192]
+    const float* b1;    // [32]
+    const __half* W2;   // [64][32]
+    const float* b2;    // [64]
+    const float* wf;    // [3 * 64]: tap k at k * 64
+    float bf;
+    const __half* hin;   // per stream [kFHin]: gather_fused_hist_kernel
+    __half* hist_r1;     // per slot [2][64] (written by the last tile)
+    __half* hist_final;  // per slot [2][64]
+    int T1;              // input rows per stream
+    int T;               // output steps per stream (4 * T1, a multiple of kFL)
+    float* pcm;          // [n][T]
+};
+
+template <bool UP>
+__global__ void
+__launch_bounds__(256) seanet_tail_kernel(FusedArgs a) {
+    using namespace nvcuda;
+    extern __shared__ __align__(128) unsigned char smem[];
+    __half* R0 = (__half*)smem;
+    __half* Zs = R0;  // up conv output, row j = input row r0 - 2 + j (UP)
+    __half* W1s = R0;
+    __half* W2s = W1s + kFR * kFW1;
+    __half* R1 = W2s + kFC * kFW2;
+    __half* XE = R0 + kFR0;
+    __half* Es = XE;  // up conv input, row j = input row r0 - 2 + j (UP)
+    __half* XS = XE + kFRows * kFX;
+    float* Cs = (float*)(XS + kFRows * kFC);
+    float* wfs = Cs + 8 * 256;
+    float* b1s = wfs + 3 * kFC;
+    float* b2s = b1s + kFR;
+    float* ubs = b2s + kFC;
+    __half* YE = XE;
+    const int tiles = a.T / kFL;
+    const int b = blockIdx.x / tiles, tile = blockIdx.x - b * tiles, t0 = tile * kFL;
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int h = 4 * kFC;
+    for (int i = tid; i < 3 * kFC; i += 256) wfs[i] = a.wf[i];
+    for (int i = tid; i < kFR; i += 256) b1s[i] = a.b1[i];
+    for (int i = tid; i < kFC; i += 256) {
+        b2s[i] = a.b2[i];
+        ubs[i] = a.up_b[i];
+    }
+    const int r0 = t0 / 4;
+    float* cw = Cs + warp * 256;  // this warp's 16 x 16 tile, column n at cw + n * 16
+    if (UP) {
+        // Up conv input rows r0 - 2 .. r0 + L/4 - 1 (zero outside the call and past them).
+        for (int i = tid; i < kFZN * (kFUpIn / 8); i += 256) {
+            const int j = i / (kFUpIn / 8), k = (i - j * (kFUpIn / 8)) * 8, row = r0 - 2 + j;
+            *(uint4*)(Es + j * kFEL + k) =
+                j < kFZRows && row >= 0
+                    ? *(const uint4*)(a.E + ((size_t)b * a.T1 + row) * kFUpIn + k)
+                    : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+        // Z = Wup e as conv_gemm_kernel computes it: K ascending in 16-wide steps, F16 output.
+        // The weights go through shared memory 64 rows at a time (after Es, in the XE / XS
+        // windows): coalesced 16-byte loads, then conflict-free tile loads. One tile per warp.
+        __half* Ws = Es + kFZN * kFEL;
+        const int ot = warp % (kFWup / 16), nt = warp / (kFWup / 16);
+        for (int o0 = 0; o0 < kFZ; o0 += kFWup) {
+            for (int i = tid; i < kFWup * (kFUpIn / 8); i += 256) {
+                const int r = i / (kFUpIn / 8), k = (i - r * (kFUpIn / 8)) * 8;
+                *(uint4*)(Ws + r * kFEL + k) =
+                    *(const uint4*)(a.Wup + (size_t)(o0 + r) * kFUpIn + k);
+            }
+            __syncthreads();
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+            for (int k = 0; k < kFUpIn; k += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, Ws + ot * 16 * kFEL + k, kFEL);
+                wmma::load_matrix_sync(fb, Es + nt * 16 * kFEL + k, kFEL);
+                wmma::mma_sync(acc, fa, fb, acc);
+            }
+            wmma::store_matrix_sync(cw, acc, 16, wmma::mem_col_major);
+            __syncwarp();
+            for (int q = lane; q < 256; q += 32) {
+                const int j = nt * 16 + q / 16;
+                if (j < kFZRows)
+                    Zs[j * kFZL + o0 + ot * 16 + q % 16] = __float2half_rn(cw[q]);
+            }
+            __syncthreads();  // the chunk is read before the next one overwrites it
+        }
+    }
+    __syncthreads();
+    // Overlap-add (as overlap_add_kernel): input rows r0 - 1 .. r0 + L/4 - 1 -> window rows 0..L+3.
+    const __half2 zero2 = __floats2half2_rn(0.0f, 0.0f);
+    // 8 channels (16 bytes) per thread and iteration; the arithmetic per element is unchanged.
+    for (int i = tid; i < (kFL / 4 + 1) * (h / 8); i += 256) {
+        const int rr = i / (h / 8), e8 = i - rr * (h / 8);
+        const int row = r0 - 1 + rr;  // input row
+        const int e = 8 * e8, j = e / kFC, c = e - j * kFC;
+        const int wrow = rr * 4 + j;  // window row
+        uint4 xw, ew;
+        __half2* xh = (__half2*)&xw;
+        __half2* eh = (__half2*)&ew;
+        if (row < 0) {
+            xw = make_uint4(0, 0, 0, 0);
+            ew = wrow >= 2 ? *(const uint4*)(a.hin + (size_t)b * kFHin + (wrow - 2) * kFC + c)
+                           : make_uint4(0, 0, 0, 0);
+        } else {
+            uint4 zv, pw;
+            if (UP) {
+                const int j = row - r0 + 2;
+                zv = *(const uint4*)(Zs + j * kFZL + e);
+                pw = row ? *(const uint4*)(Zs + (j - 1) * kFZL + h + e)
+                         : *(const uint4*)(a.hin + (size_t)b * kFHin + 4 * kFC + e);
+            } else {
+                const size_t col = (size_t)b * a.T1 + row;
+                zv = *(const uint4*)(a.Z + col * 2 * h + e);
+                pw = row ? *(const uint4*)(a.Z + (col - 1) * 2 * h + h + e)
+                         : *(const uint4*)(a.carry + (size_t)a.slots[b] * h + e);
+            }
+            const __half2* zh = (const __half2*)&zv;
+            const __half2* ph = (const __half2*)&pw;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float2 za = __half22float2(zh[q]), p = __half22float2(ph[q]);
+                const float v0 = za.x + p.x + ubs[c + 2 * q], v1 = za.y + p.y + ubs[c + 2 * q + 1];
+                xh[q] = __floats2half2_rn(v0, v1);
+                eh[q] = __floats2half2_rn(elu(v0), elu(v1));
+            }
+        }
+        *(uint4*)(XS + wrow * kFC + c) = xw;
+        *(uint4*)(XE + wrow * kFX + c) = ew;
+    }
+    for (int i = tid; i < (kFRows - (kFL + 4)) * kFC / 2; i += 256) {  // padding rows
+        const int r = kFL + 4 + i / (kFC / 2), c2 = i % (kFC / 2);
+        ((__half2*)(XE + r * kFX))[c2] = zero2;
+        ((__half2*)(XS + r * kFC))[c2] = zero2;
+    }
+    if (UP && tile == tiles - 1) {  // new carry: the second tap of the last input row
+        for (int i = tid; i < h; i += 256)
+            a.carry[(size_t)a.slots[b] * h + i] = Zs[(kFZRows - 1) * kFZL + h + i];
+    }
+    __syncthreads();  // Z is dead: region 0 takes the r1 / r2 weights
+    for (int i = tid; i < kFR * (3 * kFC / 8); i += 256) {
+        const int o = i / (3 * kFC / 8), k = (i - o * (3 * kFC / 8)) * 8;
+        *(uint4*)(W1s + o * kFW1 + k) = *(const uint4*)(a.W1 + (size_t)o * 3 * kFC + k);
+    }
+    for (int i = tid; i < kFC * (kFR / 8); i += 256) {
+        const int o = i / (kFR / 8), k = (i - o * (kFR / 8)) * 8;
+        *(uint4*)(W2s + o * kFW2 + k) = *(const uint4*)(a.W2 + (size_t)o * kFR + k);
+    }
+    if (tile == tiles - 1) {  // new r1 history: ELU(x) of the last 2 steps (window rows L+2, L+3)
+        for (int i = tid; i < 2 * kFC; i += 256)
+            a.hist_r1[(size_t)a.slots[b] * 2 * kFC + i] = XE[(kFL + 2 + i / kFC) * kFX + i % kFC];
+    }
+    __syncthreads();
+    // r1: [32 x 192] x im2col (column n = window rows n .. n + 2) -> ELU -> R1[n][o].
+    for (int tl = warp; tl < (kFR / 16) * (kFN / 16); tl += 8) {
+        const int ot = tl % (kFR / 16), nt = tl / (kFR / 16);
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+        for (int tap = 0; tap < 3; ++tap) {
+#pragma unroll
+            for (int c = 0; c < kFC; c += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, W1s + ot * 16 * kFW1 + tap * kFC + c, kFW1);
+                wmma::load_matrix_sync(fb, XE + (nt * 16 + tap) * kFX + c, kFX);
+                wmma::mma_sync(acc, fa, fb, acc);
+            }
+        }
+        wmma::store_matrix_sync(cw, acc, 16, wmma::mem_col_major);
+        __syncwarp();
+        for (int q = lane; q < 256; q += 32) {
+            const int nl = q / 16, ol = q % 16, o = ot * 16 + ol;
+            float v = cw[q];
+            v += b1s[o];
+            R1[(nt * 16 + nl) * kFR1 + o] = __float2half_rn(elu(v));
+        }
+        __syncwarp();
+    }
+    __syncthreads();  // XE is dead from here: YE takes its place
+    // r2: [64 x 32] x R1 + bias + x -> ELU -> YE[n][o].
+    for (int tl = warp; tl < (kFC / 16) * (kFN / 16); tl += 8) {
+        const int ot = tl % (kFC / 16), nt = tl / (kFC / 16);
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+        wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+        for (int k = 0; k < kFR; k += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, W2s + ot * 16 * kFW2 + k, kFW2);
+            wmma::load_matrix_sync(fb, R1 + nt * 16 * kFR1 + k, kFR1);
+            wmma::mma_sync(acc, fa, fb, acc);
+        }
+        wmma::store_matrix_sync(cw, acc, 16, wmma::mem_col_major);
+        __syncwarp();
+        for (int q = lane; q < 256; q += 32) {
+            const int nl = q / 16, ol = q % 16, o = ot * 16 + ol, n = nt * 16 + nl;
+            float v = cw[q];
+            v += b2s[o];
+            v += __half2float(XS[(n + 2) * kFC + o]);
+            YE[n * kFY + o] = __float2half_rn(elu(v));
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+    if (tile == 0) {  // ELU(y) of the 2 steps before the call: from the history
+        for (int i = tid; i < 2 * kFC; i += 256)
+            YE[(i / kFC) * kFY + i % kFC] = a.hin[(size_t)b * kFHin + 2 * kFC + i];
+        __syncthreads();
+    }
+    if (tile == tiles - 1) {  // new final-conv history: ELU(y) of the last 2 steps
+        for (int i = tid; i < 2 * kFC; i += 256)
+            a.hist_final[(size_t)a.slots[b] * 2 * kFC + i] = YE[(kFL + i / kFC) * kFY + i % kFC];
+    }
+    // Final conv (as final_conv_kernel<64, 3>): output step t0 + i reads YE rows i .. i + 2.
+    if (tid < kFL) {
+        float acc = a.bf;
+#pragma unroll
+        for (int tap = 0; tap < 3; ++tap) {
+            const __half2* s2 = (const __half2*)(YE + (tid + tap) * kFY);
+            const float* w = wfs + tap * kFC;
+#pragma unroll 8
+            for (int r = 0; r < kFC / 2; ++r) {
+                const float2 f = __half22float2(s2[r]);
+                acc += f.x * w[2 * r] + f.y * w[2 * r + 1];
+            }
+        }
+        a.pcm[(size_t)b * a.T + t0 + tid] = acc;
     }
 }
 
@@ -612,6 +953,25 @@ class Impl final : public MimiSeanetCuda {
         hist_final_ = arena((size_t)(df.k - 1) * df.cin);
         MIMI_CUDA_CHECK(cudaFuncSetAttribute(
             conv_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kConvSmem));
+        {
+            const Stage& ls = stages_.back();
+            const char* e = std::getenv("PHONON_SEANET_FUSE");
+            fuse_ = !(e && *e == '0') && ls.stride == 4 && ls.cout == kFC && ls.r1.cout == kFR &&
+                    ls.r1.k == 3 && ls.r2.cin == kFR && (max_steps_ * out_steps_) % kFL == 0;
+            // Opt-in: on H100 the folded up conv is no faster (each block re-stages the 128 KB of
+            // up conv weights, which costs about what the Z round trip through HBM saved).
+            fuse_up_ =
+                fuse_ && e && *e == '2' && ls.up.cin == kFUpIn && ls.up.k == 1 && ls.up.cout == kFZ;
+            if (fuse_) {
+                hin_ = alloc_h((size_t)n_slots_ * kFHin);
+                MIMI_CUDA_CHECK(cudaFuncSetAttribute(
+                    seanet_tail_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    (int)kFusedSmem));
+                MIMI_CUDA_CHECK(cudaFuncSetAttribute(
+                    seanet_tail_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    (int)kFusedSmem));
+            }
+        }
         if (transformer)
             init_transformer(m);
         MIMI_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -726,11 +1086,91 @@ class Impl final : public MimiSeanetCuda {
         for (size_t si = 0; si < stages_.size(); ++si) {
             const Stage& s = stages_[si];
             const int h = s.stride * s.cout, sT = s.stride * T;
+            const bool fused = fuse_ && si + 1 == stages_.size() && sT % kFL == 0;
+            const bool up_in = fused && fuse_up_;
             // Up conv: Z = W e (no bias), then overlap-add with the carry.
-            gemm(s.up, e_, T, T, n, nullptr, z_, nullptr, 0);
+            if (!up_in)
+                gemm(s.up, e_, T, T, n, nullptr, z_, nullptr, 0);
+            if (fused) {
+                // The whole last stage and the final conv in one kernel (seanet_tail_kernel).
+                gather_fused_hist_kernel<<<grid_for((size_t)n * kFHin), 256, 0, stream_>>>(
+                    hin_, s.hist, hist_final_, s.carry, slots_dev_, n);
+                FusedArgs fa;
+                fa.Z = z_;
+                fa.E = e_;
+                fa.Wup = s.up.W;
+                fa.carry = s.carry;
+                fa.slots = slots_dev_;
+                fa.up_b = s.up_b;
+                fa.W1 = s.r1.W;
+                fa.b1 = s.r1.b;
+                fa.W2 = s.r2.W;
+                fa.b2 = s.r2.b;
+                fa.wf = final_w_;
+                fa.bf = final_b_;
+                fa.hin = hin_;
+                fa.hist_r1 = s.hist;
+                fa.hist_final = hist_final_;
+                fa.T1 = T;
+                fa.T = sT;
+                fa.pcm = pcm_;
+                // PHONON_SEANET_CHECK=1: also run the unfused kernels from the same state and
+                // report the first difference (debug).
+                static const bool check = [] {
+                    const char* e = std::getenv("PHONON_SEANET_CHECK");
+                    return e && *e == '1';
+                }();
+                const size_t per_c = (size_t)n_slots_ * h, per_h = (size_t)n_slots_ * 2 * kFC;
+                std::vector<__half*> state = {s.carry, s.hist, hist_final_};
+                std::vector<size_t> sizes = {per_c, per_h, per_h};
+                if (check) {
+                    if (chk_.empty())
+                        for (size_t i = 0; i < 6; ++i)
+                            chk_.push_back(alloc_h(i % 3 ? per_h : per_c));
+                    for (size_t i = 0; i < 3; ++i)
+                        MIMI_CUDA_CHECK(cudaMemcpyAsync(
+                            chk_[i], state[i], sizes[i] * 2, cudaMemcpyDeviceToDevice, stream_));
+                }
+                if (up_in) {
+                    seanet_tail_kernel<true><<<n*(sT / kFL), 256, kFusedSmem, stream_>>>(fa);
+                } else {
+                    seanet_tail_kernel<false><<<n*(sT / kFL), 256, kFusedSmem, stream_>>>(fa);
+                    save_carry_kernel<<<grid_for((size_t)n * h), 256, 0, stream_>>>(
+                        s.carry, z_, slots_dev_, h, T, n);
+                }
+                MIMI_CUDA_CHECK(cudaGetLastError());
+                if (!check) {
+                    MIMI_CUDA_CHECK(cudaMemcpyAsync(
+                        pcm, pcm_, (size_t)n * sT * sizeof(float), cudaMemcpyDeviceToHost,
+                        stream_));
+                    MIMI_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                    return;
+                }
+                chk_pcm_.resize((size_t)n * sT);
+                MIMI_CUDA_CHECK(cudaMemcpyAsync(
+                    chk_pcm_.data(), pcm_, chk_pcm_.size() * 4, cudaMemcpyDeviceToHost, stream_));
+                for (size_t i = 0; i < 3; ++i) {  // fused state -> chk_[3+i]; restore the old
+                    MIMI_CUDA_CHECK(cudaMemcpyAsync(
+                        chk_[3 + i], state[i], sizes[i] * 2, cudaMemcpyDeviceToDevice, stream_));
+                    MIMI_CUDA_CHECK(cudaMemcpyAsync(
+                        state[i], chk_[i], sizes[i] * 2, cudaMemcpyDeviceToDevice, stream_));
+                }
+                if (up_in)  // the unfused path needs Z
+                    gemm(s.up, e_, T, T, n, nullptr, z_, nullptr, 0);
+                chk_pending_ = true;
+                chk_n_ = n;
+                chk_T_ = sT;
+                chk_T1_ = T;
+                // fall through: the unfused kernels, compared at the end of seanet()
+            }
             const int Hr = s.r1.k - 1;
-            overlap_add_kernel<<<std::min(n * T, 65535), 256, 0, stream_>>>(
-                z_, s.carry, slots_dev_, s.up_b, s.cout, h, T, n, x_, xr_, Hr);
+            if (fuse_ && s.cout % 8 == 0) {  // PHONON_SEANET_FUSE also selects the 16-byte form
+                overlap_add_v8_kernel<<<grid_for((size_t)n * T * (h / 8)), 256, 0, stream_>>>(
+                    z_, s.carry, slots_dev_, s.up_b, s.cout, h, T, n, x_, xr_, Hr);
+            } else {
+                overlap_add_kernel<<<std::min(n * T, 65535), 256, 0, stream_>>>(
+                    z_, s.carry, slots_dev_, s.up_b, s.cout, h, T, n, x_, xr_, Hr);
+            }
             save_carry_kernel<<<grid_for((size_t)n * h), 256, 0, stream_>>>(
                 s.carry, z_, slots_dev_, h, T, n);
             gather_hist_kernel<<<grid_for((size_t)n * Hr * s.cout), 256, 0, stream_>>>(
@@ -757,6 +1197,49 @@ class Impl final : public MimiSeanetCuda {
         MIMI_CUDA_CHECK(cudaMemcpyAsync(
             pcm, pcm_, (size_t)n * T * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         MIMI_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        if (chk_pending_) {
+            chk_pending_ = false;
+            ++chk_calls_;
+            const Stage& ls = stages_.back();
+            const size_t per_c = (size_t)n_slots_ * ls.stride * ls.cout,
+                         per_h = (size_t)n_slots_ * 2 * kFC;
+            const char* names[3] = {"carry", "hist_r1", "hist_final"};
+            const __half* now[3] = {ls.carry, ls.hist, hist_final_};
+            int bad_state = -1;
+            for (int i = 0; i < 3 && bad_state < 0; ++i) {
+                const size_t sz = i ? per_h : per_c;
+                std::vector<uint16_t> u(sz), f(sz);
+                MIMI_CUDA_CHECK(cudaMemcpy(u.data(), now[i], sz * 2, cudaMemcpyDeviceToHost));
+                MIMI_CUDA_CHECK(cudaMemcpy(f.data(), chk_[3 + i], sz * 2, cudaMemcpyDeviceToHost));
+                if (u != f) {
+                    bad_state = i;
+                    for (size_t j = 0; j < sz; ++j)
+                        if (u[j] != f[j]) {
+                            std::fprintf(
+                                stderr, "SEANET_CHECK call %d: state %s differs at %zu\n",
+                                chk_calls_, names[i], j);
+                            break;
+                        }
+                }
+            }
+            for (size_t i = 0; i < chk_pcm_.size(); ++i) {
+                if (std::memcmp(&chk_pcm_[i], pcm + i, 4) != 0) {
+                    std::fprintf(
+                        stderr,
+                        "SEANET_CHECK call %d: n %d T1 %d T %d: pcm differs at stream %zu step %zu "
+                        "(tile %zu, offset %zu): fused %.9g unfused %.9g\n",
+                        chk_calls_, chk_n_, chk_T1_, chk_T_, i / chk_T_, i % chk_T_,
+                        (i % chk_T_) / kFL, (i % chk_T_) % kFL, chk_pcm_[i], pcm[i]);
+                    ++chk_bad_;
+                    break;
+                }
+            }
+            if (chk_calls_ == 1 || chk_calls_ % 200 == 0)
+                std::fprintf(
+                    stderr, "SEANET_CHECK: %d calls, %d with pcm differences\n", chk_calls_,
+                    chk_bad_);
+            // Keep the unfused state (as the unfused run would).
+        }
     }
 
     void fill_mask(void* mask, int ring, int steps, int B, const int64_t* done, int ctx) override {
@@ -953,6 +1436,13 @@ class Impl final : public MimiSeanetCuda {
     }
 
     int n_slots_ = 0, max_steps_ = 0, C_ = 0, out_steps_ = 0;
+    bool fuse_ = false;     // last stage + final conv in seanet_tail_kernel
+    bool fuse_up_ = false;  // ... with the stage's up conv folded in (PHONON_SEANET_FUSE=2)
+    __half* hin_ = nullptr;
+    std::vector<__half*> chk_;  // PHONON_SEANET_CHECK state copies
+    std::vector<float> chk_pcm_;
+    bool chk_pending_ = false;
+    int chk_n_ = 0, chk_T_ = 0, chk_T1_ = 0, chk_calls_ = 0, chk_bad_ = 0;
     cudaStream_t stream_ = nullptr;
     Conv init_;
     std::vector<Stage> stages_;

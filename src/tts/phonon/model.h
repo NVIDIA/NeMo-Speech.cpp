@@ -292,6 +292,8 @@ class FlowBatch {
     // Per-layer KV caches [head_dim, capacity, heads, n_slots] (evaluation/debug access).
     const std::vector<ggml_tensor*>& k_cache() const { return k_; }
     const std::vector<ggml_tensor*>& v_cache() const { return v_; }
+    // Previous latent of each slot [ldim, n_slots] (evaluation/debug access).
+    ggml_tensor* prev_latent() const { return prev_; }
     bool can_prefill() const;
     uint64_t prefill(
         int n_seq, const int* slot, const int* pos0, const int* n_tok,
@@ -351,6 +353,9 @@ class MimiDecoder {
     struct DecodeGraph;
     DecodeGraph& graph_for(int frames);
     DecodeGraph& batch_graph_for(int streams, int frames);
+    void fold_layer_scales();
+    int batch_bucket(int n) const;
+    void warm_up();
 
     const Model& model_;
     int n_slots_ = 1;
@@ -369,7 +374,31 @@ class MimiDecoder {
     // CUDA SEANet decoder after the ggml transformer (batched GPU decoders; PHONON_MIMI_FAST=0
     // off).
     std::unique_ptr<class MimiSeanetCuda> seanet_;
-    bool kv_f16_ = false;                    // batched GPU decoder: KV arena stored as F16
+    bool kv_f16_ = false;  // batched GPU decoder: KV arena stored as F16
+    // Batched ggml transformer on a patched CUDA ggml: attention is ggml_fused_attn_window over
+    // per-layer F16 rings [hd, win_ring_, H, 2 * (n_slots + 1)] (K, V planes per slot), read in
+    // place; no mask, row tables or gather (PHONON_MIMI_WINDOW_ATTN=0 off).
+    bool window_attn_ = false;
+    int win_ring_ = 0;
+    std::vector<ggml_tensor*> win_kv_;
+    // Batched ggml decoder on a patched CUDA ggml without the CUDA SEANet: the SEANet decoder as
+    // ggml_conv1d_stream / ggml_conv_transpose1d_stream nodes, reading each stream's conv history
+    // (F16 arenas init_prev_, stage_prev_, final_prev_) and carry in place, with the conv weights
+    // packed as F16 [K * Cin, Cout] in seanet_w_ (PHONON_MIMI_SEANET_FUSED=0 off). fused_up_: the
+    // transformer's front-end upsample as a depthwise ggml_conv_transpose1d_stream.
+    bool fused_seanet_ = false;
+    bool fused_up_ = false;
+    StateBuffer seanet_w_;
+    ggml_tensor* sw_init_ = nullptr;
+    std::vector<ggml_tensor*> sw_up_, sw_r1_, sw_r2_;
+    ggml_tensor* sw_final_ = nullptr;
+    void pack_seanet_weights();
+    // Batched ggml transformer: the output and FF2 weights with the layer scales folded in (one
+    // per layer; empty when the weights are not F32), so each residual add follows its GEMM
+    // directly (ggml-cuda then runs the pair as one GEMM accumulating into the residual).
+    StateBuffer folded_;
+    std::vector<ggml_tensor*> tf_out_ls_;
+    std::vector<ggml_tensor*> tf_ff2_ls_;
     ggml_gallocr_t shared_alloc_ = nullptr;  // batched graphs share one compute buffer
     size_t shared_bytes_ = 0;
     int ring_ = 0;  // KV ring slots

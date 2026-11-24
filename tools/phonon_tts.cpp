@@ -233,7 +233,7 @@ run_concurrent(
     };
     std::vector<Result> res;
     for (int w = 0; w < warmup; ++w) pass(false, res);
-    std::vector<double> pass_rtfx, ttfa, ttfa_adm, latency, queue, gaps, stream_rtfx;
+    std::vector<double> pass_rtfx, ttfa, ttfa_adm, latency, queue, gaps, stream_rtfx, plan;
     double audio = 0.0, wall = 0.0, min_slack = 1e30;
     size_t callbacks = 0;
     std::vector<Result> first;
@@ -247,6 +247,7 @@ run_concurrent(
             ttfa_adm.push_back(std::max(0.0, r.ttfa_ms - r.st.queue_ms));
             latency.push_back(r.latency_ms);
             queue.push_back(r.st.queue_ms);
+            plan.push_back(r.st.plan_ms);
             stream_rtfx.push_back(r.st.audio_seconds / (r.latency_ms / 1e3));
             gaps.insert(gaps.end(), r.gaps.begin(), r.gaps.end());
             min_slack = std::min(min_slack, r.min_slack_ms);
@@ -377,7 +378,8 @@ run_concurrent(
             "\"queue_ms\":{\"p50\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%.4f,\"max\":%.4f},"
             "\"icl_ms\":{\"mean\":%.4f,\"p50\":%.4f,\"p90\":%.4f,\"p95\":%.4f,\"p99\":%.4f,\"max\":"
             "%.4f,\"n\":%zu},\"chunk_audio_ms_mean\":%.3f,"
-            "\"min_slack_ms\":%.3f,%s"
+            "\"min_slack_ms\":%.3f,\"plan_ms\":{\"p50\":%.4f,\"p90\":%.4f,\"p99\":%.4f,\"max\":%."
+            "4f},%s"
             "\"max_streams\":%d,\"check_solo\":{\"identical\":%d,\"compared\":%d,\"worst_snr_db\":%"
             ".2f},"
             "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,\"warmup_"
@@ -390,7 +392,8 @@ run_concurrent(
             percentile(queue, 0.95), percentile(queue, 0.99), percentile(queue, 1.0), mean(gaps),
             percentile(gaps, 0.5), percentile(gaps, 0.9), percentile(gaps, 0.95),
             percentile(gaps, 0.99), percentile(gaps, 1.0), gaps.size(),
-            callbacks ? 1e3 * audio / callbacks : 0.0, min_slack, riva_json.c_str(),
+            callbacks ? 1e3 * audio / callbacks : 0.0, min_slack, percentile(plan, 0.5),
+            percentile(plan, 0.9), percentile(plan, 0.99), percentile(plan, 1.0), riva_json.c_str(),
             rt.max_streams(), identical, compared, worst_snr, json_escape(cfg.model_path).c_str(),
             cfg.use_gpu ? "gpu" : "cpu", json_escape(voice).c_str(), (unsigned long long)opts.seed,
             warmup);
