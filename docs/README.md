@@ -41,10 +41,9 @@ Start with:
 - [Models](tts/models.md) - ready-to-run MagpieTTS and NanoCodec GGUF downloads,
   tokenizer setup, and custom conversion.
 - [Configuration](tts/configuration.md) - `tts.*` key reference and serving.
-- [Phonon](tts/phonon.md) - Gradium Phonon models: conversion, APIs, streaming,
-  concurrency sizing, performance, and runtime settings.
-- [Building the TTS servers for Phonon](tts/phonon_build.md) - CUDA build of the
-  HTTP and Riva gRPC servers.
+- [Phonon](tts/phonon.md) - Gradium Phonon models: conversion, building the HTTP
+  and Riva gRPC servers, APIs, streaming, concurrency sizing, performance, and
+  runtime settings.
 
 ## NMT
 
