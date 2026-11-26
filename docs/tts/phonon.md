@@ -127,6 +127,14 @@ CUDA, so every stream can be fed.
 **GPU memory** is about 23 MiB per stream plus about 1.1 GiB (31m, q8_0, H100): 1.8 GiB at 32
 streams, 12.7 GiB at 512, 25 GiB at 1024.
 
+**Mixed voices.** Every voice's prefix (its 125 speaker frames through the flow LM) is computed
+once at startup and kept on the GPU, about 1.5 MiB per voice (55.7 MiB for the 38 voices of
+`phonon-31m-en`). A new stream starts from its voice's cached prefix, so requests that switch
+between voices perform the same as requests that all use one voice. Without the cache
+(`PHONON_VOICE_CACHE=0`), only the last-used voice is kept and every switch re-computes the
+prefix while all streams wait: on an H100, switching among 8 voices cost 23–35% of throughput,
+raised TTFA p95 1.6–2.7×, and made headroom negative at 512 streams.
+
 ### Choosing `max-streams` (H100 80GB, 31m q8_0)
 
 Aggregate throughput saturates at about 6,100× real time from roughly 384 streams. Beyond
@@ -185,6 +193,7 @@ These are environment variables read at startup; none is needed for normal use.
 |---|---|---|
 | `PHONON_CODEC_FIRST=N` | 1 | Frames in a stream's first audio chunk (1–4); see [Choosing `max-streams`](#choosing-max-streams-h100-80gb-31m-q8_0). |
 | `PHONON_CODEC_RAMP=N` | 2 | Frames in a stream's second chunk; `0` waits for a full batch (4 on GPU). `1` admits about 25% more streams at slightly higher ICL p99. |
+| `PHONON_VOICE_CACHE=0` | on | Disable the per-voice prefix cache (see [Mixed voices](#concurrency-and-capacity-gpu)). Only the last-used voice's prefix is kept, and a voice switch re-computes it on the scheduler thread. The cache needs the batched prefill (the GPU default); the audio is identical either way. |
 
 **Engine paths** (for comparisons and troubleshooting):
 
@@ -195,7 +204,7 @@ These are environment variables read at startup; none is needed for normal use.
 | `PHONON_MIMI_FAST=0` | on | Run the whole Mimi decoder as a ggml graph instead of the CUDA SEANet decoder. |
 | `PHONON_STEP_TC=0` | on | Use the GEMV form instead of the tensor-core form for the ggml step's matrix products. Changes the audio slightly (both are deterministic). |
 | `PHONON_SEANET_FUSE=0\|1\|2` | 1 | SEANet's last stage: `0` separate kernels, `1` one fused kernel, `2` also folds the up-convolution in (slower on H100). All three give identical audio. |
-| `PHONON_FUSED_PREFILL=0` | on | Prefill each request's text alone instead of batching the prefills of newly admitted requests. |
+| `PHONON_FUSED_PREFILL=0` | on | Prefill each request's text alone instead of batching the prefills of newly admitted requests. This also turns off the voice-prefix cache. |
 
 **Diagnostics:**
 
@@ -203,6 +212,7 @@ These are environment variables read at startup; none is needed for normal use.
 |---|---|
 | `PHONON_ICL_TRACE=FILE` | Writes one CSV row per audio message per request: when its frames were generated, decoded and delivered. |
 | `PHONON_SEANET_CHECK=1` | Runs the fused and unfused SEANet kernels on every decode and reports the first difference (slow). |
+| `RIVA_TTS_TIMING=FILE` | `riva_server` only: writes one CSV row per `SynthesizeOnline` request, keyed by the request's `id`, with steady-clock microseconds for when the request was read, when its first audio chunk was ready, and when its first and last `Write` returned. On Linux these are `CLOCK_MONOTONIC` times, directly comparable with a client's monotonic clock on the same host, so client and server timings can be joined to split time to first audio into gRPC dispatch, synthesis and delivery. |
 
 Lower-level evaluation switches (`PHONON_PF_*`, `PHONON_KV_COPY_KERNEL`, `PHONON_GGML_STEP`,
 `PHONON_MIMI_*`) are documented at their definitions in `src/tts/phonon/`. The patched ggml

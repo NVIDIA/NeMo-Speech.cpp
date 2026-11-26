@@ -134,9 +134,13 @@ and leave at frame boundaries. Requests beyond the slot count wait in FIFO order
 `--tts.max-queue N` caps that wait queue and rejects requests past it. `max_streams 1` keeps the
 one-request-at-a-time runtime, and the CPU backend always uses it.
 
-- **Stepper thread.** A request is admitted into a free slot. Each text chunk is prefilled on the
-  single-stream `FlowLm` (the staging sequence, with its voice cache), and its KV rows are copied
-  into the slot on a side stream. Each step then runs every active stream through
+- **Stepper thread.** A request is admitted into a free slot. Its voice's prefix KV rows are
+  copied into the slot from the voice-prefix cache (every voice prefilled once at startup,
+  `Scheduler::build_voice_cache`; `PHONON_VOICE_CACHE=0` falls back to re-prefilling the staging
+  sequence on a voice switch), and the text of newly admitted streams is prefilled together,
+  straight into their slots (`FlowBatch::prefill`; with `PHONON_FUSED_PREFILL=0`, each chunk is
+  prefilled on the single-stream staging `FlowLm` and its KV rows copied into the slot). Each
+  step then runs every active stream through
   `FlowBatch`, keeping up to three steps in flight. Every stream draws its own noise, keeps its
   own EOS countdown and frame budget, and rewinds its own RNG when it stops, exactly as a solo
   run does.
