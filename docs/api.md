@@ -276,12 +276,57 @@ Text-to-speech (OpenAI-compatible JSON subset).
 | `voice` | string | model default | local voice name, model-qualified voice name, or zero-based speaker index |
 | `language` | string | model default | language code |
 | `speed` | number | `1.0` | only `1.0` is accepted; other values return 400 |
-| `sample_rate` | int | model default | output sample rate, from 8000 Hz through the model rate (22050 Hz for the supported NanoCodec model) |
+| `sample_rate` | int | model default | output sample rate, from 8000 Hz through the model rate (22050 Hz for MagpieTTS with NanoCodec, 24000 Hz for Phonon) |
 | `response_format` | string | `wav` | `wav` or `pcm` |
+| `stream_format` | string | none | `audio` or `sse` streams the audio as it is generated (below); omitted, the complete clip is returned at once |
 
 Response: mono signed PCM16, either in a WAV container or raw little-endian
-bytes with the matching content type. The complete audio is buffered before the
-HTTP response; streaming synthesis is not part of this compatibility subset.
+bytes with the matching content type.
+
+### Streaming
+
+With `stream_format`, the response is sent with chunked transfer encoding while
+the audio is generated, following OpenAI's `stream_format` parameter:
+
+- `audio`: the audio body itself (`audio/wav` or `audio/pcm`). A streamed WAV
+  starts with a header whose RIFF and data sizes are `0xFFFFFFFF` (length not
+  known in advance), as streaming encoders write it; players and libraries such
+  as libsndfile read the data until the stream ends. `pcm` streams raw PCM16.
+- `sse`: server-sent events (`text/event-stream`), one `data:` line per event:
+
+  ```
+  data: {"type": "speech.audio.delta", "audio": "<base64 audio bytes>"}
+  ...
+  data: {"type": "speech.audio.done", "usage": {"input_tokens": 23, "output_tokens": 62, "total_tokens": 85}}
+  ```
+
+  The deltas carry the bytes of `response_format` (with `wav`, the first delta
+  starts with the streaming WAV header). `input_tokens` counts text tokens and
+  `output_tokens` generated audio frames.
+
+The request is validated before anything is sent, so an invalid request still
+gets a 400 JSON error. A failure after streaming has started closes the
+connection (`audio`) or sends `data: {"type": "error", "error": {...}}`
+(`sse`). A client that disconnects cancels its synthesis, and the server frees
+the engine resources it held. Concurrent streamed requests are batched like
+any others; each needs its own connection (HTTP/1.1), which keep-alive can
+reuse for later requests.
+
+With the OpenAI Python SDK:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
+with client.audio.speech.with_streaming_response.create(
+        model="tts", voice="alloy", input="Hello from NeMo-Speech.cpp.",
+        response_format="pcm", stream_format="audio") as response:
+    for chunk in response.iter_bytes():
+        ...  # play or write each piece as it arrives
+```
+
+`clients/tts/http_tts_client.py` streams from the command line and load-tests
+the endpoint (time to first audio, inter-chunk gaps, headroom).
 
 Local voice names are case-insensitive and are listed in the `voices` field of
 the speech entry returned by `GET /v1/models`. `<model-id>.<voice>` is also

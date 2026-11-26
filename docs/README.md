@@ -43,6 +43,8 @@ Start with:
 - [Configuration](tts/configuration.md) - `tts.*` key reference and serving.
 - [Phonon](tts/phonon.md) - Gradium Phonon models: conversion, APIs, streaming,
   concurrency sizing, performance, and runtime settings.
+- [Building the TTS servers for Phonon](tts/phonon_build.md) - CUDA build of the
+  HTTP and Riva gRPC servers.
 
 ## NMT
 

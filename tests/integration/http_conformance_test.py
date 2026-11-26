@@ -425,6 +425,25 @@ def main() -> None:
                 response_format="wav",
             )
             require(speech.content.startswith(b"RIFF"), "OpenAI speech response is not WAV")
+            streamed = client.post(
+                f"{base}/v1/audio/speech",
+                headers=headers,
+                json={
+                    "input": "Hello from NeMo-Speech.cpp.",
+                    "voice": voice,
+                    "stream_format": "audio",
+                },
+            )
+            require(streamed.status_code == 200, f"streamed speech failed: {streamed.text}")
+            require(
+                streamed.headers.get("transfer-encoding", "").lower() == "chunked",
+                "streamed speech is not chunked",
+            )
+            require(
+                streamed.content.startswith(b"RIFF") and streamed.content[40:44] == b"\xff" * 4,
+                "streamed speech is not a streaming WAV",
+            )
+            require(len(streamed.content) > 44, "streamed speech has no audio")
             response = client.post(
                 f"{base}/v1/audio/speech",
                 headers=headers,

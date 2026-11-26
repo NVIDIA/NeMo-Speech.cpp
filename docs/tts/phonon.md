@@ -36,6 +36,9 @@ for the other `--outtype` options.
 
 ## Quick start
 
+The server commands need a build with HTTP and/or gRPC enabled; see
+[Building the TTS servers for Phonon](phonon_build.md).
+
 ```bash
 # One file
 nemo-speech synthesize --model phonon-31m-en.q8_0.gguf --voice Easton \
@@ -73,10 +76,22 @@ existing configs keep working.
 | `voice` | A voice name: full (`en_us_Easton`) or bare (`Easton`), case-insensitive. Empty, `default`, or an OpenAI built-in name (`alloy`, `echo`, `nova`, ...) uses `tts.voice-name`, then the model's default voice. Any other unknown name is an error that lists the available voices. |
 | `language` | Selects the normalizer; a locale is reduced to its language (`en-US` → `en`). |
 | `response_format` | `wav` (default) or `pcm` (s16le). |
-| `sample_rate` | Optional, 1–96000; resampled from 24 kHz. |
+| `sample_rate` | Optional, 8000–24000 Hz; downsampled from 24 kHz. |
 | `speed` | Only `1.0`. |
+| `stream_format` | `audio` (chunked audio body) or `sse` (`speech.audio.delta` events) streams the audio as it is generated, as OpenAI's API does. Omitted, the complete clip is returned at once. See [Streaming](../api.md#streaming). |
 
-The response holds the complete clip. For streaming audio, use the Riva `SynthesizeOnline` RPC.
+**Streaming over HTTP.** Each message of the stream is one codec decode (the same chunk sizes as
+`SynthesizeOnline`, below). Measured on an H100 with `clients/tts/http_tts_client.py` (pcm,
+`stream_format=audio`, 31m q8_0):
+
+| Concurrent requests | Time to first audio p95 / p99, streamed | Whole clip (no `stream_format`) | ICL p95 / p99 | Throughput (RTFx) |
+|---|---|---|---|---|
+| 32 | 9.3 / 10.5 ms | 103 / 108 ms | 5.7 / 6.3 ms | 2155 (whole clip: 2127) |
+| 256 | 42 / 45 ms | 341 / 359 ms | 16.5 / 26.4 ms | 5650 (5674) |
+| 512 | 93 / 96 ms | 674 / 736 ms | 31.0 / 33.1 ms | 5850 (5952) |
+
+Streaming costs no throughput, and `sse` performs the same as `audio` as long as the client can
+decode the events fast enough (one Python process cannot for dozens of streams).
 `GET /v1/models`, `/health`, `/ready` and `/version` work as for every model; see
 [Server](../server.md).
 
