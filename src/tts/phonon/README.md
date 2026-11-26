@@ -6,7 +6,7 @@ A ggml port of Gradium's Phonon text-to-speech models (`gradium/phonon-31m-en`,
 regular `nemo-speech` TTS paths (`synthesize`, `bench tts`, the HTTP/gRPC servers) through
 `src/tts/synthesizer.cpp`. A Phonon GGUF carries its own codec, tokenizer, and text
 normalization, so it needs no `--codec-model` or `--tokenizer-dir`. For the Riva gRPC server,
-`riva_server --tts.magpie-model phonon.gguf` is enough; `SynthesizeOnline` streams one message
+`riva_server --tts.model phonon.gguf` is enough; `SynthesizeOnline` streams one message
 per codec decode (the first is a single 80 ms frame), and `voice_name` picks the voice.
 
 ## Architecture
@@ -67,7 +67,7 @@ phonon-tts --model phonon-31m-en.q8_0.gguf --input lines.txt --voice Easton --co
     [--max-streams N] [--max-queue N] [--requests N] --check-solo
 
 # Riva gRPC server (SynthesizeOnline streams; concurrent RPCs are batched)
-riva_server --tts.magpie-model phonon-31m-en.q8_0.gguf [--tts.max-streams 16]
+riva_server --tts.model phonon-31m-en.q8_0.gguf [--tts.max-streams 16]
 ```
 
 A voice can be given by its full name (`en_us_Easton`) or, when the name is unambiguous, by
@@ -127,9 +127,9 @@ the output does not depend on the seed.
 
 ## In-flight batching (GPU)
 
-On a GPU with the fused CUDA step, concurrent requests share every flow-LM step and every Mimi
+On a GPU, concurrent requests share every flow-LM step and every Mimi
 decode (`scheduler.*`). Requests run as streams, each holding one of `max_streams` slots
-(default 16, at most 32; `--tts.max-streams`, `PhononRuntimeConfig::max_streams`). Streams join
+(default 16, at most 2048; `--tts.max-streams`, `PhononRuntimeConfig::max_streams`). Streams join
 and leave at frame boundaries. Requests beyond the slot count wait in FIFO order;
 `--tts.max-queue N` caps that wait queue and rejects requests past it. `max_streams 1` keeps the
 one-request-at-a-time runtime, and the CPU backend always uses it.
@@ -140,16 +140,22 @@ one-request-at-a-time runtime, and the CPU backend always uses it.
   `FlowBatch`, keeping up to three steps in flight. Every stream draws its own noise, keeps its
   own EOS countdown and frame budget, and rewinds its own RNG when it stops, exactly as a solo
   run does.
-- **Batched step kernels.** Each GEMV block loads the inputs of up to 8 streams and reads each
-  weight once for all of them. With 4 or more streams, each warp computes several rows to
-  amortize that load. Every multiply-add is explicitly rounded, and a stream's dot products use
-  the same lane split and reduction tree whatever the group size. A stream's latents and EOS
-  logits are therefore **bit-identical** to running it alone, which `test_phonon_batch` checks
-  against the serial runtime.
+- **Batched step.** By default the step is a ggml graph (`PHONON_FLOW_GGML=0` selects the fused
+  CUDA step, `flow_step_cuda.cu`). Its matrix products are batch-invariant: the tensor-core GEMM
+  form of the patched `MUL_MAT` (F16 inputs, F32 accumulation, a K split fixed by the weight
+  shape) with the LayerNorm/adaLN prologues and bias/activation/gate/residual epilogues fused
+  in. A stream's arithmetic never involves the other streams, so its latents and EOS logits are
+  **bit-identical** to running it alone at any batch size, which `test_phonon_batch` and
+  `phonon-tts --check-solo` check. (The fused CUDA step gets the same guarantee from explicitly
+  rounded GEMVs with a fixed lane split.)
 - **Codec thread.** One thread decodes many streams per Mimi call. `MimiDecoder` slots gather
   each stream's conv/convtr state and KV ring plane, and scatter them back after the call.
-  Streams still waiting for their first audio are decoded first, one frame each; after that, up
-  to 4 frames per stream per call. This audio is not bit-identical to single-stream decoding,
+  Streams still waiting for their first audio are decoded first (`PHONON_CODEC_FIRST` frames
+  each, default 1), then streams due their second decode (`PHONON_CODEC_RAMP` frames, default 2:
+  the second audio must arrive before the first 80 ms finishes playing, and waiting for a full
+  batch there was what limited headroom at high stream counts). After that, up to 4 frames per
+  stream per call. See [Phonon](../../../docs/tts/phonon.md#concurrency-and-capacity-gpu) for
+  sizing `max_streams` and trading time to first audio for concurrency. This audio is not bit-identical to single-stream decoding,
   because ggml picks other GPU kernels for other shapes. Both are about 50 dB from an fp32 CPU
   decode.
 - **Delivery.** PCM goes to each request's own thread, which runs its callback, so a slow

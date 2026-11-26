@@ -10,12 +10,12 @@
 
 #include "phonon/model.h"
 #include "phonon/ops.h"
-#if defined(PHONON_CUDA_STEP)
-#include "phonon/flow_step_cuda.h"
-#endif
+// The CudaFlowStep interface is plain C++; FlowBatch holds one in every build (CPU builds never
+// create it: make_flow_batch returns null there).
 #include <map>
 
 #include "ggml-backend.h"
+#include "phonon/flow_step_cuda.h"
 #if defined(GGML_USE_CUDA)
 #include "ggml-cuda.h"
 #endif

@@ -658,7 +658,8 @@ run_server(int argc, char** argv) {
         // Phonon batches concurrent requests on the GPU: give it enough HTTP workers to feed
         // its streams.
         if (!http_threads_set && tts_cuda && nemo_speech::tts::is_phonon_model(magpie_path))
-            server_config.threads = std::max(server_config.threads, tts_config.runtime.max_streams + 2);
+            server_config.threads =
+                std::max(server_config.threads, tts_config.runtime.max_streams + 2);
         nemo_speech::tts::SynthesizerConfig config;
         config.runtime = tts_config.runtime;
         config.tokenizer_model_dir = tts_config.tokenizer_model_dir;
@@ -798,7 +799,7 @@ print_serve_help(const char* program) {
         "  --diar-model MODEL      Optional Sortformer path or indexed model\n"
 #endif
 #if defined(NEMO_SPEECH_CLI_TTS)
-        "  --tts-model MODEL       Optional MagpieTTS path or indexed model\n"
+        "  --tts-model MODEL       Optional TTS model: MagpieTTS or Phonon GGUF, or indexed model\n"
         "  --codec-model MODEL     NanoCodec path or indexed model\n"
         "  --tokenizer-dir MODEL   TTS tokenizer directory or indexed model\n"
         "  --tn-model-dir MODEL    Optional TTS text-normalization assets\n"

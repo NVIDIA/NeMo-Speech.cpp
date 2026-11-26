@@ -15,9 +15,8 @@
 #include <stdexcept>
 
 #include "phonon/model.h"
-#ifdef PHONON_CUDA_STEP
+// The MimiSeanetCuda interface is plain C++; CPU builds never create one.
 #include "phonon/mimi_cuda.h"
-#endif
 #include "phonon/ops.h"
 
 namespace nemo_speech::tts::phonon {

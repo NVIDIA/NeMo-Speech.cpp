@@ -1,7 +1,8 @@
 # TTS models
 
 The TTS pipeline loads two GGUFs: a **MagpieTTS** token generator and a **NeMo
-NanoCodec** decoder. The CLI downloads the complete default stack, including
+NanoCodec** decoder. Gradium's **Phonon** models are a single self-contained
+GGUF instead; see [Phonon](phonon.md). The CLI downloads the complete default stack, including
 Magpie's tokenizer assets, with one command:
 
 ```bash

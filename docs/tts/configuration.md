@@ -1,7 +1,8 @@
 # TTS configuration
 
 Configuration for MagpieTTS + NanoCodec. `nemo-speech serve` hosts HTTP; the
-separate `riva_server` hosts Riva-compatible gRPC.
+separate `riva_server` hosts Riva-compatible gRPC. For Phonon models, which need
+only the GGUF, see [Phonon](phonon.md).
 Either process can load ASR, TTS, and NMT together. For how keys are set (YAML,
 environment, and CLI precedence), see
 [Server configuration](../server.md#engine-and-listener-configuration). To
@@ -67,8 +68,9 @@ voice names in `voices_by_language`. The legacy `voice_name`, `subvoices`, and
 `voices` parameters remain available for clients that assemble voice names
 themselves.
 
-TTS auto-enables when `tts.magpie-model`, `tts.codec-model`, and
-`tts.tokenizer-model-dir` are all set; force with `tts.enabled`.
+TTS auto-enables when `tts.model` (or `tts.magpie-model`), `tts.codec-model`, and
+`tts.tokenizer-model-dir` are all set, or when `tts.model` is a Phonon GGUF; force with
+`tts.enabled`.
 
 ## Voices
 
@@ -148,9 +150,10 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 | key | CLI alias | default | meaning |
 |---|---|---|---|
 | `tts.enabled` | - | `auto` | `true` / `false` / `auto` |
-| `tts.magpie-model` | - | - | MagpieTTS GGUF token generator (required) |
-| `tts.codec-model` | - | - | NanoCodec decoder GGUF (required) |
-| `tts.tokenizer-model-dir` | - | - | extracted Magpie `.nemo` dir (required) |
+| `tts.model` | - | - | TTS model GGUF: a MagpieTTS token generator, or a self-contained [Phonon](phonon.md) model (required) |
+| `tts.magpie-model` | - | - | Same as `tts.model` (the original MagpieTTS name; still accepted) |
+| `tts.codec-model` | - | - | NanoCodec decoder GGUF (required for MagpieTTS; not used by Phonon) |
+| `tts.tokenizer-model-dir` | - | - | extracted Magpie `.nemo` dir (required for MagpieTTS; not used by Phonon) |
 | `tts.tokenizer.sentence-limit.<lang>` | - | per language (`en` 45 ... `ja` 40) | sentence-chunking threshold in words (characters for `zh`/`ja`); subkeys `en`, `es`, `fr`, `vi`, `it`, `de`, `zh`, `hi`, `ja`, `ar`, `ko`, `pt` |
 | `tts.tn-model-dir` | - | - | enables Sparrowhawk TN with this grammar dir; requires `NEMO_SPEECH_WITH_NORM=ON` |
 | `tts.language-code` | - | `en-US` | default text language code |

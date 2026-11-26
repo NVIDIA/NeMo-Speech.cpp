@@ -132,7 +132,11 @@ stream_longform_from_string(const std::string& key, const std::string& value) {
 
 void
 register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
-    p.Register("magpie-model", &c.magpie_model, "MagpieTTS GGUF token generator path");
+    p.Register(
+        "model", &c.magpie_model,
+        "TTS model GGUF path: a MagpieTTS token generator or a self-contained Phonon model");
+    p.Register(
+        "magpie-model", &c.magpie_model, "MagpieTTS GGUF token generator path (same as model)");
     p.Register("codec-model", &c.codec_model, "NanoCodec decoder GGUF path");
     p.Register("speaker", &c.speaker, "Default baked speaker index");
     p.Register(

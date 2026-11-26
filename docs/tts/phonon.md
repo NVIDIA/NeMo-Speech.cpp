@@ -1,0 +1,221 @@
+# Phonon TTS
+
+[Phonon](https://huggingface.co/gradium/phonon-31m-en) is Gradium's small streaming
+text-to-speech model family (`gradium/phonon-31m-en`, `gradium/phonon-40m-*`). It serves
+through the same CLI, HTTP and Riva gRPC paths as MagpieTTS, but a Phonon GGUF is
+self-contained: it carries its own audio decoder (Mimi), tokenizer, text normalizer and voices.
+It needs no `--tts.codec-model`, `--tts.tokenizer-model-dir` or `--tts.tn-model-dir`.
+
+| Property | Value |
+|---|---|
+| Output | 24 kHz mono, 16-bit PCM over the APIs |
+| Frame | 80 ms of audio (12.5 frames/s); audio is generated and delivered in whole frames |
+| Languages | those the checkpoint declares (`en` for `phonon-31m-en`); the text normalizer covers `en`, `fr`, `de`, `es`, `pt` |
+| Voices | the precomputed voices embedded at conversion (38 for `phonon-31m-en` with the full `gradium/phonon-voices` catalog) |
+| Sampling | temperature 0.3 by default, seeded; for a fixed seed, latents are bit-identical across runs and batch sizes |
+| Backends | CUDA (with in-flight batching of concurrent requests), CPU |
+
+Internals, conversion options, parity with the reference runtime and the test suite are covered
+in the engine README, [`src/tts/phonon/README.md`](../../src/tts/phonon/README.md).
+
+## Getting a model
+
+There is no `nemo-speech pull` entry for Phonon yet. Convert a Hugging Face checkout, with the
+voice catalog:
+
+```bash
+git clone https://huggingface.co/gradium/phonon-31m-en
+git clone https://huggingface.co/gradium/phonon-voices
+python3 convert_model.py phonon-31m-en -o phonon-31m-en.q8_0.gguf \
+    --outtype q8_0 --voices-dir phonon-voices
+```
+
+`q8_0` is the default and is what the GPU benchmarks use. See
+[Model conversion](../model-conversion.md) for the Python environment, and the engine README
+for the other `--outtype` options.
+
+## Quick start
+
+```bash
+# One file
+nemo-speech synthesize --model phonon-31m-en.q8_0.gguf --voice Easton \
+    "Hello from Phonon." -o hello.wav
+
+# HTTP server (OpenAI-compatible /v1/audio/speech)
+nemo-speech serve --tts-model phonon-31m-en.q8_0.gguf \
+    --tts.voice-name Easton --tts.max-streams 256 --port 8080
+
+# Riva gRPC server (Synthesize, SynthesizeOnline, GetRivaSynthesisConfig)
+riva_server --tts.model phonon-31m-en.q8_0.gguf --tts.max-streams 256 --bind 0.0.0.0:50051
+```
+
+Or in a config file (`--config phonon.yaml`, for either server):
+
+```yaml
+tts:
+  model: /models/phonon-31m-en.q8_0.gguf   # env: NEMO_SPEECH_TTS_MODEL
+  voice-name: Easton
+  max-streams: 256
+```
+
+The model is given by `tts.model` (`--tts.model`, or `--tts-model` for `nemo-speech serve`,
+or `--model` for `synthesize` and `bench tts`). The server recognizes a Phonon GGUF by its
+contents. `tts.model` and the older MagpieTTS-named `tts.magpie-model` set the same field, so
+existing configs keep working.
+
+## APIs
+
+### HTTP: `POST /v1/audio/speech`
+
+| Field | Phonon behaviour |
+|---|---|
+| `input` | Text to speak (required). Long text is split into sentence-aligned chunks and spoken as one stream. |
+| `voice` | A voice name: full (`en_us_Easton`) or bare (`Easton`), case-insensitive. Empty, `default`, or an OpenAI built-in name (`alloy`, `echo`, `nova`, ...) uses `tts.voice-name`, then the model's default voice. Any other unknown name is an error that lists the available voices. |
+| `language` | Selects the normalizer; a locale is reduced to its language (`en-US` → `en`). |
+| `response_format` | `wav` (default) or `pcm` (s16le). |
+| `sample_rate` | Optional, 1–96000; resampled from 24 kHz. |
+| `speed` | Only `1.0`. |
+
+The response holds the complete clip. For streaming audio, use the Riva `SynthesizeOnline` RPC.
+`GET /v1/models`, `/health`, `/ready` and `/version` work as for every model; see
+[Server](../server.md).
+
+### Riva gRPC (`nvidia.riva.tts.RivaSpeechSynthesis`)
+
+- `Synthesize` returns the whole clip; `SynthesizeOnline` streams it.
+- `GetRivaSynthesisConfig` lists the languages and the voices as `<model>.<voice>`.
+- Requests use `text`, `language_code`, `voice_name` and `sample_rate_hz`. `encoding` must be
+  `LINEAR_PCM` (or unset). `zero_shot_data` and `custom_dictionary` are rejected.
+- `custom_configuration`: Phonon honours `seed` and `temperature` (temperature 0 adds no
+  noise, so the output no longer depends on the seed). `speaker` selects a voice by index. The
+  MagpieTTS-only keys (`steps`, `top_k`, `cfg_scale`) are accepted and ignored.
+
+**Streaming chunk sizes** (`SynthesizeOnline`, one message per codec decode):
+
+| Message | Audio | Setting |
+|---|---|---|
+| First | 80 ms (1 frame) | `PHONON_CODEC_FIRST` |
+| Second | 160 ms (2 frames) | `PHONON_CODEC_RAMP` |
+| Each later one | 320 ms (4 frames) on GPU, 160 ms on CPU | codec batch size |
+| Last of a text chunk | the remaining 80–240 ms | |
+
+A client should start playback when the first message arrives; with the defaults every later
+message arrives before the audio before it has finished playing, up to the stream counts in the
+next section.
+
+### Not supported
+
+- Word or phoneme timestamps. The model consumes a text chunk at once and does not produce an
+  alignment. Sentence (text-chunk) boundaries are exact multiples of 80 ms; for word timings,
+  force-align the output with an ASR model (the ASR server returns word time offsets).
+- Speed control, SSML, custom pronunciation dictionaries, voice cloning from audio.
+
+## Concurrency and capacity (GPU)
+
+On a CUDA GPU, concurrent requests share every model step and every audio decode (in-flight
+batching). Each request keeps its own seed and sampling, so its audio does not depend on what
+else is running.
+
+| Key | Default | Effect |
+|---|---|---|
+| `tts.max-streams` | 16 | Requests generated concurrently (up to 2048). `1` runs one request at a time; the CPU backend always does. |
+| `tts.max-queue` | 0 (no limit) | Requests that may wait for a free stream; later ones fail. |
+
+`nemo-speech serve` raises its HTTP worker count to at least `max-streams + 2` for Phonon on
+CUDA, so every stream can be fed.
+
+**GPU memory** is about 23 MiB per stream plus about 1.1 GiB (31m, q8_0, H100): 1.8 GiB at 32
+streams, 12.7 GiB at 512, 25 GiB at 1024.
+
+### Choosing `max-streams` (H100 80GB, 31m q8_0)
+
+Aggregate throughput saturates at about 6,100× real time from roughly 384 streams. Beyond
+that, the limit is not throughput but *headroom*: whether each stream's next audio arrives
+before the previous audio finishes playing. The tightest moment is a stream's start. Measured
+with every stream starting at the same instant (the worst case), all repetitions with at least
+10 ms headroom:
+
+| Setting | Max streams | TTFA p95 / p99 | Throughput per stream |
+|---|---|---|---|
+| defaults | 512 | 64 / 68 ms | 12× real time |
+| `PHONON_CODEC_RAMP=1` | 640 | ~78 ms (p95) | 9.6× |
+| `PHONON_CODEC_FIRST=2` | ~832–896 | ~122–130 ms | ~7× |
+| `PHONON_CODEC_FIRST=3` | 1152 | 198 / 209 ms | 5.3× |
+
+`PHONON_CODEC_FIRST=N` puts N frames into the first audio chunk. Each extra frame raises time
+to first audio by about one generation step (5–30 ms, growing with load) and gives the client
+80 ms more buffered audio. Above about 1150 streams no setting keeps the startup on time with
+simultaneous starts; a client-side playout buffer still works (for example about 0.8 s at 2048
+streams). Arrivals spread over time are much easier than simultaneous starts.
+
+## Performance
+
+H100 80GB HBM3, 31m q8_0, defaults (plus the two recommended settings below), 100 English
+sentences, Easton voice, 3 repetitions (medians):
+
+| Streams | Aggregate RTFx | TTFA p95 / p99 (ms) | ICL p95 / p99 (ms) | Headroom (ms) | Peak GPU memory |
+|---|---|---|---|---|---|
+| 32 | 2155 | 5.9 / 6.3 | 5.4 / 6.1 | 75 | 1.8 GiB |
+| 64 | 3045 | 9.4 / 9.9 | 7.2 / 8.3 | 73 | 2.5 GiB |
+| 128 | 4729 | 15.1 / 16.7 | 10.1 / 13.5 | 66 | 3.9 GiB |
+| 256 | 5934 | 30.2 / 32.8 | 16.2 / 25.1 | 52 | 6.8 GiB |
+| 384 | 6052 | 43.3 / 49.1 | 23.5 / 37.3 | 41 | 9.8 GiB |
+| 512 | 6151 | 63.5 / 67.5 | 31.2 / 40.4 | 22 | 12.7 GiB |
+
+ICL is the gap between consecutive audio messages; headroom is the worst margin by which any
+stream's audio arrived ahead of playback. Quality is the same at every stream count: WER 0.42%
+(Whisper large-v3), UTMOS 4.42, DNSMOS OVRL 3.38, NISQA 5.02. One stream on the CPU (AMD EPYC
+7413) runs at 45× real time with TTFA p95 12.5 ms. Earlier RTX A4500 and CPU comparisons with
+the reference runtime are in [BENCHMARK.md](../../BENCHMARK.md#speech-synthesis-phonon).
+
+## Runtime settings
+
+These are environment variables read at startup; none is needed for normal use.
+
+**Recommended for serving** (the benchmarks above use both; they are not yet the defaults):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PHONON_SCHED_SPLIT_LOCK=1` | off | Per-request output locks in the scheduler; lowers TTFA and ICL tails at high stream counts. |
+| `PHONON_CODEC_RESIDUE=pad` | `off` | Decodes the last frames of a text chunk together with the current batch (padded) instead of in a separate small decode. `first` decodes them in a round of their own. |
+
+**Latency and capacity:**
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PHONON_CODEC_FIRST=N` | 1 | Frames in a stream's first audio chunk (1–4); see [Choosing `max-streams`](#choosing-max-streams-h100-80gb-31m-q8_0). |
+| `PHONON_CODEC_RAMP=N` | 2 | Frames in a stream's second chunk; `0` waits for a full batch (4 on GPU). `1` admits about 25% more streams at slightly higher ICL p99. |
+
+**Engine paths** (for comparisons and troubleshooting):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PHONON_FLOW_GGML=0` | ggml step | Use the fused CUDA flow step instead of the ggml step graph. The ggml step is 35–40% faster at 128+ streams. |
+| `PHONON_MIMI_TF_CUDA=1` | ggml | Run the Mimi transformer in CUDA instead of as a ggml graph. |
+| `PHONON_MIMI_FAST=0` | on | Run the whole Mimi decoder as a ggml graph instead of the CUDA SEANet decoder. |
+| `PHONON_STEP_TC=0` | on | Use the GEMV form instead of the tensor-core form for the ggml step's matrix products. Changes the audio slightly (both are deterministic). |
+| `PHONON_SEANET_FUSE=0\|1\|2` | 1 | SEANet's last stage: `0` separate kernels, `1` one fused kernel, `2` also folds the up-convolution in (slower on H100). All three give identical audio. |
+| `PHONON_FUSED_PREFILL=0` | on | Prefill each request's text alone instead of batching the prefills of newly admitted requests. |
+
+**Diagnostics:**
+
+| Variable | Effect |
+|---|---|
+| `PHONON_ICL_TRACE=FILE` | Writes one CSV row per audio message per request: when its frames were generated, decoded and delivered. |
+| `PHONON_SEANET_CHECK=1` | Runs the fused and unfused SEANet kernels on every decode and reports the first difference (slow). |
+
+Lower-level evaluation switches (`PHONON_PF_*`, `PHONON_KV_COPY_KERNEL`, `PHONON_GGML_STEP`,
+`PHONON_MIMI_*`) are documented at their definitions in `src/tts/phonon/`. The patched ggml
+CUDA backend's own variables are listed in [Diagnostics](../development/diagnostics.md).
+
+## Troubleshooting
+
+- **`unknown voice_name`**: the error lists the voices the GGUF contains; voices are fixed at
+  conversion (`--voices-dir`).
+- **Requests fail under load**: `tts.max-queue` is set and full, or KV capacity was exceeded by
+  very long text chunks. Raise `max-queue`, or `max-streams` if GPU memory allows.
+- **Audio gaps at high stream counts**: measure headroom with `phonon-tts --concurrency N
+  --max-streams N --input lines.txt --json out.json` (`min_slack_ms`), then lower `max-streams`
+  or raise `PHONON_CODEC_FIRST`.
+- **Different audio between GPU and CPU**: expected. The GPU step uses F16 tensor-core math;
+  both are deterministic and score the same on quality metrics.
