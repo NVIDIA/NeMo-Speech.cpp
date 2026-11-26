@@ -1095,6 +1095,12 @@ FlowBatch::start(int slot, const FlowLm& staging, int rows) {
 }
 
 void
+FlowBatch::start(
+    int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows) {
+    step_->start_slot(slot, k, v, rows);
+}
+
+void
 FlowBatch::wait_staging() {
     step_->wait_copies();
 }

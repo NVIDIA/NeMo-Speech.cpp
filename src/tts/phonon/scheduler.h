@@ -24,6 +24,10 @@
 
 #include "phonon/runtime.h"
 
+struct ggml_context;
+struct ggml_tensor;
+struct ggml_backend_buffer;
+
 namespace nemo_speech::tts::phonon {
 
 class Model;
@@ -74,6 +78,14 @@ class Scheduler {
     // never take mu_ after admission; the codec builds PCM outside every lock, and the stepper
     // queues a prefill batch's chunk starts under one lock.
     bool split_lock_ = false;
+    // Voice-prefix cache (PHONON_VOICE_CACHE, default on with the batched prefill): every voice's
+    // prefix KV rows, computed once at startup, so a stream starts from its voice without
+    // re-prefilling the staging sequence (which stalls the stepper on every voice switch).
+    void build_voice_cache();
+    std::vector<std::vector<ggml_tensor*>> voice_k_, voice_v_;  // [voice][layer]
+    std::vector<int> voice_rows_;
+    ggml_context* voice_ctx_ = nullptr;
+    ggml_backend_buffer* voice_buf_ = nullptr;
     void finish_flow(Request& r);
     void release_slot(Request& r);
     // A worker thread is leaving (error or shutdown); the last one fails every pending request.

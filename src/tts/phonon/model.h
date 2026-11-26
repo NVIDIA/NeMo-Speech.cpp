@@ -305,6 +305,9 @@ class FlowBatch {
     // Start `slot` (no queued step may use it) on a sequence whose KV rows [0, rows) are those of
     // `staging`; its next step is conditioned on BOS.
     void start(int slot, const FlowLm& staging, int rows);
+    // As above, from per-layer caches [head_dim, >= rows, heads] (a cached voice prefix).
+    void start(
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows);
     // Wait until the last start() no longer reads the staging caches.
     void wait_staging();
     // Queue one step for n streams (distinct slots): stream b samples row pos[b] of slot slot[b]

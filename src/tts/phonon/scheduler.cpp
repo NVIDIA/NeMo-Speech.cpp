@@ -12,6 +12,8 @@
 #include <string>
 #include <utility>
 
+#include "ggml-backend.h"
+#include "ggml.h"
 #include "phonon/model.h"
 #include "phonon/rng.h"
 #include "phonon/text.h"
@@ -161,6 +163,7 @@ Scheduler::Scheduler(
         if (cfg_.verbose)
             std::fprintf(stderr, "phonon: split scheduler lock %s\n", split_lock_ ? "on" : "off");
     }
+    build_voice_cache();
     running_ = 2;
     stepper_ = std::thread([this] { stepper_loop(); });
     codec_ = std::thread([this] { codec_loop(); });
@@ -177,6 +180,67 @@ Scheduler::~Scheduler() {
         stepper_.join();
     if (codec_.joinable())
         codec_.join();
+    if (voice_buf_)
+        ggml_backend_buffer_free(voice_buf_);
+    if (voice_ctx_)
+        ggml_free(voice_ctx_);
+}
+
+void
+Scheduler::build_voice_cache() {
+    const char* e = std::getenv("PHONON_VOICE_CACHE");
+    if (!fused_prefill_ || (e && std::atoi(e) == 0))
+        return;
+    const Hparams& h = model_.hparams();
+    const int n_voices = (int)model_.voice_names().size();
+    const int L = (int)staging_.k_cache().size(), H = h.n_heads, hd = h.head_dim();
+    const ggml_type kt = staging_.k_cache()[0]->type;
+    ggml_init_params ip{ggml_tensor_overhead() * (size_t)(2 * L * n_voices + 8), nullptr, true};
+    voice_ctx_ = ggml_init(ip);
+    voice_k_.assign(n_voices, {});
+    voice_v_.assign(n_voices, {});
+    voice_rows_.assign(n_voices, 0);
+    for (int vo = 0; vo < n_voices; ++vo) {
+        voice_rows_[vo] = model_.voice_frames(vo);
+        for (int l = 0; l < L; ++l) {
+            voice_k_[vo].push_back(ggml_new_tensor_3d(voice_ctx_, kt, hd, voice_rows_[vo], H));
+            voice_v_[vo].push_back(ggml_new_tensor_3d(voice_ctx_, kt, hd, voice_rows_[vo], H));
+        }
+    }
+    voice_buf_ = ggml_backend_alloc_ctx_tensors(voice_ctx_, model_.flow_backend());
+    if (!voice_buf_)
+        throw std::runtime_error("phonon: cannot allocate the voice-prefix cache");
+    // Prefill each voice on the staging sequence (the same graph as a request's prefill, so the
+    // rows are bit-identical to the uncached path) and copy its rows out, head by head.
+    std::vector<uint8_t> buf;
+    for (int vo = 0; vo < n_voices; ++vo) {
+        const std::vector<float> emb = model_.voice_embedding(vo);
+        flow_->wait_staging();
+        staging_.prefill_embeddings(emb.data(), voice_rows_[vo], 0);
+        ggml_backend_synchronize(model_.flow_backend());
+        for (int l = 0; l < L; ++l) {
+            for (int kv = 0; kv < 2; ++kv) {
+                const ggml_tensor* src = kv ? staging_.v_cache()[l] : staging_.k_cache()[l];
+                ggml_tensor* dst = kv ? voice_v_[vo][l] : voice_k_[vo][l];
+                const size_t n = (size_t)voice_rows_[vo] * src->nb[1];
+                buf.resize(n);
+                for (int hh = 0; hh < H; ++hh) {
+                    ggml_backend_tensor_get(src, buf.data(), (size_t)hh * src->nb[2], n);
+                    ggml_backend_tensor_set(dst, buf.data(), (size_t)hh * dst->nb[2], n);
+                }
+            }
+        }
+        // Build and run this voice's start graph once (slot 0; overwritten by its first stream).
+        flow_->start(0, voice_k_[vo], voice_v_[vo], voice_rows_[vo]);
+    }
+    flow_->wait_staging();
+    staging_voice_ = n_voices - 1;  // the staging sequence now holds the last voice's prefix
+    staging_rows_ = voice_rows_[n_voices - 1];
+    if (cfg_.verbose) {
+        std::fprintf(
+            stderr, "phonon: voice-prefix cache: %d voices, %.1f MiB\n", n_voices,
+            ggml_backend_buffer_get_size(voice_buf_) / 1048576.0);
+    }
 }
 
 int
@@ -327,8 +391,10 @@ Scheduler::start_chunks(std::vector<Request*>& rs) {
     std::vector<Request*> ok;
     for (Request* r : rs) {
         const ChunkPlan& c = (*r->chunks)[r->chunk];
+        int voice_rows = 0;
         try {
-            if (staging_voice_ != r->voice) {
+            const bool cached = r->voice >= 0 && r->voice < (int)voice_rows_.size();
+            if (!cached && staging_voice_ != r->voice) {
                 flow_->wait_staging();  // earlier copies read the old prefix
                 const std::vector<float> emb = model_.voice_embedding(r->voice);
                 staging_voice_ = -1;
@@ -336,11 +402,15 @@ Scheduler::start_chunks(std::vector<Request*>& rs) {
                 staging_.prefill_embeddings(emb.data(), staging_rows_, 0);
                 staging_voice_ = r->voice;
             }
-            const int rows = staging_rows_ + (int)c.tokens.size();
+            voice_rows = cached ? voice_rows_[r->voice] : staging_rows_;
+            const int rows = voice_rows + (int)c.tokens.size();
             if (rows + c.frame_budget > flow_->capacity()) {
                 throw std::runtime_error("phonon: sequence exceeds the KV capacity");
             }
-            flow_->start(r->slot, staging_, staging_rows_);  // voice prefix + BOS
+            if (cached)  // voice prefix (cached) + BOS
+                flow_->start(r->slot, voice_k_[r->voice], voice_v_[r->voice], voice_rows);
+            else
+                flow_->start(r->slot, staging_, staging_rows_);  // voice prefix + BOS
             r->pos0 = rows;
         }
         catch (...) {
@@ -349,7 +419,7 @@ Scheduler::start_chunks(std::vector<Request*>& rs) {
             continue;
         }
         slot.push_back(r->slot);
-        pos0.push_back(staging_rows_);
+        pos0.push_back(voice_rows);
         ntok.push_back((int)c.tokens.size());
         toks.push_back(c.tokens.data());
         ok.push_back(r);
