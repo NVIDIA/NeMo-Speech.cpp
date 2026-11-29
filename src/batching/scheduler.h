@@ -63,6 +63,9 @@ struct SchedulerConfig {
     // max_slots requests wait or the first has waited static_batch_wait_ms, and runs to completion.
     bool static_batching = false;
     int static_batch_wait_ms = 50;
+    // Keep a request's slot reserved until its finish() / abort() returned, for a backend whose
+    // per-slot state outlives the decoder steps (e.g. a streaming codec on the same slot index).
+    bool hold_slot_until_finished = false;
     // Requests waiting for a slot; submissions beyond it are rejected.
     size_t max_queue_depth = 256;
 };
@@ -125,6 +128,12 @@ class Scheduler {
         }
         waiting_.clear();
         while (prefilling_ > 0 && collectPrefills(true)) {
+        }
+        while (!steps_.empty()) {  // pipelined decode: the steps in flight finish first
+            std::vector<RowOutput> outs;
+            backend_.collectDecode(outs);
+            for (const EntryPtr& e : steps_.front()) --e->in_flight;
+            steps_.pop_front();
         }
         const std::vector<EntryPtr> active = active_;
         for (const EntryPtr& e : active) fail(e);
@@ -240,6 +249,11 @@ class Scheduler {
         bool cancel = false;
         bool stepping = false;  // decoded a step of its current segment: keeps its decode row
         RowInput row;
+        // Pipelined decode: steps queued and not yet collected, and what the request needs once
+        // they are (its segment ended or it failed while they ran; their outputs are dropped).
+        int in_flight = 0;
+        bool stopped = false;
+        Next after_steps = Next::Decode;
     };
     using EntryPtr = std::shared_ptr<Entry>;
 
@@ -320,12 +334,16 @@ class Scheduler {
 
     void ingest() {
         std::vector<int64_t> cancels;
+        std::vector<int> freed;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (EntryPtr& e : incoming_) waiting_.push_back(std::move(e));
             incoming_.clear();
             cancels.swap(cancel_ids_);
+            freed.swap(finished_slots_);
+            for (int slot : freed) slot_owner_[static_cast<size_t>(slot)] = 0;
         }
+        for (int slot : freed) pool_.release(slot);  // hold_slot_until_finished
         for (int64_t id : cancels) {
             for (EntryPtr& e : waiting_)
                 if (e->id == id)
@@ -374,7 +392,7 @@ class Scheduler {
             }
             e->phase = Phase::Prefill;
             active_.push_back(e);
-            if (!e->request->start()) {
+            if (!e->request->start(e->slot)) {
                 fail(e);
             }
         }
@@ -383,24 +401,32 @@ class Scheduler {
         stats_.max_active = std::max(stats_.max_active, stats_.active);
     }
 
-    void removeActive(const EntryPtr& e) {
+    // Removes the request from the batch; returns its slot when the pool takes it back only once
+    // the request finished (hold_slot_until_finished), else -1.
+    int removeActive(const EntryPtr& e) {
         active_.erase(std::remove(active_.begin(), active_.end(), e), active_.end());
+        int held = -1;
         if (e->slot >= 0) {
             backend_.release(e->slot);
-            pool_.release(e->slot);
-            std::lock_guard<std::mutex> lock(mutex_);
-            slot_owner_[static_cast<size_t>(e->slot)] = 0;
+            if (config_.hold_slot_until_finished) {
+                held = e->slot;
+            } else {
+                pool_.release(e->slot);
+                std::lock_guard<std::mutex> lock(mutex_);
+                slot_owner_[static_cast<size_t>(e->slot)] = 0;
+            }
             e->slot = -1;
         }
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.active = static_cast<int>(active_.size());
+        return held;
     }
 
     // The request left the batch: complete it on a finisher.
     void complete(const EntryPtr& e, bool ended_ok) {
-        removeActive(e);
+        const int held = removeActive(e);
         const bool ok_path = ended_ok && !e->cancel;
-        finishers_.post([this, e, ok_path]() {
+        finishers_.post([this, e, ok_path, held]() {
             bool ok = false;
             if (ok_path) {
                 ok = e->request->finish();
@@ -415,6 +441,9 @@ class Scheduler {
                     ++stats_.cancelled;
                 else
                     ++stats_.failed;
+                if (held >= 0) {
+                    finished_slots_.push_back(held);  // back to the pool at the next ingest
+                }
             }
             e->done(ok);
             idle_.notify_all();
@@ -423,9 +452,22 @@ class Scheduler {
     }
 
     void fail(const EntryPtr& e) {
+        if (e->in_flight > 0) {
+            stopAfterSteps(e, Next::Failed);  // its steps in flight still use the slot
+            return;
+        }
         if (std::find(active_.begin(), active_.end(), e) != active_.end()) {
             complete(e, false);
         }
+    }
+
+    // Pipelined decode: the request takes no more steps; `next` applies once its steps in flight
+    // were collected (a failure wins over an ended segment).
+    void stopAfterSteps(const EntryPtr& e, Next next) {
+        if (!e->stopped || next == Next::Failed) {
+            e->after_steps = next;
+        }
+        e->stopped = true;
     }
 
     // Acts on what the request needs next (anything but Ready).
@@ -444,6 +486,7 @@ class Scheduler {
                 break;
             case Next::Failed:
             case Next::Ready:
+            case Next::Hold:  // only pipelined decode holds a step
                 fail(e);
                 break;
         }
@@ -585,6 +628,9 @@ class Scheduler {
     }
 
     bool runDecode() {
+        if (backend_.pipelineDepth() > 1) {
+            return runPipelinedDecode();
+        }
         AddTime add_time{this, &Stats::decode_ms};
         std::vector<EntryPtr> batch;
         // Rows already decoding keep their place; the others take free rows in admission order.
@@ -641,6 +687,99 @@ class Scheduler {
         return true;
     }
 
+    // Pipelined decode (IBackend::pipelineDepth() > 1): queue a step for every request that can
+    // take one while fewer than pipelineDepth() steps are in flight, and collect the oldest step
+    // once the pipeline is full or nothing more could be queued.
+    bool runPipelinedDecode() {
+        AddTime add_time{this, &Stats::decode_ms};
+        bool did = false;
+        bool submitted = false;
+        if (static_cast<int>(steps_.size()) < backend_.pipelineDepth()) {
+            std::vector<EntryPtr> candidates;
+            for (const EntryPtr& e : active_)
+                if (e->phase == Phase::Decode && !e->stopped && e->stepping)
+                    candidates.push_back(e);
+            for (const EntryPtr& e : active_)
+                if (e->phase == Phase::Decode && !e->stopped && !e->stepping)
+                    candidates.push_back(e);
+            std::vector<EntryPtr> batch;
+            for (const EntryPtr& e : candidates) {
+                if (static_cast<int>(batch.size()) >= decodeRows()) {
+                    break;
+                }
+                const Next next = Driver::prepare(*e->request, e->row);
+                if (next == Next::Ready) {
+                    batch.push_back(e);
+                } else if (next != Next::Hold) {
+                    stopAfterSteps(e, next);
+                }
+            }
+            if (!batch.empty()) {
+                const ggml_nvtx::range nvtx_range(decode_range_.c_str());
+                std::vector<int> slots;
+                std::vector<const RowInput*> rows;
+                for (const EntryPtr& e : batch) {
+                    slots.push_back(e->slot);
+                    rows.push_back(&e->row);
+                }
+                did = true;
+                if (backend_.submitDecode(slots, rows)) {
+                    for (const EntryPtr& e : batch) {
+                        ++e->in_flight;
+                        e->stepping = true;
+                    }
+                    steps_.push_back(std::move(batch));
+                    submitted = true;
+                    ++decode_steps_since_prefill_;
+                } else {
+                    fprintf(
+                        stderr, "%s batch: decode step failed for %zu requests\n", Traits::name(),
+                        batch.size());
+                    for (const EntryPtr& e : batch) stopAfterSteps(e, Next::Failed);
+                }
+            }
+        }
+        if (!steps_.empty() &&
+            (!submitted || static_cast<int>(steps_.size()) >= backend_.pipelineDepth())) {
+            std::vector<EntryPtr> step = std::move(steps_.front());
+            steps_.pop_front();
+            std::vector<RowOutput> outs;
+            const bool ok = backend_.collectDecode(outs) && outs.size() == step.size();
+            if (!ok) {
+                fprintf(
+                    stderr, "%s batch: decode step failed for %zu requests\n", Traits::name(),
+                    step.size());
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.decode_steps;
+                stats_.decode_rows += step.size();
+            }
+            for (size_t i = 0; i < step.size(); ++i) {
+                const EntryPtr& e = step[i];
+                --e->in_flight;
+                if (e->stopped) {
+                    continue;  // a step past the segment's end (or a failure): dropped
+                }
+                const Next next = ok ? Driver::apply(*e->request, outs[i]) : Next::Failed;
+                if (next != Next::Decode) {
+                    stopAfterSteps(e, next);
+                }
+            }
+            did = true;
+        }
+        // Requests whose last step in flight was collected act on how their segment ended.
+        const std::vector<EntryPtr> active = active_;
+        for (const EntryPtr& e : active) {
+            if (e->stopped && e->in_flight == 0) {
+                e->stopped = false;
+                handle(e, e->after_steps);
+                did = true;
+            }
+        }
+        return did;
+    }
+
     int decodeRows() const {
         return config_.max_decode_rows > 0 ? std::min(config_.max_decode_rows, config_.max_slots)
                                            : config_.max_slots;
@@ -670,6 +809,9 @@ class Scheduler {
     std::chrono::steady_clock::time_point window_start_{};
     bool batch_forming_ = false;  // static batching: a batch gathers requests
     std::chrono::steady_clock::time_point batch_wait_start_{};
+    std::deque<std::vector<EntryPtr>>
+        steps_;                        // pipelined decode: the steps in flight, oldest first
+    std::vector<int> finished_slots_;  // hold_slot_until_finished: back to the pool (mutex_)
     std::string prefill_range_;
     std::string decode_range_;
     // Declared last: destroyed first, so no completion outlives the members it touches.

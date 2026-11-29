@@ -17,6 +17,7 @@ enum class Next {
     NextSegment,  // its segment ended and another follows (re-prefilled on the same slot)
     Finished,     // its last segment ended
     Failed,       // it failed
+    Hold,         // no step now: it waits for its steps in flight (pipelined decode)
 };
 
 template <class Traits>
@@ -42,6 +43,8 @@ struct RequestDriver {
                 return Next::Ready;
             case StepStatus::EndSegment:
                 return endSegment(r);
+            case StepStatus::Hold:
+                return Next::Hold;
             case StepStatus::Failed:
             default:
                 return Next::Failed;

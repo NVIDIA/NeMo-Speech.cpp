@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -140,7 +141,7 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
    public:
     FakeRequest(std::string name, std::vector<int> frames, Log& log)
         : name_(std::move(name)), frames_(std::move(frames)), log_(log) {}
-    bool start() override {
+    bool start(int) override {
         log_.add("start " + name_);
         started = true;
         return !fail_start;
@@ -186,6 +187,91 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
     int chunks_begun = 0, after_iterations = 0;
     bool started = false, fail_start = false;
     std::atomic<bool> finished{false}, aborted{false};
+};
+
+// Pipelined decode: steps queue up to `depth` deep; a request steps ahead of its outputs (like
+// Phonon's noise draws) up to its budget, then holds.
+class PipeBackend final : public batching::IBackend<FakeTraits> {
+   public:
+    explicit PipeBackend(int depth) : depth_(depth) {}
+    bool prefill(int, const FakeRowInput&, FakeRowOutput&) override { return true; }
+    bool prefillSteps() const override { return false; }
+    int pipelineDepth() const override { return depth_; }
+    bool submitDecode(
+        const std::vector<int>& slots, const std::vector<const FakeRowInput*>& rows) override {
+        std::vector<FakeRowOutput> outs(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) outs[i].codes.assign(1, rows[i]->frame_index);
+        queued.push_back(std::move(outs));
+        max_queued = std::max(max_queued, static_cast<int>(queued.size()));
+        for (int s : slots) used_slots.push_back(s);
+        return true;
+    }
+    bool collectDecode(std::vector<FakeRowOutput>& out) override {
+        if (queued.empty())
+            return false;
+        out = std::move(queued.front());
+        queued.pop_front();
+        return true;
+    }
+    bool decode(
+        const std::vector<int>&, const std::vector<const FakeRowInput*>&,
+        std::vector<FakeRowOutput>&) override {
+        return false;  // never called with pipelineDepth() > 1
+    }
+    void release(int slot) override { released.push_back(slot); }
+    std::deque<std::vector<FakeRowOutput>> queued;
+    int max_queued = 0;
+    std::vector<int> used_slots, released;
+
+   private:
+    int depth_;
+};
+
+// Steps ahead until `budget` steps are queued; its segment ends at output `stop_at` (an EOS):
+// the outputs of its later steps must be dropped.
+class PipeRequest final : public batching::IRequest<FakeTraits> {
+   public:
+    PipeRequest(int budget, int stop_at, int segments = 1)
+        : budget_(budget), stop_at_(stop_at), segments_(segments) {}
+    bool start(int slot) override {
+        slot_ = slot;
+        return true;
+    }
+    bool beginSegment() override {
+        submitted_ = applied_ = 0;
+        prefilled_ = false;
+        return true;
+    }
+    Status prepareStep(FakeRowInput& row) override {
+        if (!prefilled_) {
+            prefilled_ = true;
+            return Status::Continue;
+        }
+        if (submitted_ >= budget_)
+            return applied_ < submitted_ ? Status::Hold : Status::EndSegment;
+        row.frame_index = submitted_++;
+        return Status::Continue;
+    }
+    Status applyStep(const FakeRowOutput& out) override {
+        if (out.codes.size() != 1 || out.codes[0] != applied_)
+            order_ok = false;  // outputs in submission order
+        ++applied_;
+        ++total_applied;
+        return applied_ >= stop_at_ ? Status::EndSegment : Status::Continue;
+    }
+    bool endSegment(bool& more) override {
+        more = ++segment_ < segments_;
+        return true;
+    }
+    bool finish() override { return true; }
+    void abort() override {}
+    int slot_ = -1, total_applied = 0;
+    bool order_ok = true;
+
+   private:
+    int budget_, stop_at_, segments_, segment_ = 0;
+    int submitted_ = 0, applied_ = 0;
+    bool prefilled_ = false;
 };
 
 struct Result {
@@ -678,6 +764,35 @@ main() {
         expect(!s2->started, "static: a freed slot is not refilled while the batch runs");
         sched.waitIdle();
         expect(r0.ok && r1.ok && r2.ok && s2->started, "static: the next batch runs after");
+    }
+
+    // 8. Pipelined decode: up to depth steps in flight, outputs applied in order, a request's steps
+    //    past its segment's end dropped before the next segment (re-prefilled on its slot), and
+    //    hold_slot_until_finished keeps the slot until the request finished.
+    {
+        PipeBackend backend(3);
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 2;
+        cfg.max_decode_steps_before_prefill = 0;
+        cfg.hold_slot_until_finished = true;
+        Scheduler sched(backend, cfg);
+        auto a = std::make_shared<PipeRequest>(10, 4, 2);  // EOS at its 4th output, two segments
+        auto b = std::make_shared<PipeRequest>(5, 100);    // runs to its budget of 5
+        auto c = std::make_shared<PipeRequest>(2, 100);    // waits for a slot
+        Result ra, rb, rc;
+        sched.submit(a, done_into(ra));
+        sched.submit(b, done_into(rb));
+        sched.submit(c, done_into(rc));
+        sched.waitIdle();
+        expect(ra.ok && rb.ok && rc.ok, "pipelined: all completed");
+        expect(backend.max_queued == 3, "pipelined: three steps in flight");
+        expect(a->order_ok && b->order_ok && c->order_ok, "pipelined: outputs applied in order");
+        expect(a->total_applied == 8, "pipelined: steps past an EOS are dropped (4 per segment)");
+        expect(b->total_applied == 5 && c->total_applied == 2, "pipelined: budgets respected");
+        expect(
+            c->slot_ == a->slot_ || c->slot_ == b->slot_,
+            "held slot: reused once its request finished");
+        expect(backend.queued.empty(), "pipelined: nothing left in flight");
     }
 
     // 6. Threaded mode: many requests through the scheduler thread.

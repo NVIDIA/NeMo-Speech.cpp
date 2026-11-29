@@ -14,7 +14,10 @@
 
 namespace nemo_speech::batching {
 
-enum class StepStatus { Continue, EndSegment, Failed };
+// Continue: the step is prepared / the segment goes on. EndSegment: the segment ended (or its step
+// budget is used up). Failed: the request broke. Hold (prepareStep only, pipelined decode): no
+// step now; the request waits for the outputs of its steps in flight.
+enum class StepStatus { Continue, EndSegment, Failed, Hold };
 
 // The per-request side. All calls run on the runner's thread except finish()/abort(), which run on
 // a finishing thread under the in-flight Scheduler.
@@ -29,8 +32,9 @@ class IRequest {
     using Status = StepStatus;
 
     virtual ~IRequest() = default;
-    // Admission (a slot was assigned). False = failed.
-    virtual bool start() = 0;
+    // Admission into `slot` (a model may key per-request state on it, e.g. a codec stream).
+    // False = failed.
+    virtual bool start(int slot) = 0;
     // Prepare the next segment. False = failed.
     virtual bool beginSegment() = 0;
     // Before every step: fill the row (prefill fields included on a segment's first step).
@@ -114,6 +118,23 @@ class IBackend {
     virtual bool decode(
         const std::vector<int>& slots, const std::vector<const RowInput*>& rows,
         std::vector<RowOutput>& out) = 0;
+    // Pipelined decode: with pipelineDepth() > 1 the runner keeps up to that many steps in flight
+    // through submitDecode (queues a step; the rows are consumed before it returns) and
+    // collectDecode (the oldest step's outputs, in its row order) instead of decode. A request may
+    // then be prepared again before its previous step's output was applied (its prepareStep must
+    // not depend on it, or return Hold); once one of its outputs ends its segment, the outputs of
+    // its later steps are dropped.
+    virtual int pipelineDepth() const { return 1; }
+    virtual bool submitDecode(
+        const std::vector<int>& slots, const std::vector<const RowInput*>& rows) {
+        (void)slots;
+        (void)rows;
+        return false;
+    }
+    virtual bool collectDecode(std::vector<RowOutput>& out) {
+        (void)out;
+        return false;
+    }
     // The slot's request left the batch.
     virtual void release(int slot) = 0;
     // The slot's segment ended and another follows (prefilled later on the same slot).

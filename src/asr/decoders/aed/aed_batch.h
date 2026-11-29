@@ -119,7 +119,7 @@ class AedRequest final : public batching::IRequest<AedTraits> {
         const AedDecodeLimits& limits, const AedTokenizer& tokenizer, bool timestamps,
         const std::vector<int32_t>* forced_targets = nullptr);
 
-    bool start() override { return true; }
+    bool start(int) override { return true; }
     bool beginSegment() override;
     Status prepareStep(AedRowInput& row) override;
     Status applyStep(const AedRowOutput& out) override;

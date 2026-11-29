@@ -111,7 +111,7 @@ class Backend final : public batching::IBackend<Traits> {
 class Request final : public batching::IRequest<Traits> {
    public:
     explicit Request(std::vector<int> steps) : steps_(std::move(steps)) {}
-    bool start() override { return !fail_start; }
+    bool start(int) override { return !fail_start; }
     bool beginSegment() override {
         step_ = 0;
         ++segments;

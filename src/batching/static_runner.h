@@ -108,6 +108,7 @@ class StaticBatchRunner {
                 break;
             case Next::Failed:
             case Next::Ready:
+            case Next::Hold:  // only pipelined decode holds a step
                 finish(r, false);
                 break;
         }
@@ -125,7 +126,7 @@ class StaticBatchRunner {
             rows.push_back(std::move(r));
         }
         for (Row& r : rows) {
-            if (!r.request || !r.request->start()) {
+            if (!r.request || !r.request->start(r.slot)) {
                 r.phase = Phase::Done;
                 if (r.request)
                     r.request->abort();

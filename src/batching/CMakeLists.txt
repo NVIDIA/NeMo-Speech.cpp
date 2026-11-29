@@ -14,3 +14,9 @@ target_link_libraries(nemo_speech_batching INTERFACE nemo_speech_common)
 add_library(nemo_speech_batching_kv OBJECT slot_ring_cache.cpp slot_memory.cpp)
 set_target_properties(nemo_speech_batching_kv PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(nemo_speech_batching_kv PUBLIC nemo_speech_batching nemo_speech_runtime_ggml ggml)
+
+# The streaming stage after the decoder steps (stream_stage.*), for models that link it.
+find_package(Threads REQUIRED)
+add_library(nemo_speech_batching_stream OBJECT stream_stage.cpp)
+set_target_properties(nemo_speech_batching_stream PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(nemo_speech_batching_stream PUBLIC nemo_speech_batching Threads::Threads)

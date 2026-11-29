@@ -1,11 +1,13 @@
 # Batching autoregressive decoders
 
 `src/batching/` holds the model-agnostic part of batched autoregressive
-decoding. Two engines use it:
+decoding. Three engines use it:
 
 - MagpieTTS in-flight batching ([`tts-batching.md`](tts-batching.md)).
 - Canary (AED speech recognition and translation): static and in-flight
   batching, see the Canary section of [`../asr/models.md`](../asr/models.md).
+- Phonon TTS in-flight batching on the GPU (`src/tts/phonon/batch_engine.*`):
+  pipelined flow-LM steps and a batched Mimi codec stage.
 
 A model plugs in two small interfaces and gets both an in-flight (continuous)
 scheduler and a static batch runner. It also gets a per-slot K/V arena layout
@@ -31,6 +33,7 @@ token-by-token decoding.
 | `slot_pool.h` | `SlotPool`: slots `[0, max_slots)` plus a reserved dummy slot that pads a step to its bucket. `LaneLayout`: lanes per slot, planar by lane kind (MagpieTTS CFG uses 2, Canary 1). `bucket_for` / `normalize_buckets`: fixed graph shapes. |
 | `slot_ring_cache.*` | `SlotRingCache`: per-lane circular self-attention caches, and the step inputs for `ggml_fused_attn_cached`. |
 | `slot_memory.*` | `SlotMemory`: per-slot cross-attention memory (e.g. MagpieTTS's text), gathered per step with `ggml_get_rows`. |
+| `stream_stage.*` | `StreamStage`: a batched streaming stage after the decoder steps (Phonon's Mimi codec): requests push the frames their steps produce, one thread decodes many streams per call through an `ICodecBackend` and hands each stream's output to its `StreamSink`. |
 
 ## The interfaces
 
@@ -40,9 +43,10 @@ and then decodes step by step.
 
 `IRequest<Traits>` is called on the scheduler thread, except `finish` and
 `abort`. It has these methods:
-- `start()`
+- `start(slot)`
 - `beginSegment()`
-- `prepareStep(RowInput&)`
+- `prepareStep(RowInput&)`, which returns `Continue`, `EndSegment`, `Failed` or (pipelined
+  decode only) `Hold`: no step now, the request waits for its steps in flight
 - `applyStep(const RowOutput&)`, which returns `Continue`, `EndSegment` or `Failed`
 - `endSegment(bool& more)`
 - `finish()`
@@ -64,6 +68,9 @@ and then decodes step by step.
   other rows and complete each started row when `collectPrefills` reports it;
   its slot stays reserved until then.
 - `decode(slots, rows, outs)`: one batched step.
+- `pipelineDepth()`, `submitDecode(slots, rows)` and `collectDecode(outs)`: with a depth
+  above 1 the in-flight scheduler keeps that many steps in flight instead of calling
+  `decode`; see below.
 - `release(slot)`.
 
 Both runners call exactly these methods in the same order for a request. So a
@@ -102,6 +109,17 @@ The static runner uses asynchronous prefill to pipeline groups. With slots for
 two groups, it starts the next group's prefill on the other half of the slots
 right after the current group's, so the next encoder pass runs while the
 current group decodes.
+
+**Pipelined decode** (Phonon). When `pipelineDepth()` is above 1 the scheduler queues a step
+(`submitDecode`) for every request that can take one while fewer than that many are in flight,
+and collects the oldest (`collectDecode`) once the pipeline is full or nothing more could be
+queued. A request is prepared again before its previous step's output was applied, so its
+`prepareStep` must not depend on it (Phonon only draws the step's noise) and returns `Hold`
+once its step budget is queued. When an output ends its segment, the outputs of its later
+steps are dropped; the request re-prefills, finishes or fails only once all of its steps were
+collected (Phonon rewinds its RNG to the snapshot of the last kept step itself).
+`hold_slot_until_finished` keeps a slot reserved until the request's `finish()` returned, for
+per-slot state that outlives the decoder steps (Phonon's Mimi state shares the slot index).
 
 Cancellation, queue-depth rejection and per-row failures affect only their own
 request. `Stats` counts decode steps and rows (the mean batch is rows / steps),
