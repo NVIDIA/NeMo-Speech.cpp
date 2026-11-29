@@ -6,8 +6,8 @@ add_library(nemo_speech_tts_phonon_obj OBJECT
     model.cpp
     normalize.cpp
     rng.cpp
+    batch_engine.cpp
     runtime.cpp
-    scheduler.cpp
     text.cpp
     tokenizer.cpp
 )
@@ -16,7 +16,7 @@ target_include_directories(nemo_speech_tts_phonon_obj PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${CMAKE_CURRENT_SOURCE_DIR}/../..
 )
-target_link_libraries(nemo_speech_tts_phonon_obj PUBLIC ggml)
+target_link_libraries(nemo_speech_tts_phonon_obj PUBLIC ggml nemo_speech_batching)
 
 # CUDA: fused flow-LM step kernels and the batched Mimi decoder (raw CUDA, cuBLAS GEMMs; no ggml
 # patches needed).

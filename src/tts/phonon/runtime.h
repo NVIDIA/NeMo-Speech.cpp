@@ -21,7 +21,7 @@ class Model;
 class FlowLm;
 class MimiDecoder;
 struct ChunkPlan;
-class Scheduler;
+class BatchEngine;
 
 // True when `path` is a GGUF whose general.architecture is "phonon".
 bool is_phonon_gguf(const std::string& path);
@@ -107,7 +107,7 @@ class PhononRuntime {
     std::unique_ptr<Model> model_;
     std::unique_ptr<FlowLm> flow_;
     std::unique_ptr<MimiDecoder> mimi_;
-    std::unique_ptr<Scheduler> scheduler_;  // GPU in-flight batching (uses flow_ for prefill)
+    std::unique_ptr<BatchEngine> engine_;  // GPU in-flight batching (uses flow_ for prefill)
     std::mutex mutex_;
     int primed_voice_ = -1;
     int voice_rows_ = 0;

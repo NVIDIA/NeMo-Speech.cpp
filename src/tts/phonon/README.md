@@ -128,15 +128,17 @@ the output does not depend on the seed.
 ## In-flight batching (GPU)
 
 On a GPU, concurrent requests share every flow-LM step and every Mimi
-decode (`scheduler.*`). Requests run as streams, each holding one of `max_streams` slots
+decode (`batch_engine.*`, on the shared batching runtime in `src/batching`, see
+`docs/development/batching.md`: a `batching::Scheduler` with pipelined decode steps and a
+`batching::StreamStage` for Mimi). Requests run as streams, each holding one of `max_streams` slots
 (default 16, at most 2048; `--tts.max-streams`, `PhononRuntimeConfig::max_streams`). Streams join
 and leave at frame boundaries. Requests beyond the slot count wait in FIFO order;
 `--tts.max-queue N` caps that wait queue and rejects requests past it. `max_streams 1` keeps the
 one-request-at-a-time runtime, and the CPU backend always uses it.
 
-- **Stepper thread.** A request is admitted into a free slot. Its voice's prefix KV rows are
+- **Scheduler thread.** A request is admitted into a free slot. Its voice's prefix KV rows are
   copied into the slot from the voice-prefix cache (every voice prefilled once at startup,
-  `Scheduler::build_voice_cache`; `PHONON_VOICE_CACHE=0` falls back to re-prefilling the staging
+  `FlowBackend::buildVoiceCache` in `batch_engine.cpp`; `PHONON_VOICE_CACHE=0` falls back to re-prefilling the staging
   sequence on a voice switch), and the text of newly admitted streams is prefilled together,
   straight into their slots (`FlowBatch::prefill`; with `PHONON_FUSED_PREFILL=0`, each chunk is
   prefilled on the single-stream staging `FlowLm` and its KV rows copied into the slot). Each
@@ -152,7 +154,7 @@ one-request-at-a-time runtime, and the CPU backend always uses it.
   **bit-identical** to running it alone at any batch size, which `test_phonon_batch` and
   `phonon-tts --check-solo` check. (The fused CUDA step gets the same guarantee from explicitly
   rounded GEMVs with a fixed lane split.)
-- **Codec thread.** One thread decodes many streams per Mimi call. `MimiDecoder` slots gather
+- **Codec thread.** One thread (`batching::StreamStage`) decodes many streams per Mimi call. `MimiDecoder` slots gather
   each stream's conv/convtr state and KV ring plane, and scatter them back after the call.
   Streams still waiting for their first audio are decoded first (`PHONON_CODEC_FIRST` frames
   each, default 1), then streams due their second decode (`PHONON_CODEC_RAMP` frames, default 2:

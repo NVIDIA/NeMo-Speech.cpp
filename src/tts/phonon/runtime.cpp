@@ -7,14 +7,16 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <future>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
+#include "phonon/batch_engine.h"
 #include "phonon/model.h"
 #include "phonon/rng.h"
-#include "phonon/scheduler.h"
 #include "phonon/text.h"
 
 #ifdef PHONON_CUDA_STEP
@@ -30,6 +32,35 @@ using Clock = std::chrono::steady_clock;
 double
 ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+// The batching engine's settings. Evaluation overrides stay available as environment variables:
+// PHONON_FUSED_PREFILL=0, PHONON_VOICE_CACHE=0, PHONON_CODEC_RESIDUE=pad, PHONON_CODEC_FIRST=N
+// (frames of a stream's first Mimi decode), PHONON_CODEC_RAMP=N (of its second; 0 = off).
+BatchEngineConfig
+batch_engine_config(const PhononRuntimeConfig& cfg) {
+    auto env_int = [](const char* name, int fallback) {
+        const char* v = std::getenv(name);
+        return v && *v ? std::atoi(v) : fallback;
+    };
+    BatchEngineConfig ec;
+    ec.max_queue = cfg.max_queue;
+    ec.codec_min_batch = std::clamp(
+        cfg.codec_min_batch > 0 ? cfg.codec_min_batch : 4, 1, MimiDecoder::kMaxStreamFrames);
+    // Startup ramp: the first decode is one frame (80 ms of audio), so the second must land within
+    // 80 ms of it; waiting for a full codec_min_batch of frames there set the run's worst slack
+    // (headroom -3 ms at 512 streams on H100, +19 ms with the ramp).
+    ec.codec_ramp_frames = std::clamp(env_int("PHONON_CODEC_RAMP", 2), 0, ec.codec_min_batch);
+    // More first-decode frames raise TTFA by about one per-stream step interval each and add 80 ms
+    // of audio to the first delivery, which is what the next delivery has to beat (headroom).
+    ec.codec_first_frames =
+        std::clamp(env_int("PHONON_CODEC_FIRST", 1), 1, MimiDecoder::kMaxStreamFrames);
+    const char* residue = std::getenv("PHONON_CODEC_RESIDUE");
+    ec.codec_pad_residues = residue && std::string(residue) == "pad";
+    ec.fused_prefill = env_int("PHONON_FUSED_PREFILL", 1) != 0;
+    ec.voice_cache = env_int("PHONON_VOICE_CACHE", 1) != 0;
+    ec.verbose = cfg.verbose;
+    return ec;
 }
 
 }  // namespace
@@ -52,10 +83,6 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
         }
         if (auto batch = FlowBatch::create(*model_, cfg.kv_capacity, n)) {
             auto mimi = std::make_unique<MimiDecoder>(*model_, n);
-            SchedulerConfig sc;
-            sc.max_queue = cfg.max_queue;
-            sc.codec_min_batch = cfg.codec_min_batch > 0 ? cfg.codec_min_batch : 4;
-            sc.verbose = cfg.verbose;
             if (cfg.verbose) {
                 std::fprintf(
                     stderr,
@@ -65,11 +92,11 @@ PhononRuntime::PhononRuntime(const PhononRuntimeConfig& cfg) : cfg_(cfg) {
                     n, batch->state_bytes() / 1048576.0, mimi->state_bytes() / 1048576.0,
                     mimi->compute_bytes() / 1048576.0);
             }
-            scheduler_ =
-                std::make_unique<Scheduler>(*model_, *flow_, std::move(batch), std::move(mimi), sc);
+            engine_ = std::make_unique<BatchEngine>(
+                *model_, *flow_, std::move(batch), std::move(mimi), batch_engine_config(cfg));
         }
     }
-    if (!scheduler_)
+    if (!engine_)
         mimi_ = std::make_unique<MimiDecoder>(*model_);
     if (!model_->is_gpu())
         executor_ = std::thread([this] { executor_loop(); });
@@ -103,7 +130,7 @@ PhononRuntime::executor_loop() {
 
 int
 PhononRuntime::max_streams() const {
-    return scheduler_ ? scheduler_->max_streams() : 1;
+    return engine_ ? engine_->max_streams() : 1;
 }
 
 int
@@ -187,7 +214,7 @@ PhononSynthesisStats
 PhononRuntime::synthesize_chunks(
     const std::vector<ChunkPlan>& chunks, const PhononSynthesisOptions& opts,
     const PcmCallback& on_pcm, const FrameCallback& on_frame) {
-    if (scheduler_) {
+    if (engine_) {
         const std::string voice_name = opts.voice.empty() ? default_voice() : opts.voice;
         const int voice = model_->find_voice(voice_name);
         if (voice < 0) {
@@ -197,7 +224,7 @@ PhononRuntime::synthesize_chunks(
             throw std::invalid_argument(
                 "unknown voice '" + voice_name + "'; known voices: " + known);
         }
-        return scheduler_->run(chunks, voice, opts, on_pcm, on_frame);
+        return engine_->run(chunks, voice, opts, on_pcm, on_frame);
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (!executor_.joinable())

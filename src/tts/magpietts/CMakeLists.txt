@@ -114,3 +114,6 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
         endif()
     endif()
 endif()
+
+# Phonon's codec stage (src/batching/stream_stage.*): object files go into this library.
+target_link_libraries(nemo_speech_tts PRIVATE nemo_speech_batching_stream)

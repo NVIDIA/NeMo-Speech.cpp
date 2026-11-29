@@ -256,12 +256,14 @@ the reference runtime are in [BENCHMARK.md](../../BENCHMARK.md#speech-synthesis-
 
 These are environment variables read at startup; none is needed for normal use.
 
-**Recommended for serving** (the benchmarks above use both; they are not yet the defaults):
+**Recommended for serving** (the benchmarks above use it; it is not yet the default):
 
 | Variable | Default | Effect |
 |---|---|---|
-| `PHONON_SCHED_SPLIT_LOCK=1` | off | Per-request output locks in the scheduler; lowers TTFA and ICL tails at high stream counts. |
-| `PHONON_CODEC_RESIDUE=pad` | `off` | Decodes the last frames of a text chunk together with the current batch (padded) instead of in a separate small decode. `first` decodes them in a round of their own. |
+| `PHONON_CODEC_RESIDUE=pad` | `off` | Decodes the last frames of a text chunk together with the current batch (padded) instead of in a separate small decode. |
+
+The codec always hands each request its audio under the request's own lock (what
+`PHONON_SCHED_SPLIT_LOCK=1` used to enable).
 
 **Latency and capacity:**
 
@@ -269,7 +271,7 @@ These are environment variables read at startup; none is needed for normal use.
 |---|---|---|
 | `PHONON_CODEC_FIRST=N` | 1 | Frames in a stream's first audio chunk (1–4); see [Choosing `max-streams`](#choosing-max-streams-h100-80gb-31m-q8_0). |
 | `PHONON_CODEC_RAMP=N` | 2 | Frames in a stream's second chunk; `0` waits for a full batch (4 on GPU). `1` admits about 25% more streams at slightly higher ICL p99. |
-| `PHONON_VOICE_CACHE=0` | on | Disable the per-voice prefix cache (see [Mixed voices](#concurrency-and-capacity-gpu)). Only the last-used voice's prefix is kept, and a voice switch re-computes it on the scheduler thread. The cache needs the batched prefill (the GPU default); the audio is identical either way. |
+| `PHONON_VOICE_CACHE=0` | on | Disable the per-voice prefix cache (see [Mixed voices](#concurrency-and-capacity-gpu)). Only the last-used voice's prefix is kept, and a voice switch re-computes it on the batching scheduler's thread. The cache needs the batched prefill (the GPU default); the audio is identical either way. |
 
 **Engine paths** (for comparisons and troubleshooting):
 
@@ -286,7 +288,6 @@ These are environment variables read at startup; none is needed for normal use.
 
 | Variable | Effect |
 |---|---|
-| `PHONON_ICL_TRACE=FILE` | Writes one CSV row per audio message per request: when its frames were generated, decoded and delivered. |
 | `PHONON_SEANET_CHECK=1` | Runs the fused and unfused SEANet kernels on every decode and reports the first difference (slow). |
 | `RIVA_TTS_TIMING=FILE` | `riva_server` only: writes one CSV row per `SynthesizeOnline` request, keyed by the request's `id`, with steady-clock microseconds for when the request was read, when its first audio chunk was ready, and when its first and last `Write` returned. On Linux these are `CLOCK_MONOTONIC` times, directly comparable with a client's monotonic clock on the same host, so client and server timings can be joined to split time to first audio into gRPC dispatch, synthesis and delivery. |
 
