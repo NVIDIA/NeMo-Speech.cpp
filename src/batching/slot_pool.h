@@ -84,8 +84,8 @@ bucket_for(const std::vector<int>& buckets, int rows) {
 inline std::vector<int>
 normalize_buckets(std::vector<int> buckets, int max_slots) {
     std::sort(buckets.begin(), buckets.end());
-    buckets.erase(std::remove_if(buckets.begin(), buckets.end(), [](int b) { return b < 1; }),
-                  buckets.end());
+    buckets.erase(
+        std::remove_if(buckets.begin(), buckets.end(), [](int b) { return b < 1; }), buckets.end());
     buckets.erase(std::unique(buckets.begin(), buckets.end()), buckets.end());
     if (buckets.empty() || buckets.back() < max_slots) {
         buckets.push_back(max_slots);

@@ -44,7 +44,9 @@ main() {
     expect(two.lanesPerSlot() == 2 && two.arenaLanes() == 10, "two-lane count");
     expect(two.lane(3, 0) == 3 && two.lane(3, 1) == 8, "planar lanes");
     batching::LaneLayout one{5, 1};
-    expect(one.lanesPerSlot() == 1 && one.arenaLanes() == 5 && one.lane(4, 0) == 4, "one lane per slot");
+    expect(
+        one.lanesPerSlot() == 1 && one.arenaLanes() == 5 && one.lane(4, 0) == 4,
+        "one lane per slot");
 
     const std::vector<int> buckets = {1, 2, 4, 8, 16};
     expect(batching::bucket_for(buckets, 1) == 1, "bucket 1");
@@ -57,7 +59,9 @@ main() {
 
     const std::vector<int> norm = batching::normalize_buckets({8, 0, 2, 2, 4}, 6);
     expect(norm == std::vector<int>({2, 4, 8}), "normalized buckets");
-    expect(batching::normalize_buckets({1, 2}, 6) == std::vector<int>({1, 2, 6}), "max_slots bucket appended");
+    expect(
+        batching::normalize_buckets({1, 2}, 6) == std::vector<int>({1, 2, 6}),
+        "max_slots bucket appended");
 
     if (failures) {
         std::fprintf(stderr, "%d slot-pool check(s) failed\n", failures);
