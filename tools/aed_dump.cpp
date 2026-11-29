@@ -6,15 +6,16 @@
 //
 //   aed_dump info <gguf>
 //   aed_dump prompt <gguf> <src> <tgt> <pnc 0|1> <timestamps 0|1>
-//   aed_dump features <gguf> <wav> <out_dir> [--cpu]            -> mel.bin [n_mels,T], enc.bin [T',D]
-//   aed_dump features-batch <gguf> <out_dir> [--cpu] <wav>...   -> enc_<i>.bin (one padded batch)
-//   aed_dump teacher <gguf> <wav> <ids.json> <out.bin> [--cpu]  ids.json {"prompt":[],"target":[]}
-//   aed_dump run <gguf> <jobs.json> <out.json> [--cpu] [--mode serial|static|ifb] [--batch N]
+//   aed_dump features <gguf> <wav> <out_dir> [--cpu]            -> mel.bin [n_mels,T], enc.bin
+//   [T',D] aed_dump features-batch <gguf> <out_dir> [--cpu] <wav>...   -> enc_<i>.bin (one padded
+//   batch) aed_dump teacher <gguf> <wav> <ids.json> <out.bin> [--cpu]  ids.json
+//   {"prompt":[],"target":[]} aed_dump run <gguf> <jobs.json> <out.json> [--cpu] [--mode
+//   serial|static|ifb] [--batch N]
 //                [--slots S] [--stagger-ms M] [--cancel-every K] [--queue-depth Q] [--repeat R]
 //                [--threads T]  (CPU backend threads; default min(16, hardware threads))
 //                [--prefills-per-iter P] [--decode-steps-before-prefill D] [--prefill-batch-min N]
-//                [--encode-ahead A]  (ifb scheduler; defaults from the model; --slots S = decode rows,
-//                A extra slots encode ahead, default S)
+//                [--encode-ahead A]  (ifb scheduler; defaults from the model; --slots S = decode
+//                rows, A extra slots encode ahead, default S)
 //                [--fast-math]  (exact_batching off: TF32, batched encoding of quantized models)
 //                [--no-encoder-stream]  (encode on the decoder's stream, without overlap)
 //       jobs.json: [{"id","wav","src","tgt","pnc","ts"}]
@@ -66,7 +67,8 @@ write_file(const std::string& path, const std::string& data) {
 
 // NERB: magic, u32 dtype (0 = f32), i64 n_dims, i64 dims[], data.
 void
-write_nerb(const std::string& path, const std::vector<int64_t>& dims, const std::vector<float>& data) {
+write_nerb(
+    const std::string& path, const std::vector<int64_t>& dims, const std::vector<float>& data) {
     std::ofstream f(path, std::ios::binary);
     if (!f)
         throw std::runtime_error("cannot write " + path);
@@ -76,7 +78,9 @@ write_nerb(const std::string& path, const std::vector<int64_t>& dims, const std:
     const int64_t nd = static_cast<int64_t>(dims.size());
     f.write(reinterpret_cast<const char*>(&nd), 8);
     for (int64_t d : dims) f.write(reinterpret_cast<const char*>(&d), 8);
-    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size() * sizeof(float)));
+    f.write(
+        reinterpret_cast<const char*>(data.data()),
+        static_cast<std::streamsize>(data.size() * sizeof(float)));
 }
 
 std::vector<float>
@@ -110,12 +114,15 @@ struct Loaded {
 };
 
 Loaded
-load(const std::string& path, bool cpu, int slots, int threads = 0, int encode_ahead = 0, bool fast_math = false,
-     bool encoder_stream = true) {
+load(
+    const std::string& path, bool cpu, int slots, int threads = 0, int encode_ahead = 0,
+    bool fast_math = false, bool encoder_stream = true) {
     ggml_runtime::Params params;
     params.use_gpu = !cpu;
-    params.n_threads = threads > 0 ? threads
-                                   : static_cast<int>(std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
+    params.n_threads =
+        threads > 0
+            ? threads
+            : static_cast<int>(std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
     Loaded l;
     l.bm = std::make_unique<ggml_runtime::BackendManager>(params);
     l.bm->init_backends();
@@ -123,9 +130,9 @@ load(const std::string& path, bool cpu, int slots, int threads = 0, int encode_a
     batching.enabled = slots > 1;
     batching.max_batch_size = std::max(1, slots);
     batching.state_arena_slots = std::max(1, slots);
-    batching.encode_ahead_slots = encode_ahead;
-    batching.exact_batching = !fast_math;
-    batching.encoder_stream = encoder_stream;
+    batching.aed.encode_ahead_slots = encode_ahead;
+    batching.aed.exact_batching = !fast_math;
+    batching.aed.encoder_stream = encoder_stream;
     l.model = asr::AsrModel::load(*l.bm, path, batching);
     l.aed = dynamic_cast<asr::AedModel*>(l.model.get());
     if (!l.aed)
@@ -172,7 +179,8 @@ cmd_info(const std::string& path) {
     v["decoder_layers"] = c.n_layers;
     v["encoder_layers"] = static_cast<int>(loader.get_u32("asr.encoder.n_layers", 0));
     json::Value offsets(json::Value::Object{});
-    for (size_t i = 0; i < c.tok_langs.size() && i < c.tok_offsets.size(); ++i) offsets[c.tok_langs[i]] = c.tok_offsets[i];
+    for (size_t i = 0; i < c.tok_langs.size() && i < c.tok_offsets.size(); ++i)
+        offsets[c.tok_langs[i]] = c.tok_offsets[i];
     v["lang_offsets"] = offsets;
     json::Value::Array langs;
     for (const auto& l : c.languages) langs.emplace_back(l);
@@ -182,7 +190,8 @@ cmd_info(const std::string& path) {
 }
 
 int
-cmd_prompt(const std::string& path, const std::string& src, const std::string& tgt, bool pnc, bool ts) {
+cmd_prompt(
+    const std::string& path, const std::string& src, const std::string& tgt, bool pnc, bool ts) {
     ggml_runtime::GGUFLoader loader(path);
     const asr::AedConfig c = asr::load_aed_config(loader);
     asr::AedTokenizer tok(loader.get_str_array("asr.tokenizer.vocab"), c.tok_langs, c.tok_offsets);
@@ -191,12 +200,15 @@ cmd_prompt(const std::string& path, const std::string& src, const std::string& t
     task.target_lang = tgt;
     task.pnc = pnc;
     task.timestamps = ts;
-    std::printf("%s\n", ids_json(asr::aed_build_prompt(c.prompt_format, tok, c.languages, task)).dump().c_str());
+    std::printf(
+        "%s\n",
+        ids_json(asr::aed_build_prompt(c.prompt_format, tok, c.languages, task)).dump().c_str());
     return 0;
 }
 
 int
-cmd_features(const std::string& path, const std::string& wav, const std::string& out_dir, bool cpu) {
+cmd_features(
+    const std::string& path, const std::string& wav, const std::string& out_dir, bool cpu) {
     Loaded l = load(path, cpu, 1);
     const std::vector<float> audio = read_wav(wav);
     std::vector<float> mel;
@@ -205,7 +217,8 @@ cmd_features(const std::string& path, const std::string& wav, const std::string&
     const int F = l.aed->fe_config().n_mels;
     std::vector<float> mel_t(mel.size());  // frame-major -> [n_mels, T]
     for (int t = 0; t < n_frames; ++t)
-        for (int f = 0; f < F; ++f) mel_t[static_cast<size_t>(f) * n_frames + t] = mel[static_cast<size_t>(t) * F + f];
+        for (int f = 0; f < F; ++f)
+            mel_t[static_cast<size_t>(f) * n_frames + t] = mel[static_cast<size_t>(t) * F + f];
     write_nerb(out_dir + "/mel.bin", {F, n_frames}, mel_t);
     std::vector<float> enc;
     int n_enc = 0;
@@ -215,7 +228,9 @@ cmd_features(const std::string& path, const std::string& wav, const std::string&
 }
 
 int
-cmd_features_batch(const std::string& path, const std::string& out_dir, bool cpu, const std::vector<std::string>& wavs) {
+cmd_features_batch(
+    const std::string& path, const std::string& out_dir, bool cpu,
+    const std::vector<std::string>& wavs) {
     Loaded l = load(path, cpu, 1);
     std::vector<std::vector<float>> audios;
     for (const auto& w : wavs) audios.push_back(read_wav(w));
@@ -223,19 +238,24 @@ cmd_features_batch(const std::string& path, const std::string& out_dir, bool cpu
     l.aed->encode_batch(audios, enc);
     const int D = l.aed->aed_config().hidden;
     for (size_t i = 0; i < enc.size(); ++i) {
-        write_nerb(out_dir + "/enc_" + std::to_string(i) + ".bin", {static_cast<int64_t>(enc[i].size() / D), D}, enc[i]);
+        write_nerb(
+            out_dir + "/enc_" + std::to_string(i) + ".bin",
+            {static_cast<int64_t>(enc[i].size() / D), D}, enc[i]);
     }
     return 0;
 }
 
 int
-cmd_teacher(const std::string& path, const std::string& wav, const std::string& ids_path, const std::string& out, bool cpu) {
+cmd_teacher(
+    const std::string& path, const std::string& wav, const std::string& ids_path,
+    const std::string& out, bool cpu) {
     Loaded l = load(path, cpu, 1);
     const json::Value ids = json::Value::parse(read_file(ids_path));
     const std::vector<float> audio = read_wav(wav);
     // one pass over the whole clip, like the reference, however long
     l.aed->set_memory_seconds(static_cast<double>(audio.size()) / 16000.0 + 1.0);
-    const asr::AedResult r = l.aed->teacher_forced(audio.data(), audio.size(), ids_of(ids.at("prompt")), ids_of(ids.at("target")));
+    const asr::AedResult r = l.aed->teacher_forced(
+        audio.data(), audio.size(), ids_of(ids.at("prompt")), ids_of(ids.at("target")));
     if (!r.ok)
         throw std::runtime_error("teacher forcing failed");
     const int V = l.aed->aed_config().vocab_size;
@@ -324,7 +344,9 @@ cmd_run(int argc, char** argv) {
     const bool encoder_stream = !has_flag(argc, argv, "--no-encoder-stream");
     Loaded l = load(
         path, cpu, slots, threads,
-        int_opt(argc, argv, "--encode-ahead", mode == "ifb" || (mode == "static" && encoder_stream) ? -1 : 0),
+        int_opt(
+            argc, argv, "--encode-ahead",
+            mode == "ifb" || (mode == "static" && encoder_stream) ? -1 : 0),
         has_flag(argc, argv, "--fast-math"), encoder_stream);
     std::vector<asr::AedResult> results(jobs.size());
     std::vector<char> cancelled(jobs.size(), 0), rejected(jobs.size(), 0);
@@ -350,9 +372,10 @@ cmd_run(int argc, char** argv) {
                 results[i] = requests[i]->result();
     } else if (mode == "ifb") {
         nemo_speech::batching::SchedulerConfig cfg = l.aed->engine_config();
-        cfg.max_prefills_per_iter = int_opt(argc, argv, "--prefills-per-iter", cfg.max_prefills_per_iter);
-        cfg.max_decode_steps_before_prefill =
-            int_opt(argc, argv, "--decode-steps-before-prefill", cfg.max_decode_steps_before_prefill);
+        cfg.max_prefills_per_iter =
+            int_opt(argc, argv, "--prefills-per-iter", cfg.max_prefills_per_iter);
+        cfg.max_decode_steps_before_prefill = int_opt(
+            argc, argv, "--decode-steps-before-prefill", cfg.max_decode_steps_before_prefill);
         cfg.prefill_batch_min = int_opt(argc, argv, "--prefill-batch-min", cfg.prefill_batch_min);
         cfg.max_queue_depth = queue_depth > 0 ? static_cast<size_t>(queue_depth) : 4096;
         l.aed->set_engine_config(cfg);
@@ -427,7 +450,8 @@ cmd_run(int argc, char** argv) {
         const auto st = l.aed->engine_stats();
         stats["decode_steps"] = static_cast<double>(st.decode_steps);
         stats["decode_rows"] = static_cast<double>(st.decode_rows);
-        stats["mean_batch"] = st.decode_steps ? static_cast<double>(st.decode_rows) / st.decode_steps : 0.0;
+        stats["mean_batch"] =
+            st.decode_steps ? static_cast<double>(st.decode_rows) / st.decode_steps : 0.0;
         stats["prefills"] = static_cast<double>(st.prefills);
         stats["cancelled"] = static_cast<double>(st.cancelled);
         stats["rejected"] = static_cast<double>(st.rejected);
@@ -441,14 +465,16 @@ cmd_run(int argc, char** argv) {
 
     json::Value out(json::Value::Object{});
     json::Value::Array arr;
-    for (size_t i = 0; i < jobs.size(); ++i) arr.push_back(result_json(jobs[i].id, results[i], cancelled[i], rejected[i]));
+    for (size_t i = 0; i < jobs.size(); ++i)
+        arr.push_back(result_json(jobs[i].id, results[i], cancelled[i], rejected[i]));
     out["results"] = json::Value(std::move(arr));
     out["decode_wall_s"] = wall;
     out["audio_s"] = audio_s;
     out["stats"] = stats;
     write_file(out_path, out.dump());
-    std::fprintf(stderr, "%s: %zu jobs, %.1f s audio in %.3f s (RTFx %.1f)\n", mode.c_str(), jobs.size(), audio_s, wall,
-                 wall > 0 ? audio_s / wall : 0.0);
+    std::fprintf(
+        stderr, "%s: %zu jobs, %.1f s audio in %.3f s (RTFx %.1f)\n", mode.c_str(), jobs.size(),
+        audio_s, wall, wall > 0 ? audio_s / wall : 0.0);
     return 0;
 }
 
@@ -457,7 +483,8 @@ cmd_run(int argc, char** argv) {
 int
 main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: aed_dump info|prompt|features|features-batch|teacher|run ...\n");
+        std::fprintf(
+            stderr, "usage: aed_dump info|prompt|features|features-batch|teacher|run ...\n");
         return 2;
     }
     const std::string cmd = argv[1];
@@ -465,7 +492,8 @@ main(int argc, char** argv) {
         if (cmd == "info")
             return cmd_info(argv[2]);
         if (cmd == "prompt" && argc >= 7)
-            return cmd_prompt(argv[2], argv[3], argv[4], std::atoi(argv[5]) != 0, std::atoi(argv[6]) != 0);
+            return cmd_prompt(
+                argv[2], argv[3], argv[4], std::atoi(argv[5]) != 0, std::atoi(argv[6]) != 0);
         if (cmd == "features" && argc >= 5)
             return cmd_features(argv[2], argv[3], argv[4], has_flag(argc, argv, "--cpu"));
         if (cmd == "features-batch" && argc >= 4) {

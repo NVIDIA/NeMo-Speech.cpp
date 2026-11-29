@@ -21,6 +21,7 @@
 #include "nn.h"
 #include "nvtx_utils.h"
 #include "rnnt_modules.h"  // RnntPredictorModule / RnntJointModule / PromptFusionModule
+#include "runner.h"
 #include "runtime.h"
 
 namespace nemo_speech::asr {
@@ -1287,7 +1288,8 @@ load_fe_cfg(const ggml_runtime::GGUFLoader& loader, const std::string& A) {
         loader.get_bool(A + ".preprocessor.mask_invalid_frames", fe.mask_invalid_frames);
     fe.count_final_frame =
         loader.get_bool(A + ".preprocessor.count_final_frame", fe.count_final_frame);
-    fe.stft_pad_reflect = loader.get_bool(A + ".preprocessor.stft_pad_reflect", fe.stft_pad_reflect);
+    fe.stft_pad_reflect =
+        loader.get_bool(A + ".preprocessor.stft_pad_reflect", fe.stft_pad_reflect);
     fe.fft_double = loader.get_bool(A + ".preprocessor.fft_double", fe.fft_double);
     return fe;
 }
@@ -1341,6 +1343,11 @@ AsrModel::apply_model_mel_basis(MelSpectrogramExtractor& extractor) {
         const char* data = loader_->get_tensor_file_data(fb_name, want);
         extractor.set_mel_basis(reinterpret_cast<const float*>(data), n_mels, n_bins);
     }
+}
+
+std::unique_ptr<AsrRunner>
+AsrModel::make_request_runner() {
+    return nullptr;
 }
 
 AsrModel::~AsrModel() = default;

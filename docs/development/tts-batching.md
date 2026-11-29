@@ -72,7 +72,7 @@ its step rows and the model side. All files below are in
 |---|---|
 | `batch_scheduler.h` | MagpieTTS rows (`MagpieBatchRowInput` / `MagpieBatchRowOutput`) of the shared `batching::Scheduler`: admission (FCFS), prefill budget, batched decode, eviction, cancellation, finishing threads |
 | `src/batching/slot_pool.h` | slot ownership, planar lane layout (`[cond_0..cond_{B-1} \| uncond_0..uncond_{B-1}]`, two lanes per slot with CFG), bucket choice |
-| `batch_decoder.*` | the ggml step graph over a `batching::SlotKvArena` (self-attention ring caches per lane, cross-attention rows per slot) |
+| `batch_decoder.*` | the ggml step graph over a `batching::SlotRingCache` (self-attention ring caches per lane) and `batching::SlotMemory` (cross-attention rows per slot) |
 | `batch_lt.*` | the ggml batched local transformer with per-row host sampling |
 | `batch_backend.*` | prefill into shared scratch caches and the handoff to a slot; batched steps on the fused kernels or the graphs |
 | `batch_request.h` + `magpietts.cpp` | the request adapter: `MagpieRequestRunner` in engine mode, so the per-request logic is the serial runtime's |

@@ -88,9 +88,10 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
     void release(int slot) override { released.push_back(slot); }
     bool prefillSteps() const override { return prefill_steps; }
     void segmentEnded(int slot) override { segments_ended.push_back(slot); }
+    void afterIteration() override { ++iterations; }
     // Asynchronous prefill: prefillBatch only records the slots; collectPrefills completes them
-    // (unless held, which a waiting collect overrides).
-    bool batchesPrefill() const override { return async; }
+    // (unless held, which a waiting collect overrides). batchesPrefill() stays false: the runners
+    // batch an asynchronous backend's prefills regardless.
     bool prefillsAsync() const override { return async; }
     void prefillBatch(
         const std::vector<int>& slots, const std::vector<const FakeRowInput*>& rows,
@@ -106,7 +107,8 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
         ok.assign(rows.size(), 1);
     }
     void collectPrefills(
-        std::vector<int>& slots, std::vector<FakeRowOutput>& out, std::vector<char>& ok, bool wait) override {
+        std::vector<int>& slots, std::vector<FakeRowOutput>& out, std::vector<char>& ok,
+        bool wait) override {
         slots.clear();
         if (hold && !wait) {
             out.clear();
@@ -122,7 +124,7 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
 
     bool prefill_steps = true;
     bool async = false, hold = false;
-    int prefill_batches = 0, waits = 0;
+    int prefill_batches = 0, waits = 0, iterations = 0;
     std::vector<int> in_flight;
     int max_slots_;
     int prefills = 0, decodes = 0, max_rows = 0;
@@ -157,7 +159,8 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
             return Status::Failed;
         ++frames_done;
         ++step_;
-        return step_ >= frames_[static_cast<size_t>(chunk_)] ? Status::EndSegment : Status::Continue;
+        return step_ >= frames_[static_cast<size_t>(chunk_)] ? Status::EndSegment
+                                                             : Status::Continue;
     }
     bool endSegment(bool& more) override {
         ++chunk_;
@@ -173,13 +176,14 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
         log_.add("abort " + name_);
         aborted = true;
     }
+    void afterIteration() override { ++after_iterations; }
 
     std::string name_;
     std::vector<int> frames_;
     Log& log_;
     int chunk_ = 0, step_ = 0, frame_ = 0;
     std::atomic<int> frames_done{0};
-    int chunks_begun = 0;
+    int chunks_begun = 0, after_iterations = 0;
     bool started = false, fail_start = false;
     std::atomic<bool> finished{false}, aborted{false};
 };
@@ -213,7 +217,8 @@ main() {
         std::vector<std::unique_ptr<Result>> results;
         const int lengths[5] = {3, 8, 2, 5, 4};
         for (int i = 0; i < 5; ++i) {
-            reqs.push_back(std::make_shared<FakeRequest>("r" + std::to_string(i), std::vector<int>{lengths[i]}, log));
+            reqs.push_back(std::make_shared<FakeRequest>(
+                "r" + std::to_string(i), std::vector<int>{lengths[i]}, log));
             results.push_back(std::make_unique<Result>());
             expect(sched.submit(reqs.back(), done_into(*results.back())) > 0, "submit");
         }
@@ -225,18 +230,29 @@ main() {
         for (const auto& e : log.events)
             if (e.rfind("start ", 0) == 0)
                 starts.push_back(e.substr(6));
-        expect(starts == std::vector<std::string>({"r0", "r1", "r2", "r3", "r4"}), "FCFS admission order");
+        expect(
+            starts == std::vector<std::string>({"r0", "r1", "r2", "r3", "r4"}),
+            "FCFS admission order");
         for (int i = 0; i < 5; ++i) {
-            expect(results[i]->calls == 1 && results[i]->ok, "request " + std::to_string(i) + " completed once");
-            expect(reqs[i]->frames_done == lengths[i], "request " + std::to_string(i) + " frame count");
+            expect(
+                results[i]->calls == 1 && results[i]->ok,
+                "request " + std::to_string(i) + " completed once");
+            expect(
+                reqs[i]->frames_done == lengths[i],
+                "request " + std::to_string(i) + " frame count");
         }
-        expect(backend.max_rows <= 2 && !backend.duplicate_slots && !backend.bad_slot, "slot bound");
+        expect(
+            backend.max_rows <= 2 && !backend.duplicate_slots && !backend.bad_slot, "slot bound");
         expect(backend.released.size() == 5, "every slot released once per request");
         const batching::Stats st = sched.stats();
-        expect(st.completed == 5 && st.active == 0 && st.queued == 0 && st.max_active == 2, "stats after drain");
+        expect(
+            st.completed == 5 && st.active == 0 && st.queued == 0 && st.max_active == 2,
+            "stats after drain");
         // r0 (3 frames) ends first: r2 must take its slot while r1 is still decoding
-        expect(backend.prefill_slots.size() == 5 && backend.prefill_slots[2] == backend.prefill_slots[0],
-               "a freed slot is reused by the next request");
+        expect(
+            backend.prefill_slots.size() == 5 &&
+                backend.prefill_slots[2] == backend.prefill_slots[0],
+            "a freed slot is reused by the next request");
     }
 
     // 2. Prefill budget: at most max_prefills_per_iter prefills per iteration, and decoding never
@@ -252,7 +268,8 @@ main() {
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         for (int i = 0; i < 4; ++i) {
-            reqs.push_back(std::make_shared<FakeRequest>("p" + std::to_string(i), std::vector<int>{20}, log));
+            reqs.push_back(
+                std::make_shared<FakeRequest>("p" + std::to_string(i), std::vector<int>{20}, log));
             results.push_back(std::make_unique<Result>());
             sched.submit(reqs.back(), done_into(*results.back()));
         }
@@ -271,7 +288,8 @@ main() {
         }
         expect(backend.prefills == 4, "all prefills ran");
         for (size_t i = 1; i < decodes_between_prefills.size(); ++i)
-            expect(decodes_between_prefills[i] <= 3 + 1, "prefill waited at most the decode budget");
+            expect(
+                decodes_between_prefills[i] <= 3 + 1, "prefill waited at most the decode budget");
         sched.waitIdle();
         for (auto& r : results) expect(r->ok, "budgeted requests completed");
     }
@@ -290,7 +308,8 @@ main() {
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         auto add = [&](int frames) {
-            reqs.push_back(std::make_shared<FakeRequest>("g" + std::to_string(reqs.size()), std::vector<int>{frames}, log));
+            reqs.push_back(std::make_shared<FakeRequest>(
+                "g" + std::to_string(reqs.size()), std::vector<int>{frames}, log));
             results.push_back(std::make_unique<Result>());
             sched.submit(reqs.back(), done_into(*results.back()));
         };
@@ -321,9 +340,11 @@ main() {
         sched.submit(other, done_into(r2));
         sched.waitIdle();
         expect(r1.ok && r2.ok, "longform and its neighbour completed");
-        expect(longform->chunks_begun == 3 && longform->frames_done == 13, "three chunks, 13 frames");
+        expect(
+            longform->chunks_begun == 3 && longform->frames_done == 13, "three chunks, 13 frames");
         std::vector<int> long_slots;
-        for (size_t i = 0; i < backend.prefill_slots.size(); ++i) long_slots.push_back(backend.prefill_slots[i]);
+        for (size_t i = 0; i < backend.prefill_slots.size(); ++i)
+            long_slots.push_back(backend.prefill_slots[i]);
         expect(backend.prefills == 4, "three chunk prefills plus the neighbour's");
         int first = backend.prefill_slots[0];
         int same = 0;
@@ -412,7 +433,8 @@ main() {
                 const std::vector<int>&, const std::vector<const FakeRowInput*>& rows,
                 std::vector<FakeRowOutput>& out) override {
                 out.resize(rows.size());
-                for (size_t i = 0; i < rows.size(); ++i) out[i].codes.assign(1, rows[i]->frame_index);
+                for (size_t i = 0; i < rows.size(); ++i)
+                    out[i].codes.assign(1, rows[i]->frame_index);
                 return true;
             }
             void release(int) override {}
@@ -429,16 +451,20 @@ main() {
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         for (int i = 0; i < 4; ++i) {
-            reqs.push_back(std::make_shared<FakeRequest>("b" + std::to_string(i), std::vector<int>{4}, log));
+            reqs.push_back(
+                std::make_shared<FakeRequest>("b" + std::to_string(i), std::vector<int>{4}, log));
             results.push_back(std::make_unique<Result>());
             sched.submit(reqs.back(), done_into(*results.back()));
         }
         sched.runOnce();
         expect(!backend.single, "prefill goes through prefillBatch");
-        expect(backend.batch_sizes.size() == 1 && backend.batch_sizes[0] == 3, "three prefills in one batch");
+        expect(
+            backend.batch_sizes.size() == 1 && backend.batch_sizes[0] == 3,
+            "three prefills in one batch");
         sched.waitIdle();
-        expect(results[0]->ok && !results[1]->ok && results[2]->ok && results[3]->ok,
-               "only the row whose prefill failed fails");
+        expect(
+            results[0]->ok && !results[1]->ok && results[2]->ok && results[3]->ok,
+            "only the row whose prefill failed fails");
         expect(reqs[1]->aborted, "the failed row is aborted");
     }
     // 5b. Encode-only prefill (prefillSteps() false): the prefill output is ignored and every
@@ -456,8 +482,9 @@ main() {
         sched.submit(a, done_into(ra));
         sched.submit(b, done_into(rb));
         sched.runOnce();
-        expect(backend.prefills == 2 && backend.decode_sizes == std::vector<int>({2}),
-               "prefilled rows take their first step in the same iteration's decode");
+        expect(
+            backend.prefills == 2 && backend.decode_sizes == std::vector<int>({2}),
+            "prefilled rows take their first step in the same iteration's decode");
         sched.waitIdle();
         expect(ra.ok && rb.ok, "encode-only prefill requests completed");
         expect(a->frames_done == 7 && b->frames_done == 3, "no step lost or doubled");
@@ -497,15 +524,19 @@ main() {
         }
         expect(rows == 24, "every frame decoded once");
         expect(!backend.duplicate_slots && !backend.bad_slot, "distinct valid slots per step");
-        expect(backend.segments_ended.size() == 1, "one segment end reported (the two-segment request)");
+        expect(
+            backend.segments_ended.size() == 1,
+            "one segment end reported (the two-segment request)");
         // a row that decoded stays in every step until its segment ends
         bool kept = true;
         for (size_t k = 1; k < backend.decode_slots.size(); ++k) {
             for (int slot : backend.decode_slots[k - 1]) {
                 const auto& next = backend.decode_slots[k];
                 const bool in_next = std::find(next.begin(), next.end(), slot) != next.end();
-                const bool freed = std::count(backend.released.begin(), backend.released.end(), slot) > 0 ||
-                                   std::count(backend.segments_ended.begin(), backend.segments_ended.end(), slot) > 0;
+                const bool freed =
+                    std::count(backend.released.begin(), backend.released.end(), slot) > 0 ||
+                    std::count(backend.segments_ended.begin(), backend.segments_ended.end(), slot) >
+                        0;
                 kept = kept && (in_next || freed);
             }
         }
@@ -532,32 +563,40 @@ main() {
         sched.submit(a0, done_into(r0));
         sched.submit(a1, done_into(r1));
         sched.runOnce();
-        expect(backend.prefill_batches == 1 && backend.in_flight.size() == 2 && backend.decodes == 0,
-               "async: the first prefill starts, nothing decodes yet");
+        expect(
+            backend.prefill_batches == 1 && backend.in_flight.size() == 2 && backend.decodes == 0,
+            "async: the first prefill starts, nothing decodes yet");
         sched.runOnce();
-        expect(backend.in_flight.empty() && backend.decode_sizes == std::vector<int>({2}),
-               "async: collected rows decode");
+        expect(
+            backend.in_flight.empty() && backend.decode_sizes == std::vector<int>({2}),
+            "async: collected rows decode");
         backend.hold = true;
         auto a2 = std::make_shared<FakeRequest>("a2", std::vector<int>{3}, log);
         auto a3 = std::make_shared<FakeRequest>("a3", std::vector<int>{3}, log);
         const int64_t id2 = sched.submit(a2, done_into(r2));
         sched.submit(a3, done_into(r3));
         sched.runOnce();
-        expect(backend.prefill_batches == 2 && backend.in_flight.size() == 2 && backend.decodes == 2,
-               "async: decoding goes on while the prefill runs");
+        expect(
+            backend.prefill_batches == 2 && backend.in_flight.size() == 2 && backend.decodes == 2,
+            "async: decoding goes on while the prefill runs");
         const int slot2 = sched.slotOf(id2);
         sched.cancel(id2);
         sched.runOnce();
         sched.runOnce();
-        expect(backend.prefill_batches == 2 && backend.decodes == 4, "async: one prefill at a time");
-        expect(std::count(backend.released.begin(), backend.released.end(), slot2) == 0,
-               "async: a cancelled request keeps its slot while its prefill runs");
+        expect(
+            backend.prefill_batches == 2 && backend.decodes == 4, "async: one prefill at a time");
+        expect(
+            std::count(backend.released.begin(), backend.released.end(), slot2) == 0,
+            "async: a cancelled request keeps its slot while its prefill runs");
         backend.hold = false;
         sched.waitIdle();
-        expect(r0.ok && r1.ok && r3.ok && r2.calls == 1 && !r2.ok, "async: completed, cancelled once");
-        expect(std::count(backend.released.begin(), backend.released.end(), slot2) == 1,
-               "async: the cancelled request's slot released after its prefill");
-        expect(a0->frames_done == 6 && a3->frames_done == 3 && a2->frames_done == 0, "async: steps");
+        expect(
+            r0.ok && r1.ok && r3.ok && r2.calls == 1 && !r2.ok, "async: completed, cancelled once");
+        expect(
+            std::count(backend.released.begin(), backend.released.end(), slot2) == 1,
+            "async: the cancelled request's slot released after its prefill");
+        expect(
+            a0->frames_done == 6 && a3->frames_done == 3 && a2->frames_done == 0, "async: steps");
         for (int n : backend.decode_sizes) expect(n <= 2, "async: decode steps within the row cap");
 
         auto a4 = std::make_shared<FakeRequest>("a4", std::vector<int>{2}, log);
@@ -567,7 +606,78 @@ main() {
         sched.runOnce();
         expect(backend.in_flight.size() == 1, "async: a prefill runs at stop()");
         sched.stop();
-        expect(backend.in_flight.empty() && r4.calls == 1 && !r4.ok, "async: stop() collects, then aborts");
+        expect(
+            backend.in_flight.empty() && r4.calls == 1 && !r4.ok,
+            "async: stop() collects, then aborts");
+    }
+
+    // 7. Batched prefill gather window: a prefill waits for more requests (decode steps go on)
+    //    until max_prefills_per_iter wait, the window ends, or no more can join; static batching
+    //    admits a batch only when nothing is active; afterIteration hooks run per productive
+    //    iteration.
+    {
+        Log log;
+        FakeBackend backend(4);
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 4;
+        cfg.max_prefills_per_iter = 3;
+        cfg.max_decode_steps_before_prefill = 0;
+        cfg.prefill_wait_ms = 60000;  // only the batch size or a full house closes it
+        Scheduler sched(backend, cfg);
+        auto a = std::make_shared<FakeRequest>("w0", std::vector<int>{4}, log);
+        auto b = std::make_shared<FakeRequest>("w1", std::vector<int>{4}, log);
+        Result ra, rb;
+        sched.submit(a, done_into(ra));
+        sched.runOnce();
+        expect(backend.prefills == 0, "window: one waiting request does not prefill yet");
+        sched.submit(b, done_into(rb));
+        sched.runOnce();
+        expect(backend.prefills == 0, "window: two of three still gather");
+        std::vector<std::shared_ptr<FakeRequest>> more;
+        std::vector<std::unique_ptr<Result>> mr;
+        for (int i = 0; i < 2; ++i) {
+            more.push_back(std::make_shared<FakeRequest>(
+                "w" + std::to_string(2 + i), std::vector<int>{4}, log));
+            mr.push_back(std::make_unique<Result>());
+            sched.submit(more.back(), done_into(*mr.back()));
+        }
+        sched.runOnce();
+        expect(
+            backend.prefills == 3, "window: the batch size closes it (three prefilled together)");
+        expect(
+            a->after_iterations == 1 && backend.iterations == 1,
+            "hooks: after the prefill iteration");
+        sched.runOnce();
+        expect(backend.prefills == 4, "window: the last request prefills once no more can join");
+        sched.waitIdle();
+        expect(ra.ok && rb.ok && mr[0]->ok && mr[1]->ok, "window: all completed");
+        // 4 frames in 3 iterations (the prefill shares the first with a decode step); the last
+        // ends it before the hooks run
+        expect(a->after_iterations == 2, "hooks: once per iteration while it decodes");
+    }
+    {
+        Log log;
+        FakeBackend backend(2);
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 2;
+        cfg.static_batching = true;
+        cfg.static_batch_wait_ms = 20;  // the last request runs alone once it waited
+        Scheduler sched(backend, cfg);
+        auto s0 = std::make_shared<FakeRequest>("s0", std::vector<int>{2}, log);
+        auto s1 = std::make_shared<FakeRequest>("s1", std::vector<int>{5}, log);
+        auto s2 = std::make_shared<FakeRequest>("s2", std::vector<int>{2}, log);
+        Result r0, r1, r2;
+        sched.submit(s0, done_into(r0));
+        sched.runOnce();
+        expect(!s0->started, "static: a partial batch waits");
+        sched.submit(s1, done_into(r1));
+        sched.submit(s2, done_into(r2));
+        sched.runOnce();
+        expect(s0->started && s1->started && !s2->started, "static: a full batch is admitted");
+        for (int i = 0; i < 4; ++i) sched.runOnce();
+        expect(!s2->started, "static: a freed slot is not refilled while the batch runs");
+        sched.waitIdle();
+        expect(r0.ok && r1.ok && r2.ok && s2->started, "static: the next batch runs after");
     }
 
     // 6. Threaded mode: many requests through the scheduler thread.
@@ -581,7 +691,8 @@ main() {
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         for (int i = 0; i < 40; ++i) {
-            reqs.push_back(std::make_shared<FakeRequest>("t" + std::to_string(i), std::vector<int>{1 + (i * 7) % 13, 1 + i % 3}, log));
+            reqs.push_back(std::make_shared<FakeRequest>(
+                "t" + std::to_string(i), std::vector<int>{1 + (i * 7) % 13, 1 + i % 3}, log));
             results.push_back(std::make_unique<Result>());
             sched.submit(reqs.back(), done_into(*results.back()));
         }

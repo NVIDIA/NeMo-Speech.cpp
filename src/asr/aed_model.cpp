@@ -7,6 +7,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "aed_runner.h"
 #include "batching/blocking.h"
 #include "batching/static_runner.h"
 
@@ -42,8 +43,13 @@ AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingC
     offline_fe_ = std::make_unique<MelSpectrogramExtractor>(fe_cfg_, nullptr, batching);
     apply_model_mel_basis(*offline_fe_);
 
-    const int rows = batching.enabled ? std::max(1, std::min(batching.max_batch_size, batching.state_arena_slots)) : 1;
-    const int ahead = rows > 1 ? (batching.encode_ahead_slots < 0 ? rows : batching.encode_ahead_slots) : 0;
+    const int rows =
+        batching.enabled
+            ? std::max(1, std::min(batching.max_batch_size, batching.state_arena_slots))
+            : 1;
+    const int ahead =
+        rows > 1 ? (batching.aed.encode_ahead_slots < 0 ? rows : batching.aed.encode_ahead_slots)
+                 : 0;
     build_network(rows + ahead, rows, kMaxSegmentSeconds);
 
     // Encoder passes are efficient only on many segments. Without encode-ahead, freed slots gather
@@ -56,10 +62,11 @@ AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingC
     engine_cfg_.prefill_batch_min = std::max(1, ahead > 0 ? ahead / 2 : rows / 4);
     engine_cfg_.max_queue_depth = static_cast<size_t>(std::max(1, batching.max_queue_depth));
     GGMLF_LOG_INFO(
-        "[asr_model] canary decoder: %d layers, prompt %s, %zu languages, %d slot(s), %d decode row(s), "
+        "[asr_model] canary decoder: %d layers, prompt %s, %zu languages, %d slot(s), %d decode "
+        "row(s), "
         "%d-lane steps\n",
-        cfg_.n_layers, cfg_.prompt_format.c_str(), cfg_.languages.size(), net_->slots(), net_->decodeSeats(),
-        net_->stepLanes());
+        cfg_.n_layers, cfg_.prompt_format.c_str(), cfg_.languages.size(), net_->slots(),
+        net_->decodeSeats(), net_->stepLanes());
 }
 
 AedModel::~AedModel() {
@@ -122,7 +129,8 @@ AedModel::segment(const float* audio, size_t n_samples) const {
 }
 
 std::shared_ptr<AedRequest>
-AedModel::make_request(const float* audio, size_t n_samples, const AedTask& task, std::string* error) const {
+AedModel::make_request(
+    const float* audio, size_t n_samples, const AedTask& task, std::string* error) const {
     try {
         if (!audio || n_samples == 0) {
             throw std::invalid_argument("empty audio");
@@ -132,7 +140,8 @@ AedModel::make_request(const float* audio, size_t n_samples, const AedTask& task
         }
         std::vector<int32_t> prompt = prompt_ids(task);
         return std::make_shared<AedRequest>(
-            audio, segment(audio, n_samples), std::move(prompt), limits_, tokenizer_, task.timestamps);
+            audio, segment(audio, n_samples), std::move(prompt), limits_, tokenizer_,
+            task.timestamps);
     }
     catch (const std::exception& e) {
         if (error)
@@ -144,7 +153,8 @@ AedModel::make_request(const float* audio, size_t n_samples, const AedTask& task
 void
 AedModel::ensure_no_engine(const char* what) const {
     if (engine_) {
-        throw std::logic_error(std::string(what) + " cannot run while the Canary batching engine runs");
+        throw std::logic_error(
+            std::string(what) + " cannot run while the Canary batching engine runs");
     }
 }
 
@@ -169,16 +179,20 @@ AedModel::transcribe_static(
     batch = std::max(1, std::min(batch, net_->decodeSeats()));
     // Longest first, so each batch holds segments of similar length: less encoder padding and
     // fewer steps spent waiting on one long row. Results keep the callers' order.
-    std::vector<std::shared_ptr<batching::IRequest<AedTraits>>> generic(requests.begin(), requests.end());
+    std::vector<std::shared_ptr<batching::IRequest<AedTraits>>> generic(
+        requests.begin(), requests.end());
     std::stable_sort(generic.begin(), generic.end(), [&](const auto& a, const auto& b) {
-        auto samples = [](const auto& r) { return r ? static_cast<const AedRequest&>(*r).firstSegmentSamples() : 0; };
+        auto samples = [](const auto& r) {
+            return r ? static_cast<const AedRequest&>(*r).firstSegmentSamples() : 0;
+        };
         return samples(a) > samples(b);
     });
     batching::StaticBatchRunner<AedTraits> runner(*backend_, batch, net_->slots());
     const auto t0 = std::chrono::steady_clock::now();
     runner.run(generic);
     if (decode_seconds) {
-        *decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        *decode_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
     std::vector<AedResult> out;
     out.reserve(requests.size());
@@ -197,11 +211,12 @@ AedModel::build_network(int slots, int decode_seats, double memory_seconds) {
     options.threads = bm_->get_params().n_threads;
     // An all-F32 model computes in FP32 and batches its encoder exactly; without exact batching,
     // every model uses TF32 and batches its encoder.
-    const bool exact = batching_.exact_batching;
+    const bool exact = batching_.aed.exact_batching;
     options.fp32_math = exact && loader()->get_u32("general.file_type", 1) == 0;
     options.batch_encoder = options.fp32_math || !exact;
     // only batching overlaps encoding with decoding
-    options.encoder_stream = batching_.encoder_stream && decode_seats > 1;
+    options.encoder_stream = batching_.aed.encoder_stream && decode_seats > 1;
+    options.max_encode_batch = batching_.aed.max_encode_batch;
     backend_.reset();
     net_.reset();
     net_ = std::make_unique<AedNetwork>(*bm_, loader(), enc_cfg_, cfg_, options);
@@ -220,7 +235,8 @@ AedModel::teacher_forced(
     const float* audio, size_t n_samples, const std::vector<int32_t>& prompt,
     const std::vector<int32_t>& targets) {
     auto request = std::make_shared<AedRequest>(
-        audio, std::vector<AedSegment>{{0, n_samples}}, prompt, limits_, tokenizer_, false, &targets);
+        audio, std::vector<AedSegment>{{0, n_samples}}, prompt, limits_, tokenizer_, false,
+        &targets);
     transcribe_static({request}, 1);
     return request->result();
 }
@@ -251,6 +267,30 @@ AedModel::engine() {
 batching::Stats
 AedModel::engine_stats() const {
     return engine_ ? engine_->stats() : batching::Stats{};
+}
+
+std::unique_ptr<AsrRunner>
+AedModel::make_request_runner() {
+    return std::make_unique<AedRunner>(this);
+}
+
+bool
+AedModel::translates(const std::string& source, const std::string& target) const {
+    if (target.empty())
+        return false;
+    const std::string src = aed_base_language(source);
+    return supports_language(target) && (src.empty() || src == "auto" || supports_language(src));
+}
+
+bool
+AedModel::decode_batch_stats(uint64_t& steps, uint64_t& rows, int& max_active) const {
+    if (!engine_)
+        return false;
+    const batching::Stats st = engine_->stats();
+    steps = st.decode_steps;
+    rows = st.decode_rows;
+    max_active = st.max_active;
+    return true;
 }
 
 AedResult
@@ -290,7 +330,8 @@ AedModel::encode(const float* audio, size_t n_samples, std::vector<float>& enc, 
 }
 
 void
-AedModel::encode_batch(const std::vector<std::vector<float>>& audios, std::vector<std::vector<float>>& enc) {
+AedModel::encode_batch(
+    const std::vector<std::vector<float>>& audios, std::vector<std::vector<float>>& enc) {
     ensure_no_engine("diagnostic encoding");
     std::lock_guard<std::mutex> lock(run_mu_);
     std::vector<std::vector<float>> feats(audios.size());

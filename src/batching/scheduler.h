@@ -1,22 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// In-flight (continuous) batching scheduler for autoregressive decoders. Model-agnostic: the
-// MagpieTTS and Canary (AED) engines instantiate it with their own step rows.
+// In-flight (continuous) batching scheduler for autoregressive decoders. Model-agnostic: a model
+// implements IRequest / IBackend (interfaces.h) for its Traits.
 //
 // One scheduler thread owns the model. Each iteration it admits queued requests into free slots,
 // runs a bounded amount of prefill (whatever a model does before its first decoder step, plus
 // that step) and decodes one step for every request in the decode phase as one batched step. A
 // request that ends, fails or is cancelled leaves the batch in that iteration; its slot is reused
-// from the next one. A request may consist of several segments (MagpieTTS text chunks, Canary
-// audio segments): each segment is prefilled again on the request's slot. Finishing a request
-// (e.g. draining its audio) runs off the scheduler thread.
+// from the next one. A request may consist of several segments: each segment is prefilled again
+// on the request's slot. Finishing a request (e.g. draining its audio) runs on a FinisherPool
+// worker, off the scheduler thread.
 //
 // The scheduler only sees IRequest and IBackend, so it is tested with fakes.
-//
-// Traits supplies:
-//   using RowInput = ...;    // what a request feeds into one step (default-constructible)
-//   using RowOutput = ...;   // what a step produced for a request
-//   static const char* name();  // label for logs and NVTX ranges
 #pragma once
 
 #include <algorithm>
@@ -33,93 +28,13 @@
 #include <thread>
 #include <vector>
 
+#include "finisher_pool.h"
+#include "interfaces.h"
 #include "nvtx_utils.h"
+#include "request_driver.h"
 #include "slot_pool.h"
 
 namespace nemo_speech::batching {
-
-enum class StepStatus { Continue, EndSegment, Failed };
-
-// The per-request side driven by the scheduler (all calls on the scheduler thread except
-// finish()/abort(), which run on a finishing thread).
-template <class Traits>
-class IRequest {
-   public:
-    using RowInput = typename Traits::RowInput;
-    using RowOutput = typename Traits::RowOutput;
-    using Status = StepStatus;
-
-    virtual ~IRequest() = default;
-    // Admission (a slot was assigned). False = failed.
-    virtual bool start() = 0;
-    // Prepare the next segment. False = failed.
-    virtual bool beginSegment() = 0;
-    // Before every step: fill the row (prefill fields included on a segment's first step).
-    // EndSegment when the segment's step budget is used up, Failed when the request broke.
-    virtual Status prepareStep(RowInput& row) = 0;
-    // Apply the step's output; EndSegment when the segment ended with this step.
-    virtual Status applyStep(const RowOutput& out) = 0;
-    // Close the current segment; more = another segment follows. False = failed.
-    virtual bool endSegment(bool& more) = 0;
-    // Complete the request (drain outputs); returns overall success.
-    virtual bool finish() = 0;
-    // Stop the request after a failure or cancellation.
-    virtual void abort() = 0;
-};
-
-// The model side: per-slot prefill, batched decode steps.
-template <class Traits>
-class IBackend {
-   public:
-    using RowInput = typename Traits::RowInput;
-    using RowOutput = typename Traits::RowOutput;
-
-    virtual ~IBackend() = default;
-    // Prefill `row`'s segment into `slot` and run its first step.
-    virtual bool prefill(int slot, const RowInput& row, RowOutput& out) = 0;
-    // Whether prefill runs the segment's first step. When false, prefill only seeds the slot (its
-    // output is ignored) and the first step runs in the next decode step with the other rows: the
-    // runners call prepareStep again for it, so prepareStep must not advance the request.
-    virtual bool prefillSteps() const { return true; }
-    // Whether prefillBatch batches. When false the runners prepare and prefill one request at a
-    // time (prepareStep, prefill, applyStep), so a row may point at state the next request's
-    // beginSegment overwrites (MagpieTTS's shared text encoder output). When true every prefilled
-    // row of an iteration must own its inputs until prefillBatch returns.
-    virtual bool batchesPrefill() const { return false; }
-    // Prefill several slots; ok[i] reports row i. The default prefills them one by one; models
-    // whose prefill batches (e.g. an encoder pass) override it and batchesPrefill().
-    virtual void prefillBatch(
-        const std::vector<int>& slots, const std::vector<const RowInput*>& rows,
-        std::vector<RowOutput>& out, std::vector<char>& ok) {
-        out.assign(rows.size(), RowOutput{});
-        ok.assign(rows.size(), 0);
-        for (size_t i = 0; i < rows.size(); ++i) {
-            ok[i] = prefill(slots[i], *rows[i], out[i]) ? 1 : 0;
-        }
-    }
-    // Whether prefillBatch only starts the prefill (e.g. an encoder pass on another thread and
-    // stream). The runners then let decode steps go on and take each row's result from
-    // collectPrefills; a slot stays reserved until its prefill was collected. Implies
-    // batchesPrefill().
-    virtual bool prefillsAsync() const { return false; }
-    // Finished asynchronous prefills: slots[i] with out[i] and ok[i]. With wait, blocks until one
-    // finishes (or none is outstanding).
-    virtual void collectPrefills(
-        std::vector<int>& slots, std::vector<RowOutput>& out, std::vector<char>& ok, bool wait) {
-        (void)wait;
-        slots.clear();
-        out.clear();
-        ok.clear();
-    }
-    // One step for every (slot, row) pair, in one batched step.
-    virtual bool decode(
-        const std::vector<int>& slots, const std::vector<const RowInput*>& rows,
-        std::vector<RowOutput>& out) = 0;
-    // The slot's request left the batch.
-    virtual void release(int slot) = 0;
-    // The slot's segment ended and another follows (prefilled later on the same slot).
-    virtual void segmentEnded(int slot) { (void)slot; }
-};
 
 struct SchedulerConfig {
     // Requests admitted together (slots of the K/V arenas).
@@ -140,24 +55,16 @@ struct SchedulerConfig {
     // the decode steps; the next starts once it finished and prefill_batch_min requests wait, or
     // at once when a decode row would stay empty.
     int prefill_batch_min = 0;
+    // Gather window of a batched prefill: when > 0 and fewer than max_prefills_per_iter requests
+    // wait for prefill, the prefill waits up to this long for more to join (decode steps go on),
+    // as long as more can (a slot is free or a request is queued).
+    int prefill_wait_ms = 0;
+    // Static batching (a reference mode): a batch is admitted only once no request is active, when
+    // max_slots requests wait or the first has waited static_batch_wait_ms, and runs to completion.
+    bool static_batching = false;
+    int static_batch_wait_ms = 50;
     // Requests waiting for a slot; submissions beyond it are rejected.
     size_t max_queue_depth = 256;
-};
-
-struct Stats {
-    uint64_t submitted = 0;
-    uint64_t completed = 0;
-    uint64_t failed = 0;
-    uint64_t cancelled = 0;
-    uint64_t rejected = 0;
-    uint64_t decode_steps = 0;
-    uint64_t decode_rows = 0;  // sum of rows over decode steps (mean batch = rows / steps)
-    uint64_t prefills = 0;
-    double prefill_ms = 0.0;  // scheduler time in prefill
-    double decode_ms = 0.0;   // scheduler time in batched decode steps (incl. request updates)
-    int max_active = 0;
-    int queued = 0;
-    int active = 0;
 };
 
 template <class Traits>
@@ -168,7 +75,7 @@ class Scheduler {
     using RowInput = typename Traits::RowInput;
     using RowOutput = typename Traits::RowOutput;
     using RequestPtr = std::shared_ptr<Request>;
-    // Called once per request, from the finishing thread or the scheduler thread.
+    // Called once per request, from a finishing thread or the scheduler thread.
     using Done = std::function<void(bool ok)>;
 
     Scheduler(Backend& backend, const SchedulerConfig& config)
@@ -177,7 +84,8 @@ class Scheduler {
           prefill_range_(std::string(Traits::name()) + "_batch_prefill"),
           decode_range_(std::string(Traits::name()) + "_batch_decode_step") {
         config_.max_prefills_per_iter = std::max(1, config_.max_prefills_per_iter);
-        config_.max_decode_steps_before_prefill = std::max(0, config_.max_decode_steps_before_prefill);
+        config_.max_decode_steps_before_prefill =
+            std::max(0, config_.max_decode_steps_before_prefill);
     }
     ~Scheduler() { stop(); }
 
@@ -192,7 +100,7 @@ class Scheduler {
         thread_ = std::thread(&Scheduler::loop, this);
     }
 
-    // Fails queued requests, aborts active ones and joins every thread.
+    // Fails queued requests, aborts active ones and waits for every completion.
     void stop() {
         if (stopping_.exchange(true)) {
             return;
@@ -220,7 +128,7 @@ class Scheduler {
         }
         const std::vector<EntryPtr> active = active_;
         for (const EntryPtr& e : active) fail(e);
-        reapFinishers(true);
+        finishers_.drain();
     }
 
     // Queue a request; returns its id, or -1 when the queue is full or the scheduler stopped
@@ -230,7 +138,8 @@ class Scheduler {
             return -1;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopping_ || static_cast<size_t>(std::max(0, stats_.queued)) >= config_.max_queue_depth) {
+        if (stopping_ ||
+            static_cast<size_t>(std::max(0, stats_.queued)) >= config_.max_queue_depth) {
             ++stats_.rejected;
             return -1;
         }
@@ -258,7 +167,6 @@ class Scheduler {
 
     // One scheduler iteration; false when there was nothing to do.
     bool runOnce() {
-        reapFinishers(false);
         ingest();
         dropCancelled();
         admit();
@@ -268,7 +176,9 @@ class Scheduler {
         if (!did && prefilling_ > 0) {
             did = collectPrefills(true);  // nothing to decode: wait for the running prefill
         }
-        if (!did) {
+        if (did) {
+            afterIteration();
+        } else {
             idle_.notify_all();
         }
         return did;
@@ -280,22 +190,22 @@ class Scheduler {
             if (thread_.joinable()) {
                 std::unique_lock<std::mutex> lock(mutex_);
                 idle_.wait_for(lock, std::chrono::milliseconds(20));
-                if (incoming_.empty() && stats_.queued == 0 && stats_.active == 0 && finishing_ == 0)
+                if (incoming_.empty() && stats_.queued == 0 && stats_.active == 0 &&
+                    finishers_.pending() == 0)
                     return;
                 continue;
             }
             const bool did = runOnce();
             if (!did && waiting_.empty() && active_.empty()) {
-                std::unique_lock<std::mutex> lock(mutex_);
-                if (!incoming_.empty() || !cancel_ids_.empty())
-                    continue;
-                if (finishing_ == 0)
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!incoming_.empty() || !cancel_ids_.empty())
+                        continue;
+                }
+                if (finishers_.pending() == 0)
                     break;
-                idle_.wait_for(lock, std::chrono::milliseconds(20));
+                finishers_.drain();  // a completion may submit more work: look again
             }
-        }
-        if (!thread_.joinable()) {
-            reapFinishers(true);
         }
     }
 
@@ -316,6 +226,9 @@ class Scheduler {
     }
 
    private:
+    using Driver = detail::RequestDriver<Traits>;
+    using Next = detail::Next;
+
     // Prefilling: an asynchronous prefill runs for the request's segment.
     enum class Phase { Queued, Prefill, Prefilling, Decode };
     struct Entry {
@@ -325,7 +238,6 @@ class Scheduler {
         Phase phase = Phase::Queued;
         int slot = -1;
         bool cancel = false;
-        bool ended_ok = false;  // left the batch after its last segment (vs failed/cancelled)
         bool stepping = false;  // decoded a step of its current segment: keeps its decode row
         RowInput row;
     };
@@ -339,7 +251,8 @@ class Scheduler {
         ~AddTime() {
             std::lock_guard<std::mutex> lock(s->mutex_);
             s->stats_.*field +=
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                    .count();
         }
     };
 
@@ -348,11 +261,61 @@ class Scheduler {
             if (runOnce()) {
                 continue;
             }
+            // a forming batch (static batching, or a batched prefill gathering requests) is
+            // checked again soon so its timeout fires on time
+            const bool forming = (config_.static_batching && !waiting_.empty()) || window_open_;
             std::unique_lock<std::mutex> lock(mutex_);
-            wake_.wait_for(lock, std::chrono::milliseconds(50), [&] {
+            wake_.wait_for(lock, std::chrono::milliseconds(forming ? 2 : 50), [&] {
                 return stopping_ || !incoming_.empty() || !cancel_ids_.empty();
             });
         }
+    }
+
+    void afterIteration() {
+        for (const EntryPtr& e : active_) {
+            if (e->phase == Phase::Decode) {
+                e->request->afterIteration();
+            }
+        }
+        backend_.afterIteration();
+    }
+
+    // Whether a batched prefill of `pending` requests runs now (SchedulerConfig::prefill_wait_ms).
+    bool prefillWindowClosed(int pending) {
+        if (config_.prefill_wait_ms <= 0) {
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!window_open_) {
+            window_open_ = true;
+            window_start_ = now;
+        }
+        const bool can_grow = pool_.available() > 0 || !waiting_.empty();
+        if (pending < config_.max_prefills_per_iter && can_grow &&
+            now - window_start_ < std::chrono::milliseconds(config_.prefill_wait_ms)) {
+            return false;
+        }
+        window_open_ = false;
+        return true;
+    }
+
+    // Static batching: whether the waiting requests are admitted now.
+    bool staticBatchReady() {
+        if (!active_.empty() || waiting_.empty()) {
+            batch_forming_ = false;
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!batch_forming_) {
+            batch_forming_ = true;
+            batch_wait_start_ = now;
+        }
+        if (static_cast<int>(waiting_.size()) < pool_.capacity() &&
+            now - batch_wait_start_ < std::chrono::milliseconds(config_.static_batch_wait_ms)) {
+            return false;
+        }
+        batch_forming_ = false;
+        return true;
     }
 
     void ingest() {
@@ -397,16 +360,16 @@ class Scheduler {
     }
 
     void admit() {
+        if (config_.static_batching && !staticBatchReady()) {
+            return;
+        }
         while (!waiting_.empty() && pool_.available() > 0) {
             EntryPtr e = waiting_.front();
             waiting_.pop_front();
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                --stats_.queued;
-            }
             e->slot = pool_.acquire();
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                --stats_.queued;
                 slot_owner_[static_cast<size_t>(e->slot)] = e->id;
             }
             e->phase = Phase::Prefill;
@@ -433,39 +396,11 @@ class Scheduler {
         stats_.active = static_cast<int>(active_.size());
     }
 
-    void fail(const EntryPtr& e) {
-        if (std::find(active_.begin(), active_.end(), e) == active_.end()) {
-            return;
-        }
+    // The request left the batch: complete it on a finisher.
+    void complete(const EntryPtr& e, bool ended_ok) {
         removeActive(e);
-        e->ended_ok = false;
-        finishAsync(e);
-    }
-
-    void endSegment(const EntryPtr& e) {
-        bool more = false;
-        if (!e->request->endSegment(more)) {
-            fail(e);
-            return;
-        }
-        if (more) {
-            e->phase = Phase::Prefill;  // keeps its slot; the next prefill reseeds it
-            e->stepping = false;
-            backend_.segmentEnded(e->slot);
-            return;
-        }
-        removeActive(e);
-        e->ended_ok = true;
-        finishAsync(e);
-    }
-
-    void finishAsync(const EntryPtr& e) {
-        const bool ok_path = e->ended_ok && !e->cancel;
-        auto flag = std::make_shared<std::atomic<bool>>(false);
-        ++finishing_;
-        Finisher f;
-        f.done = flag;
-        f.thread = std::thread([this, e, ok_path, flag]() {
+        const bool ok_path = ended_ok && !e->cancel;
+        finishers_.post([this, e, ok_path]() {
             bool ok = false;
             if (ok_path) {
                 ok = e->request->finish();
@@ -482,43 +417,74 @@ class Scheduler {
                     ++stats_.failed;
             }
             e->done(ok);
-            flag->store(true);
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                --finishing_;
-            }
             idle_.notify_all();
             wake_.notify_all();
         });
-        finishers_.push_back(std::move(f));
     }
 
-    void reapFinishers(bool all) {
-        for (auto it = finishers_.begin(); it != finishers_.end();) {
-            if (all || it->done->load()) {
-                it->thread.join();
-                it = finishers_.erase(it);
-            } else {
-                ++it;
-            }
+    void fail(const EntryPtr& e) {
+        if (std::find(active_.begin(), active_.end(), e) != active_.end()) {
+            complete(e, false);
+        }
+    }
+
+    // Acts on what the request needs next (anything but Ready).
+    void handle(const EntryPtr& e, Next next) {
+        switch (next) {
+            case Next::Decode:
+                e->phase = Phase::Decode;
+                break;
+            case Next::NextSegment:
+                e->phase = Phase::Prefill;  // keeps its slot; the next prefill reseeds it
+                e->stepping = false;
+                backend_.segmentEnded(e->slot);
+                break;
+            case Next::Finished:
+                complete(e, true);
+                break;
+            case Next::Failed:
+            case Next::Ready:
+                fail(e);
+                break;
         }
     }
 
     // Applies a prefill's output: the request decodes next, ends its segment or failed.
-    void applyOutput(const EntryPtr& e, const RowOutput& out) {
-        if (!backend_.prefillSteps()) {
-            e->phase = Phase::Decode;  // its first step joins a decode step
-            return;
+    void applyPrefill(const EntryPtr& e, const RowOutput& out) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.prefills;
         }
-        const StepStatus st = e->request->applyStep(out);
-        if (st == StepStatus::Failed) {
-            fail(e);
-        } else if (st == StepStatus::EndSegment) {
-            endSegment(e);
-        } else {
-            e->phase = Phase::Decode;
-            e->stepping = true;
+        const Next next = Driver::applyPrefill(*e->request, out, backend_.prefillSteps());
+        if (next == Next::Decode) {
+            e->stepping = backend_.prefillSteps();  // it already ran its first step
         }
+        handle(e, next);
+    }
+
+    // Whether prefill runs this iteration, given the requests waiting for it.
+    bool prefillDue(int n_pending, int n_decoding, bool async) const {
+        if (n_decoding == 0) {
+            return !async || prefilling_ == 0;
+        }
+        if (async) {
+            // One prefill at a time; the requests that wait meanwhile gather into the next.
+            if (prefilling_ > 0) {
+                return false;
+            }
+            const bool gathered = n_pending >= std::max(1, config_.prefill_batch_min);
+            return gathered || n_decoding < decodeRows();
+        }
+        if (decode_steps_since_prefill_ >= config_.max_decode_steps_before_prefill) {
+            return true;
+        }
+        // Prefill takes priority over decoding, but at most every max_decode_steps_before_prefill
+        // decode steps while other requests are decoding, so it cannot stall them for long; or
+        // sooner once prefill_batch_min requests wait, or when a decode row would stay empty.
+        const bool gathered = config_.prefill_batch_min > 0 && decode_steps_since_prefill_ >= 1 &&
+                              n_pending >= config_.prefill_batch_min;
+        const bool ahead = decodeRows() < config_.max_slots;
+        return gathered || (ahead && n_decoding < decodeRows());
     }
 
     bool runPrefills() {
@@ -530,62 +496,32 @@ class Scheduler {
             else if (e->phase == Phase::Decode)
                 ++n_decoding;
         }
-        const bool decoding = n_decoding > 0;
-        if (pending.empty()) {
-            return false;
-        }
         const bool async = backend_.prefillsAsync();
-        if (async) {
-            // One prefill at a time; the requests that wait meanwhile gather into the next.
-            if (prefilling_ > 0) {
-                return false;
-            }
-            const bool gathered = static_cast<int>(pending.size()) >= std::max(1, config_.prefill_batch_min);
-            if (decoding && !gathered && n_decoding >= decodeRows()) {
-                return false;
-            }
-        } else if (decoding && decode_steps_since_prefill_ < config_.max_decode_steps_before_prefill) {
-            // Prefill takes priority over decoding, but at most every max_decode_steps_before_prefill
-            // decode steps while other requests are decoding, so it cannot stall them for long; or
-            // sooner once prefill_batch_min requests wait.
-            const bool gathered = config_.prefill_batch_min > 0 && decode_steps_since_prefill_ >= 1 &&
-                                  static_cast<int>(pending.size()) >= config_.prefill_batch_min;
-            const bool ahead = decodeRows() < config_.max_slots;
-            if (!gathered && !(ahead && n_decoding < decodeRows())) {
-                return false;
-            }
+        if (pending.empty() || !prefillDue(static_cast<int>(pending.size()), n_decoding, async) ||
+            !prefillWindowClosed(static_cast<int>(pending.size()))) {
+            return false;
         }
         decode_steps_since_prefill_ = 0;
         AddTime add_time{this, &Stats::prefill_ms};
         const ggml_nvtx::range nvtx_range(prefill_range_.c_str());
-        const int budget = std::min<int>(config_.max_prefills_per_iter, static_cast<int>(pending.size()));
-        const bool batched = backend_.batchesPrefill();
+        const int budget =
+            std::min<int>(config_.max_prefills_per_iter, static_cast<int>(pending.size()));
+        const bool batched = backend_.prefillsInBatches();
         std::vector<EntryPtr> batch;
         for (int i = 0; i < budget; ++i) {
             const EntryPtr& e = pending[static_cast<size_t>(i)];
-            if (!e->request->beginSegment()) {
-                fail(e);
-                continue;
-            }
-            e->row = RowInput{};
-            const StepStatus st = e->request->prepareStep(e->row);
-            if (st == StepStatus::Failed) {
-                fail(e);
-            } else if (st == StepStatus::EndSegment) {
-                endSegment(e);
+            const Next next = Driver::beginSegment(*e->request, e->row);
+            if (next != Next::Ready) {
+                handle(e, next);
             } else if (batched) {
                 batch.push_back(e);
             } else {
                 RowOutput out;
-                if (!backend_.prefill(e->slot, e->row, out)) {
+                if (backend_.prefill(e->slot, e->row, out)) {
+                    applyPrefill(e, out);
+                } else {
                     fail(e);
-                    continue;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    ++stats_.prefills;
-                }
-                applyOutput(e, out);
             }
         }
         if (batch.empty()) {
@@ -604,18 +540,12 @@ class Scheduler {
             const EntryPtr& e = batch[i];
             if (i >= ok.size() || i >= outs.size() || !ok[i]) {
                 fail(e);
-                continue;
-            }
-            if (async) {
+            } else if (async) {
                 e->phase = Phase::Prefilling;  // collectPrefills completes it
                 ++prefilling_;
-                continue;
+            } else {
+                applyPrefill(e, outs[i]);
             }
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                ++stats_.prefills;
-            }
-            applyOutput(e, outs[i]);
         }
         return true;
     }
@@ -630,7 +560,7 @@ class Scheduler {
         std::vector<RowOutput> outs;
         std::vector<char> ok;
         {
-            AddTime add_time{this, &Stats::prefill_ms};
+            AddTime add_time{this, wait ? &Stats::prefill_wait_ms : &Stats::prefill_ms};
             backend_.collectPrefills(slots, outs, ok, wait);
         }
         bool any = false;
@@ -647,13 +577,9 @@ class Scheduler {
             e->phase = Phase::Prefill;
             if (i >= ok.size() || i >= outs.size() || !ok[i] || e->cancel) {
                 fail(e);
-                continue;
+            } else {
+                applyPrefill(e, outs[i]);
             }
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                ++stats_.prefills;
-            }
-            applyOutput(e, outs[i]);
         }
         return any;
     }
@@ -662,25 +588,22 @@ class Scheduler {
         AddTime add_time{this, &Stats::decode_ms};
         std::vector<EntryPtr> batch;
         // Rows already decoding keep their place; the others take free rows in admission order.
-        std::vector<EntryPtr> active;
+        std::vector<EntryPtr> candidates;
         for (const EntryPtr& e : active_)
             if (e->phase == Phase::Decode && e->stepping)
-                active.push_back(e);
+                candidates.push_back(e);
         for (const EntryPtr& e : active_)
             if (e->phase == Phase::Decode && !e->stepping)
-                active.push_back(e);
-        for (const EntryPtr& e : active) {
+                candidates.push_back(e);
+        for (const EntryPtr& e : candidates) {
             if (static_cast<int>(batch.size()) >= decodeRows()) {
                 break;  // the rest wait for a row
             }
-            e->row = RowInput{};
-            const StepStatus st = e->request->prepareStep(e->row);
-            if (st == StepStatus::Failed) {
-                fail(e);
-            } else if (st == StepStatus::EndSegment) {
-                endSegment(e);
-            } else {
+            const Next next = Driver::prepare(*e->request, e->row);
+            if (next == Next::Ready) {
                 batch.push_back(e);
+            } else {
+                handle(e, next);
             }
         }
         if (batch.empty()) {
@@ -695,7 +618,9 @@ class Scheduler {
         }
         std::vector<RowOutput> outs;
         if (!backend_.decode(slots, rows, outs) || outs.size() != batch.size()) {
-            fprintf(stderr, "%s batch: decode step failed for %zu requests\n", Traits::name(), batch.size());
+            fprintf(
+                stderr, "%s batch: decode step failed for %zu requests\n", Traits::name(),
+                batch.size());
             for (const EntryPtr& e : batch) fail(e);
             return true;
         }
@@ -708,25 +633,24 @@ class Scheduler {
         for (size_t i = 0; i < batch.size(); ++i) {
             const EntryPtr& e = batch[i];
             e->stepping = true;
-            const StepStatus st = e->request->applyStep(outs[i]);
-            if (st == StepStatus::Failed) {
-                fail(e);
-            } else if (st == StepStatus::EndSegment) {
-                endSegment(e);
+            const Next next = Driver::apply(*e->request, outs[i]);
+            if (next != Next::Decode) {
+                handle(e, next);
             }
         }
         return true;
     }
 
     int decodeRows() const {
-        return config_.max_decode_rows > 0 ? std::min(config_.max_decode_rows, config_.max_slots) : config_.max_slots;
+        return config_.max_decode_rows > 0 ? std::min(config_.max_decode_rows, config_.max_slots)
+                                           : config_.max_slots;
     }
 
     Backend& backend_;
     SchedulerConfig config_;
     SlotPool pool_;
 
-    mutable std::mutex mutex_;  // guards incoming_, cancel_ids_, stats_, the id maps
+    mutable std::mutex mutex_;  // guards incoming_, cancel_ids_, stats_, slot_owner_
     std::condition_variable wake_;
     std::condition_variable idle_;
     std::deque<EntryPtr> incoming_;
@@ -740,16 +664,16 @@ class Scheduler {
     std::deque<EntryPtr> waiting_;
     std::vector<EntryPtr> active_;  // admitted (prefill or decode), in admission order
     int decode_steps_since_prefill_ = 0;
-    int prefilling_ = 0;  // requests in Phase::Prefilling
-    struct Finisher {
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done;
-    };
-    std::vector<Finisher> finishers_;
-    std::atomic<int> finishing_{0};
+    int prefilling_ = 0;               // requests in Phase::Prefilling
     std::vector<int64_t> slot_owner_;  // slot -> request id (or 0), read by slotOf
+    bool window_open_ = false;         // a batched prefill gathers requests (prefill_wait_ms)
+    std::chrono::steady_clock::time_point window_start_{};
+    bool batch_forming_ = false;  // static batching: a batch gathers requests
+    std::chrono::steady_clock::time_point batch_wait_start_{};
     std::string prefill_range_;
     std::string decode_range_;
+    // Declared last: destroyed first, so no completion outlives the members it touches.
+    FinisherPool finishers_;
 };
 
 }  // namespace nemo_speech::batching

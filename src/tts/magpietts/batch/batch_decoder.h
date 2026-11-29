@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Batched MagpieTTS decoder step over per-slot K/V arenas (in-flight batching, see GOAL.md).
 //
-// Every request owns a slot of a batching::SlotKvArena: one circular self-attention cache per CFG
-// lane (lane kind 0 conditional, 1 unconditional; seeded from its baked-context prefill) and its
-// text's cross-attention K/V rows. A step decodes one stacked
-// frame for any set of seeded slots in one fixed-shape graph per bucket; rows reach their cache
-// through slot indirection, so requests join and leave without moving any K/V.
+// Every request owns a slot of a batching::SlotRingCache and SlotMemory: one circular
+// self-attention cache per CFG lane (lane kind 0 conditional, 1 unconditional; seeded from its
+// baked-context prefill) and its text's cross-attention K/V rows. A step decodes one stacked frame
+// for any set of seeded slots in one fixed-shape graph per bucket; rows reach their cache through
+// slot indirection, so requests join and leave without moving any K/V.
 #pragma once
 
 #include <memory>
@@ -14,8 +14,9 @@
 #include <vector>
 
 #include "batch_config.h"
-#include "batching/slot_kv_arena.h"
+#include "batching/slot_memory.h"
 #include "batching/slot_pool.h"
+#include "batching/slot_ring_cache.h"
 #include "decoder.h"
 #include "model.h"
 #include "runtime/ggml/runtime.h"
@@ -96,7 +97,8 @@ class MagpieBatchDecoder {
     int cache_len_ = 0;
     int text_capacity_ = 0;
     int max_positions_ = 0;
-    std::unique_ptr<batching::SlotKvArena> arena_;
+    std::unique_ptr<batching::SlotRingCache> cache_;  // self-attention, per CFG lane
+    std::unique_ptr<batching::SlotMemory> memory_;    // text cross-attention, per slot
     std::unique_ptr<ggml_runtime::BackendManager> backend_manager_;
     std::unique_ptr<Module> module_;
     std::unique_ptr<ggml_runtime::Session> session_;

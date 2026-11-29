@@ -11,69 +11,54 @@
 
 namespace nemo_speech::asr {
 
-AedBatchBackend::~AedBatchBackend() {
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        stopping_ = true;
-    }
-    cv_.notify_all();
-    if (thread_.joinable()) {
-        thread_.join();
-    }
-}
+AedBatchBackend::AedBatchBackend(AedNetwork& net, MelSpectrogramExtractor& fe)
+    : net_(net), fe_(fe), worker_([this](Job& job) { return encode(job); }) {}
 
-bool
-AedBatchBackend::prefill(int slot, const AedRowInput& row, AedRowOutput& out) {
-    std::vector<AedRowOutput> outs;
-    std::vector<char> ok;
-    prefillBatch({slot}, {&row}, outs, ok);
-    if (prefillsAsync()) {
-        std::vector<int> slots;
-        while (slots.empty()) collectPrefills(slots, outs, ok, true);
-    }
-    if (ok.empty() || !ok[0])
-        return false;
-    out = std::move(outs[0]);
-    return true;
-}
-
-void
-AedBatchBackend::encode(const Job& job, std::vector<int>& n_enc) {
+std::vector<AedBatchBackend::Encoded>
+AedBatchBackend::encode(const Job& job) {
     const ggml_nvtx::range nvtx_range("canary_prefill");
     const size_t n = job.slots.size();
-    n_enc.assign(n, 0);
-    std::vector<std::vector<float>> mels(n);
-    std::vector<int> n_frames(n, 0);
-    auto mel = [&](size_t i) {
-        if (job.pcm[i] && job.n_samples[i] > 0) {
-            fe_.compute(job.pcm[i], job.n_samples[i], mels[i], n_frames[i]);
+    std::vector<Encoded> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = {job.slots[i], 0};
+    try {
+        std::vector<std::vector<float>> mels(n);
+        std::vector<int> n_frames(n, 0);
+        auto mel = [&](size_t i) {
+            if (job.pcm[i] && job.n_samples[i] > 0) {
+                fe_.compute(job.pcm[i], job.n_samples[i], mels[i], n_frames[i]);
+            }
+        };
+        {
+            // the CPU mel (a few ms per segment) of each row on its own thread
+            std::vector<std::thread> workers;
+            for (size_t i = 1; i < n; ++i) workers.emplace_back(mel, i);
+            if (n > 0) {
+                mel(0);
+            }
+            for (auto& w : workers) w.join();
         }
-    };
-    {
-        // the CPU mel (a few ms per segment) of each row on its own thread
-        std::vector<std::thread> workers;
-        for (size_t i = 1; i < n; ++i) workers.emplace_back(mel, i);
-        if (n > 0) {
-            mel(0);
+        std::vector<size_t> index;
+        std::vector<int> slots, frames, enc;
+        std::vector<const float*> ptrs;
+        for (size_t i = 0; i < n; ++i) {
+            if (n_frames[i] > 0) {
+                index.push_back(i);
+                slots.push_back(job.slots[i]);
+                ptrs.push_back(mels[i].data());
+                frames.push_back(n_frames[i]);
+            }
         }
-        for (auto& w : workers) w.join();
+        // With FP32 math (or without exact batching), several segments are encoded as one padded,
+        // masked batch (the masks keep each row equal to its unpadded run up to rounding);
+        // otherwise each runs unpadded.
+        net_.encodeSlots(slots, ptrs, frames, enc);
+        for (size_t k = 0; k < index.size(); ++k) out[index[k]].second = enc[k];
     }
-    std::vector<size_t> index;
-    std::vector<int> slots, frames, enc;
-    std::vector<const float*> ptrs;
-    for (size_t i = 0; i < n; ++i) {
-        if (n_frames[i] > 0) {
-            index.push_back(i);
-            slots.push_back(job.slots[i]);
-            ptrs.push_back(mels[i].data());
-            frames.push_back(n_frames[i]);
-        }
+    catch (const std::exception& e) {
+        fprintf(stderr, "Canary encoder failed: %s\n", e.what());
+        for (Encoded& r : out) r.second = 0;
     }
-    // With FP32 math (or without exact batching), several segments are encoded as one padded,
-    // masked batch (the masks keep each row equal to its unpadded run up to rounding); otherwise
-    // each runs unpadded.
-    net_.encodeSlots(slots, ptrs, frames, enc);
-    for (size_t k = 0; k < index.size(); ++k) n_enc[index[k]] = enc[k];
+    return out;
 }
 
 void
@@ -89,71 +74,25 @@ AedBatchBackend::prefillBatch(
     out.assign(rows.size(), AedRowOutput{});
     ok.assign(rows.size(), 0);
     if (prefillsAsync()) {
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!thread_.joinable()) {
-                thread_ = std::thread(&AedBatchBackend::worker, this);
-            }
-            jobs_.push_back(std::move(job));
-        }
-        cv_.notify_all();
+        worker_.submit(std::move(job));
         ok.assign(rows.size(), 1);  // started; collectPrefills reports each row
         return;
     }
-    std::vector<int> n_enc;
-    encode(job, n_enc);
-    // The first step joins the next decode step (prefillSteps() is false).
+    const std::vector<Encoded> encoded = encode(job);
     for (size_t i = 0; i < rows.size(); ++i) {
-        if (n_enc[i] > 0) {
-            net_.commitEncoded(slots[i], n_enc[i]);
+        const int frames = encoded[i].second;
+        if (frames > 0) {
+            net_.commitEncoded(slots[i], frames);
         }
-        out[i].n_enc = n_enc[i];
-        ok[i] = n_enc[i] > 0 ? 1 : 0;
-    }
-}
-
-void
-AedBatchBackend::worker() {
-    for (;;) {
-        Job job;
-        {
-            std::unique_lock<std::mutex> lock(mu_);
-            cv_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
-            if (jobs_.empty()) {
-                return;
-            }
-            job = std::move(jobs_.front());
-            jobs_.pop_front();
-            busy_ = true;
-        }
-        std::vector<int> n_enc;
-        try {
-            encode(job, n_enc);
-        }
-        catch (const std::exception& e) {
-            fprintf(stderr, "Canary encoder failed: %s\n", e.what());
-            n_enc.assign(job.slots.size(), 0);
-        }
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            for (size_t i = 0; i < job.slots.size(); ++i) encoded_.emplace_back(job.slots[i], n_enc[i]);
-            busy_ = false;
-        }
-        cv_.notify_all();
+        out[i].n_enc = frames;
+        ok[i] = frames > 0 ? 1 : 0;
     }
 }
 
 void
 AedBatchBackend::collectPrefills(
     std::vector<int>& slots, std::vector<AedRowOutput>& out, std::vector<char>& ok, bool wait) {
-    std::vector<std::pair<int, int>> done;
-    {
-        std::unique_lock<std::mutex> lock(mu_);
-        if (wait) {
-            cv_.wait(lock, [&] { return !encoded_.empty() || (jobs_.empty() && !busy_); });
-        }
-        done.swap(encoded_);
-    }
+    const std::vector<Encoded> done = worker_.collect(wait);
     slots.clear();
     out.assign(done.size(), AedRowOutput{});
     ok.assign(done.size(), 0);
@@ -279,9 +218,9 @@ AedRequest::endSegment(bool& more) {
     const AedSegment& s = segments_[static_cast<size_t>(segment_)];
     const double offset = static_cast<double>(s.begin) / limits_.sample_rate;
     std::vector<AedWord> words;
-    const std::string text = timestamps_
-                                 ? tokenizer_.text_with_timestamps(generated_, limits_.frame_sec, offset, words)
-                                 : tokenizer_.text(generated_);
+    const std::string text =
+        timestamps_ ? tokenizer_.text_with_timestamps(generated_, limits_.frame_sec, offset, words)
+                    : tokenizer_.text(generated_);
     result_.ids.insert(result_.ids.end(), generated_.begin(), generated_.end());
     result_.words.insert(result_.words.end(), words.begin(), words.end());
     if (!text.empty()) {

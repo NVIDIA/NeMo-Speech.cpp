@@ -3,7 +3,7 @@
 // Static batching over the same request/backend interfaces as the in-flight Scheduler: the
 // requests run in groups of up to `batch`; a group is prefilled together and decoded in lockstep
 // until its last request ends (rows drop out as they finish, nothing joins mid-group). Runs on the
-// calling thread; finish()/abort() run inline.
+// calling thread; finish()/abort() run inline. Serial decoding is a runner of batch 1.
 //
 // With asynchronous prefill (IBackend::prefillsAsync) and slots for two groups, the next group's
 // prefill starts as soon as the current group's did, on the other half of the slots, so it runs
@@ -17,7 +17,8 @@
 #include <utility>
 #include <vector>
 
-#include "scheduler.h"
+#include "interfaces.h"
+#include "request_driver.h"
 
 namespace nemo_speech::batching {
 
@@ -49,7 +50,8 @@ class StaticBatchRunner {
             const size_t next_first = first + B;
             if (pipeline && next_first < requests.size()) {
                 bank = bank == 0 ? batch_ : 0;
-                next = startGroup(requests, next_first, std::min(requests.size(), next_first + B), bank);
+                next = startGroup(
+                    requests, next_first, std::min(requests.size(), next_first + B), bank);
                 prefill(next);  // runs while `cur` decodes
             }
             runGroup(cur);
@@ -58,7 +60,8 @@ class StaticBatchRunner {
                 cur = std::move(next);
                 next.clear();
             } else if (next_first < requests.size()) {
-                cur = startGroup(requests, next_first, std::min(requests.size(), next_first + B), 0);
+                cur =
+                    startGroup(requests, next_first, std::min(requests.size(), next_first + B), 0);
             }
         }
         return ok;
@@ -68,6 +71,9 @@ class StaticBatchRunner {
     uint64_t decodeRows() const { return decode_rows_; }
 
    private:
+    using Driver = detail::RequestDriver<Traits>;
+    using Next = detail::Next;
+
     // Prefilling: an asynchronous prefill runs for the row's segment.
     enum class Phase { Prefill, Prefilling, Decode, Done };
     struct Row {
@@ -87,35 +93,29 @@ class StaticBatchRunner {
         r.ok = ok ? r.request->finish() : (r.request->abort(), false);
     }
 
-    void endSegment(Row& r) {
-        bool more = false;
-        if (!r.request->endSegment(more)) {
-            finish(r, false);
-        } else if (more) {
-            r.phase = Phase::Prefill;
-            backend_.segmentEnded(r.slot);
-        } else {
-            finish(r, true);
-        }
-    }
-
-    void apply(Row& r, const RowOutput& out) {
-        if (!backend_.prefillSteps()) {
-            r.phase = Phase::Decode;  // the first step runs in the next lockstep decode step
-            return;
-        }
-        const StepStatus st = r.request->applyStep(out);
-        if (st == StepStatus::Failed) {
-            finish(r, false);
-        } else if (st == StepStatus::EndSegment) {
-            endSegment(r);
-        } else {
-            r.phase = Phase::Decode;
+    // Acts on what the row's request needs next (anything but Ready).
+    void handle(Row& r, Next next) {
+        switch (next) {
+            case Next::Decode:
+                r.phase = Phase::Decode;
+                break;
+            case Next::NextSegment:
+                r.phase = Phase::Prefill;
+                backend_.segmentEnded(r.slot);
+                break;
+            case Next::Finished:
+                finish(r, true);
+                break;
+            case Next::Failed:
+            case Next::Ready:
+                finish(r, false);
+                break;
         }
     }
 
     // Rows of requests [first, end) on slots bank, bank + 1, ..., started.
-    std::vector<Row> startGroup(const std::vector<RequestPtr>& requests, size_t first, size_t end, int bank) {
+    std::vector<Row> startGroup(
+        const std::vector<RequestPtr>& requests, size_t first, size_t end, int bank) {
         std::vector<Row> rows;
         for (size_t i = first; i < end; ++i) {
             Row r;
@@ -138,29 +138,22 @@ class StaticBatchRunner {
     // Prefills every row whose segment starts (together when the backend batches prefill; only
     // started when it is asynchronous). False when no row needed one.
     bool prefill(std::vector<Row>& rows) {
-        const bool batched = backend_.batchesPrefill() || backend_.prefillsAsync();
+        const bool batched = backend_.prefillsInBatches();
         std::vector<Row*> pre;
         bool prefilled = false;
         for (Row& r : rows) {
             if (r.phase != Phase::Prefill)
                 continue;
-            if (!r.request->beginSegment()) {
-                finish(r, false);
-                continue;
-            }
-            r.input = RowInput{};
-            const StepStatus st = r.request->prepareStep(r.input);
-            if (st == StepStatus::Failed) {
-                finish(r, false);
-            } else if (st == StepStatus::EndSegment) {
-                endSegment(r);
+            const Next next = Driver::beginSegment(*r.request, r.input);
+            if (next != Next::Ready) {
+                handle(r, next);
             } else if (batched) {
                 pre.push_back(&r);
             } else {
                 RowOutput out;
                 prefilled = true;
                 if (backend_.prefill(r.slot, r.input, out))
-                    apply(r, out);
+                    handle(r, Driver::applyPrefill(*r.request, out, backend_.prefillSteps()));
                 else
                     finish(r, false);
             }
@@ -183,7 +176,9 @@ class StaticBatchRunner {
             else if (backend_.prefillsAsync())
                 pre[i]->phase = Phase::Prefilling;
             else
-                apply(*pre[i], outs[i]);
+                handle(
+                    *pre[i],
+                    Driver::applyPrefill(*pre[i]->request, outs[i], backend_.prefillSteps()));
         }
         return true;
     }
@@ -202,7 +197,9 @@ class StaticBatchRunner {
                 }
                 r.phase = Phase::Prefill;
                 if (it->second.second)
-                    apply(r, it->second.first);
+                    handle(
+                        r, Driver::applyPrefill(
+                               *r.request, it->second.first, backend_.prefillSteps()));
                 else
                     finish(r, false);
                 collected_.erase(it);
@@ -221,7 +218,8 @@ class StaticBatchRunner {
                 return;
             }
             for (size_t i = 0; i < slots.size(); ++i) {
-                collected_[slots[i]] = {i < outs.size() ? outs[i] : RowOutput{}, i < pre_ok.size() && pre_ok[i]};
+                collected_[slots[i]] = {
+                    i < outs.size() ? outs[i] : RowOutput{}, i < pre_ok.size() && pre_ok[i]};
             }
         }
     }
@@ -242,14 +240,11 @@ class StaticBatchRunner {
             for (Row& r : rows) {
                 if (r.phase != Phase::Decode)
                     continue;
-                r.input = RowInput{};
-                const StepStatus st = r.request->prepareStep(r.input);
-                if (st == StepStatus::Failed)
-                    finish(r, false);
-                else if (st == StepStatus::EndSegment)
-                    endSegment(r);
-                else
+                const Next next = Driver::prepare(*r.request, r.input);
+                if (next == Next::Ready)
                     dec.push_back(&r);
+                else
+                    handle(r, next);
             }
             if (dec.empty()) {
                 bool pending = false;
@@ -266,18 +261,18 @@ class StaticBatchRunner {
             }
             std::vector<RowOutput> outs;
             if (!backend_.decode(slots, inputs, outs) || outs.size() != dec.size()) {
-                fprintf(stderr, "%s static batch: decode step failed for %zu rows\n", Traits::name(), dec.size());
+                fprintf(
+                    stderr, "%s static batch: decode step failed for %zu rows\n", Traits::name(),
+                    dec.size());
                 for (Row* r : dec) finish(*r, false);
                 continue;
             }
             ++decode_steps_;
             decode_rows_ += dec.size();
             for (size_t i = 0; i < dec.size(); ++i) {
-                const StepStatus st = dec[i]->request->applyStep(outs[i]);
-                if (st == StepStatus::Failed)
-                    finish(*dec[i], false);
-                else if (st == StepStatus::EndSegment)
-                    endSegment(*dec[i]);
+                const Next next = Driver::apply(*dec[i]->request, outs[i]);
+                if (next != Next::Decode)
+                    handle(*dec[i], next);
             }
         }
     }

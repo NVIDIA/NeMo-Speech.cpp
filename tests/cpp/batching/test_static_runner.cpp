@@ -42,17 +42,18 @@ struct Traits {
 
 class Backend final : public batching::IBackend<Traits> {
    public:
-    bool batchesPrefill() const override { return true; }
+    bool batchesPrefill() const override { return !async; }  // an async backend batches regardless
     bool prefillsAsync() const override { return async; }
     bool prefill(int, const RowIn&, RowOut&) override { return false; }
     void prefillBatch(
-        const std::vector<int>& slots, const std::vector<const RowIn*>& rows, std::vector<RowOut>& out,
-        std::vector<char>& ok) override {
+        const std::vector<int>& slots, const std::vector<const RowIn*>& rows,
+        std::vector<RowOut>& out, std::vector<char>& ok) override {
         prefill_sizes.push_back(static_cast<int>(slots.size()));
         prefill_slots.insert(prefill_slots.end(), slots.begin(), slots.end());
         events.push_back("P" + join(slots));
         if (async) {
-            for (size_t i = 0; i < slots.size(); ++i) in_flight.push_back({slots[i], rows[i]->step});
+            for (size_t i = 0; i < slots.size(); ++i)
+                in_flight.push_back({slots[i], rows[i]->step});
             out.assign(rows.size(), RowOut{});
             ok.assign(rows.size(), 1);
             return;
@@ -64,7 +65,8 @@ class Backend final : public batching::IBackend<Traits> {
             ok[i] = fail_prefill_once && slots[i] == 0 ? (fail_prefill_once = false, 0) : 1;
         }
     }
-    void collectPrefills(std::vector<int>& slots, std::vector<RowOut>& out, std::vector<char>& ok, bool) override {
+    void collectPrefills(
+        std::vector<int>& slots, std::vector<RowOut>& out, std::vector<char>& ok, bool) override {
         slots.clear();
         out.clear();
         ok.clear();
@@ -75,7 +77,9 @@ class Backend final : public batching::IBackend<Traits> {
         }
         in_flight.clear();
     }
-    bool decode(const std::vector<int>& slots, const std::vector<const RowIn*>& rows, std::vector<RowOut>& out) override {
+    bool decode(
+        const std::vector<int>& slots, const std::vector<const RowIn*>& rows,
+        std::vector<RowOut>& out) override {
         decode_sizes.push_back(static_cast<int>(slots.size()));
         if (events.empty() || events.back()[0] != 'D' || events.back() != "D" + join(slots))
             events.push_back("D" + join(slots));
@@ -99,7 +103,8 @@ class Backend final : public batching::IBackend<Traits> {
     bool fail_prefill_once = false, duplicate = false;
     std::vector<int> prefill_sizes, decode_sizes, prefill_slots, released;
     std::vector<std::pair<int, int>> in_flight;  // asynchronous prefills: (slot, step)
-    std::vector<std::string> events;             // P[slots] per prefill, D[slots] per run of equal decode steps
+    std::vector<std::string>
+        events;  // P[slots] per prefill, D[slots] per run of equal decode steps
 };
 
 // Segments of steps[i] steps; records the values it saw.
@@ -157,9 +162,12 @@ main() {
         }
         const std::vector<char> ok = runner.run(reqs);
         for (size_t i = 0; i < reqs.size(); ++i) {
-            expect(ok[i] && raw[i]->finished && raw[i]->total_ == lengths[i], "request " + std::to_string(i));
+            expect(
+                ok[i] && raw[i]->finished && raw[i]->total_ == lengths[i],
+                "request " + std::to_string(i));
         }
-        expect(backend.prefill_sizes == std::vector<int>({3, 3, 1}), "one batched prefill per group");
+        expect(
+            backend.prefill_sizes == std::vector<int>({3, 3, 1}), "one batched prefill per group");
         // groups (4,2,6), (3,3,1), (5): the prefill runs each row's first step
         const std::vector<int> want = {3, 2, 2, 1, 1, 2, 2, 1, 1, 1, 1};
         expect(backend.decode_sizes == want, "lockstep decode sizes");
@@ -184,10 +192,14 @@ main() {
         }
         const std::vector<char> ok = runner.run(reqs);
         for (size_t i = 0; i < reqs.size(); ++i) {
-            expect(ok[i] && raw[i]->finished && raw[i]->total_ == lengths[i], "encode-only request " + std::to_string(i));
+            expect(
+                ok[i] && raw[i]->finished && raw[i]->total_ == lengths[i],
+                "encode-only request " + std::to_string(i));
         }
         expect(backend.prefill_sizes == std::vector<int>({3}), "encode-only: one batched prefill");
-        expect(backend.decode_sizes == std::vector<int>({3, 3, 2, 2, 1, 1}), "encode-only: lockstep decode sizes");
+        expect(
+            backend.decode_sizes == std::vector<int>({3, 3, 2, 2, 1, 1}),
+            "encode-only: lockstep decode sizes");
     }
     // 2. Multi-segment re-prefill on the same slot, alongside a single-segment row.
     {
@@ -198,7 +210,8 @@ main() {
         const std::vector<char> ok = runner.run({a, b});
         expect(ok[0] && ok[1], "both complete");
         expect(a->segments == 3 && a->total_ == 6, "three segments, six steps");
-        expect(backend.prefill_slots == std::vector<int>({0, 1, 0, 0}), "segments re-prefill slot 0");
+        expect(
+            backend.prefill_slots == std::vector<int>({0, 1, 0, 0}), "segments re-prefill slot 0");
     }
     // 3. A failed start and a failed prefill fail alone.
     {
@@ -234,10 +247,12 @@ main() {
         for (size_t i = 0; i < reqs.size(); ++i) {
             int total = 0;
             for (int n : steps[i]) total += n;
-            expect(ok[i] && raw[i]->finished && raw[i]->total_ == total, "async request " + std::to_string(i));
+            expect(
+                ok[i] && raw[i]->finished && raw[i]->total_ == total,
+                "async request " + std::to_string(i));
         }
-        const std::vector<std::string> want = {"P[0,1]", "P[2,3]", "D[0,1]", "P[1]", "D[0,1]", "D[1]",
-                                               "P[0]",   "D[2,3]", "D[2]",   "D[0]"};
+        const std::vector<std::string> want = {"P[0,1]", "P[2,3]", "D[0,1]", "P[1]", "D[0,1]",
+                                               "D[1]",   "P[0]",   "D[2,3]", "D[2]", "D[0]"};
         expect(backend.events == want, "pipelined prefills and decode steps");
         if (backend.events != want) {
             for (const auto& e : backend.events) std::fprintf(stderr, "  %s\n", e.c_str());

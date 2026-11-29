@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Canary (attention encoder-decoder) network: the FastConformer encoder and the Transformer
-// decoder over per-slot K/V arenas (src/batching/slot_kv_arena.h), in two Sessions. The encoder
-// Session holds the encoder, the projection and every decoder layer's cross-attention K/V
+// decoder over per-slot K/V ring caches (src/batching/slot_ring_cache.h), in two Sessions. The
+// encoder Session holds the encoder, the projection and every decoder layer's cross-attention K/V
 // projections, and writes a segment's cross K/V into the decoder Session's cross arena (imported);
 // the decoder Session holds the rest. With encoder_stream the encoder Session runs on its own GPU
 // backend (stream), so a thread can encode while another runs decoder steps.
@@ -33,7 +33,8 @@
 #include <string>
 #include <vector>
 
-#include "batching/slot_kv_arena.h"
+#include "batching/slot_pool.h"
+#include "batching/slot_ring_cache.h"
 #include "fastconformer.h"
 #include "runtime.h"
 
@@ -64,12 +65,12 @@ AedConfig load_aed_config(const ggml_runtime::GGUFLoader& loader);
 class AedNetwork {
    public:
     struct Options {
-        int slots = 1;            // request slots (each holds a segment's encoder memory)
+        int slots = 1;  // request slots (each holds a segment's encoder memory)
         // Rows decoding at once (self-attention caches); 0 = slots. With fewer seats than slots,
         // segments are encoded ahead into their slots and take a seat at their first step.
         int decode_seats = 0;
-        int step_lanes = 8;       // lanes of every step graph
-        int max_enc_frames = 0;   // encoder frames a segment may have (cross capacity - 1)
+        int step_lanes = 8;      // lanes of every step graph
+        int max_enc_frames = 0;  // encoder frames a segment may have (cross capacity - 1)
         int threads = 4;
         // Full-FP32 products (no TF32 tensor cores) for every F32-weight matmul: the f32
         // (parity) models.
@@ -79,11 +80,13 @@ class AedNetwork {
         bool batch_encoder = false;
         // Run the encoder Session on its own GPU backend (CUDA stream); ignored on CPU.
         bool encoder_stream = false;
+        // Segments per batched encoder pass (0 = all of a prefill in one pass).
+        int max_encode_batch = 0;
     };
 
     AedNetwork(
-        ggml_runtime::BackendManager& bm, ggml_runtime::GGUFLoader* loader, const EncoderConfig& enc,
-        const AedConfig& cfg, const Options& options);
+        ggml_runtime::BackendManager& bm, ggml_runtime::GGUFLoader* loader,
+        const EncoderConfig& enc, const AedConfig& cfg, const Options& options);
     ~AedNetwork();
 
     AedNetwork(const AedNetwork&) = delete;
@@ -106,20 +109,21 @@ class AedNetwork {
     bool batchesEncoder() const { return options_.batch_encoder; }
     // Whether the encoder runs on its own stream (encodeSlots may then overlap step()).
     bool encoderStream() const { return enc_bm_ != nullptr; }
-    // Encode segments into their slots' cross memory (batched when batchesEncoder(), else one at
-    // a time) and wait for the GPU, without touching any slot bookkeeping: with encoderStream()
-    // it may run on another thread than step(), one call at a time. n_enc[i] receives segment i's
-    // encoder frames (0 = too long). commitEncoded() then publishes each slot on the step thread.
+    // Encode segments into their slots' cross memory (batched when batchesEncoder(), in passes of
+    // at most max_encode_batch segments; else one at a time) and wait for the GPU, without touching
+    // any slot bookkeeping: with encoderStream() it may run on another thread than step(), one call
+    // at a time. n_enc[i] receives segment i's encoder frames (0 = too long). commitEncoded() then
+    // publishes each slot on the step thread.
     void encodeSlots(
-        const std::vector<int>& slots, const std::vector<const float*>& mels, const std::vector<int>& n_frames,
-        std::vector<int>& n_enc);
+        const std::vector<int>& slots, const std::vector<const float*>& mels,
+        const std::vector<int>& n_frames, std::vector<int>& n_enc);
     // The slot holds a freshly encoded segment of `frames` encoder frames (step thread).
     void commitEncoded(int slot, int frames);
     // Encode several segments as one padded batch into their slots (encodeIntoSlot for each,
     // batched). n_enc receives each segment's encoder frames; false when one does not fit.
     bool encodeBatchIntoSlots(
-        const std::vector<int>& slots, const std::vector<const float*>& mels, const std::vector<int>& n_frames,
-        std::vector<int>& n_enc);
+        const std::vector<int>& slots, const std::vector<const float*>& mels,
+        const std::vector<int>& n_frames, std::vector<int>& n_enc);
     // Encoder only, on a padded batch of segments (frame-major mels). enc_out[i] is [T_i][d_model].
     void encodeBatch(
         const std::vector<const float*>& mels, const std::vector<int>& n_frames,
@@ -152,19 +156,22 @@ class AedNetwork {
     // The encoder graphs without slot bookkeeping (encodeIntoSlot / encodeBatchIntoSlots commit).
     int runEncodeIntoSlot(int slot, const float* mel, int n_frames, std::vector<float>* enc_out);
     bool runEncodeBatchIntoSlots(
-        const std::vector<int>& slots, const std::vector<const float*>& mels, const std::vector<int>& n_frames,
-        std::vector<int>& n_enc);
+        const std::vector<int>& slots, const std::vector<const float*>& mels,
+        const std::vector<int>& n_frames, std::vector<int>& n_enc);
     void syncEncoder();
     // Host inputs of a padded, masked encoder batch.
     struct BatchInputs {
         int B = 0, Tm = 0, T1 = 0, T2 = 0, T3 = 0;
         std::vector<float> feats, m1, m2, attn, valid;
         std::vector<int> t_out;
-        std::vector<ggml_runtime::Session::Input> inputs(const char* features_name, int feat_in) const;
+        std::vector<ggml_runtime::Session::Input> inputs(
+            const char* features_name, int feat_in) const;
     };
-    BatchInputs batchInputs(const std::vector<const float*>& mels, const std::vector<int>& n_frames) const;
+    BatchInputs batchInputs(
+        const std::vector<const float*>& mels, const std::vector<int>& n_frames) const;
     bool stepChunk(
-        const StepRow* rows, int n, int32_t* ids, std::vector<std::vector<float>>* logits, size_t logit_base);
+        const StepRow* rows, int n, int32_t* ids, std::vector<std::vector<float>>* logits,
+        size_t logit_base);
     // The slot's decode seat, taking a free one at its first step (-1 when none is free).
     int seatFor(int slot);
 
@@ -173,17 +180,19 @@ class AedNetwork {
     AedConfig cfg_;
     Options options_;
     int cross_capacity_ = 0;
-    std::unique_ptr<batching::SlotKvArena> self_;   // per decode seat
-    std::unique_ptr<batching::SlotKvArena> cross_;  // per slot
-    std::vector<int> seat_of_;     // slot -> seat (-1 = none)
-    std::vector<int> free_seats_;
+    std::unique_ptr<batching::SlotRingCache> self_;  // self-attention, per decode seat
+    // Encoder memory, per slot: the encoder graph writes a segment's cross K/V in place
+    // (SlotRingCache::setFilled), and the steps read it with the same cached-attention op.
+    std::unique_ptr<batching::SlotRingCache> cross_;
+    std::vector<int> seat_of_;  // slot -> seat (-1 = none)
+    batching::SlotPool seats_{0};
     std::unique_ptr<FastConformerEncoder> encoder_;
     std::unique_ptr<Root> dec_root_, enc_root_;
-    std::unique_ptr<ggml_runtime::Session> session_;      // decoder
+    std::unique_ptr<ggml_runtime::Session> session_;        // decoder
     std::unique_ptr<ggml_runtime::BackendManager> enc_bm_;  // the encoder's own backend (stream)
     std::unique_ptr<ggml_runtime::Session> enc_session_;
     // host staging
-    std::vector<int32_t> tokens_, positions_, lane_slots_, cross_lanes_, self_meta_, cross_meta_, unused_;
+    std::vector<int32_t> tokens_, positions_, lane_slots_, cross_lanes_, self_meta_, cross_meta_;
     std::vector<float> cross_mask_, logits_;
 };
 

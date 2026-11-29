@@ -10,16 +10,14 @@
 // min(max_seq, encoder frames + max_generation_delta).
 #pragma once
 
-#include <condition_variable>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
 #include "aed_network.h"
 #include "aed_tokenizer.h"
+#include "batching/async_worker.h"
 #include "batching/scheduler.h"
 #include "fe.h"
 
@@ -47,24 +45,24 @@ struct AedTraits {
 
 using AedScheduler = batching::Scheduler<AedTraits>;
 
-// With an encoder stream (AedNetwork::encoderStream()), prefill is asynchronous: prefillBatch
-// hands the segments to an encoder thread (CPU mel, then the encoder on its own stream) and
-// returns, decode steps go on meanwhile, and collectPrefills publishes the encoded slots on the
-// scheduler thread.
+// Prefill encodes the segments (CPU mel, then one encoder pass) into their slots; the prompt's
+// first token then joins the next decode step (prefillSteps() is false). With an encoder stream
+// (AedNetwork::encoderStream()), prefill is asynchronous: prefillBatch hands the segments to an
+// AsyncWorker (the encoder on its own stream) and returns, decode steps go on meanwhile, and
+// collectPrefills publishes the encoded slots on the scheduler thread.
 class AedBatchBackend final : public batching::IBackend<AedTraits> {
    public:
-    AedBatchBackend(AedNetwork& net, MelSpectrogramExtractor& fe) : net_(net), fe_(fe) {}
-    ~AedBatchBackend() override;
+    AedBatchBackend(AedNetwork& net, MelSpectrogramExtractor& fe);
 
     bool batchesPrefill() const override { return true; }
     bool prefillSteps() const override { return false; }
     bool prefillsAsync() const override { return net_.encoderStream(); }
-    bool prefill(int slot, const AedRowInput& row, AedRowOutput& out) override;
     void prefillBatch(
         const std::vector<int>& slots, const std::vector<const AedRowInput*>& rows,
         std::vector<AedRowOutput>& out, std::vector<char>& ok) override;
     void collectPrefills(
-        std::vector<int>& slots, std::vector<AedRowOutput>& out, std::vector<char>& ok, bool wait) override;
+        std::vector<int>& slots, std::vector<AedRowOutput>& out, std::vector<char>& ok,
+        bool wait) override;
     bool decode(
         const std::vector<int>& slots, const std::vector<const AedRowInput*>& rows,
         std::vector<AedRowOutput>& out) override;
@@ -77,20 +75,13 @@ class AedBatchBackend final : public batching::IBackend<AedTraits> {
         std::vector<const float*> pcm;
         std::vector<size_t> n_samples;
     };
-    // Mel and encoder pass of a job; n_enc[i] = 0 for a failed segment.
-    void encode(const Job& job, std::vector<int>& n_enc);
-    void worker();
+    using Encoded = std::pair<int, int>;  // (slot, encoder frames; 0 = failed)
+    // Mel and encoder pass of a job: one result per segment.
+    std::vector<Encoded> encode(const Job& job);
 
     AedNetwork& net_;
     MelSpectrogramExtractor& fe_;
-
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<Job> jobs_;
-    std::vector<std::pair<int, int>> encoded_;  // (slot, encoder frames) awaiting collectPrefills
-    bool busy_ = false;  // the worker runs a job
-    bool stopping_ = false;
-    std::thread thread_;
+    batching::AsyncWorker<Job, Encoded> worker_;  // declared last: joined before the rest goes
 };
 
 // One audio segment of a request: samples [begin, end) of the request's audio.
@@ -137,7 +128,9 @@ class AedRequest final : public batching::IRequest<AedTraits> {
     void abort() override;
 
     // Samples of the first segment (static batching groups requests of similar length).
-    size_t firstSegmentSamples() const { return segments_.empty() ? 0 : segments_[0].end - segments_[0].begin; }
+    size_t firstSegmentSamples() const {
+        return segments_.empty() ? 0 : segments_[0].end - segments_[0].begin;
+    }
     // Valid once the request completed (or failed / was cancelled).
     const AedResult& result() const { return result_; }
     AedResult& result() { return result_; }

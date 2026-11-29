@@ -28,7 +28,9 @@ class AedModel final : public AsrModel {
     // Rows of every decoder step graph (see aed_network.h): the decode rows rounded up to 8, 16
     // or 32 (more rows run 32 per graph). One width per model keeps serial, static and in-flight
     // decoding token-identical; wider steps read the decoder weights once for more rows.
-    static int step_lanes_for(int decode_rows) { return decode_rows <= 8 ? 8 : decode_rows <= 16 ? 16 : 32; }
+    static int step_lanes_for(int decode_rows) {
+        return decode_rows <= 8 ? 8 : decode_rows <= 16 ? 16 : 32;
+    }
     // Canary was trained on utterances of up to 40 s.
     static constexpr double kMaxSegmentSeconds = 40.0;
 
@@ -45,6 +47,10 @@ class AedModel final : public AsrModel {
     bool has_prompt() const override { return true; }
     std::vector<std::string> prompt_languages() const override { return cfg_.languages; }
     bool supports_language(const std::string& code) const;
+    bool decodes_whole_requests() const override { return true; }
+    std::unique_ptr<AsrRunner> make_request_runner() override;
+    bool translates(const std::string& source, const std::string& target) const override;
+    bool decode_batch_stats(uint64_t& steps, uint64_t& rows, int& max_active) const override;
     // Decoding slots: requests a static batch or the engine may hold at once.
     int slots() const { return net_->slots(); }
 

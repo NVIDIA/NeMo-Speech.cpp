@@ -21,21 +21,16 @@ token-by-token decoding.
 
 | file | what |
 |---|---|
-| `slot_pool.h` | `SlotPool`: slots `[0, max_slots)` plus a reserved dummy slot that pads a step to its bucket. `LaneLayout`: lanes per slot, planar by lane kind (MagpieTTS CFG uses 2, Canary 1). `bucket_for` / `normalize_buckets`: fixed graph shapes. |
-| `scheduler.h` | `Scheduler<Traits>`: the in-flight scheduler thread. Also defines the `IRequest<Traits>` / `IBackend<Traits>` interfaces, `SchedulerConfig` and `Stats`. |
-| `static_runner.h` | `StaticBatchRunner<Traits>`: groups of up to `batch` requests, prefilled together and decoded in lockstep. Same interfaces as the scheduler. |
+| `interfaces.h` | `IRequest<Traits>` / `IBackend<Traits>`, `StepStatus` and `Stats`. |
+| `request_driver.h` | The per-request segment state machine both runners share (begin a segment, prepare, apply, end), so a request sees the same calls under either. |
+| `scheduler.h` | `Scheduler<Traits>`: the in-flight scheduler thread, and `SchedulerConfig`. |
+| `static_runner.h` | `StaticBatchRunner<Traits>`: groups of up to `batch` requests, prefilled together and decoded in lockstep. Serial decoding is a runner of batch 1. |
+| `finisher_pool.h` | `FinisherPool`: runs request completions (`finish` / `abort` and the done callback) off the scheduler thread; a completion never waits for a free worker, and workers are reused. |
+| `async_worker.h` | `AsyncWorker<Job, Result>`: the thread behind an asynchronous prefill (`prefillsAsync`): jobs in order, results collected by `collectPrefills`. |
 | `blocking.h` | `submit_and_wait`: a blocking call over the asynchronous submit, used by server threads. |
-| `slot_kv_arena.*` | `SlotKvArena`: per-lane circular self-attention caches and per-slot cross-attention memory, plus the step inputs for `ggml_fused_attn_cached` and `ggml_get_rows`. |
-
-`Traits` names a model's step rows:
-
-```cpp
-struct MyTraits {
-    using RowInput = ...;    // what a request feeds into one step (prefill fields on a segment's first)
-    using RowOutput = ...;   // what the step produced for it
-    static const char* name();  // log / NVTX label
-};
-```
+| `slot_pool.h` | `SlotPool`: slots `[0, max_slots)` plus a reserved dummy slot that pads a step to its bucket. `LaneLayout`: lanes per slot, planar by lane kind (MagpieTTS CFG uses 2, Canary 1). `bucket_for` / `normalize_buckets`: fixed graph shapes. |
+| `slot_ring_cache.*` | `SlotRingCache`: per-lane circular self-attention caches, and the step inputs for `ggml_fused_attn_cached`. |
+| `slot_memory.*` | `SlotMemory`: per-slot cross-attention memory (e.g. MagpieTTS's text), gathered per step with `ggml_get_rows`. |
 
 ## The interfaces
 
@@ -55,14 +50,16 @@ and then decodes step by step.
 
 `IBackend<Traits>` has these methods:
 - `prefill(slot, row, out)`: runs a segment's prefill and its first step.
-- `prefillBatch(slots, rows, outs, ok)` with `batchesPrefill()`: by default,
+- `prefillBatch(slots, rows, outs, ok)` with `batchesPrefill()`: a backend overrides
+  one of `prefill` and `prefillBatch` (the default of each calls the other). By default,
   `batchesPrefill()` is false and the runners prepare and `prefill` one request
   at a time. A row may then point at shared state that the next request's
   `beginSegment` overwrites; MagpieTTS's text encoder output is one example.
   Canary overrides both to run one batched encoder pass over the admitted
   segments, so its rows own their inputs.
 - `prefillsAsync()` and `collectPrefills(slots, outs, ok, wait)`: when
-  `prefillsAsync()` is true, `prefillBatch` only starts the prefill (Canary: an
+  `prefillsAsync()` is true (the runners then always batch, whatever `batchesPrefill()`
+  says, and never call `prefill`), `prefillBatch` only starts the prefill (Canary: an
   encoder pass on its own thread and GPU stream). The runners keep decoding the
   other rows and complete each started row when `collectPrefills` reports it;
   its slot stays reserved until then.
@@ -92,8 +89,8 @@ One thread owns the model. Each iteration:
    the decode rows): a slot holds a segment's encoder memory, a decode seat its
    self-attention cache, so the encoder runs on large batches while every decode
    row stays busy.
-4. Evicts the requests that ended. `finish()` or `abort()` runs on a short-lived
-   finishing thread, so draining output (MagpieTTS's codec) never blocks the batch.
+4. Evicts the requests that ended. `finish()` or `abort()` runs on a `FinisherPool`
+   worker, so draining output (MagpieTTS's codec) never blocks the batch.
 
 With asynchronous prefill, step 2 starts a prefill only when none is running, and
 then with every waiting request once `prefill_batch_min` of them wait or a
@@ -126,6 +123,11 @@ next requests while the decoder steps run, and static batching encodes the next
 group while the current one decodes. Results do not change; a few fast-mode
 in-flight transcripts may, as the batches form differently.
 
+An encoder pass holds at most `max_encode_batch` segments (default 64); a larger
+prefill runs as several passes. The encoder's activations grow with the batch times
+its longest segment, so this keeps a large engine (e.g. 1024 decode rows) within GPU
+memory.
+
 LibriSpeech test-clean / test-other, canary-1b-flash, batch 32, RTX A4500
 (RTFx in-flight · static; measured before the encoder kernel work below, see
 `BENCHMARK.md` for current numbers):
@@ -148,23 +150,32 @@ runs the convolution module from GLU to SiLU as one op (`ggml_conformer_conv_dw`
 `fused_subsampling` runs the subsampler's first stage (`ggml_conv_stem`) and its
 1x1 convolutions (`ggml_conv_pointwise`) as single ops.
 
-## K/V arena layout
+## K/V cache layout
 
 ```
-self-attention, per layer:  [row_dim * cache_len, lanes, 2]   (plane 0 = K, plane 1 = V)
-cross-attention:            [cross_dim * cross_capacity, layers, slots]   (one tensor for K, one for V)
+SlotRingCache, per layer:  [row_dim * cache_len, lanes, 2]   (plane 0 = K, plane 1 = V)
+SlotMemory:                [row_dim * capacity, layers, slots]   (one tensor for K, one for V)
 ```
 
-- **Self-attention cache.** A lane's cache is a ring. Logical row `j` is at
+- **Self-attention ring.** A lane's cache is a ring. Logical row `j` is at
   physical `(ring_head + j) % cache_len`, oldest first. A seeded prefill of `n`
-  rows sits in the last `n` physical rows with `ring_head = 0`.
-- **Step inputs.** Each step passes `lane_slots` and `cache_meta` (ring heads,
-  then valid lengths). `ggml_fused_attn_cached` attends the newest `valid` rows
-  plus the new one, and appends the new K/V at `ring_head`. The caller then calls
-  `advance(slot)`.
-- **Cross-attention memory** is gathered per step row with `ggml_get_rows` on
-  `cross_slots`. Rows past a slot's `cross_len` are masked by the model.
-- **Dummy slot.** It pads a step to the bucket size, with one zero row of each.
+  rows (`seedLane` + `setSeeded`) sits in the last `n` physical rows with
+  `ring_head = 0`.
+- **Rows written in place.** `setFilled(slot, n)` marks rows `[0, n)` of the slot's
+  lanes as written by a graph: the next step attends all `n`, and the row an attention
+  op appends lands at physical row `n`, past the attended ones. Canary keeps each
+  segment's encoder memory this way (its encoder graph writes the cross K/V straight
+  into a second `SlotRingCache`), so cross attention runs on the same cached-attention
+  op as self attention.
+- **Step inputs.** Each step passes `lane_slots` and `cache_meta` (ring heads, then
+  valid lengths). `ggml_fused_attn_cached` attends the newest `valid` rows plus the
+  new one, and appends the new K/V at `ring_head`. The caller then calls
+  `advance(slot)`. Slot state is read-only outside these calls.
+- **Cross-attention memory** (`SlotMemory`) is copied per slot (`copy` + `setLength`)
+  and gathered per step row with `ggml_get_rows` on `cross_slots`. Rows past a slot's
+  length are masked by the model.
+- **Dummy slot.** The last slot of each pads a step to the bucket size, with one zero
+  row; `bind` sets it up.
 
 The CPU and CUDA forwards of `ggml_fused_attn_cached` come from the project's
 ggml patches, so batched decoders need `NEMO_SPEECH_GGML_PATCHED`.
@@ -172,11 +183,14 @@ ggml patches, so batched decoders need `NEMO_SPEECH_GGML_PATCHED`.
 ## Adding a model
 
 1. Define `Traits` and the row types.
-2. Write the batched step over a `SlotKvArena`.
+2. Write the batched step over a `SlotRingCache` (and a `SlotMemory` for
+   cross attention).
    - Declare the tensors in `Module::define_tensors` with `defineTensors`, zero
      them in `set_data` with `clear`, and call `bind` after `Session::setup`.
    - Seed slots from the model's serial prefill (`seedLane` + `setSeeded`,
-     `copyCross` + `setCrossLen`), or decode the prompt through the step itself.
+     `SlotMemory::copy` + `setLength`), write them in place (`setFilled`), or
+     decode the prompt through the step itself.
+   - An asynchronous prefill runs its jobs on an `AsyncWorker`.
 3. Implement `IBackend` and an `IRequest` adapter that reuses the serial runtime's
    per-request logic. Batched and serial runs then share the same token logic.
 4. Test the request and backend under `StaticBatchRunner` and `Scheduler`,
