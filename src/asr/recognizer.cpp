@@ -173,6 +173,18 @@ resolve_salm_encoder(RecognizerConfig& cfg) {
             ")");
 }
 
+bool
+salm_may_draft(const RecognizerConfig& cfg) {
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+    // the build-time and configuration checks of SalmEngine's batched path (salm_engine.cpp)
+    return cfg.salm.mtp_draft > 0 && !cfg.salm.dflash_path.empty() && cfg.salm.batched &&
+           cfg.backend.gpu >= 0 && cfg.salm.n_cpu_moe == 0;
+#else
+    (void)cfg;
+    return false;
+#endif
+}
+
 Recognizer::Recognizer(RecognizerConfig cfg)
     : bm_(make_backend(cfg.backend)), cfg_(std::move(cfg)),
       streaming_ingress_batches_(cfg_.batching), offline_ingress_batches_(cfg_.batching) {

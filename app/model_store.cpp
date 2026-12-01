@@ -519,8 +519,9 @@ commands_for(const Model& model) {
 std::vector<std::string>
 defaults_for(const Index& index, const Model& model) {
     std::vector<std::string> result;
+    // the entry a default resolves to (the first of its repository), not every entry sharing it
     for (const auto& item : index.defaults)
-        if (item.second == model.repo)
+        if (&find_model(index, item.second) == &model)
             result.push_back(item.first);
     return result;
 }
@@ -1350,6 +1351,10 @@ resolve_indexed_model_directory(
 std::vector<std::string>
 indexed_model_names(const std::string& reference, const std::string& role) {
     try {
+        // a local file comes before the index (resolve), and then carries none of its names
+        std::error_code error;
+        if (!reference.empty() && fs::is_regular_file(fs::path(reference), error))
+            return {};
         const Index index = load_index();
         std::string repo = reference;
         if (repo.empty()) {
@@ -1428,11 +1433,7 @@ indexed_models_text() {
             model.artifacts.begin(), model.artifacts.end(),
             [&](const Artifact& artifact) { return artifact.role == role; });
     };
-    auto is_default = [&](const Model& model) {
-        return std::any_of(index.defaults.begin(), index.defaults.end(), [&](const auto& item) {
-            return item.second == model.repo;
-        });
-    };
+    auto is_default = [&](const Model& model) { return !defaults_for(index, model).empty(); };
     auto print_model = [&](const Model& model, const std::string& components) {
         const std::string name = model.aliases.empty() ? model.repo : model.aliases.front();
         output << "  " << (is_default(model) ? "* " : "  ") << name;

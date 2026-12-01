@@ -218,6 +218,12 @@ class RecognitionStream {
 // not a GGUF is left to the model loader.
 void resolve_salm_encoder(RecognizerConfig& cfg);
 
+// Whether a SALM run with this configuration can load asr.salm.dflash_path: the engine drafts
+// (asr.salm.mtp_draft > 0) on its CUDA batched path only, which needs a CUDA build with patches/,
+// asr.salm.batched, a GPU and every decoder weight on it (n_cpu_moe 0). The apps resolve (and may
+// download) the draft model only then; the engine checks the GPU and the decoder at load.
+bool salm_may_draft(const RecognizerConfig& cfg);
+
 class Recognizer {
    public:
     explicit Recognizer(RecognizerConfig config);

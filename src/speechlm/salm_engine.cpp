@@ -358,7 +358,7 @@ struct SalmEngine::Impl {
         : cfg(std::move(c)), bm(make_params(cfg)), pee(bm, cfg.encoder_path, false, cfg.ctc_path) {
 #if SALM_FAST_PATH
         // the serving kernels need an NVIDIA GPU of compute capability 8.0 or newer, and every
-        // decoder weight on it
+        // decoder weight on it (asr::salm_may_draft repeats the checks known before a load)
         fast = cfg.batched && cfg.gpu >= 0 && cfg.n_cpu_moe == 0 &&
                bm.gpu_backend_handle() != nullptr &&
                ggml_backend_is_cuda(bm.gpu_backend_handle()) &&

@@ -323,6 +323,26 @@ def main() -> None:
                 "serve --asr.salm.dflash_path",
             ]
 
+            # A default that names a repository of several entries is the first of them only.
+            shared_default = json.loads(index.read_text(encoding="utf-8"))
+            shared_default["defaults"]["asr"] = "acme/tiny-salm"
+            shared_default_index = root / "shared-default.json"
+            shared_default_index.write_text(json.dumps(shared_default), encoding="utf-8")
+            shared_default_environment = {
+                **environment,
+                "NEMO_SPEECH_MODEL_INDEX": str(shared_default_index),
+            }
+            shared_listing = run(binary, shared_default_environment, "--json", "model", "list")
+            assert shared_listing.returncode == 0, shared_listing.stderr
+            assert [
+                model["default_for"] for model in json.loads(shared_listing.stdout)["models"][3:6]
+            ] == [["asr"], [], []]
+            shared_text = run(binary, shared_default_environment, "model", "list")
+            assert shared_text.returncode == 0, shared_text.stderr
+            assert "* tiny-salm (" in shared_text.stdout, shared_text.stdout
+            assert "* tiny-salm-small" not in shared_text.stdout, shared_text.stdout
+            assert "* tiny-salm-draft" not in shared_text.stdout, shared_text.stdout
+
             pulled = run(binary, environment, "--json", "pull", "tiny-asr")
             assert pulled.returncode == 0, pulled.stderr
             artifact = json.loads(pulled.stdout)["artifacts"][0]
@@ -435,7 +455,8 @@ def main() -> None:
                 ).read_bytes() == SALM_ENCODER_PAYLOAD
 
             # A draft model downloads only when the command can run and drafts: not for streaming,
-            # which a speech-LLM rejects, and not with mtp_draft 0.
+            # which a speech-LLM rejects, not with mtp_draft 0, and not on the CPU (the engine
+            # drafts on its CUDA batched path only).
             if "unknown command" not in resolved.stderr:
                 draft_cache = root / "draft-cache"
                 draft_environment = {**environment, "NEMO_SPEECH_MODEL_DIR": str(draft_cache)}
@@ -470,6 +491,21 @@ def main() -> None:
                     ArtifactHandler.request_counts.get("tiny-salm-draft.gguf", 0) == drafts_before
                 )
                 assert not list(draft_cache.rglob("tiny-salm-draft.gguf"))
+                on_cpu = run(
+                    binary,
+                    draft_environment,
+                    "transcribe",
+                    str(audio),
+                    "--model",
+                    "tiny-salm",
+                    "--asr.backend.gpu",
+                    "-1",
+                    "--asr.salm.dflash_path",
+                    "tiny-salm-draft",
+                )
+                assert on_cpu.returncode != 0  # the fixture decoder has no weights
+                assert "DFlash2 draft model" not in on_cpu.stderr, on_cpu.stderr
+                assert not list(draft_cache.rglob("tiny-salm-draft.gguf"))
                 drafted = run(
                     binary,
                     draft_environment,
@@ -481,7 +517,12 @@ def main() -> None:
                     "tiny-salm-draft",
                 )
                 assert drafted.returncode != 0  # the fixture decoder has no weights
-                assert list(draft_cache.rglob("tiny-salm-draft.gguf")), drafted.stderr
+                doctor = run(binary, environment, "doctor", "--json")
+                assert doctor.returncode in (0, 1), doctor.stdout + doctor.stderr
+                cuda_build = json.loads(doctor.stdout)["features"]["backend_cuda"]
+                assert (
+                    bool(list(draft_cache.rglob("tiny-salm-draft.gguf"))) == cuda_build
+                ), drafted.stderr
 
             # A later entry of a repository needs an alias.
             shared_index = json.loads(index.read_text(encoding="utf-8"))
