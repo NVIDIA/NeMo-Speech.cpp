@@ -454,75 +454,33 @@ def main() -> None:
                     resolved_directory / "tiny-salm-encoder.gguf"
                 ).read_bytes() == SALM_ENCODER_PAYLOAD
 
-            # A draft model downloads only when the command can run and drafts: not for streaming,
-            # which a speech-LLM rejects, not with mtp_draft 0, and not on the CPU (the engine
-            # drafts on its CUDA batched path only).
+            # The apps leave the draft model to the engine, which resolves it only when it drafts:
+            # no command here downloads one before the engine is up (the fixture encoder is not a
+            # GGUF, so no engine loads). pull covers the download.
             if "unknown command" not in resolved.stderr:
                 draft_cache = root / "draft-cache"
                 draft_environment = {**environment, "NEMO_SPEECH_MODEL_DIR": str(draft_cache)}
                 drafts_before = ArtifactHandler.request_counts.get("tiny-salm-draft.gguf", 0)
-                rejected = run(
-                    binary,
-                    draft_environment,
-                    "transcribe",
-                    str(audio),
-                    "--model",
-                    "tiny-salm",
-                    "--stream",
-                    "--asr.salm.dflash_path",
-                    "tiny-salm-draft",
-                )
-                assert rejected.returncode != 0
-                assert "SALM supports complete audio only" in rejected.stderr, rejected.stderr
-                undrafted = run(
-                    binary,
-                    draft_environment,
-                    "transcribe",
-                    str(audio),
-                    "--model",
-                    "tiny-salm",
-                    "--asr.salm.mtp_draft",
-                    "0",
-                    "--asr.salm.dflash_path",
-                    "tiny-salm-draft",
-                )
-                assert "DFlash2 draft model" not in undrafted.stderr, undrafted.stderr
+                for extra in (["--stream"], ["--asr.salm.mtp_draft", "0"], []):
+                    drafted = run(
+                        binary,
+                        draft_environment,
+                        "transcribe",
+                        str(audio),
+                        "--model",
+                        "tiny-salm",
+                        "--asr.salm.dflash_path",
+                        "tiny-salm-draft",
+                        *extra,
+                    )
+                    assert drafted.returncode != 0, extra
+                    if extra == ["--stream"]:
+                        assert "SALM supports complete audio only" in drafted.stderr, drafted.stderr
+                    assert "DFlash2 draft model" not in drafted.stderr, drafted.stderr
                 assert (
                     ArtifactHandler.request_counts.get("tiny-salm-draft.gguf", 0) == drafts_before
                 )
                 assert not list(draft_cache.rglob("tiny-salm-draft.gguf"))
-                on_cpu = run(
-                    binary,
-                    draft_environment,
-                    "transcribe",
-                    str(audio),
-                    "--model",
-                    "tiny-salm",
-                    "--asr.backend.gpu",
-                    "-1",
-                    "--asr.salm.dflash_path",
-                    "tiny-salm-draft",
-                )
-                assert on_cpu.returncode != 0  # the fixture decoder has no weights
-                assert "DFlash2 draft model" not in on_cpu.stderr, on_cpu.stderr
-                assert not list(draft_cache.rglob("tiny-salm-draft.gguf"))
-                drafted = run(
-                    binary,
-                    draft_environment,
-                    "transcribe",
-                    str(audio),
-                    "--model",
-                    "tiny-salm",
-                    "--asr.salm.dflash_path",
-                    "tiny-salm-draft",
-                )
-                assert drafted.returncode != 0  # the fixture decoder has no weights
-                doctor = run(binary, environment, "doctor", "--json")
-                assert doctor.returncode in (0, 1), doctor.stdout + doctor.stderr
-                cuda_build = json.loads(doctor.stdout)["features"]["backend_cuda"]
-                assert (
-                    bool(list(draft_cache.rglob("tiny-salm-draft.gguf"))) == cuda_build
-                ), drafted.stderr
 
             # A later entry of a repository needs an alias.
             shared_index = json.loads(index.read_text(encoding="utf-8"))

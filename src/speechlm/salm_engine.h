@@ -64,6 +64,9 @@ struct SalmConfig {
     // DFlash2 drafter GGUF (block drafter reading 6 target layers); when set it drafts the
     // mtp_draft tokens per step instead of the model's MTP head.
     std::string dflash_path;
+    // maps dflash_path to the file to load; called before the decoder loads, and only when the
+    // engine drafts with it (unset: dflash_path is the file)
+    std::function<std::string(const std::string&)> resolve_draft;
     // MoE expert weights of the first n_cpu_moe decoder blocks stay in system RAM (llama.cpp's
     // --n-cpu-moe), for GPUs smaller than the decoder; decoding runs on the upstream llama.cpp
     // path (no MTP), slower than with every weight on the GPU.

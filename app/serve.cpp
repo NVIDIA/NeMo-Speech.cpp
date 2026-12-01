@@ -456,12 +456,8 @@ run_server(int argc, char** argv) {
                           nemo_speech::asr::resolve_salm_encoder(asr_config);
                           return asr_config.salm.encoder_path;
                       }).empty();
-    // only a run that can draft loads the draft model
-    if (start_asr && speech_llm && nemo_speech::asr::salm_may_draft(asr_config))
-        asr_config.salm.dflash_path = resolve("DFlash2 draft model", [&] {
-            return optional_model(
-                asr_config.salm.dflash_path, "draft", "DFlash2 draft model", true);
-        });
+    // the engine resolves (and may download) the draft model, and only when it drafts with it
+    asr_config.salm.resolve_draft = draft_model_resolver();
     if (asr_enabled != 0 && (asr_requested || !asr_path.empty())) {
         asr_config.vad.model_path = resolve("VAD model", [&] {
             return optional_model(

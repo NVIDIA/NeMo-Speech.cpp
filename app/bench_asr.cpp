@@ -103,11 +103,8 @@ class AsrWorkload : public Workload {
         const std::string reference = model_.empty() ? config_.model.path : model_;
         if (config_.salm.encoder_path.empty() || !reference.empty())
             config_.model.path = resolve_model_file(reference, "asr", "ASR model").string();
-        // only a run that can draft loads the draft model
-        if (nemo_speech::asr::salm_may_draft(config_))
-            config_.salm.dflash_path =
-                resolve_model_file(config_.salm.dflash_path, "draft", "DFlash2 draft model")
-                    .string();
+        // the engine resolves (and may download) the draft model, and only when it drafts with it
+        config_.salm.resolve_draft = draft_model_resolver();
         config_.batching.enabled = max_concurrency > 1;
         config_.batching.max_batch_size =
             std::max(config_.batching.max_batch_size, max_concurrency);

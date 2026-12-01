@@ -358,7 +358,7 @@ struct SalmEngine::Impl {
         : cfg(std::move(c)), bm(make_params(cfg)), pee(bm, cfg.encoder_path, false, cfg.ctc_path) {
 #if SALM_FAST_PATH
         // the serving kernels need an NVIDIA GPU of compute capability 8.0 or newer, and every
-        // decoder weight on it (asr::salm_may_draft repeats the checks known before a load)
+        // decoder weight on it
         fast = cfg.batched && cfg.gpu >= 0 && cfg.n_cpu_moe == 0 &&
                bm.gpu_backend_handle() != nullptr &&
                ggml_backend_is_cuda(bm.gpu_backend_handle()) &&
@@ -414,6 +414,15 @@ struct SalmEngine::Impl {
         static std::once_flag abort_once;
         std::call_once(abort_once, [] { g_previous_abort = ggml_set_abort_callback(abort_cb); });
         llama_backend_init();
+        // The batched serving path, and with it drafting, is Nemotron-H MoE only. The decoder's
+        // header tells, so every check that drops drafting has run here, before the decoder loads:
+        // a draft model is resolved (an indexed one downloaded), or found missing, only for a run
+        // that drafts with it, and before the large load.
+        const bool nemotron_h =
+            ggml_runtime::GGUFLoader(cfg.llm_path).get_str("general.architecture") ==
+            "nemotron_h_moe";
+        if (cfg.mtp_draft > 0 && !cfg.dflash_path.empty() && nemotron_h && cfg.resolve_draft)
+            cfg.dflash_path = cfg.resolve_draft(cfg.dflash_path);
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = cfg.gpu >= 0 ? 999 : 0;
         mp.load_mtp = cfg.mtp_draft > 0 && cfg.dflash_path.empty();
@@ -469,9 +478,7 @@ struct SalmEngine::Impl {
         if (cfg.max_sequences < 1)
             throw std::runtime_error("max_sequences must be >= 1");
 
-        char arch[64] = {};
-        llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
-        if (fast && std::string(arch) != "nemotron_h_moe") {
+        if (fast && !nemotron_h) {
             fast = false;  // the batched serving path is Nemotron-H MoE only
             cfg.mtp_draft = 0;
         }

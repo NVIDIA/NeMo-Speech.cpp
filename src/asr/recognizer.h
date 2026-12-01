@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,10 @@ struct SalmBackendConfig {
     int max_new_tokens = 1024;
     int mtp_draft = 7;
     std::string dflash_path;
+    // Maps dflash_path to the file to load (an indexed name to its cached download). The engine
+    // calls it before the decoder loads, and only when it drafts with it; unset, dflash_path is
+    // the file.
+    std::function<std::string(const std::string&)> resolve_draft;
     int n_cpu_moe = 0;
     bool batched = true;
     void Register(common::ParameterParser& p) {
@@ -217,12 +222,6 @@ class RecognitionStream {
 // encoder file carry different nemo_speech.checkpoint_id. Reads only GGUF headers; a file that is
 // not a GGUF is left to the model loader.
 void resolve_salm_encoder(RecognizerConfig& cfg);
-
-// Whether a SALM run with this configuration can load asr.salm.dflash_path: the engine drafts
-// (asr.salm.mtp_draft > 0) on its CUDA batched path only, which needs a CUDA build with patches/,
-// asr.salm.batched, a GPU and every decoder weight on it (n_cpu_moe 0). The apps resolve (and may
-// download) the draft model only then; the engine checks the GPU and the decoder at load.
-bool salm_may_draft(const RecognizerConfig& cfg);
 
 class Recognizer {
    public:

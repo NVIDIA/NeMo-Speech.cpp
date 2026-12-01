@@ -771,12 +771,8 @@ command_transcribe(int argc, char** argv) {
             throw std::invalid_argument(
                 std::string("SALM supports complete audio only; ") +
                 (options.live ? "--live" : "--stream") + " streaming recognition is unavailable");
-        // after the checks above, so a rejected command downloads nothing; only a run that can
-        // draft loads the draft model
-        if (speech_llm && asr::salm_may_draft(config))
-            config.salm.dflash_path =
-                resolve_model_file(config.salm.dflash_path, "draft", "DFlash2 draft model")
-                    .string();
+        // the engine resolves (and may download) the draft model, and only when it drafts with it
+        config.salm.resolve_draft = draft_model_resolver();
         if (!options.vad_model.empty() || !config.vad.model_path.empty())
             config.vad.model_path =
                 require_model_file(

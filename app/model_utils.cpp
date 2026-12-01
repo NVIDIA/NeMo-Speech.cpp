@@ -56,6 +56,13 @@ resolve_model_directory(
     return resolve_indexed_model_directory(reference, role, description);
 }
 
+std::function<std::string(const std::string&)>
+draft_model_resolver() {
+    return [](const std::string& reference) {
+        return resolve_model_file(reference, "draft", "DFlash2 draft model").string();
+    };
+}
+
 std::string
 inspect_gguf_json(const fs::path& path) {
     gguf_init_params params{true, nullptr};
