@@ -28,10 +28,15 @@ Usage: scripts/llama-patches.sh COMMAND
   dry-run [REF]     Preview applying patches/series against an upstream ref
                     (default: latest-release) without modifying the submodule
                     or worktree. Exits 0 if clean, 1 if any patch conflicts.
+                    A conflicted patch is left out, so a later patch that
+                    changes the same files can fail only for that reason; the
+                    report marks those.
   status            Show the pinned llama.cpp commit/tag, patch count, and
                     scratch worktree / rebase state.
-  abort             Abort an in-progress rebase/edit, remove the scratch
-                    worktree, and restore llama.cpp to HEAD's committed pin.
+  abort [--force]   Abort an in-progress rebase, remove the scratch worktree,
+                    and restore llama.cpp to HEAD's committed pin. Keeps a
+                    worktree that has unexported changes unless --force is
+                    passed.
   check             Verify that the series applies to the pinned commit and that
                     exporting it reproduces patches/ byte for byte.
   diff [REV]        Show a range-diff of patches/ against the series at REV
@@ -98,7 +103,8 @@ resolve_latest_release() {
         | awk '{v=substr($0, 2); split(v, a, "."); printf "%d %d %d %s\n", a[1], a[2], a[3], $0}' \
         | sort -k1,1n -k2,2n -k3,3n \
         | tail -n 1 \
-        | awk '{print $4}'
+        | awk '{print $4}' \
+        || true # no tag or no network: the caller reports the empty result
 }
 
 # resolve_target REF: resolves REF (or "latest-release") into RESOLVED_REF and
@@ -252,6 +258,39 @@ scratch_series() {
     printf -v "$1" '%s' "${scratch_tree}"
 }
 
+# series_base DIR: the commit that the series in DIR is based on: the submodule's pin or
+# HEAD's committed pin, whichever is nearer. Prints nothing if it is based on neither.
+series_base() {
+    local dir="$1" base n best="" best_n=""
+    for base in "$(pin)" "$(committed_pin)"; do
+        git -C "${dir}" merge-base --is-ancestor "${base}" HEAD 2>/dev/null || continue
+        n="$(git -C "${dir}" rev-list --count "${base}..HEAD")"
+        if [ -z "${best}" ] || [ "${n}" -lt "${best_n}" ]; then
+            best="${base}"
+            best_n="${n}"
+        fi
+    done
+    printf '%s' "${best}"
+}
+
+# unexported DIR BASE: what DIR holds that patches/ does not, or nothing. Removing DIR loses it.
+unexported() {
+    local dir="$1" base="$2" out
+    if [ -n "$(git -C "${dir}" status --porcelain)" ]; then
+        echo "uncommitted changes"
+        return 0
+    fi
+    if [ -z "${base}" ] || ! git -C "${dir}" merge-base --is-ancestor "${base}" HEAD 2>/dev/null; then
+        echo "a series that is not based on the pinned llama.cpp commit"
+        return 0
+    fi
+    out="$(mktemp -d)"
+    write_series "${dir}" "${base}" "${out}"
+    diff -rq "${PATCHES}" "${out}" --exclude='*.md' --exclude='.greptile' >/dev/null \
+        || echo "commits that are not exported to patches/"
+    rm -rf "${out}"
+}
+
 [ -e "${LLAMA}/.git" ] || die "llama.cpp submodule is not initialized; run: git submodule update --init llama.cpp"
 
 case "${1:-}" in
@@ -330,6 +369,7 @@ case "${1:-}" in
         threeway=0
         upstreamed=0
         failed=0
+        dependent=0
         failed_files=" "
         rows=()
 
@@ -358,20 +398,28 @@ case "${1:-}" in
                     fi
                     git -C "${scratch_tree}" am --abort >/dev/null 2>&1 || true
 
-                    overlaps_prior=0
+                    # failed_files: every file that an earlier conflicted patch changes. None of
+                    # those changes are in the tree, so a conflict in one of these files can come
+                    # from the missing patch and not from upstream.
+                    overlaps_prior=1
+                    [ -n "${cfiles}" ] || overlaps_prior=0
                     while IFS= read -r cf; do
                         [ -n "${cf}" ] || continue
                         case "${failed_files}" in
-                            *" ${cf} "*) overlaps_prior=1 ;;
+                            *" ${cf} "*) ;;
+                            *) overlaps_prior=0 ;;
                         esac
-                        failed_files="${failed_files}${cf} "
                     done <<< "${cfiles}"
+                    while IFS= read -r cf; do
+                        [ -n "${cf}" ] && failed_files="${failed_files}${cf} "
+                    done <<< "$(git -C "${scratch_tree}" apply --numstat "${patch}" 2>/dev/null | cut -f3)"
 
                     cfiles_fmt="$(printf '%s\n' "${cfiles}" | awk 'NF {printf "%s%s", (n++ ? ", " : ""), $0}')"
                     [ -n "${cfiles_fmt}" ] || cfiles_fmt="apply error"
                     note=""
                     if [ "${overlaps_prior}" -eq 1 ]; then
-                        note=" (overlaps prior failed patch)"
+                        note=" (only files that an earlier conflicted patch changes)"
+                        dependent=$((dependent + 1))
                     fi
                     failed=$((failed + 1))
                     rows+=("$(printf '| %2d | `%s` | **CONFLICT** | `%s`%s |' "${total}" "${name}" "${cfiles_fmt}" "${note}")")
@@ -384,6 +432,8 @@ Pinned submodule: $(describe_commit "${old}")
 Target ref:       ${target_label}
 Commits ahead:    ${commits_ahead}
 Summary:          ${clean} clean, ${threeway} 3-way, ${upstreamed} upstreamed, ${failed} conflicted (out of ${total} patches)
+                  ${dependent} of the conflicted patches fail only in files that an earlier conflicted patch
+                  changes, and can apply once that patch is resolved.
 
 | # | Patch | Status | Details |
 |---:|---|---|---|
@@ -423,18 +473,37 @@ EOF
         fi
         ;;
     abort)
+        force="${2:-}"
+        if [ -n "${force}" ] && [ "${force}" != "--force" ]; then
+            usage >&2
+            exit 2
+        fi
         c_pin="$(committed_pin)"
+        lost=""
         if [ -d "${WORK}" ]; then
             git -C "${WORK}" rebase --abort >/dev/null 2>&1 || true
             git -C "${WORK}" am --abort >/dev/null 2>&1 || true
-            llama worktree remove --force "${WORK}"
-            echo "Removed scratch worktree ${WORK}."
+            base="$(series_base "${WORK}")"
+            if [ "${force}" != "--force" ]; then
+                lost="$(unexported "${WORK}" "${base}")"
+            fi
+            if [ -z "${lost}" ]; then
+                llama worktree remove --force "${WORK}"
+                echo "Removed scratch worktree ${WORK}."
+            elif [ "${base}" != "${c_pin}" ]; then
+                # a series on another pin: leave that pin in place for export
+                die "${WORK} has ${lost}; run export, or abort --force to discard it"
+            fi
         fi
         if [ "$(pin)" != "${c_pin}" ]; then
             llama checkout --quiet --detach "${c_pin}"
             echo "Restored llama.cpp submodule to $(describe_commit "${c_pin}")."
         else
             echo "llama.cpp submodule already at $(describe_commit "${c_pin}")."
+        fi
+        [ -z "${lost}" ] || die "kept ${WORK}, which has ${lost}; run export, or abort --force to discard it"
+        if [ -n "$(git -C "${ROOT}" status --porcelain -- patches)" ]; then
+            echo "patches/ has uncommitted changes; if they belong to the aborted update, restore it with: git checkout -- patches"
         fi
         ;;
     check)
@@ -460,11 +529,8 @@ EOF
     done)
         [ -d "${WORK}" ] || exit 0
         if [ "${2:-}" != "--force" ]; then
-            out="$(mktemp -d)"
-            scratch_trees+=("${out}/none")
-            write_series "${WORK}" "$(pin)" "${out}"
-            diff -rq "${PATCHES}" "${out}" --exclude='*.md' --exclude='.greptile' >/dev/null \
-                || die "${WORK} has changes that are not exported; run export, or done --force"
+            lost="$(unexported "${WORK}" "$(pin)")"
+            [ -z "${lost}" ] || die "${WORK} has ${lost}; run export, or done --force"
         fi
         llama worktree remove --force "${WORK}"
         ;;

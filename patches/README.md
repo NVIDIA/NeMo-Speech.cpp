@@ -112,6 +112,10 @@ scripts/llama-patches.sh export
 scripts/llama-patches.sh done
 ```
 
+`dry-run` leaves a conflicted patch out, so a later patch that changes the same
+files can fail only because that patch is missing. The report marks those; the
+unmarked conflicts are the ones with upstream.
+
 To inspect an in-progress rebase or roll it back cleanly (removing the scratch
 worktree and restoring `llama.cpp` to `HEAD`'s pin):
 
@@ -119,6 +123,9 @@ worktree and restoring `llama.cpp` to `HEAD`'s pin):
 scripts/llama-patches.sh status
 scripts/llama-patches.sh abort
 ```
+
+`abort` keeps a worktree that has uncommitted changes or commits that are not in
+`patches/`, as `done` does. `abort --force` discards them.
 
 Patches that upstream has absorbed become empty and are dropped automatically
 during `rebase`; `export` lists what was removed. Aim to update on each
