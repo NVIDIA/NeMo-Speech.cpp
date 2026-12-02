@@ -21,6 +21,7 @@
 #include "engine_registry.h"
 #include "http_server.h"
 #include "json.h"
+#include "model_store.h"
 #include "model_utils.h"
 #include "parameter_parser.h"
 #if defined(NEMO_SPEECH_CLI_TTS)
@@ -52,17 +53,18 @@ request_shutdown(int) {
 [[maybe_unused]] std::string
 optional_model(
     const std::string& reference, const std::string& role, const std::string& description,
-    bool required, bool directory = false) {
+    bool required, bool directory = false, bool with_encoder = true) {
     if (reference.empty()) {
         if (!required)
             return {};
         if (role.empty())
             throw MissingModelError(description + " path is required");
     }
-    return (role.empty() ? (directory ? require_model_directory(reference, description)
-                                      : require_model_file(reference, description))
-                         : (directory ? resolve_model_directory(reference, role, description)
-                                      : resolve_model_file(reference, role, description)))
+    return (role.empty()
+                ? (directory ? require_model_directory(reference, description)
+                             : require_model_file(reference, description))
+                : (directory ? resolve_model_directory(reference, role, description)
+                             : resolve_model_file(reference, role, description, with_encoder)))
         .string();
 }
 
@@ -425,17 +427,30 @@ run_server(int argc, char** argv) {
                                !asr_config.model.path.empty() || !vad_model.empty() ||
                                !pnc_model.empty() || !itn_model.empty();
     const std::string asr_reference = asr_model.empty() ? asr_config.model.path : asr_model;
-    const auto asr_path =
-        asr_enabled == 0 || (salm_selected && asr_reference.empty())
-            ? std::string()
-            : resolve("ASR model", [&] {
-                  return optional_model(asr_reference, "asr", "ASR model", asr_requested);
-              });
+    const auto asr_path = asr_enabled == 0 || (salm_selected && asr_reference.empty())
+                              ? std::string()
+                              : resolve("ASR model", [&] {
+                                    // asr.salm.encoder_path set: the decoder alone, not also its
+                                    // indexed encoder
+                                    return optional_model(
+                                        asr_reference, "asr", "ASR model", asr_requested, false,
+                                        asr_config.salm.encoder_path.empty());
+                                });
     const bool start_asr = asr_enabled != 0 && (!asr_path.empty() || salm_selected);
     if (start_asr) {
         if (device_set)
             asr_config.backend.gpu = gpu;
         asr_config.model.path = asr_path;
+        // a request's `model` may also name the model as it was started (path, or indexed name and
+        // then also its repository ID and other aliases) or by its file name, with or without the
+        // extension
+        if (!asr_path.empty()) {
+            const std::filesystem::path file(asr_path);
+            server_config.asr_model_names = indexed_model_names(asr_reference, "asr");
+            server_config.asr_model_names.insert(
+                server_config.asr_model_names.end(),
+                {asr_reference, file.filename().string(), file.stem().string()});
+        }
     }
     // A speech-LLM decoder names its encoder file (GGUF headers only), so SALM is known here,
     // before any model load, also from the decoder alone.
@@ -445,6 +460,8 @@ run_server(int argc, char** argv) {
                           nemo_speech::asr::resolve_salm_encoder(asr_config);
                           return asr_config.salm.encoder_path;
                       }).empty();
+    // the engine resolves (and may download) the draft model, and only when it drafts with it
+    asr_config.salm.resolve_draft = draft_model_resolver();
     if (asr_enabled != 0 && (asr_requested || !asr_path.empty())) {
         asr_config.vad.model_path = resolve("VAD model", [&] {
             return optional_model(

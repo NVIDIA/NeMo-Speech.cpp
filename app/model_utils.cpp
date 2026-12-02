@@ -46,14 +46,22 @@ require_model_directory(const std::string& path, const std::string& description)
 
 fs::path
 resolve_model_file(
-    const std::string& reference, const std::string& role, const std::string& description) {
-    return resolve_indexed_model_file(reference, role, description);
+    const std::string& reference, const std::string& role, const std::string& description,
+    bool with_encoder) {
+    return resolve_indexed_model_file(reference, role, description, with_encoder);
 }
 
 fs::path
 resolve_model_directory(
     const std::string& reference, const std::string& role, const std::string& description) {
     return resolve_indexed_model_directory(reference, role, description);
+}
+
+std::function<std::string(const std::string&)>
+draft_model_resolver() {
+    return [](const std::string& reference) {
+        return resolve_model_file(reference, "draft", "DFlash2 draft model").string();
+    };
 }
 
 std::string

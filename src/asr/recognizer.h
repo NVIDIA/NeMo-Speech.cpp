@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,10 @@ struct SalmBackendConfig {
     int max_new_tokens = 1024;
     int mtp_draft = 7;
     std::string dflash_path;
+    // Maps dflash_path to the file to load (an indexed name to its cached download). The engine
+    // calls it before the decoder loads, and only when it drafts with it; unset, dflash_path is
+    // the file.
+    std::function<std::string(const std::string&)> resolve_draft;
     int n_cpu_moe = 0;
     bool batched = true;
     void Register(common::ParameterParser& p) {

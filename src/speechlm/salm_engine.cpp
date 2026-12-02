@@ -147,17 +147,6 @@ piece(const llama_vocab* vocab, llama_token t) {
     return s;
 }
 
-int
-argmax(const float* logits, int n) {
-    int best = 0;
-    float bv = logits[0];
-    for (int i = 1; i < n; i++)
-        if (logits[i] > bv) {
-            bv = logits[i];
-            best = i;
-        }
-    return best;
-}
 
 // Scheduling constants of the batched path.
 // Distinct prompt prefixes kept computed in extra sequences; admitted requests copy their prefix.
@@ -263,9 +252,10 @@ struct SalmEngine::Impl {
     int emb_dev_turn = 0;
     std::vector<llama_pos>
         dft_pos;  // tok_batch positions shifted per slot for the MTP draft context
-    std::vector<llama_sampler*>
-        seq_samplers;  // chain attached to each slot: greedy (GPU argmax) or temperature sampling
-    std::vector<char> seq_greedy;  // seq_samplers[i] is a greedy chain
+    // chain attached to each slot: greedy (GPU argmax) or temperature sampling; null for a greedy
+    // slot of the upstream path (the host picks)
+    std::vector<llama_sampler*> seq_samplers;
+    std::vector<char> seq_greedy;  // slot i decodes greedily
     std::vector<llama_sampler_seq_config> seq_sampler_cfg;
 
     // Word-timestamp evidence of one request: the CTC head's output for its frames (on the
@@ -424,6 +414,33 @@ struct SalmEngine::Impl {
         static std::once_flag abort_once;
         std::call_once(abort_once, [] { g_previous_abort = ggml_set_abort_callback(abort_cb); });
         llama_backend_init();
+        // The batched serving path, and with it drafting, is Nemotron-H MoE only. The decoder's
+        // header tells, so every check that drops drafting has run here, before the decoder loads:
+        // a draft model is resolved (an indexed one downloaded), or found missing, only for a run
+        // that drafts with it, and before the large load.
+        const bool nemotron_h =
+            ggml_runtime::GgufHeader(cfg.llm_path).str("general.architecture") == "nemotron_h_moe";
+        const int max_seq = static_cast<int>(llama_max_parallel_sequences());
+        const auto check_slots = [this, max_seq] {
+            if (cfg.max_sequences < 1)
+                throw std::runtime_error("max_sequences must be >= 1");
+            // a decode step holds every slot's verify rows (last token + drafts)
+            if (cfg.n_batch < cfg.max_sequences * (cfg.mtp_draft + 1))
+                throw std::invalid_argument(
+                    "asr.salm.n_batch (" + std::to_string(cfg.n_batch) +
+                    ") must be at least max_sequences x (mtp_draft + 1) = " +
+                    std::to_string(cfg.max_sequences * (cfg.mtp_draft + 1)));
+            // the batched path keeps sequence ids above the slots for its prompt prefixes
+            if (fast && cfg.max_sequences >= max_seq)
+                throw std::invalid_argument(
+                    "asr.salm.max_sequences must be below " + std::to_string(max_seq));
+        };
+        if (cfg.mtp_draft > 0 && !cfg.dflash_path.empty() && nemotron_h && cfg.resolve_draft) {
+            // a run that drafts with a draft model: nothing below changes these settings, so
+            // invalid ones are rejected before the draft is resolved
+            check_slots();
+            cfg.dflash_path = cfg.resolve_draft(cfg.dflash_path);
+        }
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = cfg.gpu >= 0 ? 999 : 0;
         mp.load_mtp = cfg.mtp_draft > 0 && cfg.dflash_path.empty();
@@ -476,12 +493,7 @@ struct SalmEngine::Impl {
             throw std::runtime_error(
                 "encoder projection dim " + std::to_string(pc.proj_dim) +
                 " does not match LLM n_embd " + std::to_string(n_embd));
-        if (cfg.max_sequences < 1)
-            throw std::runtime_error("max_sequences must be >= 1");
-
-        char arch[64] = {};
-        llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
-        if (fast && std::string(arch) != "nemotron_h_moe") {
+        if (fast && !nemotron_h) {
             fast = false;  // the batched serving path is Nemotron-H MoE only
             cfg.mtp_draft = 0;
         }
@@ -496,26 +508,16 @@ struct SalmEngine::Impl {
             cfg.max_sequences = 256;  // upstream llama.cpp's LLAMA_MAX_SEQ
         }
 
-        // a decode step holds every slot's verify rows (last token + drafts)
-        if (cfg.n_batch < cfg.max_sequences * (cfg.mtp_draft + 1))
-            throw std::invalid_argument(
-                "asr.salm.n_batch (" + std::to_string(cfg.n_batch) +
-                ") must be at least max_sequences x (mtp_draft + 1) = " +
-                std::to_string(cfg.max_sequences * (cfg.mtp_draft + 1)));
+        check_slots();  // with the path, draft count and slot limit the loaded decoder leaves
 
         llama_context_params cp = llama_context_default_params();
         // fast path: extra sequences (ids max_sequences..) hold computed prompt prefixes; new
         // sequences copy them (shared KV cells; the recurrent state is read from the prefix's
         // pinned cell) instead of recomputing them.
         prefix_cache = fast;
-        if (prefix_cache) {
-            const int max_seq = static_cast<int>(llama_max_parallel_sequences());
-            if (cfg.max_sequences >= max_seq)
-                throw std::invalid_argument(
-                    "asr.salm.max_sequences must be below " + std::to_string(max_seq));
+        if (prefix_cache)
             cache_owner.assign(
                 std::min(kPromptCacheSequences, max_seq - cfg.max_sequences), nullptr);
-        }
         cp.n_seq_max = cfg.max_sequences + static_cast<int>(cache_owner.size());
         cp.n_ctx = static_cast<uint32_t>(cfg.n_ctx_per_sequence) * cfg.max_sequences;
         cp.n_batch = cfg.n_batch;
@@ -529,6 +531,7 @@ struct SalmEngine::Impl {
         if (fast) {
             cuda_decoder.fused = true;
             cp.serving.batched = true;
+            cp.serving.bf16_argmax = true;  // the device argmax follows policy::greedy_pick
             // rejected drafts roll back natively (pinned cells + ReplaySSM), no state snapshots
             cp.serving.mtp_replay = cfg.mtp_draft > 0 ? cfg.mtp_draft + 1 : 0;
             // the KV length is padded to multiples of 4096 cells so decode graphs are reused; the
@@ -542,13 +545,16 @@ struct SalmEngine::Impl {
         // Reserve every verification output for backend sampling, including MTP.
         cp.n_outputs_max_per_seq = std::max(1, cfg.mtp_draft + 1);
         cp.n_outputs_max = cp.n_seq_max * cp.n_outputs_max_per_seq;
-        // Sample on the backend through per-slot sampler chains (greedy: GPU argmax) instead of
-        // copying every sequence's logits to the host each step.
+        // The batched path samples on the backend through per-slot sampler chains (greedy: GPU
+        // argmax) instead of copying every sequence's logits to the host each step. On the
+        // upstream path a greedy sequence has no chain: the host picks its tokens from the logits
+        // (policy::greedy_pick), and only temperature sampling runs on the backend.
         for (int i = 0; i < cfg.max_sequences; i++) {
-            llama_sampler* chain = sampler_chain(0, std::nullopt);
+            llama_sampler* chain = fast ? sampler_chain(0, std::nullopt) : nullptr;
             seq_samplers.push_back(chain);
             seq_greedy.push_back(1);
-            seq_sampler_cfg.push_back({i, chain});
+            if (chain)
+                seq_sampler_cfg.push_back({i, chain});
         }
         cp.samplers = seq_sampler_cfg.data();
         cp.n_samplers = seq_sampler_cfg.size();
@@ -1502,7 +1508,8 @@ struct SalmEngine::Impl {
     }
 
     // Attach `chain` to sequence `seq`, owning it, and free the chain it replaces (an attached
-    // chain cannot be attached again, so every change builds a new one).
+    // chain cannot be attached again, so every change builds a new one). A null chain detaches:
+    // the sequence's logits go to the host.
     void attach_sampler(int seq, llama_sampler* chain, bool greedy) {
         if (!llama_set_sampler(ctx, seq, chain)) {
             llama_sampler_free(chain);
@@ -1519,7 +1526,8 @@ struct SalmEngine::Impl {
         const bool greedy = s->temperature < policy::kGreedyTemperature;
         if (greedy && seq_greedy[s->seq_id])
             return;
-        attach_sampler(s->seq_id, sampler_chain(s->temperature, s->seed), greedy);
+        attach_sampler(
+            s->seq_id, greedy && !fast ? nullptr : sampler_chain(s->temperature, s->seed), greedy);
     }
 
     // Greedy-pick the next token for each slot whose logits were requested.
@@ -1530,8 +1538,9 @@ struct SalmEngine::Impl {
         int32_t batch_idx;
     };
     // Tokens of several batch rows: pick_rows() reads the backend-sampled ids of `pick_idx` after
-    // one wait for the step; picked_at(i) is the token of pick_idx[i]. Upstream llama.cpp may leave
-    // a row unsampled (a sampler chain it could not offload): its logits are decoded on the host.
+    // one wait for the step; picked_at(i) is the token of pick_idx[i]. A row the backend did not
+    // sample (a greedy sequence of the upstream path, or a sampler chain upstream llama.cpp could
+    // not offload) is picked on the host from its logits.
     std::vector<int32_t> pick_idx;
     std::vector<llama_token> picked;
     void pick_rows() {
@@ -1553,7 +1562,7 @@ struct SalmEngine::Impl {
             if (!logits)
                 throw std::runtime_error(
                     "missing logits for batch entry " + std::to_string(pick_idx[i]));
-            picked[i] = argmax(logits, n_vocab);
+            picked[i] = policy::greedy_pick(logits, n_vocab);
         }
         return picked[i];
     }
@@ -1564,7 +1573,12 @@ struct SalmEngine::Impl {
         pick_idx.resize(n);
         for (size_t i = 0; i < n; ++i) pick_idx[i] = flagged[i].batch_idx;
         pick_rows();
-        for (size_t i = 0; i < n; ++i) flagged[i].slot->last = picked_at(i);
+        for (size_t i = 0; i < n; ++i) {
+            // a greedy sequence of the upstream path has no chain: the row holds no id of this step
+            if (!fast && seq_greedy[flagged[i].slot->seq_id])
+                picked[i] = LLAMA_TOKEN_NULL;
+            flagged[i].slot->last = picked_at(i);
+        }
     }
 
     // Commit the sampled token(s) of each slot in `sampled`: append text, detect end
