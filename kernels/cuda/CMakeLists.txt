@@ -51,6 +51,16 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED AND CUDAToolkit_FOUND)
         CUDA_STANDARD 17
         CUDA_STANDARD_REQUIRED ON
     )
+    # The nvcc options that ggml-cuda compiles its kernels with (CUDA_FLAGS in
+    # llama.cpp/ggml/src/ggml-cuda/CMakeLists.txt). These kernels were written
+    # and tuned as part of ggml-cuda: without -use_fast_math nvcc generates
+    # different code for them, and their results and speed change.
+    set(NEMO_KERNELS_CUDA_FLAGS -use_fast_math -extended-lambda)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8" AND GGML_CUDA_COMPRESSION_MODE)
+        list(APPEND NEMO_KERNELS_CUDA_FLAGS -compress-mode=${GGML_CUDA_COMPRESSION_MODE})
+    endif()
+    target_compile_options(nemo_speech_cuda_kernels PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:${NEMO_KERNELS_CUDA_FLAGS}>")
     if(TARGET ggml-cuda)
         get_target_property(NEMO_KERNELS_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
     endif()
