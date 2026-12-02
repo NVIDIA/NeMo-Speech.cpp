@@ -96,7 +96,7 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..3f2f12c8ec0cb7d860b6c899f82e6ce9
      // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
      std::map<llama_seq_id, std::vector<float>> embd_seq;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 4a8930b19f47ef2658f03ce983df8dd934056e9c..6d1c366387ab0a27eff632a6e17a2165e979ffb4 100644
+index 37e26174030515bfd8c843cf02e3f95a5685ea86..47d71b7e106b95e2f4729e5f40cf55fb34e694a4 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1614,6 +1614,38 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
@@ -147,7 +147,7 @@ index 4a8930b19f47ef2658f03ce983df8dd934056e9c..6d1c366387ab0a27eff632a6e17a2165
      cb_func          (params.cb),
      res              (params.res),
      ctx0             (res->get_ctx()),
-@@ -4867,6 +4901,27 @@ void llm_graph_context::build_sampling() const {
+@@ -4872,6 +4906,27 @@ void llm_graph_context::build_sampling() const {
      // sampler graphs or full-vocabulary D2H transfers. Only sequences with another sampler (temperature
      // sampling) get their own sampler graph, on their rows only.
      if (n_rows > 0 && cparams.serving.batched) {
@@ -175,7 +175,7 @@ index 4a8930b19f47ef2658f03ce983df8dd934056e9c..6d1c366387ab0a27eff632a6e17a2165
          auto is_greedy = [](llama_sampler * sampler) {
              if (std::strcmp(llama_sampler_name(sampler), "chain") == 0) {
                  if (llama_sampler_chain_n(sampler) != 1) return false;
-@@ -4876,7 +4931,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4881,7 +4936,7 @@ void llm_graph_context::build_sampling() const {
              if (name[0] == '+') ++name;
              return std::strcmp(name, "greedy") == 0;
          };
@@ -184,7 +184,7 @@ index 4a8930b19f47ef2658f03ce983df8dd934056e9c..6d1c366387ab0a27eff632a6e17a2165
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);
-@@ -4897,7 +4952,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4902,7 +4957,7 @@ void llm_graph_context::build_sampling() const {
                  sampler->iface->backend_reset(sampler);
              }
              for (uint32_t row : rows) {

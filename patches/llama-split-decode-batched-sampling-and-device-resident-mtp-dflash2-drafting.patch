@@ -1841,7 +1841,7 @@ index 39cc092ae679ad6a27548adbf8fc20c174cfec25..403a8d2e9bba3f56dd4f14b0f4cd4286
  // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
  // chain multiple trained NextN heads. Default 0 (first head).
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 6d1c366387ab0a27eff632a6e17a2165e979ffb4..64c4e0656669a49610d34d7164edc8127dfd453f 100644
+index 47d71b7e106b95e2f4729e5f40cf55fb34e694a4..74d8a25757245a860121df64b7915909f98951a0 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -4,6 +4,7 @@
@@ -2079,7 +2079,7 @@ index 6d1c366387ab0a27eff632a6e17a2165e979ffb4..64c4e0656669a49610d34d7164edc812
  ggml_tensor * llm_graph_context::build_inp_pos() const {
      auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd(), hparams.rope_section_order);
  
-@@ -4935,10 +5050,57 @@ void llm_graph_context::build_sampling() const {
+@@ -4940,10 +5055,57 @@ void llm_graph_context::build_sampling() const {
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);
