@@ -1,13 +1,10 @@
 # Apply order for the patches in this directory (scripts/llama-patches.sh export).
-ggml-cuda-fuse-layernorm-with-row-vector-scale-and-bias.patch
-ggml-cuda-support-f16-weights-in-direct-depthwise-conv.patch
 ggml-cuda-skinny-q8_0-gemm-with-planar-weights.patch
 ggml-cuda-target-jetson-thor-sm110.patch
 ggml-cuda-cuda-graph-cache-keys-replay-updates-and-eviction-knobs.patch
 ggml-cuda-two-column-mmvf-epilogue.patch
 ggml-cuda-flatten-shared-weight-cublas-gemms.patch
 ggml-add-ggml_glu_op_sigmoid.patch
-ggml-cuda-flatten-pad-launches-for-large-batches.patch
 ggml-cuda-vectorized-contiguous-set_rows.patch
 ggml-cuda-support-bf16-kernels-in-direct-depthwise-conv.patch
 ggml-cuda-tiled-1d-im2col.patch

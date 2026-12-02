@@ -119,18 +119,18 @@ index 0000000000000000000000000000000000000000..1ddca5296b2ee84e4162b0cbe0790346
 +void ggml_cuda_thin_f32_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
 +                             ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9e2ed7e8df19ac6717e13809dbb42deb553f0268..67cc9ec0b31c70d61e99719e762c4d4d2aea30ce 100644
+index 929aa5294cac10affebe3d8532ef1e9a5aa0ed81..2854ede8ae09d27cec9e3c7a3e505eeae860a972 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -8,6 +8,7 @@
+@@ -9,6 +9,7 @@
  #include "ggml-cuda/add-id.cuh"
  #include "ggml-cuda/arange.cuh"
  #include "ggml-cuda/argmax.cuh"
 +#include "ggml-cuda/gemv-thin-f32.cuh"
  #include "ggml-cuda/argsort.cuh"
+ #include "ggml-cuda/batch-copy.cuh"
  #include "ggml-cuda/binbcast.cuh"
- #include "ggml-cuda/clamp.cuh"
-@@ -1874,6 +1875,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -2585,6 +2586,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          ggml_cuda_mul_mat_skinny_q8(ctx, src0, src1, dst);
          return;
      }
@@ -140,6 +140,6 @@ index 9e2ed7e8df19ac6717e13809dbb42deb553f0268..67cc9ec0b31c70d61e99719e762c4d4d
 +        return;
 +    }
 +
-     if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
-         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
+     if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
+         // The custom vector kernel can be used over batched cuBLAS GEMM.
          // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)

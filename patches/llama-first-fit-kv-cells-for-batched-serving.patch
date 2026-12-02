@@ -11,10 +11,10 @@ cells.
 Upstream: candidate.
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 2c022b106d1e39d60d2663ea08e143b500e26476..cc7a8410d813f15e5de480c9919bc47eb5c12b0a 100644
+index e4f2a912535560a2517b946dccc08a8dccd647a2..07f6b05df410c620f6bb1ba35591abee064b3057 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -1005,7 +1005,9 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+@@ -1048,7 +1048,9 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
  
          // if we have enough unused cells before the current head ->
          //   better to start searching from the beginning of the cache, hoping to fill it

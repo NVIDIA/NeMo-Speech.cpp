@@ -7,10 +7,10 @@ row, for the streaming K/V and convolution state arenas.
 Upstream: candidate (needs F16, the PDL launch helper and perf cases).
 
 diff --git a/ggml/src/ggml-cuda/set-rows.cu b/ggml/src/ggml-cuda/set-rows.cu
-index 4659970651e59538842d72cfb4d30815c1fd7f25..8563338c0ec74c2aee3b00e0c8e1e9fd18983b1e 100644
+index e4fb51619e6616d30a64f0e1cc0c4c316734cbc8..1adcf91c61f2265c69cf0e08858abf34eb75d097 100644
 --- a/ggml/src/ggml-cuda/set-rows.cu
 +++ b/ggml/src/ggml-cuda/set-rows.cu
-@@ -176,6 +176,26 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
+@@ -186,6 +186,26 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
      GGML_UNUSED(ne13);
  }
  
@@ -37,8 +37,8 @@ index 4659970651e59538842d72cfb4d30815c1fd7f25..8563338c0ec74c2aee3b00e0c8e1e9fd
  template<typename src_t, typename idx_t, typename dst_t>
  static void set_rows_cuda(
          const src_t * src0_d, const idx_t * src1_d, dst_t * dst_d,
-@@ -380,6 +400,34 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-     GGML_ASSERT(src0->type == GGML_TYPE_F32 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
+@@ -399,6 +419,34 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
      GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
  
 +    const bool contiguous_cache_rows =

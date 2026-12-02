@@ -70,14 +70,14 @@ namespace ggml_runtime {
 inline ggml_tensor*
 conv_1d(
     ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, int s0, int p0, int d0,
-    ggml_prec prec = GGML_PREC_DEFAULT) {
+    ggml_prec prec = GGML_PREC_UNDEFINED) {
     ggml_tensor* im2col = ggml_im2col(
         ctx, a, b, s0, 0, p0, 0, d0, 0, false,
         a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16);  // [N, OL, IC * K]
     ggml_tensor* result = ggml_mul_mat(
         ctx, ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]),
         ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1], a->ne[2]));  // [N * OL, OC]
-    if (prec != GGML_PREC_DEFAULT) {
+    if (prec != GGML_PREC_UNDEFINED) {
         ggml_prec_set_acc(result, prec);
     }
     if (im2col->ne[2] == 1) {

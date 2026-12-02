@@ -7,18 +7,18 @@ llama-quantize for the S2S nvfp4 conversion profile.
 Upstream: candidate (needs PPL/KLD data).
 
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 34ff25db57e661ceceabc1579983ff908dbbb3ed..9bbb61b366b98970e88a8199e090c86050c18afe 100644
+index c1fab892fa1a92e5f537295a29027033470eb4ff..a26c1ae89df2008bf685a34120bf9656736b07a9 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -398,6 +398,7 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
-             case GGML_TYPE_Q4_K:    return_type = GGML_TYPE_Q5_0;   break;
-             case GGML_TYPE_Q5_K:    return_type = GGML_TYPE_Q5_1;   break;
-             case GGML_TYPE_Q6_K:    return_type = GGML_TYPE_Q8_0;   break;
-+            case GGML_TYPE_NVFP4:   return_type = GGML_TYPE_Q8_0;   break;
-             default:
-                 if (qk_k <= 32) {
-                     // the target is already a 32-block type, so there is no smaller block to demote to
-@@ -858,6 +859,7 @@ ggml_type llama_ftype_get_default_type(llama_ftype ftype) {
+@@ -477,6 +477,7 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
+         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
+         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
+         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
++        case GGML_TYPE_NVFP4:  return GGML_TYPE_Q8_0;
+         default:
+             if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
+             throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
+@@ -3161,6 +3162,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
          case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
  
          case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
@@ -27,7 +27,7 @@ index 34ff25db57e661ceceabc1579983ff908dbbb3ed..9bbb61b366b98970e88a8199e090c860
          // K-quants
          case LLAMA_FTYPE_MOSTLY_Q2_K_S:
 diff --git a/tools/quantize/quantize.cpp b/tools/quantize/quantize.cpp
-index 38950036cd820e41f49fe28714a03ea261ce9df3..daa0a819b60afafe3ba1a2b313fec1303b6e460f 100644
+index d58695196301b9d0b656e6316d177be7700895db..a883fbdcb3acf40db69871d30c9a352cfe664c3e 100644
 --- a/tools/quantize/quantize.cpp
 +++ b/tools/quantize/quantize.cpp
 @@ -37,6 +37,7 @@ static const std::vector<quant_option> QUANT_OPTIONS = {

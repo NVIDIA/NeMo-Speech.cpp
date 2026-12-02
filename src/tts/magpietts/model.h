@@ -193,7 +193,6 @@ struct magpietts_transformer {
     int n_cross_dhead = 0;
     int kernel = 1;
     bool causal = true;
-    bool portable_causal_mask = false;
     bool has_cross = false;
     bool apply_attention_prior = false;
     std::vector<int32_t> estimate_alignment_from_layers;

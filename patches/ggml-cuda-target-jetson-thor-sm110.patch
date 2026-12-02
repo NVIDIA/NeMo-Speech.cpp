@@ -8,20 +8,20 @@ over the MMF/MMVF warp kernels there.
 Upstream: candidate (needs Thor performance data).
 
 diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
-index 2254090cbab05c04d8a70e784484d7f5151a1c22..4ec8f415b9ab058975fe7b69716e7c522fabd8e9 100644
+index 00d1156196c51c28e593f5c321a2680f27fe5521..b57503b1da18941e9986ea2ec73bc77310ef5603 100644
 --- a/ggml/src/ggml-cuda/CMakeLists.txt
 +++ b/ggml/src/ggml-cuda/CMakeLists.txt
-@@ -16,7 +16,8 @@ if (CUDAToolkit_FOUND)
-         # 86     == RTX 3000, needs CUDA v11.1
+@@ -30,7 +30,8 @@ if (CUDAToolkit_FOUND)
          # 89     == RTX 4000, needs CUDA v11.8
          # 90     == Hopper H100/200, needs CUDA v11.8
+         # 103    == Blackwell GB300, needs CUDA v12.9
 -        # 120    == Blackwell, needs CUDA v12.8, FP4 tensor cores
 +        # 110    == Jetson Thor, needs CUDA v13.0, Blackwell tensor cores
 +        # 120    == Blackwell, needs CUDA v12.8, SM120 FP4 tensor cores
          #
          # XX-virtual == compile CUDA code as PTX, do JIT compilation to binary code on first run
          # XX-real    == compile CUDA code as device code for this specific architecture
-@@ -37,6 +38,10 @@ if (CUDAToolkit_FOUND)
+@@ -51,6 +52,10 @@ if (CUDAToolkit_FOUND)
                  list(APPEND CMAKE_CUDA_ARCHITECTURES 89-real 90-virtual)
              endif()
  
@@ -32,7 +32,7 @@ index 2254090cbab05c04d8a70e784484d7f5151a1c22..4ec8f415b9ab058975fe7b69716e7c52
              if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
                  # The CUDA architecture 120f-virtual would in principle work for Blackwell support
                  #     but the newly added "f" suffix conflicted with a preexising regex for validating CUDA architectures in CMake.
-@@ -72,16 +77,16 @@ if (CUDAToolkit_FOUND)
+@@ -85,16 +90,16 @@ if (CUDAToolkit_FOUND)
          FetchContent_MakeAvailable(CCCL)
      endif()
  
@@ -55,7 +55,7 @@ index 2254090cbab05c04d8a70e784484d7f5151a1c22..4ec8f415b9ab058975fe7b69716e7c52
                  message(STATUS "Replacing ${ARCH} in ${ARCHS} with ${FIXED_ARCH}")
                  list(APPEND FIXED_ARCHS "${FIXED_ARCH}")
              else()
-@@ -91,8 +96,8 @@ if (CUDAToolkit_FOUND)
+@@ -104,8 +109,8 @@ if (CUDAToolkit_FOUND)
          set(${ARCHS} ${FIXED_ARCHS})
      endforeach()
  
@@ -67,10 +67,10 @@ index 2254090cbab05c04d8a70e784484d7f5151a1c22..4ec8f415b9ab058975fe7b69716e7c52
      if (CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND CMAKE_CUDA_ARCHITECTURES_NATIVE MATCHES "^[0-9]+(a|f)?(-real|-virtual)?(;[0-9]+(a|f)?(-real|-virtual)?|;)*$")
          set(CMAKE_CUDA_ARCHITECTURES ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 25893da48941518b5e0a8cfa20c1538fd2a5d305..f5f4465b5e0cade7888d67728b71d8d745eb1939 100644
+index 901831fce4c11e88d8bfcae3f45fe20246c48b1d..fc5db996864d211e44c84a853062b962c0e1d3de 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -55,7 +55,10 @@
+@@ -56,7 +56,10 @@
  #define GGML_CUDA_CC_ORIN            870
  #define GGML_CUDA_CC_ADA_LOVELACE    890
  #define GGML_CUDA_CC_HOPPER          900
@@ -81,9 +81,9 @@ index 25893da48941518b5e0a8cfa20c1538fd2a5d305..f5f4465b5e0cade7888d67728b71d8d7
 +// While BW spans CC 1000, 1100 & 1200, the hand-written FP4 path integrates Tensor Core instructions available to 1200 family, see
  // https://docs.nvidia.com/cutlass/media/docs/cpp/blackwell_functionality.html#blackwell-sm120-gemms
  #define GGML_CUDA_CC_BLACKWELL       1200
- #define GGML_CUDA_CC_DGX_SPARK       1210
-@@ -357,6 +360,10 @@ static bool amd_wmma_available(const int cc) {
-     return (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc));
+ #define GGML_CUDA_CC_GB10            1210
+@@ -378,6 +381,10 @@ static bool amd_wmma_available(const int cc) {
+     return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
  }
  
 +static bool thor_mma_available(const int cc) {
@@ -94,27 +94,38 @@ index 25893da48941518b5e0a8cfa20c1538fd2a5d305..f5f4465b5e0cade7888d67728b71d8d7
      return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_VOLTA;
  }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index b1393c9486afed96c060fa6b0ce4c11812125b6f..a1b65439dd33d4c91d4998bc422b41b040955eec 100644
+index 31cea0ceccbeb2dc666ecbdae9eefaa34e7d405a..5bce65d0bfa2ec153e660a74fd9f37459641d67c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -5859,6 +5859,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -7111,15 +7111,20 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
  
      {
          const auto & info = ggml_cuda_info();
-+        for (int id = 0; id < info.device_count; ++id) {
-+            if (thor_mma_available(info.devices[id].cc)) {
-+                features.push_back({ "BLACKWELL_THOR_SM110", "1"});
-+                break;
-+            }
-+        }
++        bool has_thor = false;
+         bool has_fp8 = false;
+         bool has_fp4 = false;
          for (int id = 0; id < info.device_count; ++id) {
-             if (blackwell_mma_available(info.devices[id].cc)) {
-                 features.push_back({ "BLACKWELL_NATIVE_FP4", "1"});
+-            has_fp8 |= fp8_mma_hardware_available(info.devices[id].cc);
+-            has_fp4 |= blackwell_mma_available(info.devices[id].cc);
+-            if (has_fp8 && has_fp4) {
++            has_thor |= thor_mma_available(info.devices[id].cc);
++            has_fp8  |= fp8_mma_hardware_available(info.devices[id].cc);
++            has_fp4  |= blackwell_mma_available(info.devices[id].cc);
++            if (has_thor && has_fp8 && has_fp4) {
+                 break;
+             }
+         }
++        if (has_thor) {
++            features.push_back({ "BLACKWELL_THOR_SM110", "1"});
++        }
+         if (has_fp8) {
+             features.push_back({ "NATIVE_FP8", "1"});
+         }
 diff --git a/ggml/src/ggml-cuda/mmf.cu b/ggml/src/ggml-cuda/mmf.cu
-index 646a5899c803bd337f0e5c05d239af02898da865..741ecbf1da0547ff94f5bf69f4db3c28003d68fd 100644
+index 396ad1c1184d8e6ad5fd2119e827e86234c56ee7..069c7fe42c4aa3615acc4222450d5e0173bd9c1a 100644
 --- a/ggml/src/ggml-cuda/mmf.cu
 +++ b/ggml/src/ggml-cuda/mmf.cu
-@@ -159,6 +159,11 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const
+@@ -162,6 +162,11 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const
          return false;
      }
  
@@ -127,11 +138,11 @@ index 646a5899c803bd337f0e5c05d239af02898da865..741ecbf1da0547ff94f5bf69f4db3c28
          if (src0_ne[1] <= 1024 && src1_ncols > 512) {
              return false;
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index bd5c5d421a4c9acef77dff6070c5463b1a319b01..1db6b47b406c2615ca76f8adb6befddbe1698ba6 100644
+index dbc84c2244bfdcbb31b847c903502d8d312edb4b..6eb77f0e76fefb7a907dd6b81440cb68e9bdecd1 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -806,9 +806,15 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
-         }
+@@ -884,9 +884,15 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size,
+         return false;
      }
  
 +    // Thor's tcgen05 paths are provided by CUDA libraries today; avoid ggml's warp-level vector kernels there.
@@ -146,23 +157,23 @@ index bd5c5d421a4c9acef77dff6070c5463b1a319b01..1db6b47b406c2615ca76f8adb6befddb
                  if (ampere_mma_available(cc)) {
                      return ne11 <= 3;
                  }
-@@ -825,6 +831,9 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
-             return ne11 <= 8;
+@@ -903,6 +909,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size,
+             return ne11 <= MMVF_MAX_BATCH_SIZE;
          case GGML_TYPE_F16:
              if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
 +                if (prefer_cublas_tcgen05) {
 +                    return false;
 +                }
                  const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
-                 if (ampere_mma_available(cc)) {
-                     return src0_small && ne11 == 1;
-@@ -851,6 +860,9 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
-             return ne11 <= 8;
+                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
+                 if (src0_small && !ggml_cuda_should_use_mmf(type, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
+@@ -936,6 +945,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size,
+             return ne11 <= MMVF_MAX_BATCH_SIZE;
          case GGML_TYPE_BF16:
              if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
 +                if (prefer_cublas_tcgen05) {
 +                    return false;
 +                }
                  const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
-                 if (ampere_mma_available(cc)) {
-                     return src0_small && ne11 == 1;
+                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
+                 if (src0_small && !ggml_cuda_should_use_mmf(type, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {

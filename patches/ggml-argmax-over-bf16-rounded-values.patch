@@ -12,10 +12,10 @@ ggml_argmax is unchanged.
 Upstream: stays here (greedy decoding of BF16 speech-LLM checkpoints).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index af9b2411f5c7b21388efee1b5fdf402b6d2e4a5c..4dde000be572c96153a8a11e0403267c838e1b22 100644
+index 7dc9a4725a4f8a2f692a522c3f7903907242fd39..9ffd5fc5bef048fee610b5acbead4a57897e1c9e 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -1083,6 +1083,11 @@ extern "C" {
+@@ -904,6 +904,11 @@ extern "C" {
              struct ggml_context * ctx,
              struct ggml_tensor  * a);
  
@@ -28,10 +28,10 @@ index af9b2411f5c7b21388efee1b5fdf402b6d2e4a5c..4dde000be572c96153a8a11e0403267c
      GGML_API struct ggml_tensor * ggml_count_equal(
              struct ggml_context * ctx,
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 53555e3cede08cef22792219657ba5bc00731d42..83c61c6f89bf9fbec834fef1efd31f69255f8751 100644
+index 6ec2df4d555c41f74d96893901b4f32e6e13f9d4..b9cd445cc9f1267b955acf82ab3073d3692fedb4 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -1586,11 +1586,24 @@ static void ggml_compute_forward_argmax_f32(
+@@ -1616,11 +1616,24 @@ static void ggml_compute_forward_argmax_f32(
      const size_t nb01 = src0->nb[1];
      const size_t nb0 = dst->nb[0];
  
@@ -58,7 +58,7 @@ index 53555e3cede08cef22792219657ba5bc00731d42..83c61c6f89bf9fbec834fef1efd31f69
      }
  }
 diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
-index 51967c667cfd88a8d9d81ddbf827bce402d65761..554bda1b2cd005d74cc2c74f81bd24887d5fa8bc 100644
+index 9be901e567d252295af086c6b46fcb327e898b17..6a109d9a8fdb652675ea6ef3e87925952acaa7c8 100644
 --- a/ggml/src/ggml-cuda/argmax.cu
 +++ b/ggml/src/ggml-cuda/argmax.cu
 @@ -5,15 +5,23 @@
@@ -89,8 +89,8 @@ index 51967c667cfd88a8d9d81ddbf827bce402d65761..554bda1b2cd005d74cc2c74f81bd2488
              argmax = col;
 @@ -24,7 +32,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
      for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-         const float val = __shfl_xor_sync(0xFFFFFFFF, maxval, offset, WARP_SIZE);
-         const int   col = __shfl_xor_sync(0xFFFFFFFF, argmax, offset, WARP_SIZE);
+         const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+         const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
 -        if (val > maxval) {
 +        if (val > maxval || (bf16 && val == maxval && col < argmax)) {
              maxval = val;
@@ -98,8 +98,8 @@ index 51967c667cfd88a8d9d81ddbf827bce402d65761..554bda1b2cd005d74cc2c74f81bd2488
          }
 @@ -53,7 +61,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
              for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
-                 const float val = __shfl_xor_sync(0xFFFFFFFF, maxval, offset, WARP_SIZE);
-                 const int   col = __shfl_xor_sync(0xFFFFFFFF, argmax, offset, WARP_SIZE);
+                 const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                 const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
 -                if (val > maxval) {
 +                if (val > maxval || (bf16 && val == maxval && col < argmax)) {
                      maxval = val;
@@ -117,10 +117,10 @@ index 51967c667cfd88a8d9d81ddbf827bce402d65761..554bda1b2cd005d74cc2c74f81bd2488
 +    }
  }
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index 81ea7f9d7a97f10456c5427a18cb261b1315a7d9..8327c9aadf2dc2a4c4d1cc406a741b09616a6e92 100644
+index da2f0acee316d3fb4c91d1a04b42a4f775517e36..a9951b4c01b22eb719768b8d269449eefdf6ff97 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -1674,7 +1674,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -1708,7 +1708,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                  op->src[1]->type == GGML_TYPE_I32 &&
                  op->type == GGML_TYPE_I64;
          case GGML_OP_ARGMAX:
@@ -128,13 +128,13 @@ index 81ea7f9d7a97f10456c5427a18cb261b1315a7d9..8327c9aadf2dc2a4c4d1cc406a741b09
 +            // ggml_argmax_bf16 (op_params[0]) is not implemented here; it runs on the CPU
 +            return has_simdgroup_reduction && ggml_get_op_params_i32(op, 0) == 0;
          case GGML_OP_NORM:
-         case GGML_OP_RMS_NORM:
              return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
+         case GGML_OP_RMS_NORM:
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 1720657cf46c40f9b802bbae8d2d3095dc3489d1..f5d4a9746cd0c06570f0f1af58c00a4e0a92fb1e 100644
+index f28690f6821598f97921b7e0098caa800bccfd3e..92756b22f316ad5c5e5b8ec5ca21ea29c72c12fb 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -15513,7 +15513,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -17172,7 +17172,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                  return true;
              }
          case GGML_OP_ARGMAX:
@@ -146,10 +146,10 @@ index 1720657cf46c40f9b802bbae8d2d3095dc3489d1..f5d4a9746cd0c06570f0f1af58c00a4e
              return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
                  && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 0e707dab1c745a98ef293cc6a598a538b491d28c..5ad32aa83a1b7464a55fdd344ac425edeefe6203 100644
+index d6b50b272063fe876056340054be96828bbef2be..4b6704cc2f0c438a6534cbec242ce2643e8ef33d 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -2557,6 +2557,16 @@ struct ggml_tensor * ggml_argmax(
+@@ -2556,6 +2556,16 @@ struct ggml_tensor * ggml_argmax(
      return result;
  }
  

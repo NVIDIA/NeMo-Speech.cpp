@@ -7,7 +7,7 @@ to the upstream default.
 Upstream: candidate (needs converter support and a round-trip test).
 
 diff --git a/src/models/gemma3.cpp b/src/models/gemma3.cpp
-index f99bbaacd8adcdd34810064eb4b2320ff28e2d71..48da85e596f97852622636fc6925287ea5684f85 100644
+index 9520c3fcfc72940f7e1b62f45268491951bf68e1..8a0716e6507798f1572067ce87df83350799a6eb 100644
 --- a/src/models/gemma3.cpp
 +++ b/src/models/gemma3.cpp
 @@ -1,6 +1,8 @@

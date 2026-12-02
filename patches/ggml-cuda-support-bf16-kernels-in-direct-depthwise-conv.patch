@@ -7,52 +7,51 @@ Upstream: candidate.
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/src/ggml-cuda/conv2d-dw.cu b/ggml/src/ggml-cuda/conv2d-dw.cu
-index db7ee6bf62077dc9ed518ad2d4d13fbe1a8f3926..572eb6bf3abb8812133c51456fac6564235a9b4b 100644
+index 6371d0a871ee64212f130604f7599ae1170e8a3e..374446f9db9e28176ab929a8fb7ceadf3685c608 100644
 --- a/ggml/src/ggml-cuda/conv2d-dw.cu
 +++ b/ggml/src/ggml-cuda/conv2d-dw.cu
-@@ -121,7 +121,8 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+@@ -121,7 +121,7 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const ggml_tensor * kernel = dst->src[0];
      const ggml_tensor * input  = dst->src[1];
  
+-    GGML_ASSERT(kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32);
++    GGML_ASSERT(kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_BF16 || kernel->type == GGML_TYPE_F32);
      GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
--    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16);
-+    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16 ||
-+                kernel->type == GGML_TYPE_BF16);
      const void *  w_d = kernel->data;
      const float * x_d = (const float *) input->data;
-     float *       y_d = (float *) dst->data;
-@@ -153,6 +154,10 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
-             conv2d_dw_kernel<float, half, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+@@ -154,6 +154,10 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+             conv2d_dw_kernel<half, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                  x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
                  padding_x, padding_y, dilation_x, dilation_y, channels, batches);
 +        } else if (kernel->type == GGML_TYPE_BF16) {
-+            conv2d_dw_kernel<float, nv_bfloat16, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
++            conv2d_dw_kernel<nv_bfloat16, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
 +                x_d, (const nv_bfloat16 *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x,
 +                stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches);
          } else {
-             conv2d_dw_kernel<float, float, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+             conv2d_dw_kernel<float, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                  x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
-@@ -163,6 +168,10 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
-             conv2d_dw_kernel<float, half, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+@@ -164,6 +168,10 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+             conv2d_dw_kernel<half, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                  x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
                  padding_x, padding_y, dilation_x, dilation_y, channels, batches);
 +        } else if (kernel->type == GGML_TYPE_BF16) {
-+            conv2d_dw_kernel<float, nv_bfloat16, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
++            conv2d_dw_kernel<nv_bfloat16, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
 +                x_d, (const nv_bfloat16 *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x,
 +                stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches);
          } else {
-             conv2d_dw_kernel<float, float, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+             conv2d_dw_kernel<float, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                  x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 9d957d4b153936b7d6606d51649ebeb596fccdcc..9e2ed7e8df19ac6717e13809dbb42deb553f0268 100644
+index e6cb1c60cb636ec395654719f0686cacbe842129..1b670e40b8c90abee5aeeb1d12046c84da033581 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -5743,7 +5743,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
-         case GGML_OP_CONV_2D:
-             return (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]));
+@@ -6982,7 +6982,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                    op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op);
          case GGML_OP_CONV_2D_DW:
--            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
-+            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 ||
-+                    op->src[0]->type == GGML_TYPE_BF16) &&
+-            return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
++            return (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 ||
++                    op->src[0]->type == GGML_TYPE_F32) &&
                     op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
          case GGML_OP_CONV_TRANSPOSE_2D:
          case GGML_OP_POOL_1D:

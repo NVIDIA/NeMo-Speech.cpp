@@ -21,6 +21,11 @@
 #include <stdexcept>
 #include <string_view>
 
+#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
+#include <execinfo.h>
+#include <unistd.h>
+#endif
+
 #include "audio_resampler.h"
 #include "common.h"
 #include "features/fe.h"
@@ -47,14 +52,18 @@
 
 namespace nemo_speech::speechlm {
 
-#if !defined(_WIN32)
-// The backtrace ggml prints on abort, declared in its internal ggml-impl.h. Shared libraries export
-// it on Linux and macOS; a Windows ggml.dll exports only GGML_API symbols, and ggml prints no
-// backtrace on Windows anyway.
-extern "C" void ggml_print_backtrace(void);
-#endif
-
 namespace {
+
+void
+print_backtrace() {
+#if (defined(__linux__) && defined(__GLIBC__)) || defined(__APPLE__)
+    if (std::getenv("GGML_NO_BACKTRACE"))
+        return;
+    void* trace[100];
+    const int n = backtrace(trace, static_cast<int>(sizeof(trace) / sizeof(trace[0])));
+    backtrace_symbols_fd(trace, n, STDERR_FILENO);
+#endif
+}
 
 double
 audio_seconds_of(const SalmRequest& r) {
@@ -113,9 +122,7 @@ abort_cb(const char* message) {
     }
     // ggml's own behaviour without a callback
     std::fprintf(stderr, "%s\n", message);
-#if !defined(_WIN32)
-    ggml_print_backtrace();
-#endif
+    print_backtrace();
 }
 
 // No BOS: the chat template starts the prompt.
@@ -834,7 +841,8 @@ struct SalmEngine::Impl {
             tok_batch.n_tokens = static_cast<int32_t>(n);
             decode(tok_batch);
             if (spec)
-                common_speculative_process(spec, tok_batch);  // the drafter ingests the prefix too
+                common_speculative_process(
+                    spec, to_common_batch(tok_batch));  // the drafter ingests the prefix too
             n = 0;
         };
         for (const auto& e : todo) {
@@ -1199,6 +1207,24 @@ struct SalmEngine::Impl {
 
     // ------------------------------------------------------------ decoder --
 
+    static common_batch to_common_batch(const llama_batch& b) {
+        common_batch cb;
+        cb.tokens.reserve(b.n_tokens);
+        for (int32_t i = 0; i < b.n_tokens; ++i) {
+            common_batch::token t{};
+            t.id = b.token ? b.token[i] : LLAMA_TOKEN_NULL;
+            t.pos[0] = b.pos ? b.pos[i] : 0;
+            t.seq_id = (b.seq_id && b.n_seq_id && b.n_seq_id[i] > 0) ? b.seq_id[i][0] : 0;
+            t.output = b.logits && b.logits[i] != 0;
+            cb.tokens.push_back(std::move(t));
+        }
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+        cb.embd_input = b.embd_input;
+        cb.embd_input_device = b.embd_input_device;
+#endif
+        return cb;
+    }
+
     // The drafter ingests the target's rows of a pass; positions handed to the driver are shifted
     // by the slot's dft_offset. `slot_of` maps seq id -> Slot.
     void spec_process(const std::vector<Slot*>& slot_of) {
@@ -1209,7 +1235,7 @@ struct SalmEngine::Impl {
             dft_pos[i] = tok_batch.pos[i] - s->dft_offset;
         }
         view.pos = dft_pos.data();
-        common_speculative_process(spec, view);
+        common_speculative_process(spec, to_common_batch(view));
     }
 
     void decode(llama_batch& b) {

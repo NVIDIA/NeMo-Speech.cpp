@@ -10,10 +10,10 @@ Co-authored-by: anand-nv <105917641+anand-nv@users.noreply.github.com>
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 4f64cc046b5b570a14788899b062c98c3b62dc54..fb0b5dd16a0ee4717f23edd9a5f1c7974bb866bc 100644
+index 692edab9968a595ceaae8f9fa44c8ac874c7b736..a226d1895aae9cbe987f84c71f68faa86e247ef1 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -639,6 +639,7 @@ extern "C" {
+@@ -473,6 +473,7 @@ extern "C" {
          GGML_GLU_OP_GEGLU_ERF,
          GGML_GLU_OP_GEGLU_QUICK,
          GGML_GLU_OP_SWIGLU_CLAMP,
@@ -22,10 +22,10 @@ index 4f64cc046b5b570a14788899b062c98c3b62dc54..fb0b5dd16a0ee4717f23edd9a5f1c797
          GGML_GLU_OP_COUNT,
      };
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 8bb0ff7bc3366be957dd20aba3fbe0f50dd249d7..0d0fe2bb2b5f4a1455e2d72e946c3b1da9dc2b45 100644
+index dc0c95bf40c4b803d9f8e8b71bd09e7b32b17595..4632df162c4bd894453eabd1dc2ce5ac03300cc9 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2345,6 +2345,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2388,6 +2388,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                  case GGML_GLU_OP_GEGLU_ERF:
                  case GGML_GLU_OP_GEGLU_QUICK:
                  case GGML_GLU_OP_SWIGLU_CLAMP:
@@ -34,10 +34,10 @@ index 8bb0ff7bc3366be957dd20aba3fbe0f50dd249d7..0d0fe2bb2b5f4a1455e2d72e946c3b1d
                          n_tasks = n_threads;
                      } break;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index ba00a0a73ed8d3b42fc1e840d686918a05e9c327..b05475768dfe92655a33bf876895b2becbf30488 100644
+index 72dd3e6910a25b3c636d2e26401b0ceb938a6de5..b4a828a9f1af1f094b40c0d0242505564c6972ec 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -3030,6 +3030,149 @@ static void ggml_compute_forward_reglu(
+@@ -3216,6 +3216,149 @@ static void ggml_compute_forward_reglu(
      }
  }
  
@@ -187,7 +187,7 @@ index ba00a0a73ed8d3b42fc1e840d686918a05e9c327..b05475768dfe92655a33bf876895b2be
  // ggml_compute_forward_geglu
  
  static void ggml_compute_forward_geglu_f32(
-@@ -10273,6 +10416,10 @@ void ggml_compute_forward_glu(
+@@ -10648,6 +10791,10 @@ void ggml_compute_forward_glu(
              {
                  ggml_compute_forward_swiglu_clamp(params, dst);
              } break;
@@ -199,10 +199,10 @@ index ba00a0a73ed8d3b42fc1e840d686918a05e9c327..b05475768dfe92655a33bf876895b2be
              {
                  GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
-index 5de9cb5b7e0969bc10a99e40675ed35b0561637b..2a380b7d7345c79780c63ad708f1815f8ccf313c 100644
+index 0b8ac5d51e721b877bbddfd387dbbe2d6ae90d60..fee13664feecf3fae5614977d71bca9f264d6357 100644
 --- a/ggml/src/ggml-cpu/vec.h
 +++ b/ggml/src/ggml-cpu/vec.h
-@@ -1411,6 +1411,19 @@ inline static void ggml_vec_reglu_f16 (const int n, ggml_fp16_t * y, const ggml_
+@@ -1579,6 +1579,19 @@ inline static void ggml_vec_reglu_bf16(const int n, ggml_bf16_t * y, const ggml_
      }
  }
  
@@ -223,10 +223,10 @@ index 5de9cb5b7e0969bc10a99e40675ed35b0561637b..2a380b7d7345c79780c63ad708f1815f
  inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {
      uint16_t t;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2791e018bd4a3b86c751ae7696efb818cfa00e66..9d957d4b153936b7d6606d51649ebeb596fccdcc 100644
+index df046987d452c97a214086a9fcda86657cada1c6..e6cb1c60cb636ec395654719f0686cacbe842129 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2246,6 +2246,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2990,6 +2990,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                  case GGML_GLU_OP_SWIGLU_CLAMP:
                      ggml_cuda_op_swiglu_clamp(ctx, dst);
                      break;
@@ -236,19 +236,19 @@ index 2791e018bd4a3b86c751ae7696efb818cfa00e66..9d957d4b153936b7d6606d51649ebeb5
                  default:
                      return false;
              }
-@@ -5409,6 +5412,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6614,6 +6617,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  case GGML_GLU_OP_GEGLU_ERF:
                  case GGML_GLU_OP_GEGLU_QUICK:
                  case GGML_GLU_OP_SWIGLU_CLAMP:
 +                case GGML_GLU_OP_SIGMOID:
-                     return ggml_is_contiguous_1(op->src[0]);
-                 default:
-                     return false;
+                     if (op->src[0]->type == GGML_TYPE_BF16 &&
+                             (ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_CLAMP)) {
+                         return false;
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index d3e594878fcc9335e127a3743d8f2a8aa32e8417..1a98f297cd20a6b9f27130fef8bcfbcb340fad7b 100644
+index b3b6aa48d3aca345f209a4fb0958fdd67052246f..3e78de66dd4530aa39206e49a82a505e63a7f813 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
-@@ -349,6 +349,10 @@ void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -402,6 +402,10 @@ void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_op_unary_gated<op_silu>(ctx, dst);
  }
  
@@ -260,7 +260,7 @@ index d3e594878fcc9335e127a3743d8f2a8aa32e8417..1a98f297cd20a6b9f27130fef8bcfbcb
      ggml_cuda_op_unary_gated<op_gelu_erf>(ctx, dst);
  }
 diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
-index 04f3af6443a74283a9994dfcd3be3e45eb95c685..15075b9fd655cbbb9929b5f1e29bb516e4236946 100644
+index c6ffdb9d63e774d6421ded74de860a0cc208e551..cc126a70d030a72c7c94ce919b517257cbb0079b 100644
 --- a/ggml/src/ggml-cuda/unary.cuh
 +++ b/ggml/src/ggml-cuda/unary.cuh
 @@ -81,6 +81,8 @@ void ggml_cuda_op_geglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -273,10 +273,10 @@ index 04f3af6443a74283a9994dfcd3be3e45eb95c685..15075b9fd655cbbb9929b5f1e29bb516
  
  void ggml_cuda_op_swiglu_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index a286083b9320acbe9654b34c1cec68930a8d39ee..cab6fb9a140e99bb1647e4f906fad25804309064 100644
+index 126167098cfacdde48e82b5c1955b69a68d8ee2a..f6e99e29d36ca17693d66c9adf7cd74156c5164d 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1255,9 +1255,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
+@@ -1276,9 +1276,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
      "GEGLU_ERF",
      "GEGLU_QUICK",
      "SWIGLU_CLAMP",
