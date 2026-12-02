@@ -1,0 +1,715 @@
+From: Prabhsimran Singh <prabhsimrans@nvidia.com>
+Subject: ggml-cuda: NeMo serving controls, extension hooks, and idle-graph guard
+
+Consolidates NeMo's permanent ggml-cuda backend extension hooks and
+serving runtime controls into one cohesive patch:
+
+- Custom op and graph-fusion extension hooks: ggml_custom_op_ext(),
+  ggml_cuda_register_custom_op(), and ggml_cuda_register_fusion_pass()
+  (isolated in nemo-hooks.cu with 11 hook lines in ggml-cuda.cu).
+- Backend stream and CUDA graph controls: get_stream, set_stream_priority,
+  set_graphs_enabled, and graph capture/replay accessors.
+- Per-backend serving options (CUDA graph / serving overrides).
+- Re-instantiate CUDA graphs that sat idle on integrated GPUs (Thor driver
+  workaround).
+
+Upstream: not planned (permanent NeMo-Speech.cpp runtime controls & hooks).
+
+Co-authored-by: anand-nv <105917641+anand-nv@users.noreply.github.com>
+Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
+
+diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
+index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..1e34d6bf69e188d62c3a38f69927ebee0150c411 100644
+--- a/ggml/include/ggml-cuda.h
++++ b/ggml/include/ggml-cuda.h
+@@ -24,6 +24,36 @@ GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
+ 
+ GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
+ 
++// Returns the backend's current CUDA/HIP/MUSA stream for in-process device interop.
++// The returned stream is owned by the backend and must not be destroyed by the caller.
++GGML_BACKEND_API void * ggml_backend_cuda_get_stream(ggml_backend_t backend);
++// Set the CUDA stream priority used by this backend's streams (0 default; negative = higher,
++// clamped to the device range). Streams already created are recreated.
++GGML_BACKEND_API void ggml_backend_cuda_set_stream_priority(ggml_backend_t backend, int priority);
++// Enable/disable CUDA graph capture and replay for this backend's graph_compute (default on).
++// Side backends running one-shot graphs should turn it off: capture/instantiate hold the driver
++// lock and stall kernel launches issued by other threads.
++GGML_BACKEND_API void ggml_backend_cuda_set_graphs_enabled(ggml_backend_t backend, bool enabled);
++
++// Kernels for batched speech-LLM serving (NeMo-Speech.cpp SALM), per backend. Zero-initialized (the default) keeps
++// upstream behavior. Set before the backend computes its first graph; also reachable through the registry as
++// "ggml_backend_cuda_set_serving".
++struct ggml_backend_cuda_serving {
++    // Exact fused kernels: fused chunked SSD, no stream-K for short attention spans.
++    bool fused;
++};
++GGML_BACKEND_API void ggml_backend_cuda_set_serving(ggml_backend_t backend, const struct ggml_backend_cuda_serving * serving);
++// Whether the serving kernels can run on this backend's GPU: NVIDIA, compute capability 8.0 or newer (they use Ampere
++// tensor cores and asynchronous copies). Also reachable through the registry as "ggml_backend_cuda_serving_supported".
++GGML_BACKEND_API bool ggml_backend_cuda_serving_supported(ggml_backend_t backend);
++
++// Returns the backend-owned native CUDA/HIP graph template for a stable GGML graph after its
++// normal warm-up/capture has completed. The opaque handle is borrowed and is intended for runtime
++// graph composition (for example, adding GGML inference as a child node of a larger pipeline
++// graph). It remains owned by the backend and must not be destroyed by the caller.
++GGML_BACKEND_API void * ggml_backend_cuda_get_graph_template(
++    ggml_backend_t backend, const struct ggml_cgraph * cgraph);
++
+ // device buffer
+ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
+ 
+@@ -42,6 +72,41 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
+ 
++// Custom op and graph-fusion extension hooks for external CUDA kernels.
++struct ggml_cuda_custom_op_ctx {
++    int    device;
++    int    cc;
++    int    highest_compiled_arch;
++    int    warp_size;
++    int    nsm;
++    size_t smpb;
++    void * stream;
++    void * pool;
++    void * (*pool_alloc)(void * pool, size_t bytes, size_t * actual_size);
++    void   (*pool_free)(void * pool, void * ptr, size_t size);
++    int32_t (*node_use_count)(const struct ggml_cgraph * cgraph, int node_idx);
++    bool    (*can_fuse)(const struct ggml_cgraph * cgraph, int node_idx, const enum ggml_op * ops, int num_ops);
++    bool    (*can_fuse_subgraph)(const struct ggml_cgraph * cgraph, int start_idx, int count,
++                                 const enum ggml_op * ops, const int * outputs, int num_outputs);
++};
++
++typedef bool (*ggml_cuda_custom_op_supports_fn)(
++        const struct ggml_tensor * op, int device, int cc, int highest_compiled_arch);
++typedef void (*ggml_cuda_custom_op_compute_fn)(
++        const struct ggml_cuda_custom_op_ctx * ctx, struct ggml_tensor * dst);
++// Returns the number of graph nodes consumed starting at node_idx (0 = not handled).
++typedef int  (*ggml_cuda_fusion_pass_fn)(
++        const struct ggml_cuda_custom_op_ctx * ctx, struct ggml_cgraph * cgraph, int node_idx);
++
++GGML_BACKEND_API bool ggml_cuda_register_custom_op(
++        uint32_t                         op_id,
++        ggml_cuda_custom_op_supports_fn  supports_fn,
++        ggml_cuda_custom_op_compute_fn   compute_fn);
++
++GGML_BACKEND_API bool ggml_cuda_register_fusion_pass(
++        uint32_t                  pass_id,
++        ggml_cuda_fusion_pass_fn  pass_fn);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index fb0b5dd16a0ee4717f23edd9a5f1c7974bb866bc..aa28ccccf700d7b9f86f43ab7abd52e2cb8beb58 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2812,6 +2812,27 @@ extern "C" {
+             int                   n_tasks,
+             void                * userdata);
+ 
++    // Extended custom op with inline op_id + payload stored in op_params after a NULL
++    // ggml_custom_op_t function pointer so CPU backends reject it while GPU backends
++    // dispatch by op_id and CUDA graphs hash the full op_params automatically.
++    #define GGML_CUSTOM_OP_EXT_MAX_PARAMS 52
++
++    GGML_API struct ggml_tensor * ggml_custom_op_ext(
++            struct ggml_context * ctx,
++            enum ggml_type        type,
++            int64_t               ne0,
++            int64_t               ne1,
++            int64_t               ne2,
++            int64_t               ne3,
++            struct ggml_tensor ** args,
++            int                   n_args,
++            uint32_t              op_id,
++            const void          * params,
++            size_t                params_size);
++
++    GGML_API uint32_t     ggml_custom_op_ext_id(const struct ggml_tensor * tensor);
++    GGML_API const void * ggml_custom_op_ext_params(const struct ggml_tensor * tensor);
++
+     // loss function
+ 
+     GGML_API struct ggml_tensor * ggml_cross_entropy_loss(
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 1df0f2bb926894eba96beef691ff2bf520ab70b3..4f077b704650229ec6c03bdb73e1a53f4911ae6e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -440,6 +440,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+     }
+ 
+     switch (op->op) {
++        case GGML_OP_CUSTOM: {
++            ggml_custom_op_t fun = nullptr;
++            memcpy(&fun, op->op_params, sizeof(fun));
++            return fun != nullptr;
++        }
+         case GGML_OP_CPY:
+         case GGML_OP_SET_ROWS:
+             return
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index fbd855dd5ca483874abba3e17db15b77e1f15821..47aee26bbbb6b87ae0f357a64455bed3e4fa6e75 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1295,6 +1295,7 @@ struct ggml_cuda_graph {
+     bool warmup_complete = false;
+     uint64_t uid = 0;
+     int64_t last_used_time = 0;
++    uint64_t idle_epoch = 0; // ggml_cuda_idle_epoch() at the last launch
+     struct node_properties {
+         ggml_tensor node;
+         void *   node_src_data_ptrs[GGML_MAX_SRC];
+@@ -1489,6 +1490,15 @@ struct ggml_backend_cuda_context {
+     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {0};
+ 
+     int curr_stream_no = 0;
++    // Per-backend opt-out of CUDA graph capture/replay (ggml_backend_cuda_set_graphs_enabled):
++    // one-shot graphs computed on a side backend gain nothing from capture, and the capture and
++    // instantiate calls hold the driver lock long enough to stall launches on other threads.
++    bool graphs_enabled = true;
++
++    // ggml_backend_cuda_set_serving: kernels for batched speech-LLM serving (all off by default)
++    struct serving_options {
++        bool fused = false;
++    } serving;
+ 
+ #ifdef USE_CUDA_GRAPH
+     // The structural signature separates batch shapes and graph topologies even
+@@ -1565,10 +1575,22 @@ struct ggml_backend_cuda_context {
+ 
+     ~ggml_backend_cuda_context();
+ 
++    // CUDA stream priority for streams created by this context (0 = default; more negative =
++    // higher priority, clamped to the device range at creation). Lets a latency-critical
++    // backend (e.g. an autoregressive decoder) win SM scheduling over a concurrent worker.
++    int stream_priority = 0;
++
+     cudaStream_t stream(int device, int stream) {
+         if (streams[device][stream] == nullptr) {
+             ggml_cuda_set_device(device);
+-            CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
++            if (stream_priority != 0) {
++                int least = 0, greatest = 0;
++                CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
++                const int prio = stream_priority < greatest ? greatest : (stream_priority > least ? least : stream_priority);
++                CUDA_CHECK(cudaStreamCreateWithPriority(&streams[device][stream], cudaStreamNonBlocking, prio));
++            } else {
++                CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
++            }
+         }
+         return streams[device][stream];
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 6c6ef017efbd59f8001ec6f36a0c6af58a16b1c4..63a842bbe91181de0c43d0afad11b2f3148364a8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -31,6 +31,7 @@
+ #include "ggml-cuda/getrows.cuh"
+ #include "ggml-cuda/im2col.cuh"
+ #include "ggml-cuda/mmf.cuh"
++#include "ggml-cuda/nemo-hooks.cuh"
+ #include "ggml-cuda/mmq.cuh"
+ #include "ggml-cuda/mmvf.cuh"
+ #include "ggml-cuda/mmvq.cuh"
+@@ -2410,6 +2411,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_FLASH_ATTN_EXT:
+             ggml_cuda_flash_attn_ext(ctx, dst);
+             break;
++        case GGML_OP_CUSTOM:
++            ggml_cuda_custom_op_compute(ctx, dst);
++            break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -2750,6 +2754,66 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+     return res;
+ }
+ 
++// On Jetson Thor, an executable can fault (Xid 13) or give wrong results after the GPU power-gates while idle. A new instance of the graph is correct.
++// A pause longer than this on a device starts a new idle epoch. Executables from an earlier epoch are instantiated again.
++// GGML_CUDA_GRAPH_REINSTANTIATE_AFTER_MS sets it. Default: 250 ms on integrated GPUs, off on discrete GPUs.
++static int64_t ggml_cuda_graph_reinstantiate_after_us(int device) {
++    static const int64_t env_ms = [] {
++        const char * value = getenv("GGML_CUDA_GRAPH_REINSTANTIATE_AFTER_MS");
++        if (value == nullptr || value[0] == '\0') {
++            return (int64_t) -1;
++        }
++        char * end = nullptr;
++        const long long ms = std::strtoll(value, &end, 10);
++        return end == value || *end != '\0' || ms < 0 ? (int64_t) -1 : (int64_t) ms;
++    }();
++    if (env_ms >= 0) {
++        return env_ms * 1000;
++    }
++    // ggml_cuda_info().devices[].integrated is forced to false (#15034), so ask CUDA.
++    static const std::array<bool, GGML_CUDA_MAX_DEVICES> integrated = [] {
++        std::array<bool, GGML_CUDA_MAX_DEVICES> out = {};
++        for (int id = 0; id < ggml_cuda_info().device_count && id < GGML_CUDA_MAX_DEVICES; ++id) {
++            int value = 0;
++            if (cudaDeviceGetAttribute(&value, cudaDevAttrIntegrated, ggml_cuda_get_physical_device(id)) == cudaSuccess) {
++                out[id] = value != 0;
++            } else {
++                (void) cudaGetLastError();
++            }
++        }
++        return out;
++    }();
++    return integrated[device] ? 250 * 1000 : 0;
++}
++
++struct ggml_cuda_idle_state {
++    std::mutex            mutex;
++    int64_t               last_compute_us = 0;
++    std::atomic<uint64_t> epoch{0};
++};
++
++static ggml_cuda_idle_state ggml_cuda_idle[GGML_CUDA_MAX_DEVICES];
++
++static uint64_t ggml_cuda_idle_epoch(int device) {
++    return ggml_cuda_idle[device].epoch.load(std::memory_order_relaxed);
++}
++
++// call at the start of each graph compute: work from all backends on the device counts
++static void ggml_cuda_idle_note_compute(int device) {
++    const int64_t after_us = ggml_cuda_graph_reinstantiate_after_us(device);
++    if (after_us <= 0) {
++        return;
++    }
++    ggml_cuda_idle_state & state = ggml_cuda_idle[device];
++    const int64_t now = ggml_time_us();
++    // one step, so another compute cannot see the new time with the old epoch
++    std::lock_guard<std::mutex> lock(state.mutex);
++    if (state.last_compute_us != 0 && now - state.last_compute_us > after_us) {
++        state.epoch.fetch_add(1, std::memory_order_relaxed);
++    }
++    state.last_compute_us = std::max(state.last_compute_us, now);
++}
++
+ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph_key & graph_key) {
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+@@ -4559,6 +4623,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     continue;
+                 }
+ 
++                if (const int n_consumed = ggml_cuda_try_registered_fusions(cuda_ctx, cgraph, i)) {
++                    i += n_consumed - 1;
++                    continue;
++                }
++
+                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 if (nodes_to_skip != 0) {
+@@ -4622,12 +4691,27 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+     if (use_cuda_graph) {
+         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
++        const uint64_t idle_epoch = ggml_cuda_idle_epoch(cuda_ctx->device);
++        if (graph->instance != nullptr && graph->idle_epoch != idle_epoch) {
++            // the device paused after the last launch
++            CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
++            graph->instance = nullptr;
++        }
+         if (graph->instance == nullptr) { // Create executable graph from captured graph.
+-            CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
++            const cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
++            if (err != cudaSuccess) {
++                // for example, out of memory: run this call without the graph. The next call tries again.
++                (void) cudaGetLastError();
++                graph->instance = nullptr;
++                GGML_LOG_WARN("%s: cudaGraphInstantiate failed (%s), evaluating the graph directly\n", __func__, cudaGetErrorString(err));
++                ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, graph_key);
++                return;
++            }
+         }
+         if (cuda_graph_update_required) { // Update graph executable
+             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+         }
++        graph->idle_epoch = idle_epoch;
+         // Launch graph
+         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+ #else
+@@ -4664,12 +4748,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     ggml_cuda_graph_key graph_key = {};
+ 
+ #ifdef USE_CUDA_GRAPH
++    ggml_cuda_idle_note_compute(cuda_ctx->device);
++
+     graph_key = ggml_cuda_graph_get_key(cgraph);
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ 
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+-    if (graph->is_enabled()) {
++    if (graph->is_enabled() && cuda_ctx->graphs_enabled) {
+         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+         if (graph_compatible) {
+             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph, graph_key);
+@@ -4832,7 +4918,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+ 
+ #ifdef USE_CUDA_GRAPH
+     const ggml_cuda_graph_key graph_key = ggml_cuda_graph_get_key(cgraph);
+-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
++    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key) && cuda_ctx->graphs_enabled;
+ #else
+     const bool use_cuda_graph = false;
+     GGML_UNUSED(cuda_ctx);
+@@ -5101,6 +5187,76 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
+     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
+ }
+ 
++void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
++    if (!ggml_backend_is_cuda(backend)) {
++        return nullptr;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    return (void *) cuda_ctx->stream();
++}
++
++void ggml_backend_cuda_set_stream_priority(ggml_backend_t backend, int priority) {
++    if (!ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    cuda_ctx->stream_priority = priority;
++    // Recreate already-created streams so the priority applies to them as well.
++    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
++        for (int i = 0; i < GGML_CUDA_MAX_STREAMS; ++i) {
++            if (cuda_ctx->streams[d][i] != nullptr) {
++                CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->streams[d][i]));
++                CUDA_CHECK(cudaStreamDestroy(cuda_ctx->streams[d][i]));
++                cuda_ctx->streams[d][i] = nullptr;
++            }
++        }
++    }
++}
++
++void ggml_backend_cuda_set_graphs_enabled(ggml_backend_t backend, bool enabled) {
++    if (!ggml_backend_is_cuda(backend)) {
++        return;
++    }
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    cuda_ctx->graphs_enabled = enabled;
++}
++
++void ggml_backend_cuda_set_serving(ggml_backend_t backend, const struct ggml_backend_cuda_serving * serving) {
++    if (!ggml_backend_is_cuda(backend) || serving == nullptr) {
++        return;
++    }
++    auto & s = ((ggml_backend_cuda_context *) backend->context)->serving;
++    s = {};
++    s.fused = serving->fused;
++}
++
++bool ggml_backend_cuda_serving_supported(ggml_backend_t backend) {
++    if (!ggml_backend_is_cuda(backend)) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[((ggml_backend_cuda_context *) backend->context)->device].cc;
++    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE;
++}
++
++void * ggml_backend_cuda_get_graph_template(
++    ggml_backend_t backend, const struct ggml_cgraph * cgraph) {
++    if (!ggml_backend_is_cuda(backend) || cgraph == nullptr) {
++        return nullptr;
++    }
++#ifdef USE_CUDA_GRAPH
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    const ggml_cuda_graph_key graph_key = ggml_cuda_graph_get_key(cgraph);
++    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
++    if (!graph->warmup_complete || graph->graph == nullptr || graph->instance == nullptr) {
++        return nullptr;
++    }
++    return (void *) graph->graph;
++#else
++    GGML_UNUSED(cgraph);
++    return nullptr;
++#endif
++}
++
+ int ggml_backend_cuda_get_device_count() {
+     return ggml_cuda_info().device_count;
+ }
+@@ -5811,6 +5967,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 op->type == GGML_TYPE_F32;
+         case GGML_OP_FLASH_ATTN_EXT:
+             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
++        case GGML_OP_CUSTOM:
++            return ggml_cuda_custom_op_supports(dev_ctx->device, op);
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+         case GGML_OP_OPT_STEP_ADAMW:
+@@ -6010,6 +6168,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
++    if (strcmp(name, "ggml_backend_cuda_set_serving") == 0) {
++        return (void *)ggml_backend_cuda_set_serving;
++    }
++    if (strcmp(name, "ggml_backend_cuda_serving_supported") == 0) {
++        return (void *)ggml_backend_cuda_serving_supported;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/nemo-hooks.cu b/ggml/src/ggml-cuda/nemo-hooks.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bfd5ae5942
+--- /dev/null
++++ b/ggml/src/ggml-cuda/nemo-hooks.cu
+@@ -0,0 +1,174 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++#include "nemo-hooks.cuh"
++
++#include "ggml-cuda.h"
++#include "ggml-impl.h"
++
++#include <atomic>
++#include <cstdlib>
++#include <mutex>
++
++namespace {
++
++constexpr int kMaxCustomOps = 64;
++constexpr int kMaxFusionPasses = 64;
++
++struct CustomOpEntry {
++    uint32_t                        op_id;
++    ggml_cuda_custom_op_supports_fn supports_fn;
++    ggml_cuda_custom_op_compute_fn  compute_fn;
++};
++
++struct FusionPassEntry {
++    uint32_t                 pass_id;
++    ggml_cuda_fusion_pass_fn pass_fn;
++};
++
++std::mutex       g_registry_mutex;
++CustomOpEntry    g_custom_ops[kMaxCustomOps];
++std::atomic<int> g_custom_op_count{0};
++
++FusionPassEntry  g_fusion_passes[kMaxFusionPasses];
++std::atomic<int> g_fusion_pass_count{0};
++
++void * pool_alloc_cb(void * pool, size_t bytes, size_t * actual_size) {
++    return static_cast<ggml_cuda_pool *>(pool)->alloc(bytes, actual_size);
++}
++
++void pool_free_cb(void * pool, void * ptr, size_t size) {
++    static_cast<ggml_cuda_pool *>(pool)->free(ptr, size);
++}
++
++int32_t node_use_count_cb(const struct ggml_cgraph * cgraph, int node_idx) {
++    return ggml_node_get_use_count(cgraph, node_idx);
++}
++
++bool can_fuse_cb(const struct ggml_cgraph * cgraph, int node_idx, const enum ggml_op * ops, int num_ops) {
++    return ggml_can_fuse(cgraph, node_idx, ops, num_ops);
++}
++
++bool can_fuse_subgraph_cb(
++        const struct ggml_cgraph * cgraph, int start_idx, int count,
++        const enum ggml_op * ops, const int * outputs, int num_outputs) {
++    return ggml_can_fuse_subgraph(cgraph, start_idx, count, ops, outputs, num_outputs);
++}
++
++ggml_cuda_custom_op_ctx make_custom_op_ctx(ggml_backend_cuda_context & ctx) {
++    const auto & dev = ggml_cuda_info().devices[ctx.device];
++    ggml_cuda_custom_op_ctx out{};
++    out.device                = ctx.device;
++    out.cc                    = dev.cc;
++    out.highest_compiled_arch = ggml_cuda_highest_compiled_arch(dev.cc);
++    out.warp_size             = dev.warp_size;
++    out.nsm                   = dev.nsm;
++    out.smpb                  = dev.smpb;
++    out.stream                = static_cast<void *>(ctx.stream());
++    out.pool                  = static_cast<void *>(&ctx.pool());
++    out.pool_alloc            = pool_alloc_cb;
++    out.pool_free             = pool_free_cb;
++    out.node_use_count        = node_use_count_cb;
++    out.can_fuse              = can_fuse_cb;
++    out.can_fuse_subgraph     = can_fuse_subgraph_cb;
++    return out;
++}
++
++}  // namespace
++
++extern "C" {
++
++bool ggml_cuda_register_custom_op(
++        uint32_t                        op_id,
++        ggml_cuda_custom_op_supports_fn supports_fn,
++        ggml_cuda_custom_op_compute_fn  compute_fn) {
++    if (op_id == 0 || supports_fn == nullptr || compute_fn == nullptr) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_registry_mutex);
++    const int n = g_custom_op_count.load(std::memory_order_relaxed);
++    for (int i = 0; i < n; ++i) {
++        if (g_custom_ops[i].op_id == op_id) {
++            return true;  // idempotent
++        }
++    }
++    if (n >= kMaxCustomOps) {
++        return false;
++    }
++    g_custom_ops[n] = { op_id, supports_fn, compute_fn };
++    g_custom_op_count.store(n + 1, std::memory_order_release);
++    return true;
++}
++
++bool ggml_cuda_register_fusion_pass(
++        uint32_t                 pass_id,
++        ggml_cuda_fusion_pass_fn pass_fn) {
++    if (pass_id == 0 || pass_fn == nullptr) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_registry_mutex);
++    const int n = g_fusion_pass_count.load(std::memory_order_relaxed);
++    for (int i = 0; i < n; ++i) {
++        if (g_fusion_passes[i].pass_id == pass_id) {
++            return true;  // idempotent
++        }
++    }
++    if (n >= kMaxFusionPasses) {
++        return false;
++    }
++    g_fusion_passes[n] = { pass_id, pass_fn };
++    g_fusion_pass_count.store(n + 1, std::memory_order_release);
++    return true;
++}
++
++}  // extern "C"
++
++bool ggml_cuda_custom_op_supports(int device, const struct ggml_tensor * op) {
++    const uint32_t op_id = ggml_custom_op_ext_id(op);
++    if (op_id == 0) {
++        return false;
++    }
++    const int n = g_custom_op_count.load(std::memory_order_acquire);
++    for (int i = 0; i < n; ++i) {
++        if (g_custom_ops[i].op_id == op_id) {
++            const int cc = ggml_cuda_info().devices[device].cc;
++            return g_custom_ops[i].supports_fn(op, device, cc, ggml_cuda_highest_compiled_arch(cc));
++        }
++    }
++    return false;
++}
++
++void ggml_cuda_custom_op_compute(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
++    const uint32_t op_id = ggml_custom_op_ext_id(dst);
++    GGML_ASSERT(op_id != 0 && "ggml-cuda: unregistered GGML_OP_CUSTOM");
++    const int n = g_custom_op_count.load(std::memory_order_acquire);
++    for (int i = 0; i < n; ++i) {
++        if (g_custom_ops[i].op_id == op_id) {
++            const ggml_cuda_custom_op_ctx op_ctx = make_custom_op_ctx(ctx);
++            g_custom_ops[i].compute_fn(&op_ctx, dst);
++            return;
++        }
++    }
++    GGML_ABORT("ggml-cuda: custom op_id 0x%08x not registered", op_id);
++}
++
++int ggml_cuda_try_registered_fusions(
++        ggml_backend_cuda_context * ctx, struct ggml_cgraph * cgraph, int node_idx) {
++    static const bool disable_fusion =
++        std::getenv("GGML_CUDA_DISABLE_FUSION") != nullptr &&
++        std::atoi(std::getenv("GGML_CUDA_DISABLE_FUSION")) != 0;
++    if (disable_fusion) {
++        return 0;
++    }
++    const int n = g_fusion_pass_count.load(std::memory_order_acquire);
++    if (n == 0) {
++        return 0;
++    }
++    const ggml_cuda_custom_op_ctx op_ctx = make_custom_op_ctx(*ctx);
++    for (int i = 0; i < n; ++i) {
++        const int consumed = g_fusion_passes[i].pass_fn(&op_ctx, cgraph, node_idx);
++        if (consumed > 0) {
++            return consumed;
++        }
++    }
++    return 0;
++}
+diff --git a/ggml/src/ggml-cuda/nemo-hooks.cuh b/ggml/src/ggml-cuda/nemo-hooks.cuh
+new file mode 100644
+index 0000000000000000000000000000000000000000..05c4766405d8474148a39cf641ba4f79109ff143
+--- /dev/null
++++ b/ggml/src/ggml-cuda/nemo-hooks.cuh
+@@ -0,0 +1,9 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "common.cuh"
++
++bool ggml_cuda_custom_op_supports(int device, const struct ggml_tensor * op);
++void ggml_cuda_custom_op_compute(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
++int  ggml_cuda_try_registered_fusions(ggml_backend_cuda_context * ctx, struct ggml_cgraph * cgraph, int node_idx);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index cab6fb9a140e99bb1647e4f906fad25804309064..18ec910e708f17d472c2cc918ddd5dc9cd44a9b7 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6212,6 +6212,58 @@ struct ggml_tensor * ggml_custom_4d(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_custom_op_ext(
++        struct ggml_context * ctx,
++        enum ggml_type        type,
++        int64_t               ne0,
++        int64_t               ne1,
++        int64_t               ne2,
++        int64_t               ne3,
++        struct ggml_tensor ** args,
++        int                   n_args,
++        uint32_t              op_id,
++        const void          * params,
++        size_t                params_size) {
++    GGML_ASSERT(op_id != 0);
++    GGML_ASSERT(n_args >= 0 && n_args <= GGML_MAX_SRC);
++    GGML_ASSERT(params_size <= GGML_CUSTOM_OP_EXT_MAX_PARAMS);
++    GGML_ASSERT(params_size == 0 || params != NULL);
++
++    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, ne0, ne1, ne2, ne3);
++
++    memset(result->op_params, 0, sizeof(result->op_params));
++    memcpy((char *) result->op_params + 8, &op_id, sizeof(op_id));
++    if (params_size > 0) {
++        memcpy((char *) result->op_params + 12, params, params_size);
++    }
++
++    result->op = GGML_OP_CUSTOM;
++    for (int i = 0; i < n_args; i++) {
++        result->src[i] = args[i];
++    }
++
++    return result;
++}
++
++uint32_t ggml_custom_op_ext_id(const struct ggml_tensor * tensor) {
++    if (tensor == NULL || tensor->op != GGML_OP_CUSTOM) {
++        return 0;
++    }
++    ggml_custom_op_t fun = NULL;
++    memcpy(&fun, tensor->op_params, sizeof(fun));
++    if (fun != NULL) {
++        return 0;
++    }
++    uint32_t op_id = 0;
++    memcpy(&op_id, (const char *) tensor->op_params + 8, sizeof(op_id));
++    return op_id;
++}
++
++const void * ggml_custom_op_ext_params(const struct ggml_tensor * tensor) {
++    GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_CUSTOM);
++    return (const char *) tensor->op_params + 12;
++}
++
+ struct ggml_tensor * ggml_custom_inplace(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,

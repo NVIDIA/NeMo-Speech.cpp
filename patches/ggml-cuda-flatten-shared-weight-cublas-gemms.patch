@@ -8,10 +8,10 @@ Upstream: candidate.
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 91cad6ea9765bd27a5e6a8fe7f56e01306584c9d..d6a1c5810e02233ce5383c761c4985b0631bf840 100644
+index 1412007aa27dddcb1b23727ca7158d0856ea3e8a..2791e018bd4a3b86c751ae7696efb818cfa00e66 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1542,6 +1542,9 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1541,6 +1541,9 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      const int64_t r2 = ne12/ne02;
      const int64_t r3 = ne13/ne03;
  
@@ -21,7 +21,7 @@ index 91cad6ea9765bd27a5e6a8fe7f56e01306584c9d..d6a1c5810e02233ce5383c761c4985b0
      // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
      // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
      //     probably because the internal kernel selection logic is suboptimal.
-@@ -1561,6 +1564,21 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1560,6 +1563,21 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                      beta,   dst_ptr, cu_data_type,   ne0,
                      cu_compute_type,
                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -43,7 +43,7 @@ index 91cad6ea9765bd27a5e6a8fe7f56e01306584c9d..d6a1c5810e02233ce5383c761c4985b0
      } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
          // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
          const int64_t sma = ne02 == 1 ? s03 : s02;
-@@ -1675,6 +1693,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+@@ -1674,6 +1692,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
      }
  }
  

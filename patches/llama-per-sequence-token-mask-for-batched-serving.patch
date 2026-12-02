@@ -10,10 +10,10 @@ per-row gather when only some are, nothing when none are.
 Upstream: candidate.
 
 diff --git a/include/llama.h b/include/llama.h
-index c54678069f588c07f14adfc4a1bc56152e7aca9e..5e8167a427ecc1fc26c2f4ade2fc187fe5ea95bd 100644
+index 4d3f9349a12dee00462dc8575139c04b5e19c75c..60e4a1e0cd676fd83b344d0009bc3e69e9a0e560 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1372,6 +1372,12 @@ extern "C" {
+@@ -1362,6 +1362,12 @@ extern "C" {
      // note: prefer initializing the context with llama_context_params.samplers when possible
      LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
  
@@ -27,10 +27,10 @@ index c54678069f588c07f14adfc4a1bc56152e7aca9e..5e8167a427ecc1fc26c2f4ade2fc187f
      LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
      LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index a76fac0bd4be628c2742fba760eb8243546fa2f9..4bb50af80bcdb5edc8bc016975dde56ac1b8f3bc 100644
+index 2cf84f88a4b1695f74607959eae49b295906248d..3503462d72e2338963d2c081b4d4f1acfeb77c06 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2794,6 +2794,8 @@ llm_graph_params llama_context::graph_params(
+@@ -2600,6 +2600,8 @@ llm_graph_params llama_context::graph_params(
          /*.mctx        =*/ mctx,
          /*.cross       =*/ &cross,
          /*.samplers    =*/ sampling.samplers,
@@ -39,7 +39,7 @@ index a76fac0bd4be628c2742fba760eb8243546fa2f9..4bb50af80bcdb5edc8bc016975dde56a
          /*.n_outputs   =*/ n_outputs,
          /*.cb          =*/ graph_get_cb(),
          /*.res         =*/ res,
-@@ -4274,6 +4276,32 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
+@@ -4054,6 +4056,32 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
      return ctx->set_sampler(seq_id, smpl);
  }
  
@@ -73,10 +73,10 @@ index a76fac0bd4be628c2742fba760eb8243546fa2f9..4bb50af80bcdb5edc8bc016975dde56a
      ctx->synchronize();
  
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 9af3c3da2fe1be4443aee31cad3c1eea045fd7e9..270b557a2d496b352f4c9301112a175490086a5a 100644
+index 77ef92fc6ab294698e1fabf6864064989dcd779f..4580cda246d5173e92165be1332a556f5722aeea 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -277,6 +277,9 @@ public:
+@@ -254,6 +254,9 @@ public:
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
@@ -86,7 +86,7 @@ index 9af3c3da2fe1be4443aee31cad3c1eea045fd7e9..270b557a2d496b352f4c9301112a1754
  private:
      llm_graph_result * get_gf_res_prev();
  
-@@ -356,6 +359,8 @@ private:
+@@ -326,6 +329,8 @@ private:
  
      sampling_info sampling;
  
@@ -96,10 +96,10 @@ index 9af3c3da2fe1be4443aee31cad3c1eea045fd7e9..270b557a2d496b352f4c9301112a1754
      // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
      std::map<llama_seq_id, std::vector<float>> embd_seq;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3e46ae908 100644
+index aee9ee4b3dc59a2e96274209b23db5e64341a286..cae0a39f28558a8bd2e88f3096c259face0e8326 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -19,6 +19,7 @@
+@@ -18,6 +18,7 @@
  
  #include <cassert>
  #include <cmath>
@@ -107,7 +107,7 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
  #include <cstring>
  #include <numeric>
  #include <sstream>
-@@ -1399,6 +1400,38 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
+@@ -1360,6 +1361,38 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
      return res;
  }
  
@@ -146,7 +146,7 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
  void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
      // set the inputs only for the active samplers in the current ubatch
      std::unordered_set<llama_seq_id> active_samplers;
-@@ -1622,6 +1655,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1583,6 +1616,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      mctx             (params.mctx),
      cross            (params.cross),
      samplers         (params.samplers),
@@ -155,7 +155,7 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
      cb_func          (params.cb),
      res              (params.res),
      ctx0             (res->get_ctx()),
-@@ -4000,6 +4035,27 @@ void llm_graph_context::build_sampling() const {
+@@ -3948,6 +3983,27 @@ void llm_graph_context::build_sampling() const {
      // sampler graphs or full-vocabulary D2H transfers. Only sequences with another sampler (temperature
      // sampling) get their own sampler graph, on their rows only.
      if (n_rows > 0 && cparams.serving.batched) {
@@ -183,7 +183,7 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
          auto is_greedy = [](llama_sampler * sampler) {
              if (std::strcmp(llama_sampler_name(sampler), "chain") == 0) {
                  if (llama_sampler_chain_n(sampler) != 1) return false;
-@@ -4009,7 +4065,7 @@ void llm_graph_context::build_sampling() const {
+@@ -3957,7 +4013,7 @@ void llm_graph_context::build_sampling() const {
              if (name[0] == '+') ++name;
              return std::strcmp(name, "greedy") == 0;
          };
@@ -192,7 +192,7 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);
-@@ -4030,7 +4086,7 @@ void llm_graph_context::build_sampling() const {
+@@ -3978,7 +4034,7 @@ void llm_graph_context::build_sampling() const {
                  sampler->iface->backend_reset(sampler);
              }
              for (uint32_t row : rows) {
@@ -202,10 +202,10 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
                  sampler->iface->backend_apply(sampler, ctx0, gf, &data);
                  if (data.sampled != nullptr) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb89da5f798 100644
+index bf2ef32d99c62e6b849e1cbc8d6c815ac01b8ce1..cb70faedb3df0b521f42cfcda7637cd9bc1961cf 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -760,6 +760,40 @@ public:
+@@ -756,6 +756,40 @@ public:
      const llama_memory_hybrid_iswa_context * mctx;
  };
  
@@ -246,7 +246,7 @@ index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb8
  class llm_graph_input_sampling : public llm_graph_input_i {
  public:
      llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-@@ -806,6 +840,8 @@ struct llm_graph_params {
+@@ -802,6 +836,8 @@ struct llm_graph_params {
      const llama_cross            * cross;
  
      std::map<llama_seq_id, llama_sampler *> samplers;
@@ -255,7 +255,7 @@ index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb8
  
      static bool samplers_equal(
            const std::map<llama_seq_id, llama_sampler *> & lhs,
-@@ -871,6 +907,10 @@ struct llm_graph_params {
+@@ -867,6 +903,10 @@ struct llm_graph_params {
              return false;
          }
  
@@ -266,7 +266,7 @@ index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb8
          if (samplers.size() > 0) {
              if (!ubatch.data || !other.ubatch.data) {
                  return false;
-@@ -1047,6 +1087,8 @@ struct llm_graph_context {
+@@ -1043,6 +1083,8 @@ struct llm_graph_context {
      const llama_cross            * cross;
  
      std::map<llama_seq_id, llama_sampler *> samplers;

@@ -10,7 +10,7 @@ Co-authored-by: anand-nv <105917641+anand-nv@users.noreply.github.com>
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 14ad4350c47a24a7d8ad1902b6a15e2ae897cb88..aa28ccccf700d7b9f86f43ab7abd52e2cb8beb58 100644
+index 4f64cc046b5b570a14788899b062c98c3b62dc54..fb0b5dd16a0ee4717f23edd9a5f1c7974bb866bc 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -639,6 +639,7 @@ extern "C" {
@@ -223,10 +223,10 @@ index 5de9cb5b7e0969bc10a99e40675ed35b0561637b..2a380b7d7345c79780c63ad708f1815f
  inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {
      uint16_t t;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d6a1c5810e02233ce5383c761c4985b0631bf840..4ca75c32f4a26d2cc73704d874b15428495a0d22 100644
+index 2791e018bd4a3b86c751ae7696efb818cfa00e66..9d957d4b153936b7d6606d51649ebeb596fccdcc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2247,6 +2247,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2246,6 +2246,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                  case GGML_GLU_OP_SWIGLU_CLAMP:
                      ggml_cuda_op_swiglu_clamp(ctx, dst);
                      break;
@@ -236,7 +236,7 @@ index d6a1c5810e02233ce5383c761c4985b0631bf840..4ca75c32f4a26d2cc73704d874b15428
                  default:
                      return false;
              }
-@@ -5418,6 +5421,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -5409,6 +5412,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  case GGML_GLU_OP_GEGLU_ERF:
                  case GGML_GLU_OP_GEGLU_QUICK:
                  case GGML_GLU_OP_SWIGLU_CLAMP:
@@ -273,7 +273,7 @@ index 04f3af6443a74283a9994dfcd3be3e45eb95c685..15075b9fd655cbbb9929b5f1e29bb516
  
  void ggml_cuda_op_swiglu_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 7d5bf19eb79ca98dcc926a57885123e3398e66fa..18ec910e708f17d472c2cc918ddd5dc9cd44a9b7 100644
+index a286083b9320acbe9654b34c1cec68930a8d39ee..cab6fb9a140e99bb1647e4f906fad25804309064 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1255,9 +1255,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
