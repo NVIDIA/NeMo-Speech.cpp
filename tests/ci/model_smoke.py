@@ -154,8 +154,14 @@ def main() -> None:
 
         if args.asr_model and "canary" in pathlib.Path(args.asr_model).name.lower():
             translated = run(
-                args.binary, "transcribe", args.audio, "--backend", args.backend,
-                *asr_model, "--translate-to", "de",
+                args.binary,
+                "transcribe",
+                args.audio,
+                "--backend",
+                args.backend,
+                *asr_model,
+                "--translate-to",
+                "de",
             )
             print(f"asr native translation: {translated.strip()!r}")
             check(
@@ -276,9 +282,13 @@ def main() -> None:
         durations = [
             item["metrics"]["audio_seconds"]["mean"] for item in batched["runs"][0]["inputs"]
         ]
-        print(f"batched tts: {['%.2fs' % d for d in durations]}, rtfx {batched['runs'][0]['rtfx']:.1f}")
+        print(
+            f"batched tts: {['%.2fs' % d for d in durations]}, rtfx {batched['runs'][0]['rtfx']:.1f}"
+        )
         check(len(durations) == len(texts), "every batched request returned a result")
-        check(all(0.3 <= d <= 8.0 for d in durations), "batched TTS outputs have plausible durations")
+        check(
+            all(0.3 <= d <= 8.0 for d in durations), "batched TTS outputs have plausible durations"
+        )
 
         if args.tn_model_dir:
             wav = work / "tn.wav"

@@ -126,7 +126,8 @@ fft_radix2_inplace(
     }
 }
 
-// The log-mel frontend, selected by the backend's fe_backend and gpu_fft options (ggml_runtime::Params).
+// The log-mel frontend, selected by the backend's fe_backend and gpu_fft options
+// (ggml_runtime::Params).
 enum class GpuFft {
     None,       // the CPU frontend
     Radix2,     // ggml_stft_power, radix-2 FFT (CUDA builds with the patched ggml)
@@ -142,7 +143,8 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
     if (params.fe_backend == "cpu" || params.fe_backend.empty())
         return GpuFft::None;
     if (params.fe_backend != "gpu")
-        throw std::invalid_argument("fe_backend must be cpu or gpu (got '" + params.fe_backend + "')");
+        throw std::invalid_argument(
+            "fe_backend must be cpu or gpu (got '" + params.fe_backend + "')");
     if (bm->gpu_backend_handle() == nullptr)
         return GpuFft::None;  // a CPU-only backend runs the CPU frontend
     const std::string& fft = params.gpu_fft;
@@ -160,7 +162,8 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
         // The STFT op exists only in CUDA builds with the patched ggml.
         static std::once_flag once;
         std::call_once(once, [&] {
-            GGMLF_LOG_WARN("gpu_fft=%s needs a CUDA build with the patched ggml; using dft\n", fft.c_str());
+            GGMLF_LOG_WARN(
+                "gpu_fft=%s needs a CUDA build with the patched ggml; using dft\n", fft.c_str());
         });
         mode = GpuFft::Dft;
     }
@@ -169,8 +172,8 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
 }
 
 // GPU graph: framed, windowed power spectrum → mel projection → log. The spectrum comes from
-// ggml_stft_power (radix-2 or Bluestein FFT, FP32 throughout, with an FP32 mel projection) or from DFT
-// matrix products (ggml matmuls at the backend's default precision; TF32 on CUDA).
+// ggml_stft_power (radix-2 or Bluestein FFT, FP32 throughout, with an FP32 mel projection) or from
+// DFT matrix products (ggml matmuls at the backend's default precision; TF32 on CUDA).
 class FeModule : public ggml_runtime::Module {
    public:
     FeModule(
@@ -340,10 +343,13 @@ class FeModule : public ggml_runtime::Module {
             auto dft_re = tc->get_tensor_by_name("fe.dft_re");
             auto dft_im = tc->get_tensor_by_name("fe.dft_im");
             auto k = tc->get_tensor_by_name("fe.im2col_kernel");
-            ggml_backend_tensor_set(dft_re.tensor, dft_re_.data(), 0, dft_re_.size() * sizeof(float));
-            ggml_backend_tensor_set(dft_im.tensor, dft_im_.data(), 0, dft_im_.size() * sizeof(float));
             ggml_backend_tensor_set(
-                k.tensor, dummy_im2col_kernel_.data(), 0, dummy_im2col_kernel_.size() * sizeof(float));
+                dft_re.tensor, dft_re_.data(), 0, dft_re_.size() * sizeof(float));
+            ggml_backend_tensor_set(
+                dft_im.tensor, dft_im_.data(), 0, dft_im_.size() * sizeof(float));
+            ggml_backend_tensor_set(
+                k.tensor, dummy_im2col_kernel_.data(), 0,
+                dummy_im2col_kernel_.size() * sizeof(float));
         }
     }
 
@@ -608,12 +614,14 @@ MelSpectrogramExtractor::compute_padded(
     std::vector<float> padded;
     padded.reserve(n_samples + n_fft_);
     const int half = n_fft_ / 2;
-    const bool reflect_pad = cfg_.stft_pad_reflect && reflect_left && n_samples > static_cast<size_t>(half);
+    const bool reflect_pad =
+        cfg_.stft_pad_reflect && reflect_left && n_samples > static_cast<size_t>(half);
     if (reflect_left) {
         for (int i = 0; i < half; i++) padded.push_back(reflect_pad ? preemphed[half - i] : 0.0f);
     }
     for (size_t i = 0; i < n_samples; i++) padded.push_back(preemphed[i]);
-    for (int i = 0; i < half; i++) padded.push_back(reflect_pad ? preemphed[n_samples - 2 - i] : 0.0f);
+    for (int i = 0; i < half; i++)
+        padded.push_back(reflect_pad ? preemphed[n_samples - 2 - i] : 0.0f);
 
     n_frames = static_cast<int>((padded.size() - n_fft_) / hop + 1);
     if (n_frames <= 0) {
@@ -683,8 +691,8 @@ MelSpectrogramExtractor::compute_padded(
         }
     }
 
-    const int valid =
-        std::min(static_cast<int>(valid_samples) / hop + (cfg_.count_final_frame ? 1 : 0), n_frames);
+    const int valid = std::min(
+        static_cast<int>(valid_samples) / hop + (cfg_.count_final_frame ? 1 : 0), n_frames);
     if (cfg_.mask_invalid_frames) {
         for (int f = valid; f < n_frames; ++f) {
             std::fill_n(features.data() + static_cast<size_t>(f) * cfg_.n_mels, cfg_.n_mels, 0.0f);
@@ -919,8 +927,9 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
     const int n_fft_ = cfg_.n_fft;
     const int hop = hop_length();
     const int half = n_fft_ / 2;
-    const bool reflect_pad = cfg_.stft_pad_reflect && reflect_left && n_samples > static_cast<size_t>(half);
-    const int n_audio_padded = reflect_pad ? (int)n_samples + n_fft_
+    const bool reflect_pad =
+        cfg_.stft_pad_reflect && reflect_left && n_samples > static_cast<size_t>(half);
+    const int n_audio_padded = reflect_pad    ? (int)n_samples + n_fft_
                                : reflect_left ? (int)n_samples + 1
                                               : (int)n_samples + n_fft_ / 2 + 1;
     const int p0 = reflect_left && !reflect_pad ? n_fft_ / 2 : 0;

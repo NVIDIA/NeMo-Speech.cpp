@@ -171,13 +171,16 @@ Conv2D::build_graph(
             GGML_TYPE_F32);  // [N, OH, OW, IC * KH * KW]
         ggml_tensor* result = ggml_mul_mat(
             ctx,
-            ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
+            ggml_reshape_2d(
+                ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
             ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));
-        result = ggml_reshape_4d(ctx, result, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]);
+        result =
+            ggml_reshape_4d(ctx, result, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]);
         conv2d_ret = ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2));  // [N, OC, OH, OW]
     } else {
         conv2d_ret = ggml_conv_2d(
-            bf_ctx.ctx, a, input_tensor.tensor, stride, stride, padding, padding, dilation, dilation);
+            bf_ctx.ctx, a, input_tensor.tensor, stride, stride, padding, padding, dilation,
+            dilation);
     }
 
     ggml_tensor* output_tensor =

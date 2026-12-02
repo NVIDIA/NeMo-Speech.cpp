@@ -179,7 +179,8 @@ SubSampling::build_graph_masked(
     const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
     ggml_runtime::TensorContainer* session_tensor_container) {
     if (cfg_.conv_context == ConvContext::Causal) {
-        throw std::runtime_error("masked subsampling supports symmetric (offline) convolutions only");
+        throw std::runtime_error(
+            "masked subsampling supports symmetric (offline) convolutions only");
     }
     // Stages end at their ReLU: conv(s2) relu | dw(s2) pw relu | dw(s2) pw relu.
     ggml_runtime::TensorBag bag = input_tensors;
@@ -191,11 +192,13 @@ SubSampling::build_graph_masked(
         auto x = bag.get_tensor(0);
         auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(x.buft);
         auto tensor = [&](const char* suffix) {
-            return session->model_tensor_container->get_tensor_by_name(name_ + ".conv.0" + suffix).tensor;
+            return session->model_tensor_container->get_tensor_by_name(name_ + ".conv.0" + suffix)
+                .tensor;
         };
         ggml_tensor* mask = !stage_masks.empty() ? stage_masks[0].tensor : nullptr;
         bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-            ggml_conv_stem(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask), x.buft));
+            ggml_conv_stem(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+            x.buft));
         first_module = 2;  // Conv2D, ReLU
         stage = 1;
     }
@@ -204,7 +207,8 @@ SubSampling::build_graph_masked(
         auto* m = conv_->modules[mi];
 #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
         // A later stage's 1x1 conv, bias, ReLU and mask as one strided GEMM and one epilogue pass.
-        if (first_module > 0 && dynamic_cast<ggml_runtime::Conv2D*>(m) != nullptr && mi + 1 < conv_->modules.size() &&
+        if (first_module > 0 && dynamic_cast<ggml_runtime::Conv2D*>(m) != nullptr &&
+            mi + 1 < conv_->modules.size() &&
             dynamic_cast<ggml_runtime::ReLU*>(conv_->modules[mi + 1]) != nullptr) {
             auto x = bag.get_tensor(0);
             auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(x.buft);
@@ -215,7 +219,8 @@ SubSampling::build_graph_masked(
             };
             ggml_tensor* mask = stage < stage_masks.size() ? stage_masks[stage].tensor : nullptr;
             bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-                ggml_conv_pointwise(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask), x.buft));
+                ggml_conv_pointwise(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+                x.buft));
             ++stage;
             ++mi;  // its ReLU
             continue;
@@ -538,12 +543,14 @@ ConformerConv::build_graph(
         };
         auto w2 = tensor(".pointwise_conv2.weight");
         const bool f16_out = f16_inputs_ && w2->type == GGML_TYPE_F16;
-        ggml_tensor* valid = input_tensors.tensor_count() >= 2 ? input_tensors.get_tensor(1).tensor : nullptr;
+        ggml_tensor* valid =
+            input_tensors.tensor_count() >= 2 ? input_tensors.get_tensor(1).tensor : nullptr;
         ggml_tensor* y_ct = ggml_conformer_conv_dw(
             bf_ctx.ctx, x_ct, valid, tensor(".depthwise_conv.weight"),
-            use_bias_ ? tensor(".depthwise_conv.bias") : nullptr, tensor(".batch_norm.running_mean"),
-            tensor(".batch_norm.running_var"), tensor(".batch_norm.weight"), tensor(".batch_norm.bias"),
-            tensor(".batch_norm.eps"), f16_out ? GGML_TYPE_F16 : GGML_TYPE_F32);
+            use_bias_ ? tensor(".depthwise_conv.bias") : nullptr,
+            tensor(".batch_norm.running_mean"), tensor(".batch_norm.running_var"),
+            tensor(".batch_norm.weight"), tensor(".batch_norm.bias"), tensor(".batch_norm.eps"),
+            f16_out ? GGML_TYPE_F16 : GGML_TYPE_F32);
         if (w2->ne[0] == 1 && w2->ne[2] > 1) {
             w2 = ggml_reshape_2d(bf_ctx.ctx, w2, w2->ne[1], w2->ne[2]);
         }
@@ -863,7 +870,8 @@ ConformerLayer::build_graph(
             // [1, T, B] valid mask -> [T, 1, B], the post-GLU (T, C, B) layout
             auto valid = input_tensors.get_tensor(3);
             conv_in.add_tensor(ggml_runtime::ggml_bf_tensor(
-                ggml_reshape_3d(bf_ctx.ctx, valid.tensor, valid.tensor->ne[1], 1, valid.tensor->ne[2]),
+                ggml_reshape_3d(
+                    bf_ctx.ctx, valid.tensor, valid.tensor->ne[1], 1, valid.tensor->ne[2]),
                 valid.buft));
         }
         conv_in = conv_->build_graph(session, conv_in, session_tensor_container);
@@ -1396,7 +1404,8 @@ FastConformerEncoder::build_pre_encode_masked(
     ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
     const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
     ggml_runtime::TensorContainer* session_tensor_container) {
-    return pre_encode_->build_graph_masked(session, input_tensors, stage_masks, session_tensor_container);
+    return pre_encode_->build_graph_masked(
+        session, input_tensors, stage_masks, session_tensor_container);
 }
 
 ggml_runtime::TensorBag

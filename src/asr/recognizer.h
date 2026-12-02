@@ -31,9 +31,9 @@ class SileroVadModel;
 class Recognizer;
 
 struct BackendConfig {
-    int gpu = 0;      // -1 = CPU
-    int threads = 0;  // CPU backend threads; 0 = min(8, hardware threads)
-    std::string fe_backend = "cpu";   // log-mel frontend device (ggml_runtime::Params)
+    int gpu = 0;                     // -1 = CPU
+    int threads = 0;                 // CPU backend threads; 0 = min(8, hardware threads)
+    std::string fe_backend = "cpu";  // log-mel frontend device (ggml_runtime::Params)
     std::string gpu_fft = "radix2";  // its transform on the GPU
     void Register(common::ParameterParser& p) {
         p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
@@ -285,7 +285,8 @@ class Recognizer {
 
    private:
     // Rejects a target_language the model cannot produce.
-    void check_target_language(const AsrRequestOptions& opts, const std::string& language_code) const;
+    void check_target_language(
+        const AsrRequestOptions& opts, const std::string& language_code) const;
 
    public:
     double ms_per_enc_frame() const;

@@ -24,7 +24,9 @@ class AedTokenizer {
     AedTokenizer() = default;
     // pieces: the concatenated vocabulary; langs/offsets: sub-tokenizer names and first ids
     // (langs[0] is the special-token tokenizer).
-    AedTokenizer(std::vector<std::string> pieces, std::vector<std::string> langs, std::vector<int32_t> offsets);
+    AedTokenizer(
+        std::vector<std::string> pieces, std::vector<std::string> langs,
+        std::vector<int32_t> offsets);
 
     int size() const { return static_cast<int>(pieces_.size()); }
     const std::string& piece(int id) const { return pieces_.at(static_cast<size_t>(id)); }

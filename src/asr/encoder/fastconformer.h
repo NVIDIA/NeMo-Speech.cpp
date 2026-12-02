@@ -208,7 +208,8 @@ class SubSampling : public ggml_runtime::Module {
     // of 1/0), so each row sees the zero padding its unpadded run would.
     ggml_runtime::TensorBag build_graph_masked(
         ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
-        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks, ggml_runtime::TensorContainer* tc);
+        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
+        ggml_runtime::TensorContainer* tc);
 
    private:
     // (W=F_sub, H=T_sub, C, B) conv output -> (d_model, T_sub, B) projection.
@@ -412,7 +413,8 @@ class FastConformerEncoder : public ggml_runtime::Module {
     // build_pre_encode over a padded batch with SubSampling::build_graph_masked's stage masks.
     ggml_runtime::TensorBag build_pre_encode_masked(
         ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
-        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks, ggml_runtime::TensorContainer* tc);
+        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
+        ggml_runtime::TensorContainer* tc);
     // build_graph_from_embeddings: (d_model, T, B) embeddings -> encoder
     // output. Optional inputs are an additive attention key mask followed by
     // a multiplicative valid-frame mask used before each convolution.

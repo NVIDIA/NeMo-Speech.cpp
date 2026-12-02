@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // NeMo-compatible log-mel extraction. The CPU frontend (the default) uses a radix-2 FFT in FP32 or
 // FP64. With the backend's fe_backend=gpu, a cached ggml graph runs on the GPU backend; its gpu_fft
-// option picks an FP32 radix-2 (default) or Bluestein FFT (CUDA builds with the patched ggml) or DFT
-// matrix products (any GPU backend). Both return the same frame-major layout.
+// option picks an FP32 radix-2 (default) or Bluestein FFT (CUDA builds with the patched ggml) or
+// DFT matrix products (any GPU backend). Both return the same frame-major layout.
 #pragma once
 
 #include <cstdint>
@@ -166,10 +166,10 @@ class MelSpectrogramExtractor {
     std::vector<float> mel_basis_;  // (n_mels, n_fft/2 + 1) row-major
 
     // CPU fast-path tables, built once and rebuilt whenever mel_basis_ changes.
-    std::vector<std::pair<int, int>> fft_swaps_;  // bit-reversal swap list
-    std::vector<float> fft_tw_re_, fft_tw_im_;    // per-stage FFT twiddles
+    std::vector<std::pair<int, int>> fft_swaps_;     // bit-reversal swap list
+    std::vector<float> fft_tw_re_, fft_tw_im_;       // per-stage FFT twiddles
     std::vector<double> fft_tw_re_d_, fft_tw_im_d_;  // exact twiddles (fft_double)
-    std::vector<int> mel_kbeg_, mel_kend_;        // nonzero span of each mel row
+    std::vector<int> mel_kbeg_, mel_kend_;           // nonzero span of each mel row
 
     void init_window();
     void init_mel_basis();

@@ -34,7 +34,15 @@ _DEC_LINEAR = re.compile(
     r"|log_softmax\.mlp\.layer0|encoder_decoder_proj)\.weight$"
 )
 _DEC_EMBED = "transf_decoder.embedding.token_embedding.weight"
-_SKIP = ("preprocessor.", "spec_augmentation.", "loss.", "transf_encoder.", "wer.", "bleu.", "val_loss")
+_SKIP = (
+    "preprocessor.",
+    "spec_augmentation.",
+    "loss.",
+    "transf_encoder.",
+    "wer.",
+    "bleu.",
+    "val_loss",
+)
 
 
 def remap(name: str) -> str | None:
@@ -43,9 +51,9 @@ def remap(name: str) -> str | None:
     if name.startswith(_SKIP) or name.endswith(".num_batches_tracked"):
         return None
     if name.startswith("transf_decoder._embedding."):
-        return "transf_decoder.embedding." + name[len("transf_decoder._embedding."):]
+        return "transf_decoder.embedding." + name[len("transf_decoder._embedding.") :]
     if name.startswith("transf_decoder._decoder."):
-        return "transf_decoder." + name[len("transf_decoder._decoder."):]
+        return "transf_decoder." + name[len("transf_decoder._decoder.") :]
     if name.startswith(("log_softmax.", "encoder_decoder_proj.")):
         return name
     return None
@@ -69,7 +77,9 @@ def _tokenizer(root: Path, cfg: dict):
 
     tok_cfg = cfg.get("tokenizer", {}) or {}
     if tok_cfg.get("type") != "agg":
-        raise RuntimeError(f"Canary conversion expects an aggregate tokenizer, got {tok_cfg.get('type')!r}")
+        raise RuntimeError(
+            f"Canary conversion expects an aggregate tokenizer, got {tok_cfg.get('type')!r}"
+        )
     by_name = {p.name: p for p in root.rglob("*.model")}
     langs, offsets, pieces = [], [], []
     for lang, sub in tok_cfg["langs"].items():
@@ -85,8 +95,16 @@ def _tokenizer(root: Path, cfg: dict):
     return langs, offsets, pieces
 
 
-def convert_aed(root: Path, files: dict, cfg: dict, sd: dict, out_path: Path, weight_type: str,
-                q8_layout: str, enc: dict) -> None:
+def convert_aed(
+    root: Path,
+    files: dict,
+    cfg: dict,
+    sd: dict,
+    out_path: Path,
+    weight_type: str,
+    q8_layout: str,
+    enc: dict,
+) -> None:
     linear_qtype, default_qtype, file_type_value = asr.WEIGHT_TYPES[weight_type]
     pp_cfg = cfg.get("preprocessor", {}) or {}
     dec_cfg = (cfg.get("transf_decoder", {}) or {}).get("config_dict", {}) or {}
@@ -95,18 +113,22 @@ def convert_aed(root: Path, files: dict, cfg: dict, sd: dict, out_path: Path, we
     prompt_format = str(cfg.get("prompt_format", "canary"))
 
     langs, offsets, pieces = _tokenizer(root, cfg)
-    spl = pieces[offsets[0]: offsets[1]] if len(offsets) > 1 else pieces
+    spl = pieces[offsets[0] : offsets[1]] if len(offsets) > 1 else pieces
     special = {p: i for i, p in enumerate(spl)}
     vocab_size = int(head_cfg.get("num_classes", len(pieces)))
     if vocab_size != len(pieces):
-        raise RuntimeError(f"head has {vocab_size} classes but the tokenizer has {len(pieces)} pieces")
+        raise RuntimeError(
+            f"head has {vocab_size} classes but the tokenizer has {len(pieces)} pieces"
+        )
     languages = [lang for lang in langs[1:] if f"<|{lang}|>" in special]
 
     n_layers = int(dec_cfg["num_layers"])
     hidden = int(dec_cfg["hidden_size"])
     has_proj = any(k.startswith("encoder_decoder_proj.") for k in sd)
-    print(f"[convert] AED decoder: {n_layers} layers, hidden {hidden}, prompt {prompt_format}, "
-          f"vocab {vocab_size}, languages {languages}, proj {'linear' if has_proj else 'identity'}")
+    print(
+        f"[convert] AED decoder: {n_layers} layers, hidden {hidden}, prompt {prompt_format}, "
+        f"vocab {vocab_size}, languages {languages}, proj {'linear' if has_proj else 'identity'}"
+    )
 
     gw = GGUFWriter(str(out_path), arch=asr.ARCH)
     gw.add_architecture()
@@ -156,8 +178,12 @@ def convert_aed(root: Path, files: dict, cfg: dict, sd: dict, out_path: Path, we
         arr = asr.reshape_for_emission(dst, arr)
         asr.emit_tensor(gw, dst, arr, linear_qtype, default_qtype, q8_layout, counts, pick=_pick)
         emitted += 1
-    for required in (_DEC_EMBED, "transf_decoder.embedding.position_embedding.pos_enc",
-                     "transf_decoder.final_layer_norm.weight", "log_softmax.mlp.layer0.weight"):
+    for required in (
+        _DEC_EMBED,
+        "transf_decoder.embedding.position_embedding.pos_enc",
+        "transf_decoder.final_layer_norm.weight",
+        "log_softmax.mlp.layer0.weight",
+    ):
         if required not in {remap(k) for k in sd}:
             raise RuntimeError(f"missing {required}")
     print(f"[convert] emitted {emitted} tensors, skipped {len(skipped)}")

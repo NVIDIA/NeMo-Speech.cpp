@@ -29,10 +29,12 @@ aed_build_prompt(
         return std::find(languages.begin(), languages.end(), lang) != languages.end();
     };
     if (!supported(src)) {
-        throw std::invalid_argument("Canary does not support source language '" + task.source_lang + "'");
+        throw std::invalid_argument(
+            "Canary does not support source language '" + task.source_lang + "'");
     }
     if (!supported(tgt)) {
-        throw std::invalid_argument("Canary does not support target language '" + task.target_lang + "'");
+        throw std::invalid_argument(
+            "Canary does not support target language '" + task.target_lang + "'");
     }
     auto id = [&](const std::string& piece) {
         const int v = tokenizer.special(piece);
@@ -50,11 +52,11 @@ aed_build_prompt(
             id(task.pnc ? "<|pnc|>" : "<|nopnc|>")};
     }
     if (prompt_format == "canary2") {
-        return {
-            id("<|startofcontext|>"), id("<|startoftranscript|>"), id("<|emo:undefined|>"),
-            id("<|" + src + "|>"), id("<|" + tgt + "|>"), id(task.pnc ? "<|pnc|>" : "<|nopnc|>"),
-            id("<|noitn|>"), id(task.timestamps ? "<|timestamp|>" : "<|notimestamp|>"),
-            id("<|nodiarize|>")};
+        return {id("<|startofcontext|>"), id("<|startoftranscript|>"),
+                id("<|emo:undefined|>"),  id("<|" + src + "|>"),
+                id("<|" + tgt + "|>"),    id(task.pnc ? "<|pnc|>" : "<|nopnc|>"),
+                id("<|noitn|>"),          id(task.timestamps ? "<|timestamp|>" : "<|notimestamp|>"),
+                id("<|nodiarize|>")};
     }
     throw std::invalid_argument("unknown Canary prompt format '" + prompt_format + "'");
 }

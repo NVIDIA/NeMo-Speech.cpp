@@ -405,11 +405,7 @@ def encoder_hparams(cfg: dict) -> dict:
     # (cache-aware-trained models like nemotron, which support multiple
     # (left, right) chunk modes at inference time).
     att_ctx_raw = enc_cfg.get("att_context_size", [-1, -1])
-    if (
-        isinstance(att_ctx_raw, list)
-        and len(att_ctx_raw) > 0
-        and isinstance(att_ctx_raw[0], list)
-    ):
+    if isinstance(att_ctx_raw, list) and len(att_ctx_raw) > 0 and isinstance(att_ctx_raw[0], list):
         # List of pairs — NeMo's active/default attention preset is the
         # first entry. Preserve that for full-utterance inference; the
         # cache-aware runtime can still select another right context.
@@ -437,14 +433,25 @@ def encoder_hparams(cfg: dict) -> dict:
     cache_supported = cache_supported and att_context_style != "regular"
 
     return {
-        "d_model": d_model, "n_layers": n_layers, "n_heads": n_heads, "d_ff": d_ff,
-        "conv_kernel": conv_kernel, "subsample": subsample,
-        "subsample_conv_channels": subsample_conv_channels, "feat_in": feat_in,
-        "xscaling": xscaling, "use_bias": use_bias, "pe_max_len": pe_max_len,
-        "cache_supported": cache_supported, "train_left_ctx": train_left_ctx,
-        "train_right_ctx": train_right_ctx, "offline_left_ctx": offline_left_ctx,
-        "offline_right_ctx": offline_right_ctx, "conv_norm": conv_norm,
-        "conv_context": conv_context, "att_context_style": att_context_style,
+        "d_model": d_model,
+        "n_layers": n_layers,
+        "n_heads": n_heads,
+        "d_ff": d_ff,
+        "conv_kernel": conv_kernel,
+        "subsample": subsample,
+        "subsample_conv_channels": subsample_conv_channels,
+        "feat_in": feat_in,
+        "xscaling": xscaling,
+        "use_bias": use_bias,
+        "pe_max_len": pe_max_len,
+        "cache_supported": cache_supported,
+        "train_left_ctx": train_left_ctx,
+        "train_right_ctx": train_right_ctx,
+        "offline_left_ctx": offline_left_ctx,
+        "offline_right_ctx": offline_right_ctx,
+        "conv_norm": conv_norm,
+        "conv_context": conv_context,
+        "att_context_style": att_context_style,
     }
 
 
@@ -460,9 +467,7 @@ def write_encoder_frontend_kv(gw: GGUFWriter, enc: dict, pp_cfg: dict, q8_layout
     gw.add_uint32(KEY_ENC_FEAT_IN, enc["feat_in"])
     gw.add_bool(KEY_ENC_XSCALING, enc["xscaling"])
     gw.add_bool(KEY_ENC_USE_BIAS, enc["use_bias"])
-    gw.add_string(
-        KEY_ENC_Q8_LAYOUT, "tensor_planar_v1" if q8_layout == "planar" else "block_q8_0"
-    )
+    gw.add_string(KEY_ENC_Q8_LAYOUT, "tensor_planar_v1" if q8_layout == "planar" else "block_q8_0")
     gw.add_string(
         KEY_ENC_QKV_Q8_LAYOUT,
         "tensor_planar_v1" if q8_layout == "planar" else "block_q8_0",
@@ -542,7 +547,9 @@ def emit_tensor(
     pick=None,
 ) -> None:
     """Write one tensor in the dtype `_pick_dtype` (or `pick`) chooses for it."""
-    chosen_qtype, fallback_reason = (pick or _pick_dtype)(dst_name, arr.shape, linear_qtype, default_qtype)
+    chosen_qtype, fallback_reason = (pick or _pick_dtype)(
+        dst_name, arr.shape, linear_qtype, default_qtype
+    )
     if fallback_reason is not None:
         print(f"[convert] kept fp16 ({fallback_reason}): {dst_name}")
 
@@ -629,9 +636,18 @@ def convert(
 
             convert_aed(root, files, cfg, sd, out_path, weight_type, q8_layout, enc)
             return
-        d_model, n_layers, n_heads, d_ff = enc["d_model"], enc["n_layers"], enc["n_heads"], enc["d_ff"]
+        d_model, n_layers, n_heads, d_ff = (
+            enc["d_model"],
+            enc["n_layers"],
+            enc["n_heads"],
+            enc["d_ff"],
+        )
         conv_kernel, subsample, feat_in, xscaling = (
-            enc["conv_kernel"], enc["subsample"], enc["feat_in"], enc["xscaling"])
+            enc["conv_kernel"],
+            enc["subsample"],
+            enc["feat_in"],
+            enc["xscaling"],
+        )
         cache_supported = enc["cache_supported"]
         train_left_ctx, train_right_ctx = enc["train_left_ctx"], enc["train_right_ctx"]
 

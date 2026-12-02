@@ -77,7 +77,8 @@ AedTokenizer::text_with_timestamps(
     }
     static const std::regex pair(R"(<\|(\d+)\|>(.*?)<\|(\d+)\|>)");
     std::string joined;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), pair); it != std::sregex_iterator(); ++it) {
+    for (auto it = std::sregex_iterator(text.begin(), text.end(), pair);
+         it != std::sregex_iterator(); ++it) {
         const std::string content = strip((*it)[2].str());
         if (content.empty()) {
             continue;

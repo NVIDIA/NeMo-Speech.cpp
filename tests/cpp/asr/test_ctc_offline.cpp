@@ -3,7 +3,8 @@
 // Offline CTC smoke test. Loads a parakeet CTC GGUF, runs a WAV through
 // the new AsrModel + BufferedStreamRunner pipeline, prints transcript.
 //
-// Usage: ./test_ctc_offline <model.gguf> <audio.wav> [--gpu N] [--verify-offline-fe [--gpu-fft radix2|bluestein|dft]]
+// Usage: ./test_ctc_offline <model.gguf> <audio.wav> [--gpu N] [--verify-offline-fe [--gpu-fft
+// radix2|bluestein|dft]]
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -58,7 +59,8 @@ edit_distance(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
         size_t diag = row[0];
         row[0] = i;
         for (size_t j = 1; j <= b.size(); ++j) {
-            const size_t next = std::min({row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] != b[j - 1] ? 1 : 0)});
+            const size_t next =
+                std::min({row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] != b[j - 1] ? 1 : 0)});
             diag = row[j];
             row[j] = next;
         }
@@ -193,7 +195,8 @@ main(int argc, char** argv) {
         // The CPU frontend with the model's configuration and filterbank is the reference for the
         // offline GPU frontend that infer_ctc() selects (fe_backend=gpu).
         MelSpectrogramExtractor cpu_fe(ctc->fe().config());
-        cpu_fe.set_mel_basis(ctc->fe().mel_basis().data(), ctc->fe().n_mels(), ctc->fe().n_fft() / 2 + 1);
+        cpu_fe.set_mel_basis(
+            ctc->fe().mel_basis().data(), ctc->fe().n_mels(), ctc->fe().n_fft() / 2 + 1);
         cpu_fe.compute(audio.data(), audio.size(), cpu_mel, n_mel);
         ctc->infer_ctc_from_mel(cpu_mel.data(), n_mel, cpu_lp, cpu_T, cpu_C);
         ctc->infer_ctc(audio.data(), audio.size(), gpu_lp, gpu_T, gpu_C);
@@ -201,7 +204,8 @@ main(int argc, char** argv) {
         const auto cpu_ids = collapsed_argmax(cpu_lp, cpu_T, cpu_C, ctc->ctc_config().blank_id);
         const auto gpu_ids = collapsed_argmax(gpu_lp, gpu_T, gpu_C, ctc->ctc_config().blank_id);
         // The GPU and CPU transforms round differently, which can flip a marginal frame: bound the
-        // features (FP32 FFTs; the TF32 DFT's near-silent bins are far off by design) and the tokens.
+        // features (FP32 FFTs; the TF32 DFT's near-silent bins are far off by design) and the
+        // tokens.
         std::vector<float> gpu_mel;
         int n_gpu_mel = 0;
         ctc->fe().compute(audio.data(), audio.size(), gpu_mel, n_gpu_mel);

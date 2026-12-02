@@ -133,7 +133,8 @@ ParameterParser::ParseCliArg(const std::string& arg, const char* next, bool* con
         if (!has_eq && next) {
             // "--flag VALUE" with an explicit boolean literal; anything else leaves a bare flag.
             std::string v = next;
-            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return std::tolower(c); });
+            std::transform(
+                v.begin(), v.end(), v.begin(), [](unsigned char c) { return std::tolower(c); });
             if (v == "1" || v == "true" || v == "yes" || v == "on" || v == "0" || v == "false" ||
                 v == "no" || v == "off") {
                 val = next;

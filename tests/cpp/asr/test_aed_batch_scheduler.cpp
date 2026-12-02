@@ -32,8 +32,9 @@ expect(bool cond, const std::string& what) {
 }
 
 // Vocabulary: 0 <pad>, 1 <|endoftext|>, 2 <|startoftranscript|>, 3 <|en|>, then words.
-const std::vector<std::string> kPieces = {
-    "<pad>", "<|endoftext|>", "<|startoftranscript|>", "<|en|>", "\xE2\x96\x81hello", "\xE2\x96\x81world", "!"};
+const std::vector<std::string> kPieces = {"<pad>",  "<|endoftext|>",     "<|startoftranscript|>",
+                                          "<|en|>", "\xE2\x96\x81hello", "\xE2\x96\x81world",
+                                          "!"};
 
 // Each slot "decodes" a script: after the prompt it emits script[k] at generated position k,
 // then EOS. The script depends only on the segment's audio length, like a real model depends
@@ -63,7 +64,8 @@ class ScriptBackend final : public batching::IBackend<asr::AedTraits> {
         const int pos = static_cast<int>(fed[slot].size()) - 1;
         const std::vector<int32_t> script = script_for(samples[slot]);
         const int k = pos - (prompt_len - 1);  // generated index this step predicts
-        o.id = k < 0 ? 0 : (k < static_cast<int>(script.size()) ? script[static_cast<size_t>(k)] : 1);
+        o.id =
+            k < 0 ? 0 : (k < static_cast<int>(script.size()) ? script[static_cast<size_t>(k)] : 1);
         if (r.want_logits) {
             o.logits.assign(kPieces.size(), 0.0f);
             o.logits[static_cast<size_t>(o.id)] = 2.0f;
@@ -127,7 +129,9 @@ main() {
         expect(ok[0] && r->result().ok, "request completed");
         expect(r->result().ids == std::vector<int32_t>({4, 5, 6}), "ids up to EOS");
         expect(r->result().text == "hello world!", "detokenized text: " + r->result().text);
-        expect(backend.fed[0] == std::vector<int>({2, 3, 3, 4, 5, 6}), "prompt then outputs fed in order");
+        expect(
+            backend.fed[0] == std::vector<int>({2, 3, 3, 4, 5, 6}),
+            "prompt then outputs fed in order");
     }
     // 2. Length cap: min(max_seq, n_enc + delta) positions including the prompt.
     {
@@ -137,23 +141,29 @@ main() {
         auto r = std::make_shared<asr::AedRequest>(
             audio.data(), std::vector<asr::AedSegment>{{0, 3}}, prompt, limits(64, 4), tok, false);
         runner.run({r});
-        expect(r->result().ids.size() == 5, "length cap from encoder frames + delta: " + std::to_string(r->result().ids.size()));
+        expect(
+            r->result().ids.size() == 5,
+            "length cap from encoder frames + delta: " + std::to_string(r->result().ids.size()));
         // max_seq 6 binds first: 6 - 3 + 1 = 4 generated
         auto r2 = std::make_shared<asr::AedRequest>(
             audio.data(), std::vector<asr::AedSegment>{{0, 30}}, prompt, limits(6, 50), tok, false);
         runner.run({r2});
-        expect(r2->result().ids.size() == 4, "length cap from max_seq: " + std::to_string(r2->result().ids.size()));
+        expect(
+            r2->result().ids.size() == 4,
+            "length cap from max_seq: " + std::to_string(r2->result().ids.size()));
     }
     // 3. Two segments decode in turn on one slot; texts are joined.
     {
         ScriptBackend backend;
         batching::StaticBatchRunner<asr::AedTraits> runner(backend, 1);
         auto r = std::make_shared<asr::AedRequest>(
-            audio.data(), std::vector<asr::AedSegment>{{0, 7}, {7, 12}}, prompt, limits(64, 50), tok, false);
+            audio.data(), std::vector<asr::AedSegment>{{0, 7}, {7, 12}}, prompt, limits(64, 50),
+            tok, false);
         runner.run({r});
         expect(r->result().segments == 2, "two segments");
         expect(r->result().ids == std::vector<int32_t>({4, 5, 6, 5}), "ids of both segments");
-        expect(r->result().text == "hello world! world", "segment texts joined: " + r->result().text);
+        expect(
+            r->result().text == "hello world! world", "segment texts joined: " + r->result().text);
     }
     // 4. Teacher forcing feeds the targets and returns a log-prob row per target.
     {
@@ -161,7 +171,8 @@ main() {
         batching::StaticBatchRunner<asr::AedTraits> runner(backend, 1);
         const std::vector<int32_t> targets = {5, 5, 1};
         auto r = std::make_shared<asr::AedRequest>(
-            audio.data(), std::vector<asr::AedSegment>{{0, 7}}, prompt, limits(64, 50), tok, false, &targets);
+            audio.data(), std::vector<asr::AedSegment>{{0, 7}}, prompt, limits(64, 50), tok, false,
+            &targets);
         runner.run({r});
         expect(r->result().logits.size() == 3, "one log-prob row per target");
         expect(backend.fed[0] == std::vector<int>({2, 3, 3, 5, 5}), "targets fed after the prompt");
@@ -176,7 +187,8 @@ main() {
         auto make = [&] {
             std::vector<std::shared_ptr<asr::AedRequest>> reqs;
             for (const auto& s : segs)
-                reqs.push_back(std::make_shared<asr::AedRequest>(audio.data(), s, prompt, limits(64, 6), tok, false));
+                reqs.push_back(std::make_shared<asr::AedRequest>(
+                    audio.data(), s, prompt, limits(64, 6), tok, false));
             return reqs;
         };
         std::vector<std::vector<int32_t>> ref;
@@ -184,7 +196,8 @@ main() {
             ScriptBackend backend;
             batching::StaticBatchRunner<asr::AedTraits> runner(backend, 1);
             auto reqs = make();
-            std::vector<std::shared_ptr<batching::IRequest<asr::AedTraits>>> g(reqs.begin(), reqs.end());
+            std::vector<std::shared_ptr<batching::IRequest<asr::AedTraits>>> g(
+                reqs.begin(), reqs.end());
             runner.run(g);
             for (auto& r : reqs) ref.push_back(r->result().ids);
         }
@@ -192,9 +205,11 @@ main() {
             ScriptBackend backend;
             batching::StaticBatchRunner<asr::AedTraits> runner(backend, 4);
             auto reqs = make();
-            std::vector<std::shared_ptr<batching::IRequest<asr::AedTraits>>> g(reqs.begin(), reqs.end());
+            std::vector<std::shared_ptr<batching::IRequest<asr::AedTraits>>> g(
+                reqs.begin(), reqs.end());
             runner.run(g);
-            for (size_t i = 0; i < reqs.size(); ++i) expect(reqs[i]->result().ids == ref[i], "static B=4 row " + std::to_string(i));
+            for (size_t i = 0; i < reqs.size(); ++i)
+                expect(reqs[i]->result().ids == ref[i], "static B=4 row " + std::to_string(i));
             expect(backend.max_rows > 1, "static steps are batched");
         }
         {
@@ -204,13 +219,16 @@ main() {
             asr::AedScheduler sched(backend, cfg);
             auto reqs = make();
             std::vector<int> done(reqs.size(), 0);
-            for (size_t i = 0; i < reqs.size(); ++i) sched.submit(reqs[i], [&, i](bool ok) { done[i] = ok ? 1 : -1; });
+            for (size_t i = 0; i < reqs.size(); ++i)
+                sched.submit(reqs[i], [&, i](bool ok) { done[i] = ok ? 1 : -1; });
             sched.waitIdle();
             for (size_t i = 0; i < reqs.size(); ++i) {
                 expect(done[i] == 1, "in-flight request " + std::to_string(i) + " completed");
                 expect(reqs[i]->result().ids == ref[i], "in-flight row " + std::to_string(i));
             }
-            expect(backend.max_rows > 1 && backend.max_rows <= 3, "in-flight steps are batched within the slots");
+            expect(
+                backend.max_rows > 1 && backend.max_rows <= 3,
+                "in-flight steps are batched within the slots");
         }
     }
     if (failures) {
