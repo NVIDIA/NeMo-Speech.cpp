@@ -128,6 +128,12 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     target_link_libraries(test_skinny_q8_dispatch PRIVATE ggml CUDA::cuda_driver)
     add_test(NAME skinny_q8_dispatch COMMAND test_skinny_q8_dispatch)
     set_tests_properties(skinny_q8_dispatch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+    add_executable(test_cuda_fusion_passes test_cuda_fusion_passes.cpp)
+    target_link_libraries(
+        test_cuda_fusion_passes PRIVATE ggml nemo_speech_cuda_kernels CUDA::cuda_driver)
+    add_test(NAME cuda_fusion_passes COMMAND test_cuda_fusion_passes)
+    set_tests_properties(cuda_fusion_passes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 # Canary (AED) requests on the shared batching library, with a scripted backend (no model).

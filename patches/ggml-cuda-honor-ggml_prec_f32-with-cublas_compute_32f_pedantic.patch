@@ -10,10 +10,10 @@ and diverges between B=1 and B=4 GEMM heuristics.
 Upstream: candidate (needs ggml-cuda maintainers' review for honoring GGML_PREC_F32 via CUBLAS_COMPUTE_32F_PEDANTIC on cuBLAS GEMMs)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6c06c9da94893a8bb064cd5501d5bd15add93cc1..bdc271fda1497041f2b6f4984a97e25625117ea3 100644
+index 8aab74490d1c662836a306de0b441348e4dc84e3..a3a3107db8054a373dc5eb5265d74e3dabbf08bf 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1606,10 +1606,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -1548,10 +1548,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      const bool flatten_shared_weight =
          ne02 == 1 && ne03 == 1 && ne12*ne13 > 1 && s12 == ne11*s11 && s13 == ne12*s12;
  

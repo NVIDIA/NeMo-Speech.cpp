@@ -134,7 +134,7 @@ index 0000000000000000000000000000000000000000..9a7620630606f5b94132bfe00762f53e
 +
 +void ggml_cuda_op_dflash_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d9389497443d8c2a3c9b7ac101bcb1b004709288..2d2facdd515dd5b4d7bb4768d3c4a063102d41de 100644
+index 1ae60b2ba4a5008f0d6472106838f176e607fb87..e5c34612198d549d4e362f5f0bcbc7415e542011 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -56,6 +56,7 @@
@@ -145,7 +145,7 @@ index d9389497443d8c2a3c9b7ac101bcb1b004709288..2d2facdd515dd5b4d7bb4768d3c4a063
  #include "ggml-cuda/mean.cuh"
  #include "ggml-cuda/tsembd.cuh"
  #include "ggml-cuda/topk-moe.cuh"
-@@ -2456,6 +2457,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2397,6 +2398,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_MEAN:
              ggml_cuda_op_mean(ctx, dst);
              break;
@@ -155,7 +155,7 @@ index d9389497443d8c2a3c9b7ac101bcb1b004709288..2d2facdd515dd5b4d7bb4768d3c4a063
          case GGML_OP_BUILD_KQ_MASK:
              ggml_cuda_op_build_kq_mask(ctx, dst);
              break;
-@@ -6107,6 +6111,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -5809,6 +5813,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          }
          case GGML_OP_BUILD_KQ_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;

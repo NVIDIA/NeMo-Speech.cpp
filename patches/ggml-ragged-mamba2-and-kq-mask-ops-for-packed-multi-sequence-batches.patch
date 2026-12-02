@@ -219,7 +219,7 @@ index 6cdbef17e3452e76107bb8a528f0be65e82f8109..41709f3894fb958c1b16ee86b0cff77c
 +// Dense [n_kv, n_tokens] mask of a metadata-only mask node into out.
 +void ggml_cuda_build_dense_kq_mask(const ggml_tensor * meta, half * out, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index acb4b7236120d2273b92cb1bd55178fc69d04cd0..50fdc43010a76e5e2371da4d1858fa6be0762e0e 100644
+index 165e5c7ae341cc6bc4578302ab012aa8a96bfe64..90ff69961259eaaeec5ea37d053f64e722b2bd73 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -8,6 +8,7 @@
@@ -230,7 +230,7 @@ index acb4b7236120d2273b92cb1bd55178fc69d04cd0..50fdc43010a76e5e2371da4d1858fa6b
  #include "ggml-cuda/argsort.cuh"
  #include "ggml-cuda/binbcast.cuh"
  #include "ggml-cuda/clamp.cuh"
-@@ -2448,6 +2449,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2389,6 +2390,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_MEAN:
              ggml_cuda_op_mean(ctx, dst);
              break;
@@ -243,7 +243,7 @@ index acb4b7236120d2273b92cb1bd55178fc69d04cd0..50fdc43010a76e5e2371da4d1858fa6b
          case GGML_OP_SSM_CONV:
              ggml_cuda_op_ssm_conv(ctx, dst);
              break;
-@@ -6091,7 +6098,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -5793,7 +5800,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
              }
          }

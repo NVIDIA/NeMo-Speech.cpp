@@ -15,6 +15,11 @@ constexpr uint32_t kOpConv1dFused = 0x4E4D0002u;
 // Stable fusion pass IDs for ggml_cuda_register_fusion_pass.
 constexpr uint32_t kFusionConvTranspose1dGrouped2 = 0x4E4D1001u;
 constexpr uint32_t kFusionHalfSnake = 0x4E4D1002u;
+constexpr uint32_t kFusionBatchNorm = 0x4E4D1003u;
+constexpr uint32_t kFusionScaleAdd = 0x4E4D1004u;
+constexpr uint32_t kFusionSiluTo16 = 0x4E4D1005u;
+constexpr uint32_t kFusionNormMulAddCast = 0x4E4D1006u;
+constexpr uint32_t kFusionBiasRoundBf16 = 0x4E4D1007u;
 
 // Inline op_params payloads (must fit within GGML_CUSTOM_OP_EXT_MAX_PARAMS = 52 bytes).
 struct FusedAttnParams {

@@ -15,9 +15,11 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
         enable_language(CUDA)
         list(APPEND NEMO_SPEECH_CUDA_KERNEL_SOURCES
             conv1d_fused.cu
+            fastconformer_fusions.cu
             fused_attention.cu
             nanocodec_ops.cu
             registry.cu
+            voicechat_fusions.cu
         )
     endif()
 endif()

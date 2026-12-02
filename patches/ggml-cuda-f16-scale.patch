@@ -9,10 +9,10 @@ kernel accepts F32 only.
 Upstream: candidate.
 
 diff --git a/ggml/src/ggml-cuda/scale.cu b/ggml/src/ggml-cuda/scale.cu
-index d9f1af8c3b6ffba577fc24ac9a0f30253961ad7b..10d36f45ca3e7a766b18572ca583a525d81da85d 100644
+index 7b2e59a4383f2bb2c3c63f8f132193cbfb9d8122..f6230e5ce8a03304296e7c2fcc1fda6d2a75d4b7 100644
 --- a/ggml/src/ggml-cuda/scale.cu
 +++ b/ggml/src/ggml-cuda/scale.cu
-@@ -1,39 +1,43 @@
+@@ -1,37 +1,41 @@
  #include "scale.cuh"
 +#include "convert.cuh"
  
@@ -63,5 +63,3 @@ index d9f1af8c3b6ffba577fc24ac9a0f30253961ad7b..10d36f45ca3e7a766b18572ca583a525
 +        scale_f32_cuda((const float *) src0->data, (float *) dst->data, scale, bias, ggml_nelements(src0), stream);
 +    }
  }
- 
- static __global__ void scale_add_f32(

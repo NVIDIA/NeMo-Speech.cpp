@@ -1,0 +1,58 @@
+From: Prabhsimran Singh <prabhsimrans@nvidia.com>
+Subject: ggml-cuda: support BF16 kernels in direct depthwise conv
+
+Allows GGML_OP_CONV_2D_DW to read BF16 filter weights directly on CUDA.
+
+Upstream: candidate.
+Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
+
+diff --git a/ggml/src/ggml-cuda/conv2d-dw.cu b/ggml/src/ggml-cuda/conv2d-dw.cu
+index db7ee6bf62077dc9ed518ad2d4d13fbe1a8f3926..572eb6bf3abb8812133c51456fac6564235a9b4b 100644
+--- a/ggml/src/ggml-cuda/conv2d-dw.cu
++++ b/ggml/src/ggml-cuda/conv2d-dw.cu
+@@ -121,7 +121,8 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const ggml_tensor * input  = dst->src[1];
+ 
+     GGML_ASSERT(input->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+-    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16);
++    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16 ||
++                kernel->type == GGML_TYPE_BF16);
+     const void *  w_d = kernel->data;
+     const float * x_d = (const float *) input->data;
+     float *       y_d = (float *) dst->data;
+@@ -153,6 +154,10 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+             conv2d_dw_kernel<float, half, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                 x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
+                 padding_x, padding_y, dilation_x, dilation_y, channels, batches);
++        } else if (kernel->type == GGML_TYPE_BF16) {
++            conv2d_dw_kernel<float, nv_bfloat16, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
++                x_d, (const nv_bfloat16 *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x,
++                stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+         } else {
+             conv2d_dw_kernel<float, float, whcn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                 x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
+@@ -163,6 +168,10 @@ void ggml_cuda_op_conv2d_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+             conv2d_dw_kernel<float, half, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                 x_d, (const half *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
+                 padding_x, padding_y, dilation_x, dilation_y, channels, batches);
++        } else if (kernel->type == GGML_TYPE_BF16) {
++            conv2d_dw_kernel<float, nv_bfloat16, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
++                x_d, (const nv_bfloat16 *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x,
++                stride_y, padding_x, padding_y, dilation_x, dilation_y, channels, batches);
+         } else {
+             conv2d_dw_kernel<float, float, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
+                 x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 87156e24e07da5fe56bdfd464839ce26118bbaed..fd40686d8da7ae6e78a41209e3be82571b711ec8 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5805,7 +5805,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_CONV_2D:
+             return (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]));
+         case GGML_OP_CONV_2D_DW:
+-            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
++            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 ||
++                    op->src[0]->type == GGML_TYPE_BF16) &&
+                    op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+         case GGML_OP_CONV_TRANSPOSE_2D:
+         case GGML_OP_POOL_1D:

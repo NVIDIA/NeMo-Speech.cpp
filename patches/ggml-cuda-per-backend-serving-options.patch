@@ -54,10 +54,10 @@ index a8bbc07b63d7057a54c7a01a7470e8f8a447b904..b7bcc820beb85dcb695398eaa2eac0e9
      // The structural signature separates batch shapes and graph topologies even
      // when a freed host tensor arena is recycled at the same first-node address.
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 414b2bdf5a63890f3d7bc46cadc398deab2ccad1..acb4b7236120d2273b92cb1bd55178fc69d04cd0 100644
+index fd40686d8da7ae6e78a41209e3be82571b711ec8..165e5c7ae341cc6bc4578302ab012aa8a96bfe64 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -5435,6 +5435,23 @@ void ggml_backend_cuda_set_graphs_enabled(ggml_backend_t backend, bool enabled)
+@@ -5137,6 +5137,23 @@ void ggml_backend_cuda_set_graphs_enabled(ggml_backend_t backend, bool enabled)
      cuda_ctx->graphs_enabled = enabled;
  }
  
@@ -81,7 +81,7 @@ index 414b2bdf5a63890f3d7bc46cadc398deab2ccad1..acb4b7236120d2273b92cb1bd55178fc
  void * ggml_backend_cuda_get_graph_template(
      ggml_backend_t backend, const struct ggml_cgraph * cgraph) {
      if (!ggml_backend_is_cuda(backend) || cgraph == nullptr) {
-@@ -6365,6 +6382,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -6067,6 +6084,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_get_features") == 0) {
          return (void *)ggml_backend_cuda_get_features;
      }

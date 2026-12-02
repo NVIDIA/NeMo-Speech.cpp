@@ -119,7 +119,7 @@ index 0000000000000000000000000000000000000000..1ddca5296b2ee84e4162b0cbe0790346
 +void ggml_cuda_thin_f32_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
 +                             ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 50fdc43010a76e5e2371da4d1858fa6be0762e0e..d9389497443d8c2a3c9b7ac101bcb1b004709288 100644
+index 90ff69961259eaaeec5ea37d053f64e722b2bd73..1ae60b2ba4a5008f0d6472106838f176e607fb87 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -9,6 +9,7 @@
@@ -130,7 +130,7 @@ index 50fdc43010a76e5e2371da4d1858fa6be0762e0e..d9389497443d8c2a3c9b7ac101bcb1b0
  #include "ggml-cuda/argsort.cuh"
  #include "ggml-cuda/binbcast.cuh"
  #include "ggml-cuda/clamp.cuh"
-@@ -1935,6 +1936,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -1876,6 +1877,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          ggml_cuda_mul_mat_skinny_q8(ctx, src0, src1, dst);
          return;
      }
