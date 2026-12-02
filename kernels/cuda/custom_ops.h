@@ -45,6 +45,7 @@ static_assert(sizeof(Conv1dFusedParams) <= 52, "Conv1dFusedParams exceeds inline
 
 // Idempotent registration of all NeMo-Speech CUDA custom ops and graph-fusion passes.
 // Safe to call from any thread; no-op when CUDA custom kernels are not compiled in.
+// The registration is removed when the library that holds this code is unloaded.
 void register_cuda_ops();
 
 // Fused multi-head attention with relative-position (Transformer-XL) terms.

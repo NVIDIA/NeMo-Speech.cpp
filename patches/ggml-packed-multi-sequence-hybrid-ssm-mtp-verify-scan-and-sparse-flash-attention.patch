@@ -941,7 +941,7 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
          ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
          return;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d1690d9ba229968e75fd7bf65b8dded14eec2644..98b19b635f05d6772811e57f73158a998dc24fed 100644
+index 68ac5b7177d3e1cc448e5e58eaa961f162bbd215..2b879819b34dcb48a0773b2dec6a59516aaef699 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -9,10 +9,12 @@
@@ -970,7 +970,7 @@ index d1690d9ba229968e75fd7bf65b8dded14eec2644..98b19b635f05d6772811e57f73158a99
          case GGML_OP_SSM_CONV:
              ggml_cuda_op_ssm_conv(ctx, dst);
              break;
-@@ -7121,7 +7129,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -7126,7 +7134,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
              }
          }

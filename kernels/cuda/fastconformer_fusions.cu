@@ -322,7 +322,7 @@ try_fuse_batch_norm(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgrap
             permute->nb[0] == out->nb[1] && permute->nb[1] == out->nb[0] &&
             permute->nb[2] == out->nb[2] && permute->nb[3] == out->nb[3] &&
             ggml_is_contiguous(cont) && ggml_is_contiguous(silu) && ggml_are_same_shape(cont, silu);
-        if (transpose_ok && check_fusion_memory_ranges(cgraph, i, 9, &transpose_out_node, 1)) {
+        if (transpose_ok && ctx->check_fusion_memory_ranges(cgraph, i, 9, &transpose_out_node, 1)) {
             batch_norm_silu_transpose_f32_kernel<<<blocks, kBlockSize, 0, stream>>>(
                 static_cast<const float*>(input->data), static_cast<const float*>(mean->data),
                 static_cast<const float*>(variance->data), static_cast<const float*>(epsilon->data),
@@ -332,7 +332,7 @@ try_fuse_batch_norm(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgrap
         }
     }
 
-    if (check_fusion_memory_ranges(cgraph, i, 6, &out_node, 1)) {
+    if (ctx->check_fusion_memory_ranges(cgraph, i, 6, &out_node, 1)) {
         batch_norm_f32_kernel<<<blocks, kBlockSize, 0, stream>>>(
             static_cast<const float*>(input->data), static_cast<const float*>(mean->data),
             static_cast<const float*>(variance->data), static_cast<const float*>(epsilon->data),

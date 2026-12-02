@@ -93,48 +93,6 @@ cuda_cast<nv_bfloat16, float>(float x) {
     return __float2bfloat16(x);
 }
 
-inline bool
-check_fusion_memory_ranges(
-    const struct ggml_cgraph* cgraph, int node_idx, int node_count, const int* out_nodes,
-    int out_count) {
-    auto nodes_overlap = [](const ggml_tensor* a, const ggml_tensor* b) {
-        const int64_t a_start = reinterpret_cast<int64_t>(a->data);
-        const int64_t a_end =
-            a_start + ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(a->buffer), a);
-        const int64_t b_start = reinterpret_cast<int64_t>(b->data);
-        const int64_t b_end =
-            b_start + ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(b->buffer), b);
-        return (b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end);
-    };
-
-    ggml_cgraph* cg = const_cast<ggml_cgraph*>(cgraph);
-    for (int i = 0; i < out_count; ++i) {
-        const ggml_tensor* dst = ggml_graph_node(cg, out_nodes[i]);
-        for (int j = node_idx; j < node_idx + node_count; ++j) {
-            const ggml_tensor* node_j = ggml_graph_node(cg, j);
-            for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
-                const ggml_tensor* src = node_j->src[src_idx];
-                if (!src || src->op == GGML_OP_NONE) {
-                    continue;
-                }
-                if (nodes_overlap(dst, src)) {
-                    bool found = false;
-                    for (int k = node_idx; k < j; ++k) {
-                        if (src == ggml_graph_node(cg, k)) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    return true;
-}
-
 // Forward declarations for registration in registry.cu.
 bool fused_attention_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);

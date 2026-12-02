@@ -10,7 +10,7 @@ and diverges between B=1 and B=4 GEMM heuristics.
 Upstream: candidate (needs ggml-cuda maintainers' review for honoring GGML_PREC_F32 via CUBLAS_COMPUTE_32F_PEDANTIC on cuBLAS GEMMs)
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2e268569992c0b1f6516ecbab6ff3c04879870c6..8473edacc4cfd8f85fc98a2b186726735d99c85b 100644
+index 6fb0a5783cfb1829462ab7f4514bd2f2c4f54b91..f4f5ac471ecdcd1e3428aced7bebb2c83676a9f6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2052,10 +2052,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const

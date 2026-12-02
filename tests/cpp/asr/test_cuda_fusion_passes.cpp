@@ -8,6 +8,8 @@
 //   - SiLU -> F16 / BF16 cast epilogue
 //   - LayerNorm + gamma + beta -> BF16 cast epilogue (and tuned ncols=768 F32)
 //   - VoiceChat bias + BF16-round (+ optional ReLU) epilogue
+// and for the registry itself: a second registration of a pass id takes over when the first is
+// removed, as when one of two libraries that link the kernels is unloaded.
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +18,7 @@
 #include <vector>
 
 #include "ggml-backend.h"
+#include "ggml-cuda.h"
 #include "ggml.h"
 #include "kernels/cuda/custom_ops.h"
 
@@ -277,6 +280,67 @@ test_voicechat_bias_round_bf16(ggml_backend_t backend, bool with_relu) {
     return check_close(with_relu ? "bias_round_bf16_relu" : "bias_round_bf16", got, ref, 1e-6f);
 }
 
+int g_first_calls = 0;
+int g_second_calls = 0;
+
+int
+count_first(const ggml_cuda_custom_op_ctx*, ggml_cgraph*, int) {
+    ++g_first_calls;
+    return 0;
+}
+
+int
+count_second(const ggml_cuda_custom_op_ctx*, ggml_cgraph*, int) {
+    ++g_second_calls;
+    return 0;
+}
+
+// Computes a one-node graph. Each call uses another size, so no CUDA graph is replayed and the
+// fusion passes run.
+void
+compute_sqr(ggml_backend_t backend, int64_t n) {
+    ggml_init_params p{ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true};
+    ggml_context* ctx = ggml_init(p);
+    ggml_tensor* x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+    ggml_tensor* out = ggml_sqr(ctx, x);
+    ggml_cgraph* graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    const std::vector<float> hx(static_cast<size_t>(n), 1.0f);
+    ggml_backend_tensor_set(x, hx.data(), 0, hx.size() * sizeof(float));
+    g_first_calls = 0;
+    g_second_calls = 0;
+    ggml_backend_graph_compute(backend, graph);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
+bool
+test_registry_takeover(ggml_backend_t backend) {
+    constexpr uint32_t kTestPass = 0x7E570001u;
+    bool ok = ggml_cuda_register_fusion_pass(kTestPass, count_first) &&
+              ggml_cuda_register_fusion_pass(kTestPass, count_second) &&
+              ggml_cuda_register_fusion_pass(kTestPass, count_first);
+
+    compute_sqr(backend, 16);
+    ok = ok && g_first_calls > 0 && g_second_calls == 0;
+
+    ggml_cuda_unregister_fusion_pass(kTestPass, count_first);
+    compute_sqr(backend, 17);
+    ok = ok && g_first_calls == 0 && g_second_calls > 0;
+
+    ggml_cuda_unregister_fusion_pass(kTestPass, count_second);
+    compute_sqr(backend, 18);
+    ok = ok && g_first_calls == 0 && g_second_calls == 0;
+
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [registry_takeover]\n");
+        return false;
+    }
+    std::printf("OK [registry_takeover]\n");
+    return true;
+}
+
 }  // namespace
 
 int
@@ -295,6 +359,7 @@ main() {
     ok = test_norm_mul_add_cast(backend) && ok;
     ok = test_voicechat_bias_round_bf16(backend, false) && ok;
     ok = test_voicechat_bias_round_bf16(backend, true) && ok;
+    ok = test_registry_takeover(backend) && ok;
 
     ggml_backend_free(backend);
     return ok ? 0 : 1;

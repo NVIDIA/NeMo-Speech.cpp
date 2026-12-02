@@ -134,7 +134,7 @@ index 0000000000000000000000000000000000000000..9a7620630606f5b94132bfe00762f53e
 +
 +void ggml_cuda_op_dflash_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 98b19b635f05d6772811e57f73158a998dc24fed..2e268569992c0b1f6516ecbab6ff3c04879870c6 100644
+index 2b879819b34dcb48a0773b2dec6a59516aaef699..6fb0a5783cfb1829462ab7f4514bd2f2c4f54b91 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -62,6 +62,7 @@
@@ -155,7 +155,7 @@ index 98b19b635f05d6772811e57f73158a998dc24fed..2e268569992c0b1f6516ecbab6ff3c04
          case GGML_OP_BUILD_KQ_MASK:
              ggml_cuda_op_build_kq_mask(ctx, dst);
              break;
-@@ -7131,6 +7135,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -7136,6 +7140,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          }
          case GGML_OP_BUILD_KQ_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;

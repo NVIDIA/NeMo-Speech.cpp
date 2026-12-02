@@ -5,8 +5,9 @@ Consolidates NeMo's permanent ggml-cuda backend extension hooks and
 serving runtime controls into one cohesive patch:
 
 - Custom op and graph-fusion extension hooks: ggml_custom_op_ext(),
-  ggml_cuda_register_custom_op(), and ggml_cuda_register_fusion_pass()
-  (isolated in nemo-hooks.cu with 11 hook lines in ggml-cuda.cu).
+  ggml_cuda_register_custom_op() and ggml_cuda_register_fusion_pass(), with
+  their unregister calls for libraries that are unloaded. The registry is in
+  nemo-hooks.cu; ggml-cuda.cu holds only the call sites.
 - Backend stream and CUDA graph controls: get_stream, set_stream_priority,
   set_graphs_enabled, and graph capture/replay accessors.
 - Per-backend serving options (CUDA graph / serving overrides).
@@ -19,7 +20,7 @@ Co-authored-by: anand-nv <105917641+anand-nv@users.noreply.github.com>
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..1e34d6bf69e188d62c3a38f69927ebee0150c411 100644
+index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..3dfb52d4b3037d9b3a27c62219a7a8434ce6a2c5 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
 @@ -24,6 +24,36 @@ GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
@@ -59,7 +60,7 @@ index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..1e34d6bf69e188d62c3a38f69927ebee
  // device buffer
  GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
  
-@@ -42,6 +72,41 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
+@@ -42,6 +72,56 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
  
  GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
  
@@ -79,6 +80,10 @@ index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..1e34d6bf69e188d62c3a38f69927ebee
 +    bool    (*can_fuse)(const struct ggml_cgraph * cgraph, int node_idx, const enum ggml_op * ops, int num_ops);
 +    bool    (*can_fuse_subgraph)(const struct ggml_cgraph * cgraph, int start_idx, int count,
 +                                 const enum ggml_op * ops, const int * outputs, int num_outputs);
++    // The backend's own check for a fusion of the nodes [node_idx, node_idx + node_count) that writes out_nodes:
++    // false when a write would land on memory that the fused nodes still read.
++    bool    (*check_fusion_memory_ranges)(const struct ggml_cgraph * cgraph, int node_idx, int node_count,
++                                          const int * out_nodes, int out_count);
 +};
 +
 +typedef bool (*ggml_cuda_custom_op_supports_fn)(
@@ -89,12 +94,23 @@ index 1cd81eeaebcdf4abcd46c87ba1a9a46e275aa12b..1e34d6bf69e188d62c3a38f69927ebee
 +typedef int  (*ggml_cuda_fusion_pass_fn)(
 +        const struct ggml_cuda_custom_op_ctx * ctx, struct ggml_cgraph * cgraph, int node_idx);
 +
++// Several libraries of one process can register the same id. The first registration runs, and the next one takes
++// over when it is removed. Returns false when the arguments are invalid or the table is full.
 +GGML_BACKEND_API bool ggml_cuda_register_custom_op(
 +        uint32_t                         op_id,
 +        ggml_cuda_custom_op_supports_fn  supports_fn,
 +        ggml_cuda_custom_op_compute_fn   compute_fn);
 +
 +GGML_BACKEND_API bool ggml_cuda_register_fusion_pass(
++        uint32_t                  pass_id,
++        ggml_cuda_fusion_pass_fn  pass_fn);
++
++// Remove a registration before its functions are unloaded. Returns once no thread is inside them.
++GGML_BACKEND_API void ggml_cuda_unregister_custom_op(
++        uint32_t                         op_id,
++        ggml_cuda_custom_op_compute_fn   compute_fn);
++
++GGML_BACKEND_API void ggml_cuda_unregister_fusion_pass(
 +        uint32_t                  pass_id,
 +        ggml_cuda_fusion_pass_fn  pass_fn);
 +
@@ -194,7 +210,7 @@ index d05ec3213fb2b5fe56f976db95a2d31807ba0ef3..ee71569b4bb9e4e8958adc0a1f1b8813
          return streams[device][stream];
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..d1690d9ba229968e75fd7bf65b8dded14eec2644 100644
+index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f162bbd215 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -34,6 +34,7 @@
@@ -366,10 +382,15 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..d1690d9ba229968e75fd7bf65b8dded1
  #else
      const bool use_cuda_graph = false;
      GGML_UNUSED(cuda_ctx);
-@@ -6306,6 +6400,76 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
+@@ -6306,6 +6400,81 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
      return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
  }
  
++bool ggml_cuda_hook_check_fusion_memory_ranges(
++        const struct ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes, int out_count) {
++    return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, node_count, out_nodes, out_count);
++}
++
 +void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
 +    if (!ggml_backend_is_cuda(backend)) {
 +        return nullptr;
@@ -443,7 +464,7 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..d1690d9ba229968e75fd7bf65b8dded1
  int ggml_backend_cuda_get_device_count() {
      return ggml_cuda_info().device_count;
  }
-@@ -7051,6 +7215,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -7051,6 +7220,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  op->type == GGML_TYPE_F32;
          case GGML_OP_FLASH_ATTN_EXT:
              return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
@@ -452,7 +473,7 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..d1690d9ba229968e75fd7bf65b8dded1
          case GGML_OP_CROSS_ENTROPY_LOSS:
          case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
          case GGML_OP_OPT_STEP_ADAMW:
-@@ -7273,6 +7439,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -7273,6 +7444,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_get_features") == 0) {
          return (void *)ggml_backend_cuda_get_features;
      }
@@ -495,10 +516,10 @@ index 873f587ba54918006ce1d50fe7e36f9f3df0e2a1..d6bcd8b7ce57f20d0fda88bdc2c52715
          void *   node_src_data_ptrs[GGML_MAX_SRC];
 diff --git a/ggml/src/ggml-cuda/nemo-hooks.cu b/ggml/src/ggml-cuda/nemo-hooks.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bfd5ae5942
+index 0000000000000000000000000000000000000000..b9db6a673ad97ab2d0ec1caebcd20b1b80f77306
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/nemo-hooks.cu
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,244 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#include "nemo-hooks.cuh"
@@ -509,6 +530,7 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +#include <atomic>
 +#include <cstdlib>
 +#include <mutex>
++#include <shared_mutex>
 +
 +namespace {
 +
@@ -524,57 +546,82 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +struct FusionPassEntry {
 +    uint32_t                 pass_id;
 +    ggml_cuda_fusion_pass_fn pass_fn;
++    bool                     active; // the first entry with this pass_id
 +};
 +
-+std::mutex       g_registry_mutex;
-+CustomOpEntry    g_custom_ops[kMaxCustomOps];
-+std::atomic<int> g_custom_op_count{0};
++// The kernels are linked statically into each library that uses them, so several libraries of one process can
++// register the same id. Every registration is kept, in order, and the first one of an id runs. A library removes
++// its entries when it is unloaded, and the next registration of the id takes over.
++//
++// Calls into the registered functions hold the mutex shared, so that an unregister waits for them: once it
++// returns, no thread is inside the function that goes away.
++struct Registry {
++    std::shared_mutex mutex;
++    CustomOpEntry     custom_ops[kMaxCustomOps];
++    int               n_custom_ops = 0;
++    FusionPassEntry   fusion_passes[kMaxFusionPasses];
++    std::atomic<int>  n_fusion_passes{0};
++};
 +
-+FusionPassEntry  g_fusion_passes[kMaxFusionPasses];
-+std::atomic<int> g_fusion_pass_count{0};
++}  // namespace
 +
-+void * pool_alloc_cb(void * pool, size_t bytes, size_t * actual_size) {
++// Never destroyed: libraries unregister from their static destructors, which can run after this file's.
++static Registry & registry() {
++    static Registry * r = new Registry();
++    return *r;
++}
++
++static void refresh_active_fusion_passes(Registry & r, int n) {
++    for (int i = 0; i < n; ++i) {
++        bool first = true;
++        for (int j = 0; j < i && first; ++j) {
++            first = r.fusion_passes[j].pass_id != r.fusion_passes[i].pass_id;
++        }
++        r.fusion_passes[i].active = first;
++    }
++}
++
++static void * pool_alloc_cb(void * pool, size_t bytes, size_t * actual_size) {
 +    return static_cast<ggml_cuda_pool *>(pool)->alloc(bytes, actual_size);
 +}
 +
-+void pool_free_cb(void * pool, void * ptr, size_t size) {
++static void pool_free_cb(void * pool, void * ptr, size_t size) {
 +    static_cast<ggml_cuda_pool *>(pool)->free(ptr, size);
 +}
 +
-+int32_t node_use_count_cb(const struct ggml_cgraph * cgraph, int node_idx) {
++static int32_t node_use_count_cb(const struct ggml_cgraph * cgraph, int node_idx) {
 +    return ggml_node_get_use_count(cgraph, node_idx);
 +}
 +
-+bool can_fuse_cb(const struct ggml_cgraph * cgraph, int node_idx, const enum ggml_op * ops, int num_ops) {
++static bool can_fuse_cb(const struct ggml_cgraph * cgraph, int node_idx, const enum ggml_op * ops, int num_ops) {
 +    return ggml_can_fuse(cgraph, node_idx, ops, num_ops);
 +}
 +
-+bool can_fuse_subgraph_cb(
++static bool can_fuse_subgraph_cb(
 +        const struct ggml_cgraph * cgraph, int start_idx, int count,
 +        const enum ggml_op * ops, const int * outputs, int num_outputs) {
 +    return ggml_can_fuse_subgraph(cgraph, start_idx, count, ops, outputs, num_outputs);
 +}
 +
-+ggml_cuda_custom_op_ctx make_custom_op_ctx(ggml_backend_cuda_context & ctx) {
++static ggml_cuda_custom_op_ctx make_custom_op_ctx(ggml_backend_cuda_context & ctx) {
 +    const auto & dev = ggml_cuda_info().devices[ctx.device];
 +    ggml_cuda_custom_op_ctx out{};
-+    out.device                = ctx.device;
-+    out.cc                    = dev.cc;
-+    out.highest_compiled_arch = ggml_cuda_highest_compiled_arch(dev.cc);
-+    out.warp_size             = dev.warp_size;
-+    out.nsm                   = dev.nsm;
-+    out.smpb                  = dev.smpb;
-+    out.stream                = static_cast<void *>(ctx.stream());
-+    out.pool                  = static_cast<void *>(&ctx.pool());
-+    out.pool_alloc            = pool_alloc_cb;
-+    out.pool_free             = pool_free_cb;
-+    out.node_use_count        = node_use_count_cb;
-+    out.can_fuse              = can_fuse_cb;
-+    out.can_fuse_subgraph     = can_fuse_subgraph_cb;
++    out.device                     = ctx.device;
++    out.cc                         = dev.cc;
++    out.highest_compiled_arch      = ggml_cuda_highest_compiled_arch(dev.cc);
++    out.warp_size                  = dev.warp_size;
++    out.nsm                        = dev.nsm;
++    out.smpb                       = dev.smpb;
++    out.stream                     = static_cast<void *>(ctx.stream());
++    out.pool                       = static_cast<void *>(&ctx.pool());
++    out.pool_alloc                 = pool_alloc_cb;
++    out.pool_free                  = pool_free_cb;
++    out.node_use_count             = node_use_count_cb;
++    out.can_fuse                   = can_fuse_cb;
++    out.can_fuse_subgraph          = can_fuse_subgraph_cb;
++    out.check_fusion_memory_ranges = ggml_cuda_hook_check_fusion_memory_ranges;
 +    return out;
 +}
-+
-+}  // namespace
 +
 +extern "C" {
 +
@@ -585,19 +632,34 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +    if (op_id == 0 || supports_fn == nullptr || compute_fn == nullptr) {
 +        return false;
 +    }
-+    std::lock_guard<std::mutex> lock(g_registry_mutex);
-+    const int n = g_custom_op_count.load(std::memory_order_relaxed);
-+    for (int i = 0; i < n; ++i) {
-+        if (g_custom_ops[i].op_id == op_id) {
++    Registry & r = registry();
++    std::unique_lock<std::shared_mutex> lock(r.mutex);
++    for (int i = 0; i < r.n_custom_ops; ++i) {
++        const CustomOpEntry & e = r.custom_ops[i];
++        if (e.op_id == op_id && e.supports_fn == supports_fn && e.compute_fn == compute_fn) {
 +            return true;  // idempotent
 +        }
 +    }
-+    if (n >= kMaxCustomOps) {
++    if (r.n_custom_ops >= kMaxCustomOps) {
 +        return false;
 +    }
-+    g_custom_ops[n] = { op_id, supports_fn, compute_fn };
-+    g_custom_op_count.store(n + 1, std::memory_order_release);
++    r.custom_ops[r.n_custom_ops++] = { op_id, supports_fn, compute_fn };
 +    return true;
++}
++
++void ggml_cuda_unregister_custom_op(
++        uint32_t                       op_id,
++        ggml_cuda_custom_op_compute_fn compute_fn) {
++    Registry & r = registry();
++    std::unique_lock<std::shared_mutex> lock(r.mutex);
++    int n = 0;
++    for (int i = 0; i < r.n_custom_ops; ++i) {
++        const CustomOpEntry e = r.custom_ops[i];
++        if (e.op_id != op_id || e.compute_fn != compute_fn) {
++            r.custom_ops[n++] = e;
++        }
++    }
++    r.n_custom_ops = n;
 +}
 +
 +bool ggml_cuda_register_fusion_pass(
@@ -606,19 +668,38 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +    if (pass_id == 0 || pass_fn == nullptr) {
 +        return false;
 +    }
-+    std::lock_guard<std::mutex> lock(g_registry_mutex);
-+    const int n = g_fusion_pass_count.load(std::memory_order_relaxed);
++    Registry & r = registry();
++    std::unique_lock<std::shared_mutex> lock(r.mutex);
++    const int n = r.n_fusion_passes.load(std::memory_order_relaxed);
 +    for (int i = 0; i < n; ++i) {
-+        if (g_fusion_passes[i].pass_id == pass_id) {
++        if (r.fusion_passes[i].pass_id == pass_id && r.fusion_passes[i].pass_fn == pass_fn) {
 +            return true;  // idempotent
 +        }
 +    }
 +    if (n >= kMaxFusionPasses) {
 +        return false;
 +    }
-+    g_fusion_passes[n] = { pass_id, pass_fn };
-+    g_fusion_pass_count.store(n + 1, std::memory_order_release);
++    r.fusion_passes[n] = { pass_id, pass_fn, false };
++    refresh_active_fusion_passes(r, n + 1);
++    r.n_fusion_passes.store(n + 1, std::memory_order_relaxed);
 +    return true;
++}
++
++void ggml_cuda_unregister_fusion_pass(
++        uint32_t                 pass_id,
++        ggml_cuda_fusion_pass_fn pass_fn) {
++    Registry & r = registry();
++    std::unique_lock<std::shared_mutex> lock(r.mutex);
++    const int count = r.n_fusion_passes.load(std::memory_order_relaxed);
++    int n = 0;
++    for (int i = 0; i < count; ++i) {
++        const FusionPassEntry e = r.fusion_passes[i];
++        if (e.pass_id != pass_id || e.pass_fn != pass_fn) {
++            r.fusion_passes[n++] = e;
++        }
++    }
++    refresh_active_fusion_passes(r, n);
++    r.n_fusion_passes.store(n, std::memory_order_relaxed);
 +}
 +
 +}  // extern "C"
@@ -628,11 +709,12 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +    if (op_id == 0) {
 +        return false;
 +    }
-+    const int n = g_custom_op_count.load(std::memory_order_acquire);
-+    for (int i = 0; i < n; ++i) {
-+        if (g_custom_ops[i].op_id == op_id) {
++    Registry & r = registry();
++    std::shared_lock<std::shared_mutex> lock(r.mutex);
++    for (int i = 0; i < r.n_custom_ops; ++i) {
++        if (r.custom_ops[i].op_id == op_id) {
 +            const int cc = ggml_cuda_info().devices[device].cc;
-+            return g_custom_ops[i].supports_fn(op, device, cc, ggml_cuda_highest_compiled_arch(cc));
++            return r.custom_ops[i].supports_fn(op, device, cc, ggml_cuda_highest_compiled_arch(cc));
 +        }
 +    }
 +    return false;
@@ -641,11 +723,12 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +void ggml_cuda_custom_op_compute(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
 +    const uint32_t op_id = ggml_custom_op_ext_id(dst);
 +    GGML_ASSERT(op_id != 0 && "ggml-cuda: unregistered GGML_OP_CUSTOM");
-+    const int n = g_custom_op_count.load(std::memory_order_acquire);
-+    for (int i = 0; i < n; ++i) {
-+        if (g_custom_ops[i].op_id == op_id) {
++    Registry & r = registry();
++    std::shared_lock<std::shared_mutex> lock(r.mutex);
++    for (int i = 0; i < r.n_custom_ops; ++i) {
++        if (r.custom_ops[i].op_id == op_id) {
 +            const ggml_cuda_custom_op_ctx op_ctx = make_custom_op_ctx(ctx);
-+            g_custom_ops[i].compute_fn(&op_ctx, dst);
++            r.custom_ops[i].compute_fn(&op_ctx, dst);
 +            return;
 +        }
 +    }
@@ -660,13 +743,21 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +    if (disable_fusion) {
 +        return 0;
 +    }
-+    const int n = g_fusion_pass_count.load(std::memory_order_acquire);
++    Registry & r = registry();
++    if (r.n_fusion_passes.load(std::memory_order_relaxed) == 0) {
++        return 0;
++    }
++    std::shared_lock<std::shared_mutex> lock(r.mutex);
++    const int n = r.n_fusion_passes.load(std::memory_order_relaxed);
 +    if (n == 0) {
 +        return 0;
 +    }
 +    const ggml_cuda_custom_op_ctx op_ctx = make_custom_op_ctx(*ctx);
 +    for (int i = 0; i < n; ++i) {
-+        const int consumed = g_fusion_passes[i].pass_fn(&op_ctx, cgraph, node_idx);
++        if (!r.fusion_passes[i].active) {
++            continue;
++        }
++        const int consumed = r.fusion_passes[i].pass_fn(&op_ctx, cgraph, node_idx);
 +        if (consumed > 0) {
 +            return consumed;
 +        }
@@ -675,10 +766,10 @@ index 0000000000000000000000000000000000000000..4f615c2030c54e9658161a57d67ac7bf
 +}
 diff --git a/ggml/src/ggml-cuda/nemo-hooks.cuh b/ggml/src/ggml-cuda/nemo-hooks.cuh
 new file mode 100644
-index 0000000000000000000000000000000000000000..05c4766405d8474148a39cf641ba4f79109ff143
+index 0000000000000000000000000000000000000000..8ec763710524ea6831b76f4b36c768fbf5981523
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/nemo-hooks.cuh
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,13 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
@@ -688,6 +779,10 @@ index 0000000000000000000000000000000000000000..05c4766405d8474148a39cf641ba4f79
 +bool ggml_cuda_custom_op_supports(int device, const struct ggml_tensor * op);
 +void ggml_cuda_custom_op_compute(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
 +int  ggml_cuda_try_registered_fusions(ggml_backend_cuda_context * ctx, struct ggml_cgraph * cgraph, int node_idx);
++
++// ggml-cuda.cu: ggml_cuda_check_fusion_memory_ranges for the registered fusion passes
++bool ggml_cuda_hook_check_fusion_memory_ranges(
++        const struct ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes, int out_count);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
 index f6e99e29d36ca17693d66c9adf7cd74156c5164d..89e92c521cf01917a6f4e43ce43169d4882648a9 100644
 --- a/ggml/src/ggml.c

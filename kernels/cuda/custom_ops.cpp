@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "custom_ops.h"
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -9,13 +10,36 @@ namespace nemo_speech::kernels {
 
 #if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
 void register_cuda_ops_impl();
+void unregister_cuda_ops_impl();
+
+namespace {
+
+// These kernels are linked statically, so each library that uses them registers its own copy with
+// ggml-cuda. Remove the copy when its library is unloaded: ggml-cuda can stay loaded for another
+// library, and must not call into code that is gone.
+struct Registration {
+    std::once_flag once;
+    std::atomic<bool> done{false};
+
+    ~Registration() {
+        if (done.load()) {
+            unregister_cuda_ops_impl();
+        }
+    }
+};
+
+Registration g_registration;
+
+}  // namespace
 #endif
 
 void
 register_cuda_ops() {
 #if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
-    static std::once_flag once;
-    std::call_once(once, []() { register_cuda_ops_impl(); });
+    std::call_once(g_registration.once, []() {
+        register_cuda_ops_impl();
+        g_registration.done.store(true);
+    });
 #endif
 }
 

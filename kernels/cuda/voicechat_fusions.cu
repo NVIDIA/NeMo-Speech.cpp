@@ -142,7 +142,7 @@ try_fuse_bias_round_bf16(
 
     const int n_nodes = round_with_relu ? 4 : 3;
     const int output_index = i + n_nodes - 1;
-    if (eligible && check_fusion_memory_ranges(cgraph, i, n_nodes, &output_index, 1)) {
+    if (eligible && ctx->check_fusion_memory_ranges(cgraph, i, n_nodes, &output_index, 1)) {
         launch_f32_add_bias_round_bf16_to_f32(
             activation, bias, output_node, round_with_relu, static_cast<cudaStream_t>(ctx->stream));
         return n_nodes;
