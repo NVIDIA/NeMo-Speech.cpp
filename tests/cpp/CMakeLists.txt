@@ -129,6 +129,28 @@ if(TARGET nemo_speech_cli)
                         $<TARGET_FILE:nemo_speech_cli>)
             set_tests_properties(cli_install_windows PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
         endif()
+        # Speech-LLM with real weights: concurrent requests keep their own transcripts.
+        # Registered when the environment names a decoder GGUF (or model index alias)
+        # and a directory of WAV clips with different content at configure time.
+        if(NEMO_SPEECH_BUILD_SPEECHLM AND
+           DEFINED ENV{NEMO_SPEECH_TEST_SALM_MODEL} AND
+           DEFINED ENV{NEMO_SPEECH_TEST_SALM_AUDIO_DIR})
+            set(salm_concurrency_args
+                --cli $<TARGET_FILE:nemo_speech_cli>
+                --model $ENV{NEMO_SPEECH_TEST_SALM_MODEL}
+                --audio-dir $ENV{NEMO_SPEECH_TEST_SALM_AUDIO_DIR})
+            if(DEFINED ENV{NEMO_SPEECH_TEST_SALM_ENCODER} AND
+               NOT "$ENV{NEMO_SPEECH_TEST_SALM_ENCODER}" STREQUAL "")
+                list(APPEND salm_concurrency_args
+                    --encoder $ENV{NEMO_SPEECH_TEST_SALM_ENCODER})
+            endif()
+            add_test(
+                NAME salm_concurrency
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_SOURCE_DIR}/tests/ci/salm_concurrency_check.py
+                        ${salm_concurrency_args})
+            set_tests_properties(salm_concurrency PROPERTIES TIMEOUT 1800)
+        endif()
         if(NEMO_SPEECH_BUILD_HTTP AND NEMO_SPEECH_BUILD_ASR AND
            DEFINED ENV{NEMO_SPEECH_TEST_ASR_MODEL} AND
            DEFINED ENV{NEMO_SPEECH_TEST_AUDIO})

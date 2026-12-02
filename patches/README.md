@@ -132,8 +132,19 @@ during `rebase`; `export` lists what was removed. Aim to update on each
 bi-weekly release (or at least monthly): the longer the pin sits, the more the
 series conflicts.
 
-A clean rebase can still change behavior: when upstream narrows a backend's
-`supports_op`, a patched op silently falls back to the CPU. After an update, run
-`test-backend-ops` and
+A clean rebase can still change behavior, and the unit tests do not see it:
+
+- When upstream narrows a backend's `supports_op`, a patched op, or a node that
+  first-party code builds, silently falls back to the CPU.
+- When upstream gives a meaning to an op's source slot or parameter that a patch
+  also uses, the kernel reads the patch's data as its own.
+
+After an update, run `test-backend-ops` and
 [`check_backend_coverage`](../docs/development/diagnostics.md#backend-coverage),
-and compare outputs against the previous pin.
+and run the models with real weights and compare outputs against the previous
+pin. For the speech-LLM path,
+[`tests/ci/salm_concurrency_check.py`](../tests/ci/salm_concurrency_check.py)
+transcribes different clips one at a time and several at once in each decoder
+configuration; `ctest` registers it as `salm_concurrency` when
+`NEMO_SPEECH_TEST_SALM_MODEL` and `NEMO_SPEECH_TEST_SALM_AUDIO_DIR` are set at
+configure time.
