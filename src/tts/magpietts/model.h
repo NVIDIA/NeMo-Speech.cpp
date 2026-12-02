@@ -429,8 +429,7 @@ const char* magpietts_uma_mode_name(magpietts_uma_mode mode);
 bool parse_uma_mode(const std::string& value, magpietts_uma_mode& mode);
 
 bool magpietts_backend_is_cuda(ggml_backend_t backend);
-// ggml_fused_attn_cached comes from the "fused attention op" patch in patches/ and has a CUDA
-// kernel only.
+// fused_attn_cached is a custom op from kernels/cuda (custom_ops.h) and has a CUDA kernel only.
 bool magpietts_fused_cached_attention_available(ggml_backend_t backend);
 
 std::vector<int32_t> parse_token_list(const std::string& text);
