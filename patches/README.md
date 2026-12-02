@@ -101,14 +101,28 @@ conflicts there on purpose: keep both lines in the order that applies, then run
 
 ## Updating llama.cpp
 
+We track `ggml-org/llama.cpp`'s bi-weekly stable releases (`vX.Y.Z` tags).
+
 ```sh
-scripts/llama-patches.sh rebase <commit or tag>   # pins the submodule there
-# resolve conflicts with git in .deps/llama.cpp-patches, build, test
+scripts/llama-patches.sh dry-run                  # preview conflicts against latest vX.Y.Z release
+scripts/llama-patches.sh dry-run master           # or preview against upstream master
+scripts/llama-patches.sh rebase                   # pins llama.cpp to latest vX.Y.Z release (or pass <ref>)
+# resolve conflicts in .deps/llama.cpp-patches (uses zdiff3 markers), build, test
 scripts/llama-patches.sh export
+scripts/llama-patches.sh done
 ```
 
-Patches that upstream has absorbed become empty and are dropped; `export` lists
-what was removed. Update at least monthly: the longer the pin sits, the more the
+To inspect an in-progress rebase or roll it back cleanly (removing the scratch
+worktree and restoring `llama.cpp` to `HEAD`'s pin):
+
+```sh
+scripts/llama-patches.sh status
+scripts/llama-patches.sh abort
+```
+
+Patches that upstream has absorbed become empty and are dropped automatically
+during `rebase`; `export` lists what was removed. Aim to update on each
+bi-weekly release (or at least monthly): the longer the pin sits, the more the
 series conflicts.
 
 A clean rebase can still change behavior: when upstream narrows a backend's
