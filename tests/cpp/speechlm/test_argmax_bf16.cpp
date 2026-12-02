@@ -7,6 +7,7 @@
 // rounding placed so that a plain argmax, or an argmax that does not take the lowest index, gives
 // another column. Runs on the CPU backend and on the GPU backend when there is one that supports
 // the op (CUDA; Vulkan and Metal reject it, so the scheduler runs it on the CPU there).
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -23,7 +24,7 @@ namespace {
 using nemo_speech::speechlm::policy::greedy_pick;
 
 // rows x cols logits in [100, 230) (BF16 steps of 0.5 and 1), then per row a group of columns
-// that round to the same largest value
+// that round to the same largest value; the last row is fully masked
 std::vector<float>
 make_rows(int64_t cols, int64_t rows) {
     std::vector<float> x((size_t)(cols * rows));
@@ -35,6 +36,10 @@ make_rows(int64_t cols, int64_t rows) {
     const float inf = std::numeric_limits<float>::infinity();
     for (int64_t r = 0; r < rows; ++r) {
         float* row = x.data() + r * cols;
+        if (r == rows - 1) {  // fully masked: equal values, so column 0
+            std::fill(row, row + cols, -inf);
+            continue;
+        }
         const int64_t lo = (7 + 13 * r) % cols, mid = cols / 2 + r, hi = cols - 1 - r;
         switch (r % 4) {
             case 0:  // the largest logit is the highest column; all three round to 250
@@ -113,7 +118,7 @@ main() {
     int failures = 0;
     const int64_t widths[] = {131072, 4097, 1000, 70, 3};  // the vocabulary, and under one block
     for (int64_t cols : widths) {
-        const int64_t rows = cols >= 70 ? 9 : 2;
+        const int64_t rows = cols >= 70 ? 10 : 3;  // the last one fully masked
         const std::vector<float> x = make_rows(cols, rows);
         std::vector<int32_t> want((size_t)rows);
         for (int64_t r = 0; r < rows; ++r)

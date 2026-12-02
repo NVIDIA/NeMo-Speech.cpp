@@ -46,8 +46,9 @@ require_model_directory(const std::string& path, const std::string& description)
 
 fs::path
 resolve_model_file(
-    const std::string& reference, const std::string& role, const std::string& description) {
-    return resolve_indexed_model_file(reference, role, description);
+    const std::string& reference, const std::string& role, const std::string& description,
+    bool with_encoder) {
+    return resolve_indexed_model_file(reference, role, description, with_encoder);
 }
 
 fs::path

@@ -13,8 +13,11 @@ struct PulledModelArtifact {
     bool cached = false;
 };
 
+// with_encoder: resolving an indexed speech-LLM decoder (role "asr") also fetches the encoder file
+// it names; false for a caller that sets its own encoder.
 std::filesystem::path resolve_indexed_model_file(
-    const std::string& reference, const std::string& role, const std::string& description);
+    const std::string& reference, const std::string& role, const std::string& description,
+    bool with_encoder = true);
 std::filesystem::path resolve_indexed_model_directory(
     const std::string& reference, const std::string& role, const std::string& description);
 

@@ -53,17 +53,18 @@ request_shutdown(int) {
 [[maybe_unused]] std::string
 optional_model(
     const std::string& reference, const std::string& role, const std::string& description,
-    bool required, bool directory = false) {
+    bool required, bool directory = false, bool with_encoder = true) {
     if (reference.empty()) {
         if (!required)
             return {};
         if (role.empty())
             throw MissingModelError(description + " path is required");
     }
-    return (role.empty() ? (directory ? require_model_directory(reference, description)
-                                      : require_model_file(reference, description))
-                         : (directory ? resolve_model_directory(reference, role, description)
-                                      : resolve_model_file(reference, role, description)))
+    return (role.empty()
+                ? (directory ? require_model_directory(reference, description)
+                             : require_model_file(reference, description))
+                : (directory ? resolve_model_directory(reference, role, description)
+                             : resolve_model_file(reference, role, description, with_encoder)))
         .string();
 }
 
@@ -426,12 +427,15 @@ run_server(int argc, char** argv) {
                                !asr_config.model.path.empty() || !vad_model.empty() ||
                                !pnc_model.empty() || !itn_model.empty();
     const std::string asr_reference = asr_model.empty() ? asr_config.model.path : asr_model;
-    const auto asr_path =
-        asr_enabled == 0 || (salm_selected && asr_reference.empty())
-            ? std::string()
-            : resolve("ASR model", [&] {
-                  return optional_model(asr_reference, "asr", "ASR model", asr_requested);
-              });
+    const auto asr_path = asr_enabled == 0 || (salm_selected && asr_reference.empty())
+                              ? std::string()
+                              : resolve("ASR model", [&] {
+                                    // asr.salm.encoder_path set: the decoder alone, not also its
+                                    // indexed encoder
+                                    return optional_model(
+                                        asr_reference, "asr", "ASR model", asr_requested, false,
+                                        asr_config.salm.encoder_path.empty());
+                                });
     const bool start_asr = asr_enabled != 0 && (!asr_path.empty() || salm_selected);
     if (start_asr) {
         if (device_set)

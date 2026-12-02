@@ -419,10 +419,28 @@ struct SalmEngine::Impl {
         // a draft model is resolved (an indexed one downloaded), or found missing, only for a run
         // that drafts with it, and before the large load.
         const bool nemotron_h =
-            ggml_runtime::GGUFLoader(cfg.llm_path).get_str("general.architecture") ==
-            "nemotron_h_moe";
-        if (cfg.mtp_draft > 0 && !cfg.dflash_path.empty() && nemotron_h && cfg.resolve_draft)
+            ggml_runtime::GgufHeader(cfg.llm_path).str("general.architecture") == "nemotron_h_moe";
+        const int max_seq = static_cast<int>(llama_max_parallel_sequences());
+        const auto check_slots = [this, max_seq] {
+            if (cfg.max_sequences < 1)
+                throw std::runtime_error("max_sequences must be >= 1");
+            // a decode step holds every slot's verify rows (last token + drafts)
+            if (cfg.n_batch < cfg.max_sequences * (cfg.mtp_draft + 1))
+                throw std::invalid_argument(
+                    "asr.salm.n_batch (" + std::to_string(cfg.n_batch) +
+                    ") must be at least max_sequences x (mtp_draft + 1) = " +
+                    std::to_string(cfg.max_sequences * (cfg.mtp_draft + 1)));
+            // the batched path keeps sequence ids above the slots for its prompt prefixes
+            if (fast && cfg.max_sequences >= max_seq)
+                throw std::invalid_argument(
+                    "asr.salm.max_sequences must be below " + std::to_string(max_seq));
+        };
+        if (cfg.mtp_draft > 0 && !cfg.dflash_path.empty() && nemotron_h && cfg.resolve_draft) {
+            // a run that drafts with a draft model: nothing below changes these settings, so
+            // invalid ones are rejected before the draft is resolved
+            check_slots();
             cfg.dflash_path = cfg.resolve_draft(cfg.dflash_path);
+        }
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = cfg.gpu >= 0 ? 999 : 0;
         mp.load_mtp = cfg.mtp_draft > 0 && cfg.dflash_path.empty();
@@ -475,9 +493,6 @@ struct SalmEngine::Impl {
             throw std::runtime_error(
                 "encoder projection dim " + std::to_string(pc.proj_dim) +
                 " does not match LLM n_embd " + std::to_string(n_embd));
-        if (cfg.max_sequences < 1)
-            throw std::runtime_error("max_sequences must be >= 1");
-
         if (fast && !nemotron_h) {
             fast = false;  // the batched serving path is Nemotron-H MoE only
             cfg.mtp_draft = 0;
@@ -493,26 +508,16 @@ struct SalmEngine::Impl {
             cfg.max_sequences = 256;  // upstream llama.cpp's LLAMA_MAX_SEQ
         }
 
-        // a decode step holds every slot's verify rows (last token + drafts)
-        if (cfg.n_batch < cfg.max_sequences * (cfg.mtp_draft + 1))
-            throw std::invalid_argument(
-                "asr.salm.n_batch (" + std::to_string(cfg.n_batch) +
-                ") must be at least max_sequences x (mtp_draft + 1) = " +
-                std::to_string(cfg.max_sequences * (cfg.mtp_draft + 1)));
+        check_slots();  // with the path, draft count and slot limit the loaded decoder leaves
 
         llama_context_params cp = llama_context_default_params();
         // fast path: extra sequences (ids max_sequences..) hold computed prompt prefixes; new
         // sequences copy them (shared KV cells; the recurrent state is read from the prefix's
         // pinned cell) instead of recomputing them.
         prefix_cache = fast;
-        if (prefix_cache) {
-            const int max_seq = static_cast<int>(llama_max_parallel_sequences());
-            if (cfg.max_sequences >= max_seq)
-                throw std::invalid_argument(
-                    "asr.salm.max_sequences must be below " + std::to_string(max_seq));
+        if (prefix_cache)
             cache_owner.assign(
                 std::min(kPromptCacheSequences, max_seq - cfg.max_sequences), nullptr);
-        }
         cp.n_seq_max = cfg.max_sequences + static_cast<int>(cache_owner.size());
         cp.n_ctx = static_cast<uint32_t>(cfg.n_ctx_per_sequence) * cfg.max_sequences;
         cp.n_batch = cfg.n_batch;

@@ -58,10 +58,10 @@ index 53555e3cede08cef22792219657ba5bc00731d42..83c61c6f89bf9fbec834fef1efd31f69
      }
  }
 diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
-index 51967c667cfd88a8d9d81ddbf827bce402d65761..678b9fed47bad2b484c32b8930002af67b6ad834 100644
+index 51967c667cfd88a8d9d81ddbf827bce402d65761..554bda1b2cd005d74cc2c74f81bd24887d5fa8bc 100644
 --- a/ggml/src/ggml-cuda/argmax.cu
 +++ b/ggml/src/ggml-cuda/argmax.cu
-@@ -5,6 +5,14 @@
+@@ -5,15 +5,23 @@
  #include "common.cuh"
  #include "sum.cuh"
  
@@ -76,7 +76,9 @@ index 51967c667cfd88a8d9d81ddbf827bce402d65761..678b9fed47bad2b484c32b8930002af6
  static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
      const int64_t row = blockIdx.x;
  
-@@ -13,7 +21,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
+     float maxval = -FLT_MAX;
+-    int   argmax = -1;
++    int   argmax = bf16 ? 0 : -1; // bf16: a row of -inf only gives column 0, as on the CPU
      const float * rowx = x + row * ncols;
  
      for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {

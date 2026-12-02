@@ -28,6 +28,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -81,6 +82,46 @@ conv_1d(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, int s0, int p0, int d
     result = ggml_reshape_3d(ctx, result, im2col->ne[1], im2col->ne[2], a->ne[2]);
     return ggml_cont(ctx, ggml_permute(ctx, result, 0, 2, 1, 3));  // [OL, OC, N]
 }
+
+// The keys of a GGUF's header alone: no tensor data is read and no buffer is sized for it (as
+// GGUFLoader does). Empty when the file is not a readable GGUF.
+class GgufHeader {
+   public:
+    explicit GgufHeader(const std::string& path) {
+        gguf_init_params params{};
+        params.no_alloc = true;
+        params.ctx = nullptr;
+        ctx_ = gguf_init_from_file(path.c_str(), params);
+    }
+    ~GgufHeader() {
+        if (ctx_)
+            gguf_free(ctx_);
+    }
+    GgufHeader(const GgufHeader&) = delete;
+    GgufHeader& operator=(const GgufHeader&) = delete;
+
+    explicit operator bool() const { return ctx_ != nullptr; }
+    std::string str(const char* key) const {
+        const int64_t id = ctx_ ? gguf_find_key(ctx_, key) : -1;
+        return id >= 0 && gguf_get_kv_type(ctx_, id) == GGUF_TYPE_STRING
+                   ? gguf_get_val_str(ctx_, id)
+                   : "";
+    }
+    // Whether the string array `key` holds `value`.
+    bool lists(const char* key, std::string_view value) const {
+        const int64_t id = ctx_ ? gguf_find_key(ctx_, key) : -1;
+        if (id < 0 || gguf_get_kv_type(ctx_, id) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(ctx_, id) != GGUF_TYPE_STRING)
+            return false;
+        for (size_t i = 0; i < gguf_get_arr_n(ctx_, id); ++i)
+            if (value == gguf_get_arr_str(ctx_, id, i))
+                return true;
+        return false;
+    }
+
+   private:
+    gguf_context* ctx_ = nullptr;
+};
 
 class GGUFLoader {
    public:

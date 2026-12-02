@@ -1293,7 +1293,7 @@ materialize(const Model& model, const Artifact& artifact) {
 fs::path
 resolve(
     const std::string& reference, const std::string& role, const std::string& description,
-    bool directory) {
+    bool directory, bool with_encoder) {
     std::error_code error;
     if (!reference.empty()) {
         const fs::path local(reference);
@@ -1326,8 +1326,9 @@ resolve(
             reference);
     }
     const Artifact& artifact = find_artifact(*model, role, directory);
-    // A speech-LLM decoder loads the encoder file it names from its own directory.
-    if (role == "asr")
+    // A speech-LLM decoder loads the encoder file it names from its own directory, unless the
+    // caller sets another encoder.
+    if (role == "asr" && with_encoder)
         for (const auto& encoder : model->artifacts)
             if (encoder.role == "asr_encoder")
                 materialize(*model, encoder);
@@ -1338,14 +1339,15 @@ resolve(
 
 fs::path
 resolve_indexed_model_file(
-    const std::string& reference, const std::string& role, const std::string& description) {
-    return resolve(reference, role, description, false);
+    const std::string& reference, const std::string& role, const std::string& description,
+    bool with_encoder) {
+    return resolve(reference, role, description, false, with_encoder);
 }
 
 fs::path
 resolve_indexed_model_directory(
     const std::string& reference, const std::string& role, const std::string& description) {
-    return resolve(reference, role, description, true);
+    return resolve(reference, role, description, true, true);
 }
 
 std::vector<std::string>

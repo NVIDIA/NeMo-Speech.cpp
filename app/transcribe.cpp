@@ -739,7 +739,8 @@ command_transcribe(int argc, char** argv) {
         const std::string model_reference =
             options.model.empty() ? config.model.path : options.model;
         if (!encoder_given || !model_reference.empty())
-            config.model.path = resolve_model_file(model_reference, "asr", "ASR model").string();
+            config.model.path =
+                resolve_model_file(model_reference, "asr", "ASR model", !encoder_given).string();
         // A speech-LLM decoder names its encoder file (GGUF headers only), so SALM is known here,
         // before any model load: it recognizes complete audio only and diarizes with its own
         // speaker branch.

@@ -454,6 +454,31 @@ def main() -> None:
                     resolved_directory / "tiny-salm-encoder.gguf"
                 ).read_bytes() == SALM_ENCODER_PAYLOAD
 
+            # An encoder set on the command line replaces the indexed one: the decoder alone is
+            # fetched.
+            if "unknown command" not in resolved.stderr:
+                own_cache = root / "own-encoder-cache"
+                own_encoder = root / "own-encoder.gguf"
+                own_encoder.write_bytes(SALM_ENCODER_PAYLOAD)
+                encoders_before = ArtifactHandler.request_counts.get("tiny-salm-encoder.gguf", 0)
+                run(
+                    binary,
+                    {**environment, "NEMO_SPEECH_MODEL_DIR": str(own_cache)},
+                    "transcribe",
+                    str(audio),
+                    "--model",
+                    "tiny-salm",
+                    "--salm-encoder",
+                    str(own_encoder),
+                )
+                own_directory = own_cache / "acme" / "tiny-salm" / SALM_REVISION
+                assert (own_directory / "tiny-salm.gguf").read_bytes() == SALM_PAYLOAD
+                assert not (own_directory / "tiny-salm-encoder.gguf").exists()
+                assert (
+                    ArtifactHandler.request_counts.get("tiny-salm-encoder.gguf", 0)
+                    == encoders_before
+                )
+
             # The apps leave the draft model to the engine, which resolves it only when it drafts:
             # no command here downloads one before the engine is up (the fixture encoder is not a
             # GGUF, so no engine loads). pull covers the download.
