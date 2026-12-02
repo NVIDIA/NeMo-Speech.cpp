@@ -37,3 +37,4 @@ ggml-fastconformer-subsampling-pointwise-convolution.patch
 ggml-stft-power-spectrum-op-with-radix-2-and-bluestein-ffts.patch
 ggml-cuda-keep-mul-mat-batch-dimensions.patch
 ggml-guard-batched-attention-and-frontend-kernels.patch
+ggml-cuda-accept-f32-to-f16-rope-in-supports_op.patch
