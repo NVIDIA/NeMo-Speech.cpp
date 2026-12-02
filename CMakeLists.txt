@@ -370,6 +370,7 @@ if(NEMO_SPEECH_BUILD_NMT OR NEMO_SPEECH_BUILD_S2S OR NEMO_SPEECH_BUILD_SPEECHLM)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 
+add_subdirectory(kernels/cuda)
 add_subdirectory(src/runtime/ggml)
 add_subdirectory(src/common)
 add_subdirectory(src/batching)

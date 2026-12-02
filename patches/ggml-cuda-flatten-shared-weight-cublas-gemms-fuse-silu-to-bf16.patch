@@ -8,7 +8,7 @@ Subject: ggml-cuda: flatten shared-weight cuBLAS GEMMs, fuse SiLU to BF16
 Upstream: the GEMM flatten is a candidate; the SiLU/BF16 fusion is NeMo-specific.
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 141caeca47a748ccb3916f98d980d220ee63217f..4c0c0633dd66cc6f717d69cd9f74a1f5d0acc404 100644
+index 91cad6ea9765bd27a5e6a8fe7f56e01306584c9d..a130a0ac3e2b2cd14d819e27bf1746deaff18351 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1542,6 +1542,9 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const

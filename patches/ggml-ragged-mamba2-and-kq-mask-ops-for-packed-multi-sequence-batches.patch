@@ -25,19 +25,20 @@ Upstream: not planned in this form; ragged Mamba2 batching could be proposed
 once the op interface settles.
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 21015f8a9fac02038874027836b9cb02827989e9..3851585d3b956e9014f7d96cb60e7a9502f5367b 100644
+index aa28ccccf700d7b9f86f43ab7abd52e2cb8beb58..819cf657c8a8c294210fd2ed27fc108a08f783b3 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -603,6 +603,8 @@ extern "C" {
+@@ -601,6 +601,9 @@ extern "C" {
  
-         GGML_OP_FUSED_ATTN,
-         GGML_OP_CONV1D_FUSED,
+         GGML_OP_GLU,
+ 
 +        GGML_OP_BUILD_KQ_MASK,
 +        GGML_OP_SSM_GATE_NORM,
- 
++
          GGML_OP_COUNT,
      };
-@@ -2657,6 +2659,64 @@ extern "C" {
+ 
+@@ -2531,6 +2534,64 @@ extern "C" {
              struct ggml_tensor  * sx,
              struct ggml_tensor  * c);
  
@@ -103,12 +104,12 @@ index 21015f8a9fac02038874027836b9cb02827989e9..3851585d3b956e9014f7d96cb60e7a95
              struct ggml_context * ctx,
              struct ggml_tensor  * s,
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 2ff83dfeeb81b633c2fd0fc5afee81c1fec1efa5..4993b5768335aac437eba5c6754ef90a8ddd8a59 100644
+index 0d0fe2bb2b5f4a1455e2d72e946c3b1da9dc2b45..f198ab32407a3aee23015600312e3145a6cd6e20 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2042,6 +2042,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2034,6 +2034,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
-                 GGML_ABORT("CONV1D_FUSED has no CPU path (CUDA-only)");
+                 ggml_compute_forward_flash_attn_ext(params, tensor);
              } break;
 +        case GGML_OP_BUILD_KQ_MASK:
 +            {
@@ -122,7 +123,7 @@ index 2ff83dfeeb81b633c2fd0fc5afee81c1fec1efa5..4993b5768335aac437eba5c6754ef90a
              {
                  int32_t t = ggml_get_op_params_i32(tensor, 0);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 194c87e2f5306b08c5431f2f1216e1d09100b0fc..1db9077634ea99ff4576f57b2d250d14a95e7c24 100644
+index 4f077b704650229ec6c03bdb73e1a53f4911ae6e..f101b94a877c4ce4f579b471a90c0acd9f96608e 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -439,6 +439,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
@@ -134,8 +135,8 @@ index 194c87e2f5306b08c5431f2f1216e1d09100b0fc..1db9077634ea99ff4576f57b2d250d14
 +        return false; // packed Mamba operators currently have a CUDA implementation
 +    }
      switch (op->op) {
-         case GGML_OP_CONV1D_FUSED:
-         case GGML_OP_FUSED_ATTN:
+         case GGML_OP_CUSTOM: {
+             ggml_custom_op_t fun = nullptr;
 diff --git a/ggml/src/ggml-cuda/diagmask.cu b/ggml/src/ggml-cuda/diagmask.cu
 index 4b713ba22eb539980b41c8df71d109b0e3cc83ba..3277905a54e5b68c22aaab738b6fce7a5319f079 100644
 --- a/ggml/src/ggml-cuda/diagmask.cu
@@ -218,7 +219,7 @@ index 6cdbef17e3452e76107bb8a528f0be65e82f8109..41709f3894fb958c1b16ee86b0cff77c
 +// Dense [n_kv, n_tokens] mask of a metadata-only mask node into out.
 +void ggml_cuda_build_dense_kq_mask(const ggml_tensor * meta, half * out, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 939f431064e13a18e4e006c240cdfdc324909c96..caf89cd9b71e368be343c41cf5d87ee77cb88ac7 100644
+index acb4b7236120d2273b92cb1bd55178fc69d04cd0..50fdc43010a76e5e2371da4d1858fa6be0762e0e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -8,6 +8,7 @@
@@ -229,7 +230,7 @@ index 939f431064e13a18e4e006c240cdfdc324909c96..caf89cd9b71e368be343c41cf5d87ee7
  #include "ggml-cuda/argsort.cuh"
  #include "ggml-cuda/binbcast.cuh"
  #include "ggml-cuda/clamp.cuh"
-@@ -2449,6 +2450,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2448,6 +2449,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_MEAN:
              ggml_cuda_op_mean(ctx, dst);
              break;
@@ -242,7 +243,7 @@ index 939f431064e13a18e4e006c240cdfdc324909c96..caf89cd9b71e368be343c41cf5d87ee7
          case GGML_OP_SSM_CONV:
              ggml_cuda_op_ssm_conv(ctx, dst);
              break;
-@@ -6199,7 +6206,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6091,7 +6098,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
              }
          }
@@ -1733,36 +1734,38 @@ index 0000000000000000000000000000000000000000..3ae98a9915b02aabdb62f645978732d3
 +// Writes y rows and final states of the chunked segments. The scan kernel skips them.
 +void ggml_cuda_ssm_ssd_ragged(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 178d2bc275e4c1efce9aeffd62f3fc5565385f39..394c2dfd9f35a172222bb3ffd8f8acc97416428f 100644
+index 18ec910e708f17d472c2cc918ddd5dc9cd44a9b7..781343890e43d48dbdf87da1aef9c6d95eeaf705 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1102,9 +1102,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1099,9 +1099,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "OPT_STEP_SGD",
  
-     "FUSED_ATTN",
-     "CONV1D_FUSED",
+     "GLU",
++
 +    "BUILD_KQ_MASK",
 +    "SSM_GATE_NORM",
  };
  
--static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
-+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1220,9 +1222,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1214,9 +1217,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sgd(x)",
  
-     "fused_attn(q,k,v,p)",
-     "conv1d_fused(x,w)",
+     "glu(x)",
++
 +    "build_kq_mask(pos,seq,query)",
 +    "ssm_gate_norm(y,x,D,z,w)",
  };
  
--static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
-+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5946,6 +5950,172 @@ struct ggml_tensor * ggml_ssm_conv(
+@@ -5683,6 +5689,172 @@ struct ggml_tensor * ggml_ssm_conv(
      return result;
  }
  
@@ -1935,7 +1938,7 @@ index 178d2bc275e4c1efce9aeffd62f3fc5565385f39..394c2dfd9f35a172222bb3ffd8f8acc9
  // ggml_ssm_scan
  
  struct ggml_tensor * ggml_ssm_scan(
-@@ -5960,7 +6130,8 @@ struct ggml_tensor * ggml_ssm_scan(
+@@ -5697,7 +5869,8 @@ struct ggml_tensor * ggml_ssm_scan(
          int64_t               K) {
      GGML_ASSERT(K >= 1);
      GGML_ASSERT(K <= INT32_MAX);

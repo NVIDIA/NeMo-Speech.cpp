@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "graph.h"
+#include "kernels/cuda/custom_ops.h"
 #include "nvtx_utils.h"
 
 #if defined(MAGPIETTS_CUDA_SAMPLING)
@@ -636,7 +637,7 @@ local_self_attention_cuda_cached_pair(
     ggml_tensor* k = split_heads(static_cast<size_t>(n_embd) * element);
     ggml_tensor* v = split_heads(static_cast<size_t>(2 * n_embd) * element);
 #if defined(NEMO_SPEECH_GGML_PATCHED)
-    ggml_tensor* heads = ggml_fused_attn_cached(
+    ggml_tensor* heads = nemo_speech::kernels::fused_attn_cached(
         ctx, q, k, v, nullptr, cache.layers[static_cast<size_t>(layer_index)], cache.slot_ids,
         cache_state, cache.n_ctx, 1.0f / std::sqrt(static_cast<float>(d_head)), true);
 #else

@@ -23,6 +23,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "kernels/cuda/custom_ops.h"
 #include "model_logging.h"
 #include "nvtx_utils.h"
 
@@ -379,7 +380,7 @@ nc_fused_conv_supported(ggml_backend_t backend, const nc_conv& c) {
     ggml_tensor* cache =
         left_pad > 0 ? ggml_new_tensor_3d(probe, GGML_TYPE_F32, left_pad, cin, 1) : nullptr;
     ggml_tensor* w = ggml_new_tensor_3d(probe, GGML_TYPE_F16, cin_pad, cout_pad, K);
-    ggml_tensor* op = ggml_conv1d_fused(
+    ggml_tensor* op = nemo_speech::kernels::conv1d_fused(
         probe, x, cache, w, nullptr, nullptr, nullptr, (int)K, c.dilation, (int)cout, 0, 0.01f);
     const bool ok = ggml_backend_supports_op(backend, op);
     ggml_free(probe);
@@ -403,8 +404,8 @@ nc_pack_fused_conv_weights(nc_model& model, bool verbose) {
         ggml_context* probe = ggml_init(probe_params);
         ggml_tensor* x = ggml_new_tensor_3d(probe, GGML_TYPE_F32, 64, 16, 1);
         ggml_tensor* w = ggml_new_tensor_3d(probe, GGML_TYPE_F16, 16, 16, 1);
-        ggml_tensor* op =
-            ggml_conv1d_fused(probe, x, nullptr, w, nullptr, nullptr, nullptr, 1, 1, 16, 0, 0.01f);
+        ggml_tensor* op = nemo_speech::kernels::conv1d_fused(
+            probe, x, nullptr, w, nullptr, nullptr, nullptr, 1, 1, 16, 0, 0.01f);
         const bool ok = ggml_backend_supports_op(model.backend, op);
         ggml_free(probe);
         if (!ok) {
@@ -637,6 +638,7 @@ nc_model_load(
     }
 
     ggml_backend_load_all();
+    nemo_speech::kernels::register_cuda_ops();
     if (!force_cpu) {
         model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
         if (!model.backend) {
@@ -1271,7 +1273,7 @@ nc_stream_conv1d_act(
             nc_stream_cache_tensor(ctx, state, io, NC_STREAM_CACHE_CONV, cache_index, left_pad, C);
     }
     const int snake_channels = act ? (int)act->alpha->ne[1] : 0;
-    ggml_tensor* y = ggml_conv1d_fused(
+    ggml_tensor* y = nemo_speech::kernels::conv1d_fused(
         ctx, x, cache, conv.w_packed, conv.b, act ? act->alpha : nullptr,
         act ? act->alpha_inv : nullptr, kernel, conv.dilation, cout, snake_channels, 0.01f);
     if (cache) {
@@ -1357,7 +1359,7 @@ nc_stream_grouped_conv(
         cache =
             nc_stream_cache_tensor(ctx, state, io, NC_STREAM_CACHE_CONV, cache_index, max_pad, C);
     }
-    ggml_tensor* y = ggml_conv1d_fused_grouped(
+    ggml_tensor* y = nemo_speech::kernels::conv1d_fused_grouped(
         ctx, x, cache, gc.w, gc.b, gc.alpha, gc.alpha_inv, residual, gc.groups, gc.K, gc.d, gc.cout,
         gc.snake, 0.01f, shared_input, residual_shared);
     if (cache) {

@@ -11,18 +11,18 @@ Upstream: candidate for upstream's DFlash2 drafter, which builds this from gener
 test-backend-ops cases).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 3851585d3b956e9014f7d96cb60e7a9502f5367b..c13b47c54be26e5f8d04de165022121e943bbafe 100644
+index 819cf657c8a8c294210fd2ed27fc108a08f783b3..af9b2411f5c7b21388efee1b5fdf402b6d2e4a5c 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -605,6 +605,7 @@ extern "C" {
-         GGML_OP_CONV1D_FUSED,
+@@ -603,6 +603,7 @@ extern "C" {
+ 
          GGML_OP_BUILD_KQ_MASK,
          GGML_OP_SSM_GATE_NORM,
 +        GGML_OP_DFLASH_CONV,
  
          GGML_OP_COUNT,
      };
-@@ -2673,6 +2674,14 @@ extern "C" {
+@@ -2548,6 +2549,14 @@ extern "C" {
              struct ggml_context * ctx, struct ggml_tensor * key_pos, struct ggml_tensor * key_seq,
              struct ggml_tensor * query, struct ggml_tensor * seq_off, struct ggml_tensor * seq_cells, enum ggml_type type);
  
@@ -38,10 +38,10 @@ index 3851585d3b956e9014f7d96cb60e7a9502f5367b..c13b47c54be26e5f8d04de165022121e
      // sequence, rollback]. scan's initial states must already be gathered in
      // sequence order and must not alias dst; input ids are then unnecessary.
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 4993b5768335aac437eba5c6754ef90a8ddd8a59..8ae262e7a76e39584c8047f6e7f894bef7168fb6 100644
+index f198ab32407a3aee23015600312e3145a6cd6e20..ae3793a421f48641ec526aa5e578ebaecca25b59 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2046,6 +2046,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2038,6 +2038,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  GGML_ABORT("BUILD_KQ_MASK has no CPU path (CUDA-only)");
              } break;
@@ -53,7 +53,7 @@ index 4993b5768335aac437eba5c6754ef90a8ddd8a59..8ae262e7a76e39584c8047f6e7f894be
              {
                  GGML_ABORT("SSM_GATE_NORM has no CPU path (CUDA-only)");
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 1db9077634ea99ff4576f57b2d250d14a95e7c24..99c1d456073828d4f72d5cab17678055cdaa29dc 100644
+index f101b94a877c4ce4f579b471a90c0acd9f96608e..503468975e6d08b3c95a512d8fe1be6a933a1dbc 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -439,7 +439,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
@@ -134,10 +134,10 @@ index 0000000000000000000000000000000000000000..9a7620630606f5b94132bfe00762f53e
 +
 +void ggml_cuda_op_dflash_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d19dae543b4bf717545003701dae2f94716fbbdd..8fd810d1c7b2e2223bb457b161e883ed3d9290ea 100644
+index d9389497443d8c2a3c9b7ac101bcb1b004709288..2d2facdd515dd5b4d7bb4768d3c4a063102d41de 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -57,6 +57,7 @@
+@@ -56,6 +56,7 @@
  #include "ggml-cuda/sum.cuh"
  #include "ggml-cuda/sumrows.cuh"
  #include "ggml-cuda/top-k.cuh"
@@ -145,7 +145,7 @@ index d19dae543b4bf717545003701dae2f94716fbbdd..8fd810d1c7b2e2223bb457b161e883ed
  #include "ggml-cuda/mean.cuh"
  #include "ggml-cuda/tsembd.cuh"
  #include "ggml-cuda/topk-moe.cuh"
-@@ -2457,6 +2458,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2456,6 +2457,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_MEAN:
              ggml_cuda_op_mean(ctx, dst);
              break;
@@ -155,7 +155,7 @@ index d19dae543b4bf717545003701dae2f94716fbbdd..8fd810d1c7b2e2223bb457b161e883ed
          case GGML_OP_BUILD_KQ_MASK:
              ggml_cuda_op_build_kq_mask(ctx, dst);
              break;
-@@ -6215,6 +6219,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6107,6 +6111,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          }
          case GGML_OP_BUILD_KQ_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
@@ -166,34 +166,34 @@ index d19dae543b4bf717545003701dae2f94716fbbdd..8fd810d1c7b2e2223bb457b161e883ed
              return op->type == GGML_TYPE_F32;
          case GGML_OP_SSM_CONV: {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 37147363bb03b4438fc8d739d50d7fcedbcba72a..a2c11d254728236205cec60d2092d9849e43a7fc 100644
+index 17868141e86a6ea2418a9b60da4e5a32a479f85c..0e707dab1c745a98ef293cc6a598a538b491d28c 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1104,9 +1104,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
-     "CONV1D_FUSED",
+@@ -1102,9 +1102,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+ 
      "BUILD_KQ_MASK",
      "SSM_GATE_NORM",
 +    "DFLASH_CONV",
  };
  
--static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
-+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1224,9 +1225,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "conv1d_fused(x,w)",
+@@ -1220,9 +1221,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+ 
      "build_kq_mask(pos,seq,query)",
      "ssm_gate_norm(y,x,D,z,w)",
 +    "dflash_conv(x,coef,base)",
  };
  
--static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
-+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
++static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5965,6 +5967,22 @@ struct ggml_tensor * ggml_build_kq_mask(
+@@ -5704,6 +5706,22 @@ struct ggml_tensor * ggml_build_kq_mask(
      return r;
  }
  

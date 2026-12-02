@@ -802,10 +802,10 @@ index d7cd271675e07d23ae5acd278e8c57f781bf23e7..aa045d137a1c250b73dd406d0d919e7f
                  head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
                  f.write(SOURCE_FATTN_MMA_CASE.format(ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v))
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 394c2dfd9f35a172222bb3ffd8f8acc97416428f..37147363bb03b4438fc8d739d50d7fcedbcba72a 100644
+index 781343890e43d48dbdf87da1aef9c6d95eeaf705..17868141e86a6ea2418a9b60da4e5a32a479f85c 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5522,7 +5522,7 @@ struct ggml_tensor * ggml_flash_attn_ext(
+@@ -5518,7 +5518,7 @@ struct ggml_tensor * ggml_flash_attn_ext(
  
      if (mask) {
          GGML_ASSERT(mask->type == GGML_TYPE_F16);

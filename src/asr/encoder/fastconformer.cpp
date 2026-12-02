@@ -12,6 +12,7 @@ using namespace nemo_speech::asr;
 #include <cmath>
 #include <cstring>
 
+#include "kernels/cuda/custom_ops.h"
 #include "runtime.h"
 
 // CUDA implements asymmetric left padding directly. Other builds retain the
@@ -1085,12 +1086,12 @@ ConformerLayer::build_mha_cached(
         auto mask_2d = ggml_reshape_2d(bf_ctx.ctx, cache->attn_mask, kv_len, batch);
         auto ctx_heads =
             direct_kv_cache
-                ? ggml_fused_relpos_attn_cached(
+                ? nemo_speech::kernels::fused_relpos_attn_cached(
                       bf_ctx.ctx, q_heads, k_heads, v_heads, p_p, bias_u.tensor, bias_v.tensor,
                       mask_2d, cache->kv_cache_arena, cache->kv_cache_slot_ids,
                       cache->kv_cache_ring_heads, cache_len, scale,
                       /*merge_heads=*/true)
-                : ggml_fused_relpos_attn(
+                : nemo_speech::kernels::fused_relpos_attn(
                       bf_ctx.ctx, q_heads, k_heads, v_heads, p_p, bias_u.tensor, bias_v.tensor,
                       mask_2d, scale, /*merge_heads=*/true);
         // Head-merged layout: this permute view is contiguous (n_feat, chunk).

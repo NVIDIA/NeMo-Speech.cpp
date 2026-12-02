@@ -25,10 +25,10 @@ index b7bcc820beb85dcb695398eaa2eac0e94469871b..47aee26bbbb6b87ae0f357a64455bed3
          ggml_tensor node;
          void *   node_src_data_ptrs[GGML_MAX_SRC];
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index c5b7df92fc623609d4fb875b47c8282f6d56775a..c8ca08464f2b5d7021ca815819ff8a0047d07427 100644
+index d1585633b3274f6cca294e4f1a132320c0433856..6c06c9da94893a8bb064cd5501d5bd15add93cc1 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2828,6 +2828,66 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+@@ -2824,6 +2824,66 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
      return res;
  }
  
@@ -95,7 +95,7 @@ index c5b7df92fc623609d4fb875b47c8282f6d56775a..c8ca08464f2b5d7021ca815819ff8a00
  static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph_key & graph_key) {
      ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
  
-@@ -5048,12 +5108,27 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -4940,12 +5000,27 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
  
      if (use_cuda_graph) {
          ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
@@ -124,7 +124,7 @@ index c5b7df92fc623609d4fb875b47c8282f6d56775a..c8ca08464f2b5d7021ca815819ff8a00
          // Launch graph
          CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
  #else
-@@ -5090,6 +5165,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -4982,6 +5057,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      ggml_cuda_graph_key graph_key = {};
  
  #ifdef USE_CUDA_GRAPH

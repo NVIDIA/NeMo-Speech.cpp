@@ -9,7 +9,7 @@ have it; an upstream version should reuse the rms_norm broadcast machinery
 and add row-vector test cases.
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 95c0b1bf1e9d91249aab7b56be251dd4bd6fa288..ecf831b6446e1ddb1f0efb28c9c01d18e3591d6f 100644
+index 32c26b41e9e7ac2a36ba600f5344bdea5b4c4c25..4a1910bd81dcac8ff27e9577cab9c25341e89855 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3274,6 +3274,51 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,

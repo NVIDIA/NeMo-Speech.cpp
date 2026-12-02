@@ -17,10 +17,10 @@ Upstream: not planned (NeMo-specific encoder shapes). The MMVQ
 broadcast-bias/SiLU epilogue is a candidate on its own.
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fd31b70ca3a05c4814c62a0be599ec0a56766e8e..19ade01735e6c072fcb7752ef7955ac5d2afe19e 100644
+index 3cef9c0d8cdfee54815661817ab894d7e49a1e21..14ad4350c47a24a7d8ad1902b6a15e2ae897cb88 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -667,6 +667,10 @@ extern "C" {
+@@ -665,6 +665,10 @@ extern "C" {
          GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
          GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
          GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
@@ -57,7 +57,7 @@ index 2e78ae4facb9d2fffdfe0e3352d68baf7dc4a847..25893da48941518b5e0a8cfa20c1538f
      float glu_limit = 0.0f;
  };
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 6730a6e28ef9ab02c74cf4e164ff2e8ac5cfb0bf..32b96b5e7fdb48a02ad255dfab688520d86ea884 100644
+index 5f091e3d2bb44557e64c99b4f5a3388e233dd002..1f94e2b3a3dfa1ce7f4914a619e25cc58001001d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -17,6 +17,7 @@

@@ -11,10 +11,10 @@ paths.
 Upstream: candidate (needs test-backend-ops top-k cases with long rows).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8fd810d1c7b2e2223bb457b161e883ed3d9290ea..c5b7df92fc623609d4fb875b47c8282f6d56775a 100644
+index 2d2facdd515dd5b4d7bb4768d3c4a063102d41de..d1585633b3274f6cca294e4f1a132320c0433856 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -6271,7 +6271,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6163,7 +6163,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  #if defined(GGML_USE_HIP) || defined(GGML_CUDA_USE_CUB)
              return true;
  #else

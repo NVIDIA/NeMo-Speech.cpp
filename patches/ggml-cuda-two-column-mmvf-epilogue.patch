@@ -7,7 +7,7 @@ paired CFG lanes share every weight-row load.
 Upstream: candidate (generalize to ncols <= N, add m=2 fusion tests, perf data).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index ee47bc09e20c299d8813080a48415a2e958d83d6..141caeca47a748ccb3916f98d980d220ee63217f 100644
+index 3d489b737645800ecc58cdd870cb869a9af3ac28..91cad6ea9765bd27a5e6a8fe7f56e01306584c9d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -1783,8 +1783,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {

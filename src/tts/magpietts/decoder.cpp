@@ -14,6 +14,7 @@
 
 #include "../../runtime/ggml/runtime.h"
 #include "graph.h"
+#include "kernels/cuda/custom_ops.h"
 #include "nvtx_utils.h"
 #if defined(MAGPIETTS_CUDA_SAMPLING)
 #include <cuda_runtime.h>
@@ -575,7 +576,7 @@ class PersistentDecoderModule final : public ggml_runtime::Module {
             auto kv =
                 session->model_tensor_container->get_tensor_by_name(runtime_kv_name(layer_index));
 #if defined(NEMO_SPEECH_GGML_PATCHED)
-            ggml_tensor* heads = ggml_fused_attn_cached(
+            ggml_tensor* heads = nemo_speech::kernels::fused_attn_cached(
                 ctx, q, k, v, nullptr, kv.tensor, slots.tensor, cache_meta.tensor, cache_len_,
                 1.0f / std::sqrt(static_cast<float>(d_head)), true);
 #else
