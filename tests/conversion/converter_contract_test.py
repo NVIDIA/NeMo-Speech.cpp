@@ -26,8 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from conversion.asr import _pick_dtype
 from conversion.asr import convert as convert_asr
-from conversion.asr import reshape_for_emission
-from conversion.asr import detect_head_type
+from conversion.asr import detect_head_type, reshape_for_emission
 from conversion.asr_aed import remap as remap_aed
 from conversion.diarization import is_high_resolution_v3
 from conversion.diarization import remap as remap_diarization

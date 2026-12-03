@@ -15,8 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "gguf.h"
 #include "aed_prompt.h"
+#include "gguf.h"
 #include "model.h"
 #include "silero_vad.h"
 #ifdef NEMO_SPEECH_WITH_FLASHLIGHT
