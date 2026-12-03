@@ -1422,7 +1422,7 @@ compute_graph(
     const magpietts_model& model, ggml_context* ctx, ggml_cgraph* gf,
     const std::vector<std::pair<std::string, std::vector<int32_t>>>& i32_inputs,
     const std::vector<std::pair<std::string, std::vector<float>>>& f32_inputs, int threads,
-    ggml_gallocr_t* keep_allocr, ggml_backend_t backend) {
+    ggml_gallocr_t* keep_allocr, ggml_backend_t backend, bool one_shot) {
     const ggml_nvtx::range nvtx_range("magpietts_compute_graph");
     tag_graph_first_node(gf);
     if (!backend) {
@@ -1478,7 +1478,25 @@ compute_graph(
     ggml_status status = GGML_STATUS_FAILED;
     {
         const ggml_nvtx::range nvtx_compute("magpietts_graph_compute");
+#if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED)
+        // A one-shot graph is built in a fresh context, so its CUDA graph key (first-node
+        // address and shape) rarely repeats, and TTS keeps every captured graph resident
+        // (keep_cuda_graphs_resident): each capture would hold host memory for the life of the
+        // process. The prefetch side backend already has graphs off.
+        const bool skip_cuda_graph =
+            one_shot && backend == model.backend && ggml_backend_is_cuda(backend);
+        if (skip_cuda_graph)
+            ggml_backend_cuda_set_graphs_enabled(backend, false);
         status = ggml_backend_graph_compute(backend, gf);
+        // Re-enabled unconditionally: the patched ggml has no getter, and nothing else turns
+        // graphs off on model.backend (the only other caller does so on the prefetch backend).
+        // GGML_CUDA_DISABLE_GRAPHS still applies; ggml ANDs this flag with its own switch.
+        if (skip_cuda_graph)
+            ggml_backend_cuda_set_graphs_enabled(backend, true);
+#else
+        (void)one_shot;
+        status = ggml_backend_graph_compute(backend, gf);
+#endif
     }
     if (status != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "ggml graph compute failed: %s\n", ggml_status_to_string(status));
