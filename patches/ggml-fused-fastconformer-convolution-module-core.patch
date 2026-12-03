@@ -15,18 +15,18 @@ F32 or F16, the second one's input. The BatchNorm follows the unfused graph's
 Upstream: not planned (model-specific).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 99aea724de1f8421059086f2beddf4cb2c8eb752..33931ecb68c07d47c2fa59c54484b4573a339817 100644
+index fee5bd19d5b39174c0da2494961b53003fea5f60..0036f856cd65c20c26cef58bf23755f11c015a69 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -603,6 +603,7 @@ extern "C" {
- 
-         GGML_OP_FUSED_ATTN,
-         GGML_OP_CONV1D_FUSED,
+@@ -606,6 +606,7 @@ extern "C" {
+         GGML_OP_BUILD_KQ_MASK,
+         GGML_OP_SSM_GATE_NORM,
+         GGML_OP_DFLASH_CONV,
 +        GGML_OP_CONFORMER_CONV_DW,
  
          GGML_OP_COUNT,
      };
-@@ -2601,6 +2602,26 @@ extern "C" {
+@@ -2609,6 +2610,26 @@ extern "C" {
              float                 scale,
              bool                  merge_heads);
  
@@ -54,12 +54,12 @@ index 99aea724de1f8421059086f2beddf4cb2c8eb752..33931ecb68c07d47c2fa59c54484b457
      //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
      // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 27a4733d7d58d459b32247e4308a94219237a475..beaba1091be911e14aefba80eb6ca8f74b2b1be2 100644
+index 428a5cc3793fbdc01617f68951245032c6897917..a946c9af3ada6d75d700453ff78c15e3ce518c15 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2042,6 +2042,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2054,6 +2054,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
-                 GGML_ABORT("CONV1D_FUSED has no CPU path (CUDA-only)");
+                 GGML_ABORT("SSM_GATE_NORM has no CPU path (CUDA-only)");
              } break;
 +        case GGML_OP_CONFORMER_CONV_DW:
 +            {
@@ -69,11 +69,11 @@ index 27a4733d7d58d459b32247e4308a94219237a475..beaba1091be911e14aefba80eb6ca8f7
              {
                  int32_t t = ggml_get_op_params_i32(tensor, 0);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index efc9ebe389d73be70ea63b3384a7e58af3c3666e..c1ec645a78589072a8aa76d1599ec5e73785e604 100644
+index 8a9d762102fc75ddefacb579bfdb135200d09a69..57af39900c2bb731029fb8fdd2a4c71f8cfa59f8 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -441,6 +441,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
- 
+@@ -445,6 +445,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+     }
      switch (op->op) {
          case GGML_OP_CONV1D_FUSED:
 +        case GGML_OP_CONFORMER_CONV_DW:
@@ -184,10 +184,10 @@ index 0000000000000000000000000000000000000000..1af63846dc3f79d5b49bac16c7579949
 +
 +void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index c7d008183d6e7e639abd8a99cd8fdd8505026f34..1c95e2769969a6c2f23e136f6c91ba860f9c660b 100644
+index 28ca291277042b01c7eee6debcf3cde53d448f8c..9b828151f6a885f25a77e70899948146b04d81fc 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -48,6 +48,7 @@
+@@ -50,6 +50,7 @@
  #include "ggml-cuda/roll.cuh"
  #include "ggml-cuda/scale.cuh"
  #include "ggml-cuda/gemm-epilogue.cuh"
@@ -195,7 +195,7 @@ index c7d008183d6e7e639abd8a99cd8fdd8505026f34..1c95e2769969a6c2f23e136f6c91ba86
  #include "ggml-cuda/snake.cuh"
  #include "ggml-cuda/softcap.cuh"
  #include "ggml-cuda/softmax.cuh"
-@@ -2488,6 +2489,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2506,6 +2507,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_CONV1D_FUSED:
              ggml_cuda_op_conv1d_fused(ctx, dst);
              break;
@@ -205,7 +205,7 @@ index c7d008183d6e7e639abd8a99cd8fdd8505026f34..1c95e2769969a6c2f23e136f6c91ba86
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6418,6 +6422,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6538,6 +6542,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0;  // d_k power of two
          case GGML_OP_CONV1D_FUSED:
              return ggml_cuda_conv1d_fused_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
@@ -215,34 +215,34 @@ index c7d008183d6e7e639abd8a99cd8fdd8505026f34..1c95e2769969a6c2f23e136f6c91ba86
          case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
          case GGML_OP_OPT_STEP_ADAMW:
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 6c519ada32beb7d7e2c85aef1e247c0e423365f9..27d7f3d75cbe4d074e4e3de942b8f29802b59c26 100644
+index 3790aca518e085b508bdedda60ebdbade6a61413..40a8ee68019607a64b61d880686783aa7441a9d6 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1102,9 +1102,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
- 
-     "FUSED_ATTN",
-     "CONV1D_FUSED",
+@@ -1105,9 +1105,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "BUILD_KQ_MASK",
+     "SSM_GATE_NORM",
+     "DFLASH_CONV",
 +    "CONFORMER_CONV_DW",
  };
  
--static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
-+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1220,9 +1221,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
- 
-     "fused_attn(q,k,v,p)",
-     "conv1d_fused(x,w)",
+@@ -1226,9 +1227,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "build_kq_mask(pos,seq,query)",
+     "ssm_gate_norm(y,x,D,z,w)",
+     "dflash_conv(x,coef,base)",
 +    "conformer_conv_dw(x,w)",
  };
  
--static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
-+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5714,6 +5716,48 @@ struct ggml_tensor * ggml_fused_attn_cached(
+@@ -5730,6 +5732,48 @@ struct ggml_tensor * ggml_fused_attn_cached(
          merge_heads);
  }
  

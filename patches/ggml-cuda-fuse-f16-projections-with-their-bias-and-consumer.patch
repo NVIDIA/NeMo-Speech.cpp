@@ -251,10 +251,10 @@ index 0000000000000000000000000000000000000000..91582940ea3cb5e9e0ddf70a8b73d096
 +        const ggml_tensor * residual, ggml_tensor * r_out, const ggml_tensor * gamma, const ggml_tensor * beta,
 +        float eps, ggml_tensor * ln_out);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a8159715d84079fc5d6371e5bb1a4666da6035a1..c7d008183d6e7e639abd8a99cd8fdd8505026f34 100644
+index fd9e5cba3cece3025f20ec0746fb15d432544fbe..28ca291277042b01c7eee6debcf3cde53d448f8c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -47,6 +47,7 @@
+@@ -49,6 +49,7 @@
  #include "ggml-cuda/rope.cuh"
  #include "ggml-cuda/roll.cuh"
  #include "ggml-cuda/scale.cuh"
@@ -262,7 +262,7 @@ index a8159715d84079fc5d6371e5bb1a4666da6035a1..c7d008183d6e7e639abd8a99cd8fdd85
  #include "ggml-cuda/snake.cuh"
  #include "ggml-cuda/softcap.cuh"
  #include "ggml-cuda/softmax.cuh"
-@@ -4605,6 +4606,130 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4683,6 +4684,130 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          return fused_node_count - 1;
      }
  

@@ -13,18 +13,18 @@ strided-batched TF32 cuBLAS GEMM and one bias/ReLU/mask pass. CUDA only.
 Upstream: not planned (model-specific).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index b6e5fe7c21156bc2c920af74c47a6c81fd6cd160..483c9e9b56a41dc6e5fefcd29ab7e243cb3f654d 100644
+index 477497b103d0913d7b11c70053494db28de588ff..845017b92b2989304415d7403cf2179f564cc216 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -605,6 +605,7 @@ extern "C" {
-         GGML_OP_CONV1D_FUSED,
+@@ -608,6 +608,7 @@ extern "C" {
+         GGML_OP_DFLASH_CONV,
          GGML_OP_CONFORMER_CONV_DW,
          GGML_OP_CONV_STEM,
 +        GGML_OP_CONV_POINTWISE,
  
          GGML_OP_COUNT,
      };
-@@ -2635,6 +2636,17 @@ extern "C" {
+@@ -2643,6 +2644,17 @@ extern "C" {
              struct ggml_tensor  * bias,
              struct ggml_tensor  * mask);
  
@@ -43,10 +43,10 @@ index b6e5fe7c21156bc2c920af74c47a6c81fd6cd160..483c9e9b56a41dc6e5fefcd29ab7e243
      //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
      // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 9712d91f7218a3568c27764cd5088a8a5015db04..2e0416469aad827703d5981dfab305ab90a6f2e1 100644
+index e1bf68eccfc90fb7b797eac88c62f967c610a8f9..4e7655d1aab0bf75b0d82d7591d91d539cdc4246 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2050,6 +2050,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2062,6 +2062,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  GGML_ABORT("CONV_STEM has no CPU path (CUDA-only)");
              } break;
@@ -58,10 +58,10 @@ index 9712d91f7218a3568c27764cd5088a8a5015db04..2e0416469aad827703d5981dfab305ab
              {
                  int32_t t = ggml_get_op_params_i32(tensor, 0);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index dd4bf72849316c42699ab75717b316bf2a6a0188..fff81d58d70e5f210f4c888f9c277dfb10c013c7 100644
+index e367596b67fd3d92dd6d3d02c78f1d1db82c150d..a1a4c5e0013abaef28e4075cb700d6b94468c1b4 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -443,6 +443,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -447,6 +447,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
          case GGML_OP_CONV1D_FUSED:
          case GGML_OP_CONFORMER_CONV_DW:
          case GGML_OP_CONV_STEM:
@@ -139,10 +139,10 @@ index 4c2d21705834107a707159763eeb3d6c3750ca2a..f8b2c1b259a2783722525206c77647ff
  void ggml_cuda_op_conv_stem(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +void ggml_cuda_op_conv_pointwise(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 159012b7075de810bc066f14dd76e342e0d9435f..5acd4a5f31eb860e67cf2d8d4ca6b785f0cbf40f 100644
+index 15e66eda12732921684b9b46fdc95e1302ad733b..ebdbca520f36aef1c59ff5676ab8ae8abd45e62a 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2495,6 +2495,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2513,6 +2513,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_CONV_STEM:
              ggml_cuda_op_conv_stem(ctx, dst);
              break;
@@ -152,7 +152,7 @@ index 159012b7075de810bc066f14dd76e342e0d9435f..5acd4a5f31eb860e67cf2d8d4ca6b785
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6428,6 +6431,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6548,6 +6551,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_CONFORMER_CONV_DW:
              return op->src[2]->ne[0] <= CONFORMER_CONV_DW_MAX_K;
          case GGML_OP_CONV_STEM:
@@ -161,34 +161,34 @@ index 159012b7075de810bc066f14dd76e342e0d9435f..5acd4a5f31eb860e67cf2d8d4ca6b785
          case GGML_OP_CROSS_ENTROPY_LOSS:
          case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index eac57562b5679336d710c767cc0745f5be715aeb..22f7784b5fa1478b4b1ee19cf8aa2ca6d0bfc17b 100644
+index 011f702ec7d88bc15cf3282a4555cb7c6cedbc98..b8e4b074e624a45d485d52419007f9558a9edf28 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1104,9 +1104,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
-     "CONV1D_FUSED",
+@@ -1107,9 +1107,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DFLASH_CONV",
      "CONFORMER_CONV_DW",
      "CONV_STEM",
 +    "CONV_POINTWISE",
  };
  
--static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
-+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
++static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1224,9 +1225,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "conv1d_fused(x,w)",
+@@ -1230,9 +1231,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "dflash_conv(x,coef,base)",
      "conformer_conv_dw(x,w)",
      "conv_stem(x,w)",
 +    "conv_pointwise(x,w)",
  };
  
--static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
-+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
++static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5785,6 +5787,30 @@ struct ggml_tensor * ggml_conv_stem(
+@@ -5801,6 +5803,30 @@ struct ggml_tensor * ggml_conv_stem(
      return result;
  }
  

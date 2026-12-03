@@ -18,10 +18,10 @@ saves two permute-casts. Nodes without the flag keep the existing kernels.
 Upstream: not planned (model-specific).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 21015f8a9fac02038874027836b9cb02827989e9..99aea724de1f8421059086f2beddf4cb2c8eb752 100644
+index 2c5cabbe65678985be0d81531d0649ed550c72c2..fee5bd19d5b39174c0da2494961b53003fea5f60 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -2557,6 +2557,12 @@ extern "C" {
+@@ -2565,6 +2565,12 @@ extern "C" {
              float                 scale,
              bool                  merge_heads);
  
@@ -240,10 +240,10 @@ index 84e1c0255ad34c985cd6e4699e535ba7b7123d63..f48676fbf1d303c2738c3a5687332f25
          GGML_CUDA_CC_IS_NVIDIA(device_info.cc) && device_info.warp_size == 32 &&
          d_k == 64 && q_len == 1;
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 178d2bc275e4c1efce9aeffd62f3fc5565385f39..6c519ada32beb7d7e2c85aef1e247c0e423365f9 100644
+index d08015cfbbad955d712e8476dff4c711d89ad0ac..3790aca518e085b508bdedda60ebdbade6a61413 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5672,6 +5672,11 @@ struct ggml_tensor * ggml_fused_relpos_attn(
+@@ -5688,6 +5688,11 @@ struct ggml_tensor * ggml_fused_relpos_attn(
          ctx, q, k, v, p, bias_u, bias_v, mask, NULL, NULL, NULL, 0, scale, merge_heads);
  }
  
