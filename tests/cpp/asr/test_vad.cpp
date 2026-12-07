@@ -166,10 +166,17 @@ check_shared_states(
                 std::abs(static_cast<double>(grouped_probs[i]) - sequential_probs[i]));
         }
     }
+    // The model's F16 matmuls go through cuBLAS with CUBLAS_COMPUTE_16F (ggml-cuda). With the
+    // CUDA toolkit's cuBLAS, a row's FP16 result can then depend on how many rows the call has,
+    // so grouped and single-window runs differ: up to 6.5e-3 measured (A30; 2.1e-3 on RTX PRO
+    // 6000), 0 on H100 and A5000. It is 0 everywhere with the in-tree cuBLAS shim, with
+    // CUBLAS_COMPUTE_16F_PEDANTIC, and on CPU. A recurrent state that is not carried across
+    // groups gives about 0.76, so 2e-2 still catches it.
+    const double multistep_tol = bm.gpu_backend_handle() ? 2e-2 : 1e-5;
     std::fprintf(
-        stdout, "[multi-step] windows=%d, max abs diff vs sequential %.3e\n", n_windows,
-        multistep_max_abs);
-    if (grouped_probs.size() != sequential_probs.size() || multistep_max_abs > 1e-5) {
+        stdout, "[multi-step] windows=%d, max abs diff vs sequential %.3e (tol %.0e)\n", n_windows,
+        multistep_max_abs, multistep_tol);
+    if (grouped_probs.size() != sequential_probs.size() || multistep_max_abs > multistep_tol) {
         std::fprintf(
             stderr, "FAIL: grouped VAD windows changed probabilities or recurrent state\n");
         return false;
