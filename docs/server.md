@@ -217,6 +217,11 @@ Uploads are capped at 512 MiB by default (`--max-upload-mb`); the same limit
 applies to cumulative audio on a realtime WebSocket stream. Socket reads and
 writes time out after 30 seconds by default (`--read-timeout` and
 `--write-timeout`); inference work runs on a bounded worker pool (`--threads`).
+A realtime WebSocket session keeps its worker for as long as the client stays
+connected, so the pool grows past `--threads` on demand to keep
+request/response traffic served; `http.max-realtime-sessions` (64 by default)
+bounds how many sessions may be resident at once, and sessions beyond it are
+refused with a `resource_exhausted` error event instead of waiting.
 VoiceChat sessions accept 300 seconds of input audio by default; configure the
 limit with `s2s.max_session_seconds`. Unless `http.threads` is set explicitly,
 the server reserves enough workers for `s2s.max_streams` plus listener work.

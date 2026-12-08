@@ -154,6 +154,15 @@ if(TARGET nemo_speech_cli)
                         ${CMAKE_SOURCE_DIR}/tests/integration/http_conformance_test.py
                         ${http_conformance_args})
             set_tests_properties(http_openai_conformance PROPERTIES TIMEOUT 600)
+            # Realtime sessions share one worker pool with request/response traffic; a long-lived
+            # WebSocket must not be able to starve plain HTTP (issue #49). Standard library only.
+            add_test(
+                NAME realtime_pool
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/realtime_pool_test.py
+                        --binary $<TARGET_FILE:nemo_speech_cli>
+                        --asr-model $ENV{NEMO_SPEECH_TEST_ASR_MODEL}
+                        --audio $ENV{NEMO_SPEECH_TEST_AUDIO})
+            set_tests_properties(realtime_pool PROPERTIES TIMEOUT 900)
             if(nemo_speech_http_tts_conformance)
                 add_test(
                     NAME http_tts_preemption

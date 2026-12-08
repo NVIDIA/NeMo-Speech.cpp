@@ -17,6 +17,11 @@ struct ServerConfig {
     std::string address = "127.0.0.1";
     int port = 8080;
     int threads = 4;
+    // A realtime WebSocket session keeps the worker that accepted it for as long as the client
+    // stays connected, so it cannot share the `threads` budget with request/response traffic.
+    // Sessions beyond this many are refused with a `resource_exhausted` error event instead of
+    // silently consuming the pool.
+    int max_realtime_sessions = 64;
     int read_timeout_seconds = 30;
     int write_timeout_seconds = 30;
     size_t max_upload_bytes = 512ULL * 1024ULL * 1024ULL;

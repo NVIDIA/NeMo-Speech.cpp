@@ -386,6 +386,9 @@ struct Server::Impl {
     std::unique_ptr<httplib::Server> server;
     socket_t listen_socket = INVALID_SOCKET;  // recorded when httplib creates it
     std::atomic<uint64_t> request_id{1};
+    // Realtime WebSocket sessions currently holding a worker. Bounded by
+    // config.max_realtime_sessions so the elastic pool cannot grow without limit.
+    std::atomic<int> active_realtime_sessions{0};
     TtsPreemptionCoordinator tts_preemption;
 
     // `served` and the ids a request's `model` may use for the ASR model: its listed id and the
@@ -428,7 +431,18 @@ struct Server::Impl {
         server->set_read_timeout(this->config.read_timeout_seconds);
         server->set_write_timeout(this->config.write_timeout_seconds);
         const int threads = std::max(1, this->config.threads);
-        server->new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
+        // A realtime session holds its worker for the session's lifetime, so the pool has to grow
+        // past `threads` or long-lived sockets starve request/response traffic: with the pool sized
+        // exactly `threads`, N idle realtime sessions on an N-worker server wedged the whole API
+        // (`GET /v1/models` timed out, new handshakes never completed). Base workers stay reserved
+        // for request/response traffic; each admitted realtime session may add one worker on
+        // demand, bounded by `max_realtime_sessions` so the pool cannot grow without limit.
+        const int max_realtime_sessions = std::max(0, this->config.max_realtime_sessions);
+        const size_t max_threads = static_cast<size_t>(threads) +
+                                   static_cast<size_t>(max_realtime_sessions);
+        server->new_task_queue = [threads, max_threads] {
+            return new httplib::ThreadPool(static_cast<size_t>(threads), max_threads);
+        };
         httplib::Headers default_headers{
             {"Access-Control-Allow-Headers", "Authorization, Content-Type"},
             {"Content-Security-Policy",
@@ -1155,6 +1169,23 @@ struct Server::Impl {
                 response["error"] = std::move(details);
                 return socket.send(response.dump());
             };
+            // Admission control: a realtime session occupies its worker for as long as the client
+            // stays connected. Refuse politely (and keep the rest of the API responsive) once the
+            // configured ceiling is reached, rather than growing the pool without bound.
+            const int max_realtime_sessions = std::max(0, this->config.max_realtime_sessions);
+            if (this->active_realtime_sessions.fetch_add(1, std::memory_order_acq_rel) >=
+                max_realtime_sessions) {
+                this->active_realtime_sessions.fetch_sub(1, std::memory_order_acq_rel);
+                send_error({429, "rate_limit_error", "resource_exhausted",
+                            "the server is at its realtime session limit (" +
+                                std::to_string(max_realtime_sessions) + "); retry shortly"});
+                socket.close(httplib::ws::CloseStatus::PolicyViolation, "realtime session limit");
+                return;
+            }
+            struct RealtimeSessionSlot {
+                std::atomic<int>& count;
+                ~RealtimeSessionSlot() { count.fetch_sub(1, std::memory_order_acq_rel); }
+            } realtime_slot{this->active_realtime_sessions};
             // Complete-audio backends (SALM) cannot stream: reject the session once, up front.
             if (!recognizer->supports_streaming()) {
                 send_error(
@@ -1179,6 +1210,25 @@ struct Server::Impl {
                 if (!event.find("event_id"))
                     event["event_id"] = "event_" + std::to_string(request_id.fetch_add(1));
                 return socket.send(event.dump());
+            };
+            // A failed write must not degrade into "deltas, then silence": that is
+            // indistinguishable from a hung server, and it is exactly the shape clients report as
+            // a missing `.completed`. Log it under a session id, make one best-effort attempt to
+            // tell the client why, and let the caller tear the session down (which releases the
+            // stream and its encoder arena slot).
+            const std::string session_id =
+                request.remote_addr + "/" + std::to_string(request_id.fetch_add(1));
+            const auto abort_session = [&](const char* stage) {
+                std::fprintf(
+                    stderr,
+                    "[realtime] session %s closed: could not write to the client during %s\n",
+                    session_id.c_str(), stage);
+                // Best effort only: a peer that stopped reading may never see this, and a peer that
+                // reset the connection fails the write immediately, so the cost of trying is one
+                // bounded write rather than an unbounded one.
+                send_error({503, "server_error", "stream_write_failed",
+                            std::string("could not deliver events to the client during ") + stage});
+                return false;
             };
             auto emit = [&](const asr::Result& result) {
                 if (result.alternatives.empty())
@@ -1242,8 +1292,10 @@ struct Server::Impl {
             session["sample_rate"] = sample_rate;
             session["model"] = recognizer->model_name();
             created["session"] = std::move(session);
-            if (!send(std::move(created)))
+            if (!send(std::move(created))) {
+                abort_session("session.created");
                 return;
+            }
 
             std::string message;
             for (;;) {
@@ -1256,8 +1308,10 @@ struct Server::Impl {
                     continue;
                 try {
                     if (kind == httplib::ws::ReadResult::Binary) {
-                        if (!append_audio(message))
+                        if (!append_audio(message)) {
+                            abort_session("audio streaming");
                             break;
+                        }
                         continue;
                     }
                     const Value event = Value::parse(message);
@@ -1301,36 +1355,50 @@ struct Server::Impl {
                         Value response(Value::Object{});
                         response["type"] = "session.updated";
                         response["session"] = *updated;
-                        if (!send(std::move(response)))
+                        if (!send(std::move(response))) {
+                            abort_session("session.update");
                             break;
+                        }
                     } else if (type == "input_audio_buffer.append") {
-                        if (!append_audio(decode_base64(event.string_or("audio"))))
+                        if (!append_audio(decode_base64(event.string_or("audio")))) {
+                            abort_session("append");
                             break;
+                        }
                     } else if (type == "input_audio_buffer.commit") {
                         ensure_stream();
-                        if (!emit(stream->finish()))
+                        // finish() always yields the final; if it cannot be delivered the client
+                        // must learn why, not just see the deltas stop.
+                        if (!emit(stream->finish())) {
+                            abort_session("commit final");
                             break;
+                        }
                         stream.reset();
                         audio_bytes = 0;
                         Value committed(Value::Object{});
                         committed["type"] = "input_audio_buffer.committed";
-                        if (!send(std::move(committed)))
+                        if (!send(std::move(committed))) {
+                            abort_session("commit acknowledgement");
                             break;
+                        }
                     } else if (type == "input_audio_buffer.clear" || type == "response.cancel") {
                         stream.reset();
                         partial_transcript.clear();
                         audio_bytes = 0;
                         Value cleared(Value::Object{});
                         cleared["type"] = "input_audio_buffer.cleared";
-                        if (!send(std::move(cleared)))
+                        if (!send(std::move(cleared))) {
+                            abort_session("clear");
                             break;
+                        }
                     } else {
                         throw std::invalid_argument("unsupported realtime event type: " + type);
                     }
                 }
                 catch (...) {
-                    if (!send_error(request_error(std::current_exception())))
+                    if (!send_error(request_error(std::current_exception()))) {
+                        abort_session("error event");
                         break;
+                    }
                 }
             }
         };
@@ -1372,11 +1440,11 @@ Server::bind() {
         return false;
     // httplib listens with a backlog of CPPHTTPLIB_LISTEN_BACKLOG (128) pending connections: a
     // burst of clients beyond that is reset before a worker sees it. Queue at least as many as the
-    // server has workers (Linux caps it at net.core.somaxconn); listening again on a listening
+    // pool can grow to (Linux caps it at net.core.somaxconn); listening again on a listening
     // socket changes only its backlog.
-    return ::listen(
-               impl_->listen_socket,
-               std::max<int>(CPPHTTPLIB_LISTEN_BACKLOG, impl_->config.threads)) == 0;
+    const int workers = std::max(1, impl_->config.threads);
+    const int queued = workers + std::max(0, impl_->config.max_realtime_sessions);
+    return ::listen(impl_->listen_socket, std::max<int>(CPPHTTPLIB_LISTEN_BACKLOG, queued)) == 0;
 }
 
 bool
