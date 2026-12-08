@@ -215,6 +215,18 @@ struct AlignmentResult {
     RefinementStats refinement;
 };
 
+// Whether `words` keep the transcript's order in time: no word ends before an earlier word of the
+// transcript (by unit index) starts. Each stream is monotonic by construction, so a false means the
+// <spk:N> order and the audio's speaker turns disagree: every per-stream search was legal, but the
+// transcript as a whole reads backwards. NeMo's aligner never looks at this. Issue #112.
+bool transcript_order_holds(const std::vector<WordRow>& words);
+
+// The status an alignment is published under: "aligned", or "unavailable" when its words do not
+// keep the transcript's order (transcript_order_holds is false). A transcript whose <spk:N> tags
+// contradict the audio's speaker turns has no usable word times, so it must not claim "aligned";
+// the caller pairs "unavailable" with failure_reason "ctc_alignment_inconsistent". Issue #112.
+const char* alignment_status(const AlignmentResult& result);
+
 struct AlignmentInputs {
     const float* log_probs = nullptr;  // frames x targets.columns.size(), frame-major
     int frames = 0;                    // CTC frames

@@ -894,7 +894,20 @@ CtcTimestampModel::word_timestamps(
             inputs.label_seconds = kLabelSeconds;
             inputs.duration = ev.duration_seconds;
             const auto result = ts::align_record(p.targets, inputs, config);
-            d.alignment_status = "aligned";
+            const std::string status = ts::alignment_status(result);
+            if (status != "aligned") {
+                // The tags and the audio disagree about who speaks when: the per-speaker words are
+                // each legal but the transcript as a whole reads backwards (#112). Keep the
+                // transcript and the diarization, report no times.
+                unavailable(
+                    i, "ctc_alignment_inconsistent",
+                    "the speaker tags and the audio's speaker turns disagree about the order of "
+                    "speech, so the word times are not usable",
+                    true);
+                d.unaligned_words = static_cast<int>(result.words.size());
+                continue;
+            }
+            d.alignment_status = status;
             d.alignment_model = model_name();
             d.failure_reason.clear();
             d.frame_stride_seconds = result.ctc_step;

@@ -383,11 +383,47 @@ python_tag(int tag) {
 
 using TargetsOf = std::function<ts::AlignmentTargets(const std::string&, int frames)>;
 
+// The alignment inputs of one golden record. The buffers must outlive `inputs`, so they are
+// out-parameters of the caller's frame.
+void
+golden_inputs(
+    const Value& r, std::vector<float>& log_probs, std::vector<float>& speaker,
+    std::vector<float>& activity10, ts::AlignmentInputs& inputs) {
+    log_probs = floats64(r.at("log_probs"));
+    speaker =
+        r.at("speaker_probs").is_null() ? std::vector<float>{} : floats64(r.at("speaker_probs"));
+    // NeMo's 10 ms labels (runs of active frames per speaker) as activity.
+    activity10.clear();
+    if (!r.at("labels10").is_null()) {
+        const auto& rows = r.at("labels10").array();
+        activity10.assign(size_t(r.at("label_frames").number()) * rows.size(), 0.0f);
+        for (size_t c = 0; c < rows.size(); ++c)
+            for (const auto& run : rows[c].array())
+                for (int t = int(run.array()[0].number()); t < int(run.array()[1].number()); ++t)
+                    activity10[size_t(t) * rows.size() + c] = 1.0f;
+    }
+    inputs.log_probs = log_probs.data();
+    inputs.frames = int(r.at("frames").number());
+    inputs.speaker_probs = speaker.empty() ? nullptr : speaker.data();
+    inputs.speaker_frames = int(r.at("speaker_frames").number());
+    inputs.speakers = int(r.at("speakers").number());
+    inputs.activity10 = activity10.empty() ? nullptr : activity10.data();
+    inputs.label_frames = int(r.at("label_frames").number());
+    inputs.label_speakers = inputs.speakers;
+    inputs.duration = r.at("duration").number();
+}
+
+ts::AlignmentConfig
+golden_config(const Value& r) {
+    ts::AlignmentConfig config;
+    config.max_word_frames = int(r.at("max_word_frames").number());
+    return config;
+}
+
 // Every record of an aligner golden: the alignment from NeMo's prepared targets and log-probs, and,
 // with `targets_of`, the targets themselves (and NeMo's rejections).
 void
 golden_records(const Value& g, const TargetsOf& targets_of, const char* source) {
-    const int blank = int(g.at("blank").number());
     int records = 0, rejected = 0, words = 0, failed = 0, banded = 0, targets_checked = 0;
     for (const auto& r : g.at("records").array()) {
         const RecordCheck check{r.at("name").string()};
@@ -432,34 +468,11 @@ golden_records(const Value& g, const TargetsOf& targets_of, const char* source) 
             ++targets_checked;
         }
         // Alignment.
-        const auto log_probs = floats64(r.at("log_probs"));
-        const auto speaker = r.at("speaker_probs").is_null() ? std::vector<float>{}
-                                                             : floats64(r.at("speaker_probs"));
-        // NeMo's 10 ms labels (runs of active frames per speaker) as activity.
-        std::vector<float> activity10;
-        if (!r.at("labels10").is_null()) {
-            const auto& rows = r.at("labels10").array();
-            activity10.assign(size_t(r.at("label_frames").number()) * rows.size(), 0.0f);
-            for (size_t c = 0; c < rows.size(); ++c)
-                for (const auto& run : rows[c].array())
-                    for (int t = int(run.array()[0].number()); t < int(run.array()[1].number());
-                         ++t)
-                        activity10[size_t(t) * rows.size() + c] = 1.0f;
-        }
+        std::vector<float> log_probs, speaker, activity10;
         ts::AlignmentInputs inputs;
-        inputs.log_probs = log_probs.data();
-        inputs.frames = frames;
-        inputs.speaker_probs = speaker.empty() ? nullptr : speaker.data();
-        inputs.speaker_frames = int(r.at("speaker_frames").number());
-        inputs.speakers = int(r.at("speakers").number());
-        inputs.activity10 = activity10.empty() ? nullptr : activity10.data();
-        inputs.label_frames = int(r.at("label_frames").number());
-        inputs.label_speakers = inputs.speakers;
-        inputs.duration = r.at("duration").number();
-        ts::AlignmentConfig config;
-        config.max_word_frames = int(r.at("max_word_frames").number());
+        golden_inputs(r, log_probs, speaker, activity10, inputs);
         check(log_probs.size() == size_t(frames) * targets.columns.size(), "log-prob shape");
-        const auto result = ts::align_record(targets, inputs, config);
+        const auto result = ts::align_record(targets, inputs, golden_config(r));
         const auto& e = r.at("expected");
         check(result.ctc_step == e.at("ctc_step").number(), "ctc step");
         const auto& mapping = e.at("mapping").array();
@@ -576,6 +589,85 @@ golden_records(const Value& g, const TargetsOf& targets_of, const char* source) 
                    : "");
 }
 
+// ---- issue #112: the status contract for speaker-tagged word times ----
+// NeMo's aligner searches each <spk:N> stream on its own, so a transcript whose speaker tags
+// contradict the audio's speaker turns yields legal, monotonic per-speaker words that nevertheless
+// read backwards as a transcript (measured on red3: `yeah` 23.33 s tag1 -> `and` 6.08 s tag0, a
+// 17.25 s jump backwards, reported "aligned"). The published status must not claim those times.
+void
+consistency_tests(const Value& g) {
+    // The rule on its own: a later word that ends before an earlier word starts is the
+    // inconsistency; overlapping neighbours (two speakers at once) are not.
+    const auto row = [](int word, double start, double end) {
+        ts::WordRow w;
+        w.word = word;
+        w.start = start;
+        w.end = end;
+        return w;
+    };
+    require(
+        ts::transcript_order_holds({row(0, 0.5, 1.0), row(1, 1.0, 2.0)}),
+        "an in-order transcript reported inconsistent");
+    require(
+        !ts::transcript_order_holds({row(0, 0.5, 1.0), row(1, 0.1, 0.4)}),
+        "a word ending before the previous word starts reported consistent");
+    require(
+        ts::transcript_order_holds({row(0, 0.5, 1.0), row(1, 0.95, 1.5)}),
+        "overlapping neighbours (two speakers at once) reported inconsistent");
+    require(
+        !ts::transcript_order_holds({row(0, 3.0, 3.2), row(1, 0.5, 1.0)}),
+        "a later word entirely before an earlier one reported consistent");
+    // The published status follows the rule.
+    ts::AlignmentResult result;
+    result.words = {row(0, 0.5, 1.0), row(1, 1.0, 2.0)};
+    require(
+        std::string(ts::alignment_status(result)) == "aligned",
+        "a consistent alignment is not published as aligned");
+    result.words = {row(0, 3.0, 3.2), row(1, 0.5, 1.0)};
+    require(
+        std::string(ts::alignment_status(result)) != "aligned",
+        "an alignment whose transcript order is violated is published as aligned");
+
+    // Every golden record that states whether its own word times keep the transcript's order.
+    int checked = 0, flagged = 0;
+    const auto check = [&](const Value& r) {
+        if (r.find("error") || !r.at("expected").find("consistent"))
+            return;
+        const auto targets = record_targets(r);
+        std::vector<float> log_probs, speaker, activity10;
+        ts::AlignmentInputs inputs;
+        golden_inputs(r, log_probs, speaker, activity10, inputs);
+        const auto result = ts::align_record(targets, inputs, golden_config(r));
+        const bool consistent = r.at("expected").at("consistent").boolean();
+        const std::string name = r.at("name").string();
+        require(
+            ts::transcript_order_holds(result.words) == consistent,
+            ("record " + name + ": transcript order").c_str());
+        const std::string status = ts::alignment_status(result);
+        if (consistent) {
+            require(
+                status == "aligned",
+                ("record " + name + ": a consistent alignment is not published as aligned").c_str());
+        } else {
+            require(
+                status != "aligned",
+                ("record " + name +
+                 ": a transcript whose speaker tags contradict the audio is published as aligned")
+                    .c_str());
+            ++flagged;
+        }
+        ++checked;
+    };
+    for (const auto& r : g.at("consistency_records").array()) check(r);
+    for (const auto& r : g.at("records").array()) check(r);
+    require(checked > 0, "no golden record states whether its word times are consistent");
+    require(flagged > 0, "no golden record encodes a transcript whose order is violated");
+    std::printf(
+        "word-timestamp status (#112): %d records (%d with the tag order contradicting the audio) "
+        "PASS\n",
+        checked, flagged);
+}
+
 void
 transcript_tests() {
     // clean_sot_transcript keeps speaker, event and style tags and drops other special tokens.
@@ -626,6 +718,7 @@ golden_host_tests(const sentencepiece::SentencePieceProcessor* tokenizer) {
         })
                   : TargetsOf(),
         "synthetic records");
+    consistency_tests(aligner);
 }
 
 // Evidence of host states (frames x dimension()) the way the encoder produces it: the states in a

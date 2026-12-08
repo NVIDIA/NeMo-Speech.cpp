@@ -1208,6 +1208,29 @@ align_record(
     return result;
 }
 
+// Issue #112: the status a transcript's word times are published under.
+bool
+transcript_order_holds(const std::vector<WordRow>& words) {
+    std::vector<const WordRow*> by_index;
+    by_index.reserve(words.size());
+    for (const auto& word : words) by_index.push_back(&word);
+    std::stable_sort(by_index.begin(), by_index.end(), [](const WordRow* a, const WordRow* b) {
+        return a->word < b->word;
+    });
+    double latest_start = -std::numeric_limits<double>::infinity();
+    for (const auto* word : by_index) {
+        if (word->end <= latest_start)
+            return false;
+        latest_start = std::max(latest_start, word->start);
+    }
+    return true;
+}
+
+const char*
+alignment_status(const AlignmentResult& result) {
+    return transcript_order_holds(result.words) ? "aligned" : "unavailable";
+}
+
 std::vector<WordRow>
 public_words(const std::vector<WordRow>& words) {
     std::vector<WordRow> out(words);
