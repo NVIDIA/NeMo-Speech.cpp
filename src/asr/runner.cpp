@@ -126,6 +126,37 @@ bound_update_words(StreamingUpdate& update, int64_t frame_limit) {
         bound_word_frames(hypothesis.words, frame_limit);
 }
 
+// Endpointing enabled but doing nothing is a silent failure: the token-silence
+// path needs a decoder gap, so continuous speech (or a threshold above the
+// head's longest blank run) yields exactly one final at end of stream with no
+// hint why. Say so once, and name the fix. Mirrors the SALM
+// alignment_status="unavailable" precedent: the result stays valid, only the
+// missing capability is reported.
+void
+report_if_endpointing_inert(const VadEndpointer& endpointer, bool vad_loaded, bool& warned) {
+    if (warned || !endpointer.ineffective())
+        return;
+    warned = true;
+    std::fprintf(
+        stderr,
+        "[asr] endpointing: ineffective - no EOU after %.1f s of decoded audio "
+        "(threshold %.0f ms, largest trailing token gap %.0f ms). Token-silence "
+        "endpointing needs a decoder gap, so continuous speech never fires it.\n",
+        endpointer.audio_polled_ms() / 1000.0,
+        static_cast<double>(endpointer.stop_history_eou_ms()),
+        static_cast<double>(endpointer.trailing_silence_ms()));
+    if (vad_loaded)
+        std::fprintf(
+            stderr,
+            "[asr] endpointing: a VAD model is loaded; set "
+            "--asr.endpointing.vad_based=true to time EOU off the VAD timeline.\n");
+    else
+        std::fprintf(
+            stderr,
+            "[asr] endpointing: for VAD-timed EOU pass --vad-model <silero.gguf> and "
+            "--asr.endpointing.vad_based=true.\n");
+}
+
 // Shared VAD/endpointer wiring for both runner ctors. The Silero VAD is built
 // when feature masking or VAD-driven endpointing needs it; one inference per
 // step feeds both. The endpointer is built unconditionally: cfg.enable gates
@@ -457,6 +488,9 @@ BufferedStreamRunner::finalize() {
     fill_final_update(
         update, head_.get(), opts_.needs_word_timings(), transcript_,
         static_cast<float>(audio_end) / static_cast<float>(sample_rate_), opts_.max_alternatives);
+    // Judge effectiveness once, on the whole stream: a run that fired EOUs at
+    // any point is never reported inert, and a run that never fired says so.
+    report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
     bound_update_words(update, real_frame_limit());
     return update;
 }
@@ -480,6 +514,7 @@ BufferedStreamRunner::reset() {
     audio_fed_to_vad_ = 0;
     if (endpointer_)
         endpointer_->reset();
+    warned_inert_ = false;
     vad_scan_frame_ = 0;
     vad_speech_seen_frame_ = -1;
 }
@@ -1242,6 +1277,9 @@ CacheStreamRunner::finalize() {
         opts_.max_alternatives);
     if (head_)
         update.late_punctuation += head_->take_late_punctuation(/*end_of_stream=*/true);
+    // Judge effectiveness once, on the whole stream: a run that fired EOUs at
+    // any point is never reported inert, and a run that never fired says so.
+    report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
     bound_update_words(update, real_frame_limit());
     return update;
 }
@@ -1259,6 +1297,7 @@ CacheStreamRunner::reset() {
     audio_fed_to_vad_ = 0;
     if (endpointer_)
         endpointer_->reset();
+    warned_inert_ = false;
     force_eou_pending_ = false;
     vad_scan_frame_ = 0;
     vad_speech_seen_frame_ = -1;

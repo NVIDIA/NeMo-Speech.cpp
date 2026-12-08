@@ -113,6 +113,94 @@ test_policy() {
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Effectiveness diagnostic (model-free). Issue #40 Half B: endpointing can
+// be enabled and still never fire, with nothing telling the caller. The policy
+// must own that judgement so both runners can report it identically.
+// ---------------------------------------------------------------------------
+static void
+test_policy_inert() {
+    // Continuous speech: `last_speech_ms` keeps advancing, so the trailing
+    // silence run never reaches the threshold and no EOU ever fires. This is
+    // exactly the token-silence failure mode on continuous audio.
+    {
+        VadEndpointer ep(VadEndpointerCfg{true, false, 700.0f});
+        bool any = false;
+        for (double now = 100.0; now <= 30000.0; now += 100.0) {
+            // Speech evidence 200 ms behind the decode clock, always advancing.
+            any |= ep.poll(now, now - 200.0);
+        }
+        check(!any, "policy/inert: continuous speech never fires a token-silence EOU");
+        check(ep.eou_fires() == 0, "policy/inert: fire counter stays 0 when inert");
+        check(ep.ineffective(), "policy/inert: inert state is reported after ample audio");
+        check(
+            ep.trailing_silence_ms() < 700.0f,
+            "policy/inert: reports the real (short) trailing gap, not the threshold");
+    }
+    // A normal pause must still fire and must NOT be reported as inert.
+    {
+        VadEndpointer ep(VadEndpointerCfg{true, false, 700.0f});
+        for (double now = 100.0; now <= 2000.0; now += 100.0) ep.poll(now, now - 100.0);
+        const bool fired = ep.poll(2800.0, 2000.0);
+        check(fired, "policy/inert: a genuine pause still fires");
+        check(ep.eou_fires() == 1, "policy/inert: fire counter tracks a real EOU");
+        check(!ep.ineffective(), "policy/inert: a firing endpointer is never called inert");
+    }
+    // Regression: a stream that fires LATE - after the inert window elapsed -
+    // must not be reported inert. The first version latched "ineffective" at
+    // the window and never cleared it, so this run reported both 2 fires AND
+    // inert. Two contradictory claims about one run.
+    {
+        VadEndpointer ep(VadEndpointerCfg{true, false, 700.0f});
+        // 10 s of continuous speech: well past threshold+window with no fire.
+        for (double now = 100.0; now <= 10000.0; now += 100.0) ep.poll(now, now - 200.0);
+        // Then a real pause that fires, twice (each new speech re-arms).
+        const bool f1 = ep.poll(12000.0, 10000.0);
+        const bool f2 = ep.poll(14000.0, 12000.0);
+        check(f1 && f2, "policy/inert: late pauses fire");
+        check(ep.eou_fires() == 2, "policy/inert: a late-firing stream records its 2 EOUs");
+        check(
+            !ep.ineffective(),
+            "policy/inert: a stream that fired (even late) is never reported inert");
+    }
+    // The invariant, stated once: the two claims are mutually exclusive.
+    {
+        VadEndpointer ep(VadEndpointerCfg{true, false, 700.0f});
+        bool ever_both = false;
+        for (double now = 100.0; now <= 40000.0; now += 100.0) {
+            // Alternating speech and pauses, so fires happen at varied times.
+            const bool speaking = (static_cast<int>(now / 100) % 40) < 30;
+            ep.poll(now, speaking ? now - 150.0 : now - 1000.0);
+            ever_both |= (ep.eou_fires() > 0 && ep.ineffective());
+        }
+        check(!ever_both, "policy/inert: fires>0 and ineffective are never true together");
+        check(ep.eou_fires() > 0, "policy/inert: the invariant control actually fired");
+    }
+    // Disabled: no fires, but also no false "ineffective" claim (the caller
+    // never asked for endpointing).
+    {
+        VadEndpointer ep(VadEndpointerCfg{false, false, 700.0f});
+        for (double now = 100.0; now <= 30000.0; now += 100.0) ep.poll(now, now - 200.0);
+        check(!ep.ineffective(), "policy/inert: disabled endpointing is not reported inert");
+    }
+    // Silence only: `last_speech_ms` never advances, so nothing ever arms. That
+    // is "no speech", not "endpointing is broken" - do not warn.
+    {
+        VadEndpointer ep(VadEndpointerCfg{true, false, 700.0f});
+        for (double now = 100.0; now <= 30000.0; now += 100.0) ep.poll(now, 0.0);
+        check(!ep.ineffective(), "policy/inert: silence-only audio is not reported inert");
+    }
+    // reset() clears the diagnostic state for the next stream.
+    {
+        VadEndpointer ep(VadEndpointerCfg{true, false, 700.0f});
+        for (double now = 100.0; now <= 30000.0; now += 100.0) ep.poll(now, now - 200.0);
+        check(ep.ineffective(), "policy/inert: inert before reset");
+        ep.reset();
+        check(
+            !ep.ineffective() && ep.eou_fires() == 0, "policy/inert: reset clears the diagnostic");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Integration: stream a 2-utterance clip, count finals.
 // ---------------------------------------------------------------------------
 static void
@@ -173,6 +261,177 @@ test_cache_vad_clock(
         check(matched, "integration: VAD finals match real decoded-mel coverage, including reset");
         check(
             speech >= 0 && endpoints > 0, "integration: VAD clock control sees speech and an EOU");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #40 regressions, on real (not synthetic) audio.
+//
+// Half A - a mid-stream EOU must not change what the stream transcribed. The
+//   comparison is the assembled final text of the same audio streamed with
+//   endpointing off vs on.
+// Half B - endpointing that is enabled but produces no EOU must say so. The
+//   contract is "at least one EOU, or the runner reports it as ineffective";
+//   silent inertness is the failure.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct StreamOutcome {
+    std::string text;        // assembled final transcript (EOU finals + EOS final)
+    int finals = 0;          // mid-stream is_final (EOU) updates only
+    int endpoint_fires = 0;  // threshold fires (endpointing_fires())
+    bool ineffective = false;
+    size_t eos_chars = 0;  // chars contributed by the end-of-stream final
+};
+
+// Print one mode's measurement so the comparison is inspectable, not just numeric.
+void
+print_outcome(const char* tag, const StreamOutcome& o) {
+    std::string head = o.text.substr(0, std::min<size_t>(60, o.text.size()));
+    for (char& c : head)
+        if (c == '\n' || c == '\r')
+            c = ' ';
+    std::fprintf(
+        stdout,
+        "  %-22s finals=%-3d fires=%-3d chars=%-6zu ineffective=%s\n"
+        "  %-22s first60=\"%s\"\n",
+        tag, o.finals, o.endpoint_fires, o.text.size(), o.ineffective ? "yes" : "no", tag,
+        head.c_str());
+}
+
+StreamOutcome
+run_stream(
+    AsrModel* model, const RecognizerConfig& cfg, int prompt, const std::vector<float>& audio,
+    size_t chunk_samples, bool word_times) {
+    std::unique_ptr<AsrRunner> runner;
+    if (model->head_kind() == HeadKind::Rnnt)
+        runner = std::make_unique<CacheStreamRunner>(static_cast<RnntModel*>(model), cfg);
+    else
+        runner = std::make_unique<BufferedStreamRunner>(static_cast<CtcModel*>(model), cfg);
+    runner->set_prompt_index(prompt);
+    AsrRequestOptions opts;
+    opts.enable_word_time_offsets = word_times;
+    runner->set_request_options(opts);
+
+    // Every run_stream() call owns a fresh runner and a fresh StreamOutcome, so
+    // no measurement can leak into another.
+    StreamOutcome out;
+    const auto append = [&out](const std::string& text) {
+        if (text.empty())
+            return;
+        if (!out.text.empty())
+            out.text += ' ';
+        out.text += text;
+    };
+    for (size_t off = 0; off < audio.size(); off += chunk_samples) {
+        const size_t n = std::min(chunk_samples, audio.size() - off);
+        runner->feed_audio(audio.data() + off, n);
+        // Drain finals like the service does. An interim is cumulative for the
+        // current utterance, so it must never be appended - only a final owns
+        // text for the utterance it closes.
+        for (;;) {
+            auto u = runner->step();
+            if (u.is_final) {
+                ++out.finals;
+                append(u.transcript_so_far);
+                continue;
+            }
+            break;
+        }
+    }
+    auto tail = runner->finalize();
+    out.eos_chars = tail.transcript_so_far.size();
+    append(tail.transcript_so_far);
+    out.endpoint_fires = runner->endpointing_fires();
+    out.ineffective = runner->endpointing_ineffective();
+    return out;
+}
+
+}  // namespace
+
+static void
+test_issue40(
+    AsrModel* model, const RecognizerConfig& base_cfg, int prompt,
+    const std::vector<float>& raw_audio, int sr, int right_ctx) {
+    const size_t chunk = static_cast<size_t>(160) * sr / 1000;
+    RecognizerConfig off = base_cfg;
+    off.endpointing.enable = false;
+    off.streaming.rnnt_right_context = right_ctx;
+    RecognizerConfig on = base_cfg;
+    on.endpointing.enable = true;
+    on.endpointing.vad_based = false;  // default token-silence method, no VAD model
+    on.endpointing.stop_history_eou_ms = 700.0f;
+    on.streaming.rnnt_right_context = right_ctx;
+
+    // --- Half A: endpointing must not change the transcript. -----------------
+    // Gated: this is the half whose correct repair is a behaviour change for
+    // every user (see FIX-40.md), so it is reported by default and only
+    // escalated to a hard failure when explicitly requested.
+    const bool gate_half_a = std::getenv("NEMO_SPEECH_ISSUE40_HALF_A") != nullptr;
+    const StreamOutcome a_off = run_stream(model, off, prompt, raw_audio, chunk, false);
+    const StreamOutcome a_on = run_stream(model, on, prompt, raw_audio, chunk, false);
+    std::fprintf(stdout, "[issue40/A] same audio, endpointing off vs on (R=%d):\n", right_ctx);
+    print_outcome("endpointing off", a_off);
+    print_outcome("endpointing on", a_on);
+    // Both modes decode the same audio, so their transcripts are comparable
+    // sizes. A large mismatch means the harness is accumulating, not measuring.
+    check(
+        a_off.text.size() > 0 && a_off.text.size() < raw_audio.size() / 16,
+        "issue40/A: transcript length is plausible for the input (harness sanity)");
+    if (a_off.text != a_on.text) {
+        size_t i = 0;
+        while (i < a_off.text.size() && i < a_on.text.size() && a_off.text[i] == a_on.text[i]) ++i;
+        const size_t from = i > 40 ? i - 40 : 0;
+        std::fprintf(
+            stderr, "[issue40/A] first divergence at byte %zu\n  off: ...%s\n  on : ...%s\n", i,
+            a_off.text.substr(from, 90).c_str(), a_on.text.substr(from, 90).c_str());
+    }
+    if (gate_half_a) {
+        check(
+            a_off.text == a_on.text,
+            "issue40/A: enabling token-silence endpointing does not change the transcript");
+    } else if (a_off.text != a_on.text) {
+        std::fprintf(
+            stdout,
+            "[issue40/A] KNOWN DESIGN FINDING (issue #40 Half A): endpointing changed the text "
+            "at right_ctx=%d. The repair changes EOU timing for every user, so it is not applied "
+            "by default. Set NEMO_SPEECH_ISSUE40_HALF_A=1 to make this a hard failure.\n",
+            right_ctx);
+    } else {
+        std::fprintf(
+            stdout, "[issue40/A] endpointing preserved the transcript at R=%d\n", right_ctx);
+    }
+
+    // --- Half B, case 1: endpointing that DOES fire must not claim inert. ----
+    // This is the case that exposed the latch bug: a stream that fires late
+    // used to keep a stale "ineffective" flag and report both at once.
+    std::fprintf(stdout, "[issue40/B1] endpointing that fires:\n");
+    print_outcome("fires (700ms)", a_on);
+    check(a_on.endpoint_fires > 0, "issue40/B1: the 700ms control actually fires an EOU");
+    check(!a_on.ineffective, "issue40/B1: a stream that fired EOUs is never reported ineffective");
+
+    // --- Half B, case 2: endpointing that NEVER fires must report it. --------
+    // Threshold above the decoder's longest blank run on this audio: zero EOUs
+    // for the whole stream. Silent inertness is the failure being fixed.
+    RecognizerConfig slow = on;
+    slow.endpointing.stop_history_eou_ms = 3000.0f;
+    const StreamOutcome b = run_stream(model, slow, prompt, raw_audio, chunk, false);
+    std::fprintf(stdout, "[issue40/B2] endpointing that cannot fire (3000ms threshold):\n");
+    print_outcome("never fires", b);
+    if (b.endpoint_fires == 0) {
+        check(b.ineffective, "issue40/B2: endpointing that never fires reports itself ineffective");
+        check(
+            b.finals == 0,
+            "issue40/B2: the inert run emitted no EOU finals (it really did not fire)");
+    } else {
+        // This fixture did fire at 3000 ms, so it cannot evidence case 2. Say so
+        // rather than passing on a case that was never exercised.
+        std::fprintf(
+            stdout,
+            "[issue40/B2] NOT EXERCISED: this fixture fired %d EOUs at 3000ms; the inert path is "
+            "covered by test_policy_inert()\n",
+            b.endpoint_fires);
+        check(!b.ineffective, "issue40/B2: a run that fired is not reported ineffective");
     }
 }
 
@@ -241,6 +500,10 @@ test_integration(int argc, char** argv) {
     cfg.vad.masker.mask_enable = !no_masking;
     cfg.endpointing = ep;
     cfg.streaming.rnnt_right_context = right_ctx;  // the CTC runner ignores it
+
+    // Issue #40: run on the raw fixture audio (real speech + real pauses),
+    // not the synthetic 2-utterance clip assembled below.
+    test_issue40(model.get(), cfg, prompt, one, sr, right_ctx);
 
     if (model->head_kind() == HeadKind::Rnnt && !vad_model.empty())
         test_cache_vad_clock(static_cast<RnntModel*>(model.get()), cfg, audio);
@@ -445,6 +708,7 @@ test_integration(int argc, char** argv) {
 int
 main(int argc, char** argv) {
     test_policy();
+    test_policy_inert();
     if (argc >= 3) {
         // A non-zero return is an early failure (bad model/WAV) that ran no
         // check() - count it so the binary can't print ALL PASS on a broken
