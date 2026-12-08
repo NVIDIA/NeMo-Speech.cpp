@@ -10,6 +10,7 @@ download, checks them, and publishes them to GitHub Releases.
 | Linux aarch64 | `cpu`, `vulkan`, `cuda12` (Orin), `cuda13` (Thor, DGX Spark) | `docker/Dockerfile.release-linux` |
 | macOS | `aarch64-cpu`, `aarch64-metal`, `x86_64-cpu` | `macos-15`, `macos-15-intel` |
 | Windows x86_64 | `cpu`, `vulkan`, `cuda` | `scripts/windows/build.ps1` |
+| Windows aarch64 | `cpu` | `windows-11-arm` (native Arm64) |
 | Windows aarch64 | `cuda` (RTX Spark) | `scripts/windows/build.ps1`, cross-compiled on x64 with CUDA 13.4 |
 
 Archives are named `nemo-speech-<version>-<os>-<arch>-<backend>.tar.gz`
@@ -60,12 +61,13 @@ run the workflow as a dry run once copy-pr-bot mirrors them to a
   the host's Vulkan drivers also need. macOS archives need macOS 13.3 or newer, link only system
   libraries, and are ad-hoc signed. Windows archives bundle every DLL they
   import except Windows and GPU driver libraries.
-- **Smoke tests:** CPU archives run `tests/ci/model_smoke.py` on their runner.
+- **Smoke tests:** CPU archives run `tests/ci/model_smoke.py` on their runner,
+  the Windows aarch64 CPU archive included, on `windows-11-arm`.
   The x86_64 Linux and Windows CUDA archives run it on L4 GPUs; the Windows run
   blocks only tagged releases. Linux Vulkan archives only start (`--version`);
   the aarch64 CUDA (Linux and Windows) and Windows Vulkan archives are not run.
-  The cross-compiled Windows aarch64 archive is checked to contain only ARM64
-  binaries. On Linux and macOS
+  Both cross-compiled and native Windows aarch64 archives are checked to contain
+  only ARM64 binaries. On Linux and macOS
   the test also synthesizes digits through TN and transcribes them back through
   ITN.
 
