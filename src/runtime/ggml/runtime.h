@@ -520,6 +520,13 @@ class Session {
    private:
     void init_schedule();
 
+    // Creates the scheduler sized for a graph of `graph_tensors` tensors, or replaces an
+    // existing one whose capacity is too small. Called from the graph-build path with the
+    // measured tensor count of the graph about to be run, so capacity tracks real graphs
+    // instead of a worst-case constant (issue #103). Never shrinks: the pools of a larger
+    // scheduler are already paid for.
+    void ensure_sched_capacity(size_t graph_tensors);
+
     WeightLoadHook weight_load_hook_;
 
     // Called under the compute mutex before graph allocation.
@@ -549,6 +556,9 @@ class Session {
     std::vector<ggml_backend_t> backends;
 
     ggml_backend_sched_ptr sched;
+    // Node capacity of `sched`. Zero until the first graph build creates it; see
+    // ensure_sched_capacity().
+    size_t sched_capacity_ = 0;
     std::vector<uint8_t> sched_meta;
 
     // Captured when a graph is built and reused by dump_schedule().
