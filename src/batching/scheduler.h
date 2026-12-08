@@ -123,8 +123,9 @@ class Scheduler {
                 std::lock_guard<std::mutex> lock(mutex_);
                 --stats_.queued;
                 ++stats_.failed;
+                ++finishing_;
             }
-            e->done(false);
+            reportDone(e, false);
         }
         waiting_.clear();
         while (prefilling_ > 0 && collectPrefills(true)) {
@@ -200,7 +201,7 @@ class Scheduler {
                 std::unique_lock<std::mutex> lock(mutex_);
                 idle_.wait_for(lock, std::chrono::milliseconds(20));
                 if (incoming_.empty() && stats_.queued == 0 && stats_.active == 0 &&
-                    finishers_.pending() == 0)
+                    finishing_ == 0)
                     return;
                 continue;
             }
@@ -363,8 +364,9 @@ class Scheduler {
                     std::lock_guard<std::mutex> lock(mutex_);
                     --stats_.queued;
                     ++stats_.cancelled;
+                    ++finishing_;
                 }
-                e->done(false);
+                reportDone(e, false);
             } else {
                 ++it;
             }
@@ -385,13 +387,15 @@ class Scheduler {
             EntryPtr e = waiting_.front();
             waiting_.pop_front();
             e->slot = pool_.acquire();
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                --stats_.queued;
-                slot_owner_[static_cast<size_t>(e->slot)] = e->id;
-            }
             e->phase = Phase::Prefill;
             active_.push_back(e);
+            {
+                // Leaves queued and joins active in one step: never both zero in between.
+                std::lock_guard<std::mutex> lock(mutex_);
+                --stats_.queued;
+                stats_.active = static_cast<int>(active_.size());
+                slot_owner_[static_cast<size_t>(e->slot)] = e->id;
+            }
             if (!e->request->start(e->slot)) {
                 fail(e);
             }
@@ -419,7 +423,18 @@ class Scheduler {
         }
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.active = static_cast<int>(active_.size());
+        ++finishing_;  // until its done() returned (complete's finisher task)
         return held;
+    }
+
+    // Calls done() for a request counted in finishing_, then releases that count.
+    void reportDone(const EntryPtr& e, bool ok) {
+        e->done(ok);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --finishing_;
+        }
+        idle_.notify_all();
     }
 
     // The request left the batch: complete it on a finisher.
@@ -445,8 +460,7 @@ class Scheduler {
                     finished_slots_.push_back(held);  // back to the pool at the next ingest
                 }
             }
-            e->done(ok);
-            idle_.notify_all();
+            reportDone(e, ok);
             wake_.notify_all();
         });
     }
@@ -798,6 +812,9 @@ class Scheduler {
     std::thread thread_;
     int64_t next_id_ = 1;
     Stats stats_;
+    // Requests that left stats_.queued / stats_.active whose done() has not returned yet. Raised
+    // in the same critical section that lowers those counts, so waitIdle never sees a gap.
+    int finishing_ = 0;
 
     // scheduler-thread state
     std::deque<EntryPtr> waiting_;
