@@ -16,6 +16,7 @@
 #define NEMO_SPEECH_CUDA_FAST_PATHS 1
 #endif
 
+#include <array>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -567,6 +568,21 @@ class Session {
         std::vector<NodeAssignment> schedule;
         // Cleared before allocation so views bind to the current SessionState.
         std::vector<ggml_tensor*> state_views;
+        // The backend scheduler rewrites a node's src[] pointers in the graph it
+        // is handed, and allocates the replacement tensors in per-split context
+        // storage that is torn down and rebuilt on the next split. A cached graph
+        // reused after a different input shape has been split would therefore keep
+        // pointing at recycled tensors of the wrong shape. Snapshot the pristine
+        // sources at build time and restore them before every run.
+        //
+        // Keyed by the node pointer, not by graph index: the scheduler also *inserts*
+        // nodes (cross-backend copies) into the graph it is given, so index i does not
+        // denote the same node after a run. The node pointers themselves are stable.
+        struct SrcSnapshot {
+            ggml_tensor* node = nullptr;
+            std::array<ggml_tensor*, GGML_MAX_SRC> src{};
+        };
+        std::vector<SrcSnapshot> src_snapshot;
         // Entries with stale scheduler-pool placements are rebuilt.
         uint64_t pool_generation = 0;
         // Single-backend graphs without state views can bypass the scheduler.

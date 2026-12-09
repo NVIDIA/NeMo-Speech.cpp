@@ -796,6 +796,22 @@ Session::run_impl(
             root_module, cr.input_tensors, cr.output_tensors, sched_meta, cr.sched_meta);
         collect_state_views(cr.gf, cr.state_views);
 
+        // Snapshot the source pointers of the freshly built graph. The scheduler
+        // overwrites node->src[] with copies it owns, so the cached graph cannot be
+        // reused without restoring these first. Record the node pointer with its
+        // sources: the scheduler also inserts nodes into the graph, so a positional
+        // index does not identify the same node after a run.
+        {
+            const int nn = ggml_graph_n_nodes(cr.gf);
+            cr.src_snapshot.resize(static_cast<size_t>(nn));
+            for (int i = 0; i < nn; ++i) {
+                ggml_tensor* node = ggml_graph_node(cr.gf, i);
+                cr.src_snapshot[static_cast<size_t>(i)].node = node;
+                std::copy(node->src, node->src + GGML_MAX_SRC,
+                          cr.src_snapshot[static_cast<size_t>(i)].src.begin());
+            }
+        }
+
         const int actual_nodes = ggml_graph_n_nodes(cr.gf);
         if (actual_nodes > static_cast<int>(kSchedGraphErrorFrac * kSchedGraphSize)) {
             throw std::runtime_error(format(
@@ -854,6 +870,16 @@ Session::run_impl(
     // failure rather than retried as a cache hit; a deterministic failure
     // (bad graph, undersized output) would otherwise never rebuild.
     try {
+        // Undo any source rewrite left behind by a previous run of this cached graph
+        // (or by the split of another shape that reused the same split context). Written
+        // through the snapshotted node pointer, not a graph index: the scheduler inserts
+        // nodes during a run, so indices no longer identify the same nodes.
+        for (const auto& snap : cr.src_snapshot) {
+            if (snap.node != nullptr) {
+                std::copy(snap.src.begin(), snap.src.end(), snap.node->src);
+            }
+        }
+
         const bool host_input_pending = set_input_data(this, cr.container.get());
         auto _t1 = _clk::now();
 
