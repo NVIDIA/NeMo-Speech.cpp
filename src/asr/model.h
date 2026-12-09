@@ -325,6 +325,12 @@ class RnntModel final : public AsrModel, public RnntEngine {
     // Lazily initialized so streaming-only deployments do not duplicate all
     // encoder weights. Once used, full-utterance calls share one batched
     // frontend and one offline encoder Session.
+    //
+    // Populated by ensure_offline_path(), which builds everything into locals and
+    // publishes only once setup() has returned: a failed setup (device OOM) leaves
+    // these untouched, so the next request retries instead of trusting a half-built
+    // path. While populated, offline_encoder_session_ and offline_encoder_batcher_
+    // are non-null together - callers dereference the batcher unconditionally.
     std::unique_ptr<MelSpectrogramExtractor> offline_fe_;
     std::unique_ptr<FastConformerEncoder> offline_encoder_;
     std::unique_ptr<S2SProjectionTail> s2s_projection_;

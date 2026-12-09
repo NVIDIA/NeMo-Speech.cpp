@@ -1726,12 +1726,22 @@ RnntModel::encode_phrase(const std::string& text) const {
 void
 RnntModel::ensure_offline_path() {
     std::lock_guard<std::mutex> lock(offline_init_mu_);
-    if (offline_encoder_session_)
+    // Readiness is the whole path, not just the Session: every caller dereferences the
+    // batcher immediately after this returns. Checking one member would let a
+    // half-built path (Session constructed, setup() not finished) be reported as ready.
+    if (offline_encoder_session_ && offline_encoder_batcher_)
         return;
 
-    offline_fe_ =
+    // Build into locals and publish only at the end. setup() loads every encoder weight
+    // and throws when a device allocation fails, so assigning the Session into the
+    // member before it runs would leave a non-null member that the next request trusts:
+    // it would skip setup and dereference a still-null batcher. With locals, any throw
+    // unwinds the pieces built so far and the members keep their previous value, so the
+    // next request retries the whole path from a clean slate (and keeps failing cleanly
+    // for as long as the allocation does).
+    auto fe =
         std::make_unique<MelSpectrogramExtractor>(fe_cfg_, &backend_manager(), batching_cfg_);
-    apply_model_mel_basis(*offline_fe_);
+    apply_model_mel_basis(*fe);
 
     EncoderConfig offline_cfg = enc_cfg_;
     offline_cfg.cache_mode = CacheMode::Disabled;
@@ -1744,15 +1754,25 @@ RnntModel::ensure_offline_path() {
         if (offline_cfg.offline_right_ctx < 0)
             offline_cfg.offline_right_ctx = offline_cfg.cache_right_ctx;
     }
-    offline_encoder_ = std::make_unique<FastConformerEncoder>("encoder", offline_cfg);
-    offline_encoder_root_ = std::make_unique<OfflineEncoderRoot>(
-        offline_encoder_.get(), rnnt_encoder_tail_.get(), s2s_projection_.get());
-    offline_encoder_session_ = std::make_unique<ggml_runtime::Session>(
-        backend_manager(), offline_encoder_root_.get(), loader());
-    offline_encoder_session_->set_weight_load_hook(planar_q8_weight_load_hook());
-    offline_encoder_session_->set_run_cache_capacity(16);
-    offline_encoder_session_->setup();
-    offline_encoder_batcher_ = std::make_unique<OfflineEncoderBatcher>(this, batching_cfg_);
+    auto encoder = std::make_unique<FastConformerEncoder>("encoder", offline_cfg);
+    auto root = std::make_unique<OfflineEncoderRoot>(
+        encoder.get(), rnnt_encoder_tail_.get(), s2s_projection_.get());
+    auto session = std::make_unique<ggml_runtime::Session>(
+        backend_manager(), root.get(), loader());
+    session->set_weight_load_hook(planar_q8_weight_load_hook());
+    session->set_run_cache_capacity(16);
+    session->setup();
+    auto batcher = std::make_unique<OfflineEncoderBatcher>(this, batching_cfg_);
+
+    // Publish in reverse dependency order so that replacing an already-built path tears
+    // the old one down leaves-first too: batcher, then the Session, then the root and
+    // encoder it points at. The locals that are moved out here are destroyed in the same
+    // order at function exit, so the throw path is equally ordered.
+    offline_encoder_batcher_ = std::move(batcher);
+    offline_encoder_session_ = std::move(session);
+    offline_encoder_root_ = std::move(root);
+    offline_encoder_ = std::move(encoder);
+    offline_fe_ = std::move(fe);
 }
 
 void
