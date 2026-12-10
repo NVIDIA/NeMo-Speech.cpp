@@ -912,12 +912,21 @@ handle_s2s_realtime(
     std::string message;
     for (;;) {
         const auto kind = socket.read(message);
-        if (kind == httplib::ws::ReadResult::Fail)
-            break;
-        // Only after a WebSocket read timeout set on this socket; the
-        // connection is open and `message` still holds the last frame.
         if (kind == httplib::ws::ReadResult::Timeout)
             continue;
+        if (kind != httplib::ws::ReadResult::Text && kind != httplib::ws::ReadResult::Binary) {
+            // Same reasoning as the ASR realtime handler: Fail covers a peer's Close frame as well
+            // as a frame the library could not read, and ws::WebSocket does not distinguish them,
+            // so the line names both. A close frame cannot be sent back on this path: read() sets
+            // closed_ before returning Fail, which makes close() a no-op. `handle_s2s_realtime`
+            // has no request id to name the session with, so the remote address is all there is.
+            std::fprintf(
+                stderr,
+                "realtime VoiceChat session from %s ended: the client closed the "
+                "connection, or the WebSocket frame could not be read\n",
+                request.remote_addr.c_str());
+            break;
+        }
         try {
             const bool keep_running = kind == httplib::ws::ReadResult::Binary
                                           ? session.handle_binary(message)

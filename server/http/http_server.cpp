@@ -438,8 +438,8 @@ struct Server::Impl {
         // for request/response traffic; each admitted realtime session may add one worker on
         // demand, bounded by `max_realtime_sessions` so the pool cannot grow without limit.
         const int max_realtime_sessions = std::max(0, this->config.max_realtime_sessions);
-        const size_t max_threads = static_cast<size_t>(threads) +
-                                   static_cast<size_t>(max_realtime_sessions);
+        const size_t max_threads =
+            static_cast<size_t>(threads) + static_cast<size_t>(max_realtime_sessions);
         server->new_task_queue = [threads, max_threads] {
             return new httplib::ThreadPool(static_cast<size_t>(threads), max_threads);
         };
@@ -478,8 +478,18 @@ struct Server::Impl {
         server->set_pre_routing_handler(
             [this](const httplib::Request& request, httplib::Response& response) {
                 response.set_header("X-Request-Id", std::to_string(request_id.fetch_add(1)));
-                if (this->config.api_key.empty() || request.method == "OPTIONS" ||
-                    request.path == "/" || request.path == "/health" || request.path == "/ready" ||
+                // CORS preflight is answered here rather than by an Options("/.*") route: from
+                // cpp-httplib 0.63.0 a regex route does not match a path longer than
+                // CPPHTTPLIB_REGEX_ROUTE_PATH_MAX_LENGTH (256), so a long preflight fell through to
+                // 404 while every short one got 204. Answering before routing avoids the regex
+                // entirely, and a preflight carries no credentials to check.
+                if (request.method == "OPTIONS") {
+                    response.status = 204;
+                    response.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+                if (this->config.api_key.empty() || request.path == "/" ||
+                    request.path == "/health" || request.path == "/ready" ||
                     request.path == "/version" || request.path == "/v1/realtime/health")
                     return httplib::Server::HandlerResponse::Unhandled;
                 const std::string expected = "Bearer " + this->config.api_key;
@@ -495,10 +505,6 @@ struct Server::Impl {
                 }
                 return httplib::Server::HandlerResponse::Unhandled;
             });
-        server->Options("/.*", [](const httplib::Request&, httplib::Response& response) {
-            response.status = 204;
-            response.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        });
         server->set_error_handler([](const httplib::Request& request, httplib::Response& response) {
             if (request.path.rfind("/v1", 0) != 0 || !response.body.empty())
                 return;
@@ -1176,9 +1182,10 @@ struct Server::Impl {
             if (this->active_realtime_sessions.fetch_add(1, std::memory_order_acq_rel) >=
                 max_realtime_sessions) {
                 this->active_realtime_sessions.fetch_sub(1, std::memory_order_acq_rel);
-                send_error({429, "rate_limit_error", "resource_exhausted",
-                            "the server is at its realtime session limit (" +
-                                std::to_string(max_realtime_sessions) + "); retry shortly"});
+                send_error(
+                    {429, "rate_limit_error", "resource_exhausted",
+                     "the server is at its realtime session limit (" +
+                         std::to_string(max_realtime_sessions) + "); retry shortly"});
                 socket.close(httplib::ws::CloseStatus::PolicyViolation, "realtime session limit");
                 return;
             }
@@ -1198,6 +1205,10 @@ struct Server::Impl {
             asr::AsrRequestOptions options;
             options.enable_automatic_punctuation = true;
             int sample_rate = recognizer->sample_rate();
+            // Identifies this session in the log lines below; the remote address alone cannot
+            // tell two connections from the same client apart.
+            const std::string session_id =
+                request.remote_addr + "/" + std::to_string(request_id.fetch_add(1));
             std::unique_ptr<asr::RecognitionStream> stream;
             std::string partial_transcript;
             size_t audio_bytes = 0;
@@ -1216,8 +1227,6 @@ struct Server::Impl {
             // a missing `.completed`. Log it under a session id, make one best-effort attempt to
             // tell the client why, and let the caller tear the session down (which releases the
             // stream and its encoder arena slot).
-            const std::string session_id =
-                request.remote_addr + "/" + std::to_string(request_id.fetch_add(1));
             const auto abort_session = [&](const char* stage) {
                 std::fprintf(
                     stderr,
@@ -1226,8 +1235,9 @@ struct Server::Impl {
                 // Best effort only: a peer that stopped reading may never see this, and a peer that
                 // reset the connection fails the write immediately, so the cost of trying is one
                 // bounded write rather than an unbounded one.
-                send_error({503, "server_error", "stream_write_failed",
-                            std::string("could not deliver events to the client during ") + stage});
+                send_error(
+                    {503, "server_error", "stream_write_failed",
+                     std::string("could not deliver events to the client during ") + stage});
                 return false;
             };
             auto emit = [&](const asr::Result& result) {
@@ -1300,12 +1310,22 @@ struct Server::Impl {
             std::string message;
             for (;;) {
                 const auto kind = socket.read(message);
-                if (kind == httplib::ws::ReadResult::Fail)
-                    break;
-                // Only after a WebSocket read timeout set on this socket; the
-                // connection is open and `message` still holds the last frame.
                 if (kind == httplib::ws::ReadResult::Timeout)
                     continue;
+                if (kind != httplib::ws::ReadResult::Text &&
+                    kind != httplib::ws::ReadResult::Binary) {
+                    // Fail covers both a peer's Close frame (which the library answers itself) and
+                    // a frame it could not read, and ws::WebSocket does not distinguish them, so
+                    // the line names both rather than guessing. A close frame cannot be sent back
+                    // here either: read() sets closed_ before returning Fail, and close() is a
+                    // no-op once it is set.
+                    std::fprintf(
+                        stderr,
+                        "[realtime] session %s ended: the client closed the connection, or the "
+                        "WebSocket frame could not be read\n",
+                        session_id.c_str());
+                    break;
+                }
                 try {
                     if (kind == httplib::ws::ReadResult::Binary) {
                         if (!append_audio(message)) {
