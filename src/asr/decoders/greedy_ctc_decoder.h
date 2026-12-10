@@ -89,7 +89,7 @@ class GreedyCtcDecoder : public Decoder {
     void finalize() override;  // flush the trailing in-progress word
     int64_t last_emit_frame() const override { return last_emit_frame_; }
     float confidence() const override {
-        return conf_n_ > 0 ? static_cast<float>(conf_sum_ / conf_n_) : 1.0f;
+        return conf_n_ > 0 ? static_cast<float>(conf_sum_ / conf_n_) : 0.0f;
     }
 
    private:

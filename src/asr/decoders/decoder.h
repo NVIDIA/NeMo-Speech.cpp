@@ -245,8 +245,9 @@ class Decoder {
     // A mark still waiting for the next word is released only at end of stream.
     virtual std::string take_late_punctuation(bool /*end_of_stream*/ = false) { return {}; }
 
-    // Utterance confidence. Greedy CTC returns the mean emitted-token posterior;
-    // heads without a usable posterior return 1.0.
+    // Utterance confidence. Greedy CTC, RNNT, and TDT return the mean
+    // emitted-token posterior (0.0 when no tokens were emitted); heads without
+    // a usable posterior return 1.0.
     virtual float confidence() const { return 1.0f; }
 
     // Word-level time spans accumulated so far (global encoder-frame indices),

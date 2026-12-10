@@ -60,7 +60,7 @@ struct StreamingUpdate {
     std::vector<Hypothesis> extra_alternatives;
     bool is_final = false;
     // Mean token posterior for greedy CTC; 1.0 when the decoder has no posterior.
-    float confidence = 1.0f;
+    float confidence = 0.0f;
     // Decoded progress in seconds: audio whose output this or an earlier call
     // returned, excluding unconsumed lookahead. finalize() reports all audio fed.
     float audio_processed_sec = 0.0f;
@@ -137,9 +137,7 @@ class BufferedStreamRunner final : public AsrRunner {
     void reset() override;
     void set_request_options(const AsrRequestOptions& opts) override;
     void force_eou() override;
-    int endpointing_fires() const override {
-        return endpointer_ ? endpointer_->eou_fires() : 0;
-    }
+    int endpointing_fires() const override { return endpointer_ ? endpointer_->eou_fires() : 0; }
     bool endpointing_ineffective() const override {
         return endpointer_ && endpointer_->ineffective();
     }
@@ -288,9 +286,7 @@ class CacheStreamRunner final : public AsrRunner {
     std::vector<std::string> detected_languages() const override { return detected_languages_; }
     void set_request_options(const AsrRequestOptions& opts) override;
     void force_eou() override;
-    int endpointing_fires() const override {
-        return endpointer_ ? endpointer_->eou_fires() : 0;
-    }
+    int endpointing_fires() const override { return endpointer_ ? endpointer_->eou_fires() : 0; }
     bool endpointing_ineffective() const override {
         return endpointer_ && endpointer_->ineffective();
     }

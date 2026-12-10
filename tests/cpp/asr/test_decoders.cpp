@@ -201,6 +201,14 @@ test_greedy_confidence() {
     fr.insert(fr.end(), f2.begin(), f2.end());
     dec.step(fr.data(), kClasses, 2, 0);
     check(near(dec.confidence(), 0.7f, 1e-3f), "greedy: confidence = mean token softmax");
+
+    // All-blank silence must yield 0.0 (not 1.0).
+    auto silent = make_greedy();
+    auto blanks = frames_for({kBlank, kBlank, kBlank}, 0.95f);
+    auto emitted = silent.step(blanks.data(), kClasses, 3, 0);
+    check(
+        emitted.empty() && near(silent.confidence(), 0.0f),
+        "greedy: all-blank silence yields 0.0 confidence");
 }
 
 void
@@ -244,7 +252,7 @@ test_greedy_reset_utterance_vs_reset() {
     dec.finalize();
     dec.reset_utterance();
     check(dec.word_timings().empty(), "greedy: reset_utterance clears word timings");
-    check(near(dec.confidence(), 1.0f), "greedy: reset_utterance clears confidence");
+    check(near(dec.confidence(), 0.0f), "greedy: reset_utterance clears confidence to 0.0");
     check(dec.last_emit_frame() == 0, "greedy: reset_utterance keeps last_emit_frame");
     // reset_utterance clears the collapse state (utterance boundary): the same
     // id right after the EOU is a new utterance's first token and must emit.
@@ -321,13 +329,47 @@ class MockRnntEngine : public RnntEngine {
 
     void joint_argmax(
         RnntStreamState& /*state*/, const float* /*enc_proj*/, int joint_dim, int T,
-        int32_t* token_ids, const float* logit_bias = nullptr) override {
+        int32_t* token_ids, const float* logit_bias = nullptr,
+        float* token_probs = nullptr) override {
         check(joint_dim == cfg_.joint_dim, "rnnt mock: projected width");
         joint_calls++;
         if (logit_bias != nullptr) {
             last_logit_bias.assign(logit_bias, logit_bias + cfg_.vocab_size);
         } else {
             last_logit_bias.clear();
+        }
+        if (!logit_rounds.empty()) {
+            auto round = std::move(logit_rounds.front());
+            logit_rounds.pop_front();
+            for (int i = 0; i < T; ++i) {
+                if (i >= static_cast<int>(round.size()) ||
+                    static_cast<int>(round[i].size()) != cfg_.vocab_size) {
+                    token_ids[i] = cfg_.blank_id;
+                    if (token_probs)
+                        token_probs[i] = 1.0f;
+                    continue;
+                }
+                const auto& logits = round[i];
+                float max_unboosted = logits[0];
+                for (int v = 1; v < cfg_.vocab_size; ++v)
+                    max_unboosted = std::max(max_unboosted, logits[v]);
+                float sum_exp = 0.0f;
+                for (int v = 0; v < cfg_.vocab_size; ++v)
+                    sum_exp += std::exp(logits[v] - max_unboosted);
+                int best = 0;
+                float best_val = logits[0] + (logit_bias ? logit_bias[0] : 0.0f);
+                for (int v = 1; v < cfg_.vocab_size; ++v) {
+                    const float val = logits[v] + (logit_bias ? logit_bias[v] : 0.0f);
+                    if (val > best_val) {
+                        best_val = val;
+                        best = v;
+                    }
+                }
+                token_ids[i] = best;
+                if (token_probs)
+                    token_probs[i] = std::exp(logits[best] - max_unboosted) / sum_exp;
+            }
+            return;
         }
         std::vector<int> round;
         if (!rounds.empty()) {
@@ -336,14 +378,18 @@ class MockRnntEngine : public RnntEngine {
         }
         for (int i = 0; i < T; ++i) {
             token_ids[i] = (i < static_cast<int>(round.size())) ? round[i] : cfg_.blank_id;
+            if (token_probs)
+                token_probs[i] = 1.0f;
         }
     }
 
-    void joint_tdt_argmax(RnntStreamState&, const float*, int, int, int32_t*, int32_t*) override {
+    void joint_tdt_argmax(
+        RnntStreamState&, const float*, int, int, int32_t*, int32_t*, float* = nullptr) override {
         throw std::runtime_error("RNNT mock does not implement TDT");
     }
 
     std::deque<std::vector<int>> rounds;
+    std::deque<std::vector<std::vector<float>>> logit_rounds;
     int last_prev_token = -100;
     float last_h_in = -1.0f;
     float serial = 0.0f;
@@ -782,22 +828,55 @@ class MockTdtEngine : public RnntEngine {
         last_prev_token = prev_token;
         ++predictor_calls;
     }
-    void joint_argmax(RnntStreamState&, const float*, int, int, int32_t*, const float*) override {
+    void joint_argmax(
+        RnntStreamState&, const float*, int, int, int32_t*, const float*, float*) override {
         throw std::runtime_error("TDT mock does not implement RNNT argmax");
     }
     void joint_tdt_argmax(
-        RnntStreamState&, const float*, int joint_dim, int T, int32_t* tokens,
-        int32_t* durations) override {
+        RnntStreamState&, const float*, int joint_dim, int T, int32_t* tokens, int32_t* durations,
+        float* token_probs = nullptr) override {
         check(joint_dim == cfg_.joint_dim && T == 1, "tdt: scalar joint shape");
         ++joint_calls;
+        if (!logit_rounds.empty()) {
+            const auto logits = std::move(logit_rounds.front());
+            logit_rounds.pop_front();
+            const int V = cfg_.vocab_size;
+            const int D = static_cast<int>(cfg_.durations.size());
+            int best_tok = 0;
+            float max_tok = logits[0];
+            for (int v = 1; v < V; ++v) {
+                if (logits[v] > max_tok) {
+                    max_tok = logits[v];
+                    best_tok = v;
+                }
+            }
+            float sum_exp = 0.0f;
+            for (int v = 0; v < V; ++v) sum_exp += std::exp(logits[v] - max_tok);
+            int best_dur = 0;
+            float max_dur = logits[V];
+            for (int d = 1; d < D; ++d) {
+                if (logits[V + d] > max_dur) {
+                    max_dur = logits[V + d];
+                    best_dur = d;
+                }
+            }
+            tokens[0] = best_tok;
+            durations[0] = best_dur;
+            if (token_probs)
+                token_probs[0] = std::exp(logits[best_tok] - max_tok) / sum_exp;
+            return;
+        }
         const auto next = rounds.empty() ? std::pair<int, int>{cfg_.blank_id, 1} : rounds.front();
         if (!rounds.empty())
             rounds.pop_front();
         tokens[0] = next.first;
         durations[0] = next.second;
+        if (token_probs)
+            token_probs[0] = 1.0f;
     }
 
     std::deque<std::pair<int, int>> rounds;
+    std::deque<std::vector<float>> logit_rounds;
     int predictor_calls = 0;
     int joint_calls = 0;
     int last_prev_token = -1;
@@ -921,8 +1000,7 @@ test_tdt_duration_crosses_step_boundary() {
 // ---------------------------------------------------------------------------
 class BiasingMockRnntEngine : public RnntEngine {
    public:
-    BiasingMockRnntEngine(std::vector<std::string> vocab, int blank_id)
-        : vocab_(std::move(vocab)) {
+    BiasingMockRnntEngine(std::vector<std::string> vocab, int blank_id) : vocab_(std::move(vocab)) {
         cfg_.d_model = 4;
         cfg_.vocab_size = blank_id + 1;
         cfg_.blank_id = blank_id;
@@ -946,7 +1024,8 @@ class BiasingMockRnntEngine : public RnntEngine {
     // logits and return the argmax, matching the real joint tail.
     void joint_argmax(
         RnntStreamState&, const float*, int joint_dim, int T, int32_t* token_ids,
-        const float* logit_bias = nullptr) override {
+        const float* logit_bias = nullptr, float* token_probs = nullptr) override {
+        (void)token_probs;
         check(joint_dim == cfg_.joint_dim, "rnnt boost mock: projected width");
         if (logit_bias != nullptr) {
             ++boosted_joint_calls;
@@ -981,7 +1060,8 @@ class BiasingMockRnntEngine : public RnntEngine {
         }
     }
 
-    void joint_tdt_argmax(RnntStreamState&, const float*, int, int, int32_t*, int32_t*) override {
+    void joint_tdt_argmax(
+        RnntStreamState&, const float*, int, int, int32_t*, int32_t*, float* = nullptr) override {
         throw std::runtime_error("BiasingMockRnntEngine does not implement TDT");
     }
 
@@ -993,7 +1073,8 @@ class BiasingMockRnntEngine : public RnntEngine {
 
     // Helper: build a 1-frame logit vector favoring `winner`, with `runner_up`
     // slightly behind so boosting can flip the argmax.
-    std::vector<float> make_logits(int winner, float win_score, int runner_up, float run_score) const {
+    std::vector<float> make_logits(
+        int winner, float win_score, int runner_up, float run_score) const {
         std::vector<float> l(static_cast<size_t>(cfg_.vocab_size), -20.0f);
         l[static_cast<size_t>(winner)] = win_score;
         l[static_cast<size_t>(runner_up)] = run_score;
@@ -1025,10 +1106,19 @@ test_rnnt_vocab_fallback_word_boosting() {
     //   0: <unk>, 1: <s>, 2: </s>, 3: ▁weigh, 4: ▁way, 5: ▁t, 6: ank,
     //   7: ▁thanks, 8: ▁, 9: t, 10: a, 11: n, 12: k, blank = 13
     const std::vector<std::string> vocab = {
-        "<unk>", "<s>", "</s>",
-        "\xE2\x96\x81weigh", "\xE2\x96\x81way",
-        "\xE2\x96\x81t", "ank", "\xE2\x96\x81thanks",
-        "\xE2\x96\x81", "t", "a", "n", "k"};
+        "<unk>",
+        "<s>",
+        "</s>",
+        "\xE2\x96\x81weigh",
+        "\xE2\x96\x81way",
+        "\xE2\x96\x81t",
+        "ank",
+        "\xE2\x96\x81thanks",
+        "\xE2\x96\x81",
+        "t",
+        "a",
+        "n",
+        "k"};
     constexpr int kBlankId = 13;
 
     // (1) Multi-word phrase "weigh tank" -> ▁weigh (3), ▁t (5), ank (6).
@@ -1086,8 +1176,9 @@ test_rnnt_vocab_fallback_word_boosting() {
         opts.speech_contexts = {{{"<unk>", "<s>", "</s>"}, 3.0f}};
         dec.set_request_options(opts);
 
-        eng.rounds = {{eng.make_logits(/*winner=*/4, 0.0f, /*runner_up=*/0, -0.5f)},
-                      {eng.make_blank_logits()}};
+        eng.rounds = {
+            {eng.make_logits(/*winner=*/4, 0.0f, /*runner_up=*/0, -0.5f)},
+            {eng.make_blank_logits()}};
         std::vector<float> enc(4, 0.0f);
         const auto emitted = dec.step(enc.data(), 4, 1, 0);
         check(
@@ -1219,7 +1310,10 @@ capture_stderr(const std::function<void()>& fn) {
 void
 test_rnnt_boosting_disabled_warning_per_request() {
     // Vocab cannot represent "zzz" at all -> boosting genuinely disabled.
-    const std::vector<std::string> vocab = {"<unk>", "\xE2\x96\x81" "a"};
+    const std::vector<std::string> vocab = {
+        "<unk>",
+        "\xE2\x96\x81"
+        "a"};
     AsrRequestOptions opts;
     opts.speech_contexts = {{{"zzz"}, 3.0f}};
 
@@ -1232,8 +1326,7 @@ test_rnnt_boosting_disabled_warning_per_request() {
     const std::string err2 = capture_stderr([&] { dec2.set_request_options(opts); });
 
     // Stepping across multiple frames must not spam warnings per frame.
-    eng2.rounds = {
-        {eng2.make_blank_logits(), eng2.make_blank_logits(), eng2.make_blank_logits()}};
+    eng2.rounds = {{eng2.make_blank_logits(), eng2.make_blank_logits(), eng2.make_blank_logits()}};
     std::vector<float> enc(3 * 4, 0.0f);
     const std::string step_err = capture_stderr([&] { dec2.step(enc.data(), 4, 3, 0); });
 
@@ -1243,11 +1336,143 @@ test_rnnt_boosting_disabled_warning_per_request() {
     check(
         err2.find("boosting disabled") != std::string::npos,
         "rnnt boost warning: second decoder/request also warns (not silenced globally)");
-    check(
-        step_err.empty(),
-        "rnnt boost warning: no per-frame log spam during step()");
+    check(step_err.empty(), "rnnt boost warning: no per-frame log spam during step()");
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Confidence estimation seam tests (GitHub #55) for RNNT and TDT decoders.
+// ---------------------------------------------------------------------------
+void
+test_rnnt_confidence_and_silence() {
+    auto make_logits = [](int vocab_size, int winner, float peak_logit, float other_logit) {
+        std::vector<float> l(static_cast<size_t>(vocab_size), other_logit);
+        l[static_cast<size_t>(winner)] = peak_logit;
+        return l;
+    };
+    auto run_with_logits = [&](float peak_logit, float other_logit, float& utt_conf,
+                               float& word_conf) {
+        MockRnntEngine eng;
+        eng.set_piece(0, "\xE2\x96\x81hel");
+        eng.set_piece(1, "lo");
+        RnntGreedyDecoder dec(&eng);
+        dec.set_compute_timestamps(true);
+        const int V = eng.rnnt_config().vocab_size;
+        const int blank = eng.rnnt_config().blank_id;
+        // Two subwords forming one word "hello", then blank.
+        eng.logit_rounds = {
+            {make_logits(V, 0, peak_logit, other_logit)},
+            {make_logits(V, 1, peak_logit * 0.75f, other_logit)},
+            {make_logits(V, blank, 6.0f, 0.0f)},
+        };
+        std::vector<float> enc(eng.rnnt_config().joint_dim, 0.0f);
+        auto ids = dec.step(enc.data(), eng.rnnt_config().joint_dim, 1, 0);
+        dec.finalize();
+        check(ids == std::vector<int>({0, 1}), "rnnt conf: emits two subword tokens");
+        utt_conf = dec.confidence();
+        word_conf = dec.word_timings().empty() ? -1.0f : dec.word_timings()[0].confidence;
+        dec.reset_utterance();
+        check(near(dec.confidence(), 0.0f), "rnnt conf: reset_utterance clears confidence to 0.0");
+    };
+
+    float flat_utt = 0.0f, flat_word = 0.0f;
+    float peaked_utt = 0.0f, peaked_word = 0.0f;
+    run_with_logits(0.5f, 0.0f, flat_utt, flat_word);
+    run_with_logits(6.0f, 0.0f, peaked_utt, peaked_word);
+    check(
+        flat_utt > 0.0f && flat_utt < peaked_utt && peaked_utt < 1.0f,
+        "rnnt conf: peaked utterance confidence > flat > 0 and < 1");
+    check(
+        flat_word > 0.0f && flat_word < peaked_word && peaked_word < 1.0f,
+        "rnnt conf: peaked word confidence > flat > 0 and < 1");
+    check(
+        peaked_word < peaked_utt,
+        "rnnt conf: multi-subword word confidence uses min across subwords");
+
+    // All-blank silence must yield 0.0 (not 1.0).
+    MockRnntEngine silent_eng;
+    RnntGreedyDecoder silent_dec(&silent_eng);
+    const int V = silent_eng.rnnt_config().vocab_size;
+    const int blank = silent_eng.rnnt_config().blank_id;
+    silent_eng.logit_rounds = {
+        {make_logits(V, blank, 5.0f, 0.0f), make_logits(V, blank, 5.0f, 0.0f),
+         make_logits(V, blank, 5.0f, 0.0f)},
+    };
+    std::vector<float> enc(3 * silent_eng.rnnt_config().joint_dim, 0.0f);
+    auto silent_ids = silent_dec.step(enc.data(), silent_eng.rnnt_config().joint_dim, 3, 0);
+    silent_dec.finalize();
+    check(
+        silent_ids.empty() && near(silent_dec.confidence(), 0.0f),
+        "rnnt conf: all-blank silence yields 0.0 confidence");
+}
+
+void
+test_tdt_confidence_and_silence() {
+    auto make_tdt_logits = [](int V, int D, int tok, float peak_logit, float other_logit, int dur,
+                              float dur_scale) {
+        std::vector<float> l(static_cast<size_t>(V + D), other_logit);
+        l[static_cast<size_t>(tok)] = peak_logit;
+        for (int d = 0; d < D; ++d) l[static_cast<size_t>(V + d)] = 0.0f;
+        l[static_cast<size_t>(V + dur)] = dur_scale;
+        return l;
+    };
+    auto run_with_logits = [&](float peak_logit, float other_logit, float dur_scale,
+                               float& utt_conf, float& word_conf) {
+        MockTdtEngine eng;
+        RnntConfig cfg = eng.rnnt_config();
+        TdtGreedyDecoder dec(&eng);
+        dec.set_compute_timestamps(true);
+        const int V = cfg.vocab_size;
+        const int D = static_cast<int>(cfg.durations.size());
+        // Emit token 0 (▁a) with dur=0, then token 2 (c) with dur=1 -> word "ac".
+        eng.logit_rounds = {
+            make_tdt_logits(V, D, 0, peak_logit, other_logit, 0, dur_scale),
+            make_tdt_logits(V, D, 2, peak_logit * 0.75f, other_logit, 1, dur_scale),
+        };
+        std::vector<float> enc(cfg.joint_dim, 0.0f);
+        auto ids = dec.step(enc.data(), cfg.joint_dim, 1, 0);
+        dec.finalize();
+        check(ids == std::vector<int>({0, 2}), "tdt conf: emits two subword tokens");
+        utt_conf = dec.confidence();
+        word_conf = dec.word_timings().empty() ? -1.0f : dec.word_timings()[0].confidence;
+        dec.reset_utterance();
+        check(near(dec.confidence(), 0.0f), "tdt conf: reset_utterance clears confidence to 0.0");
+    };
+
+    float flat_utt = 0.0f, flat_word = 0.0f;
+    float peaked_utt = 0.0f, peaked_word = 0.0f;
+    float big_dur_utt = 0.0f, big_dur_word = 0.0f;
+    run_with_logits(0.5f, 0.0f, 1.0f, flat_utt, flat_word);
+    run_with_logits(6.0f, 0.0f, 1.0f, peaked_utt, peaked_word);
+    run_with_logits(6.0f, 0.0f, 100.0f, big_dur_utt, big_dur_word);
+
+    check(
+        flat_utt > 0.0f && flat_utt < peaked_utt && peaked_utt < 1.0f,
+        "tdt conf: peaked utterance confidence > flat > 0 and < 1");
+    check(
+        flat_word > 0.0f && flat_word < peaked_word && peaked_word < 1.0f,
+        "tdt conf: peaked word confidence > flat > 0 and < 1");
+    check(
+        near(peaked_utt, big_dur_utt, 1e-5f) && near(peaked_word, big_dur_word, 1e-5f),
+        "tdt conf: duration logits do not contaminate token softmax probabilities");
+
+    // All-blank silence must yield 0.0 (not 1.0).
+    MockTdtEngine silent_eng;
+    TdtGreedyDecoder silent_dec(&silent_eng);
+    const RnntConfig cfg = silent_eng.rnnt_config();
+    const int V = cfg.vocab_size;
+    const int D = static_cast<int>(cfg.durations.size());
+    silent_eng.logit_rounds = {
+        make_tdt_logits(V, D, cfg.blank_id, 5.0f, 0.0f, 1, 2.0f),
+        make_tdt_logits(V, D, cfg.blank_id, 5.0f, 0.0f, 1, 2.0f),
+    };
+    std::vector<float> enc(2 * cfg.joint_dim, 0.0f);
+    auto silent_ids = silent_dec.step(enc.data(), cfg.joint_dim, 2, 0);
+    silent_dec.finalize();
+    check(
+        silent_ids.empty() && near(silent_dec.confidence(), 0.0f),
+        "tdt conf: all-blank silence yields 0.0 confidence");
+}
 
 }  // namespace
 
@@ -1283,6 +1508,8 @@ main() {
 #if !defined(_WIN32)
     test_rnnt_boosting_disabled_warning_per_request();
 #endif
+    test_rnnt_confidence_and_silence();
+    test_tdt_confidence_and_silence();
     std::fprintf(stdout, g_fail ? "FAILED (%d)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

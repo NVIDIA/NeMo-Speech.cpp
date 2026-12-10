@@ -473,6 +473,7 @@ class RnntModel::DecoderBatchers {
     struct JointResult {
         std::vector<int32_t> tokens;
         std::vector<int32_t> durations;
+        std::vector<float> probs;
     };
 
     DecoderBatchers(RnntModel* owner, const BatchingConfig& cfg)
@@ -833,22 +834,36 @@ class RnntModel::DecoderBatchers {
             inputs.push_back({"rnnt.joint.bias", GGML_TYPE_F32, bias.data(), {V, 1, B}});
         std::vector<int32_t> packed_tokens(static_cast<size_t>(key.T) * B);
         std::vector<int32_t> packed_durations;
-        std::vector<ggml_runtime::Session::Output> outputs(1);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = packed_tokens.data();
-        outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
+        std::vector<float> packed_probs(static_cast<size_t>(key.T) * B);
+        std::vector<ggml_runtime::Session::Output> outputs;
         if (owner_->rnnt_cfg_.is_tdt()) {
             packed_durations.resize(static_cast<size_t>(key.T) * B);
-            outputs.resize(2);
+            outputs.resize(3);
+            outputs[0].index = 0;
+            outputs[0].host_buffer = packed_tokens.data();
+            outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
             outputs[1].index = 1;
             outputs[1].host_buffer = packed_durations.data();
             outputs[1].nbytes = packed_durations.size() * sizeof(int32_t);
+            outputs[2].index = 2;
+            outputs[2].host_buffer = packed_probs.data();
+            outputs[2].nbytes = packed_probs.size() * sizeof(float);
+        } else {
+            outputs.resize(2);
+            outputs[0].index = 0;
+            outputs[0].host_buffer = packed_tokens.data();
+            outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
+            outputs[1].index = 1;
+            outputs[1].host_buffer = packed_probs.data();
+            outputs[1].nbytes = packed_probs.size() * sizeof(float);
         }
         owner_->decoder_session_->run(inputs, outputs);
         std::vector<JointResult> result(static_cast<size_t>(B));
         for (int b = 0; b < B; ++b) {
             const auto token_begin = packed_tokens.begin() + static_cast<size_t>(b) * key.T;
             result[b].tokens.assign(token_begin, token_begin + key.T);
+            const auto prob_begin = packed_probs.begin() + static_cast<size_t>(b) * key.T;
+            result[b].probs.assign(prob_begin, prob_begin + key.T);
             if (owner_->rnnt_cfg_.is_tdt()) {
                 const auto duration_begin =
                     packed_durations.begin() + static_cast<size_t>(b) * key.T;
@@ -878,16 +893,28 @@ class RnntModel::DecoderBatchers {
 
         JointResult result;
         result.tokens.resize(static_cast<size_t>(T));
-        std::vector<ggml_runtime::Session::Output> outputs(1);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = result.tokens.data();
-        outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
+        result.probs.resize(static_cast<size_t>(T));
+        std::vector<ggml_runtime::Session::Output> outputs;
         if (owner_->rnnt_cfg_.is_tdt()) {
             result.durations.resize(static_cast<size_t>(T));
-            outputs.resize(2);
+            outputs.resize(3);
+            outputs[0].index = 0;
+            outputs[0].host_buffer = result.tokens.data();
+            outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
             outputs[1].index = 1;
             outputs[1].host_buffer = result.durations.data();
             outputs[1].nbytes = result.durations.size() * sizeof(int32_t);
+            outputs[2].index = 2;
+            outputs[2].host_buffer = result.probs.data();
+            outputs[2].nbytes = result.probs.size() * sizeof(float);
+        } else {
+            outputs.resize(2);
+            outputs[0].index = 0;
+            outputs[0].host_buffer = result.tokens.data();
+            outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
+            outputs[1].index = 1;
+            outputs[1].host_buffer = result.probs.data();
+            outputs[1].nbytes = result.probs.size() * sizeof(float);
         }
         owner_->decoder_session_->run(inputs, outputs);
         return result;
@@ -915,10 +942,14 @@ class RnntModel::DecoderBatchers {
 
         JointResult result;
         result.tokens.resize(static_cast<size_t>(T));
-        std::vector<ggml_runtime::Session::Output> outputs(1);
+        result.probs.resize(static_cast<size_t>(T));
+        std::vector<ggml_runtime::Session::Output> outputs(2);
         outputs[0].index = 0;
         outputs[0].host_buffer = result.tokens.data();
         outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
+        outputs[1].index = 1;
+        outputs[1].host_buffer = result.probs.data();
+        outputs[1].nbytes = result.probs.size() * sizeof(float);
         owner_->decoder_session_->run(inputs, outputs);
         return result;
     }
@@ -947,18 +978,23 @@ class RnntModel::DecoderBatchers {
             {"rnnt.joint.enc", GGML_TYPE_F32, enc.data(), {J, B}}};
         std::vector<int32_t> packed_tokens(static_cast<size_t>(B));
         std::vector<int32_t> packed_durations(static_cast<size_t>(B));
-        std::vector<ggml_runtime::Session::Output> outputs(2);
+        std::vector<float> packed_probs(static_cast<size_t>(B));
+        std::vector<ggml_runtime::Session::Output> outputs(3);
         outputs[0].index = 0;
         outputs[0].host_buffer = packed_tokens.data();
         outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
         outputs[1].index = 1;
         outputs[1].host_buffer = packed_durations.data();
         outputs[1].nbytes = packed_durations.size() * sizeof(int32_t);
+        outputs[2].index = 2;
+        outputs[2].host_buffer = packed_probs.data();
+        outputs[2].nbytes = packed_probs.size() * sizeof(float);
         owner_->decoder_session_->run(inputs, outputs);
         std::vector<JointResult> result(static_cast<size_t>(B));
         for (int b = 0; b < B; ++b) {
             result[b].tokens = {packed_tokens[static_cast<size_t>(b)]};
             result[b].durations = {packed_durations[static_cast<size_t>(b)]};
+            result[b].probs = {packed_probs[static_cast<size_t>(b)]};
         }
         return result;
     }
@@ -1938,7 +1974,7 @@ RnntModel::predict_rnnt(RnntStreamState& stream_state, int prev_token, int activ
 void
 RnntModel::joint_argmax(
     RnntStreamState& stream_state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-    const float* logit_bias) {
+    const float* logit_bias, float* token_probs) {
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
     if (!state || state->owner != this || state->slot < 0)
         throw std::invalid_argument("joint_argmax: stream state belongs to another engine");
@@ -1949,12 +1985,14 @@ RnntModel::joint_argmax(
         state->slot, enc_proj, T, logit_bias, rnnt_cfg_.vocab_size,
         admitted_decode_steps_.load(std::memory_order_acquire));
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::joint_argmax_device(
     RnntStreamState& stream_state, const ggml_runtime::DeviceTensor& enc_proj, int frame_offset,
-    int joint_dim, int T, int32_t* token_ids, const float* logit_bias) {
+    int joint_dim, int T, int32_t* token_ids, const float* logit_bias, float* token_probs) {
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
     if (!state || state->owner != this || state->slot < 0)
         throw std::invalid_argument("joint_argmax_device: stream state belongs to another engine");
@@ -1963,13 +2001,15 @@ RnntModel::joint_argmax_device(
     auto result = decoder_batchers_->joint_device(
         state->slot, enc_proj, frame_offset, T, logit_bias, rnnt_cfg_.vocab_size);
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::predict_and_joint_rnnt_argmax_device(
     RnntStreamState& stream_state, int prev_token, int active_bank,
     const ggml_runtime::DeviceTensor& enc_proj, int frame_offset, int joint_dim, int T,
-    int32_t* token_ids, const float* logit_bias) {
+    int32_t* token_ids, const float* logit_bias, float* token_probs) {
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
     if (!state || state->owner != this || state->slot < 0)
         throw std::invalid_argument(
@@ -1985,12 +2025,14 @@ RnntModel::predict_and_joint_rnnt_argmax_device(
         logit_bias, rnnt_cfg_.vocab_size, state->needs_reset);
     state->needs_reset = false;
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::joint_tdt_argmax(
     RnntStreamState& stream_state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-    int32_t* duration_ids) {
+    int32_t* duration_ids, float* token_probs) {
     if (!rnnt_cfg_.is_tdt())
         throw std::runtime_error("joint_tdt_argmax called for a non-TDT model");
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
@@ -2005,12 +2047,14 @@ RnntModel::joint_tdt_argmax(
         throw std::runtime_error("TDT joint did not return duration argmax values");
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
     std::copy(result.durations.begin(), result.durations.end(), duration_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::predict_and_joint_tdt_argmax(
     RnntStreamState& stream_state, int prev_token, int active_bank, const float* enc_proj,
-    int joint_dim, int32_t* token_id, int32_t* duration_id) {
+    int joint_dim, int32_t* token_id, int32_t* duration_id, float* token_prob) {
     if (!rnnt_cfg_.is_tdt())
         throw std::runtime_error("fused TDT decoder stage called for a non-TDT model");
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
@@ -2026,6 +2070,8 @@ RnntModel::predict_and_joint_tdt_argmax(
     state->needs_reset = false;
     *token_id = result.tokens.front();
     *duration_id = result.durations.front();
+    if (token_prob != nullptr)
+        *token_prob = result.probs.front();
 }
 
 std::unique_ptr<Decoder>

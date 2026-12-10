@@ -200,20 +200,23 @@ class RnntModel final : public AsrModel, public RnntEngine {
     void predict_rnnt(RnntStreamState& state, int prev_token, int active_bank) override;
     void joint_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        const float* logit_bias = nullptr) override;
+        const float* logit_bias = nullptr, float* token_probs = nullptr) override;
     void joint_argmax_device(
         RnntStreamState& state, const ggml_runtime::DeviceTensor& enc_proj, int frame_offset,
-        int joint_dim, int T, int32_t* token_ids, const float* logit_bias = nullptr) override;
+        int joint_dim, int T, int32_t* token_ids, const float* logit_bias = nullptr,
+        float* token_probs = nullptr) override;
     void predict_and_joint_rnnt_argmax_device(
         RnntStreamState& state, int prev_token, int active_bank,
         const ggml_runtime::DeviceTensor& enc_proj, int frame_offset, int joint_dim, int T,
-        int32_t* token_ids, const float* logit_bias = nullptr) override;
+        int32_t* token_ids, const float* logit_bias = nullptr,
+        float* token_probs = nullptr) override;
     void joint_tdt_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        int32_t* duration_ids) override;
+        int32_t* duration_ids, float* token_probs = nullptr) override;
     void predict_and_joint_tdt_argmax(
         RnntStreamState& state, int prev_token, int active_bank, const float* enc_proj,
-        int joint_dim, int32_t* token_id, int32_t* duration_id) override;
+        int joint_dim, int32_t* token_id, int32_t* duration_id,
+        float* token_prob = nullptr) override;
 
     std::unique_ptr<Decoder> make_transducer_decoder(const DecoderConfig& cfg = {});
 
