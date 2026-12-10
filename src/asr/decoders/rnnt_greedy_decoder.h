@@ -29,6 +29,10 @@
 #include "context_biasing.h"  // ContextBiasingTree (RNNT word boosting)
 #include "decoder.h"          // Decoder, WordTiming, DecoderConfig (and runtime.h transitively)
 
+namespace sentencepiece {
+class SentencePieceProcessor;
+}
+
 namespace nemo_speech::asr {
 
 struct RnntConfig {
@@ -139,6 +143,7 @@ class RnntEngine {
 class RnntGreedyDecoder : public Decoder {
    public:
     RnntGreedyDecoder(RnntEngine* engine, const DecoderConfig& cfg = DecoderConfig{});
+    ~RnntGreedyDecoder() override;
 
     void reset() override;
     // Soft utterance reset for callers that intentionally preserve predictor
@@ -231,6 +236,9 @@ class RnntGreedyDecoder : public Decoder {
     float bias_eff_alpha_ = 1.0f;  // effective alpha for the current request
     float bias_depth_scaling_ = 2.0f;
     double bias_max_boost_ = 5.0;           // greedy-safe upper clamp on the request boost
+    std::string tokenizer_path_;            // optional --tokenizer SentencePiece override
+    std::unique_ptr<sentencepiece::SentencePieceProcessor> override_spm_;
+    bool override_spm_attempted_ = false;
     std::vector<float> bias_scratch_;       // dense per-round joint-logit bias
     std::vector<int32_t> boost_token_ids_;  // blank-excluded re-rank pass output
 };

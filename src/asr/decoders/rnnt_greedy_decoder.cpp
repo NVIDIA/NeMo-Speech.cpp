@@ -3,8 +3,9 @@
 // Host-side RNNT/TDT greedy decoding over the staged predictor and joint graphs.
 #include "rnnt_greedy_decoder.h"
 
+#include <sentencepiece_processor.h>
+
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -50,9 +51,11 @@ is_class_hint(const std::string& s) {
 RnntGreedyDecoder::RnntGreedyDecoder(RnntEngine* engine, const DecoderConfig& cfg)
     : engine_(engine), bias_alpha_cfg_(static_cast<float>(cfg.boosting_tree_alpha)),
       bias_depth_scaling_(static_cast<float>(cfg.boosting_depth_scaling)),
-      bias_max_boost_(cfg.boosting_max_boost) {
+      bias_max_boost_(cfg.boosting_max_boost), tokenizer_path_(cfg.tokenizer_path) {
     reset();
 }
+
+RnntGreedyDecoder::~RnntGreedyDecoder() = default;
 
 void
 RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
@@ -63,6 +66,37 @@ RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
     bias_tree_.clear();
     if (opts.speech_contexts.empty() || bias_alpha_cfg_ <= 0.0f)
         return;
+
+    if (!tokenizer_path_.empty() && !override_spm_attempted_) {
+        override_spm_attempted_ = true;
+        auto sp = std::make_unique<sentencepiece::SentencePieceProcessor>();
+        const auto st = sp->Load(tokenizer_path_);
+        if (st.ok()) {
+            override_spm_ = std::move(sp);
+        } else {
+            std::fprintf(
+                stderr, "[asr] failed to load --tokenizer '%s': %s\n", tokenizer_path_.c_str(),
+                st.ToString().c_str());
+        }
+    }
+
+    const auto& cfg = engine_->rnnt_config();
+    auto encode_phrase = [&](const std::string& phrase) -> std::vector<int> {
+        if (override_spm_) {
+            std::vector<int> ids;
+            if (!override_spm_->Encode(phrase, &ids).ok())
+                return {};
+            for (int id : ids) {
+                if (id < 0 || id >= cfg.vocab_size || id == cfg.blank_id)
+                    return {};
+            }
+            return ids;
+        }
+        std::vector<int> ids = engine_->encode_phrase(phrase);
+        if (ids.empty() && !engine_->vocab().empty())
+            ids = encode_phrase_from_vocab(phrase, engine_->vocab(), cfg.blank_id);
+        return ids;
+    };
 
     // Mirror riva's parse_riva_speech_contexts: collect every phrase (skipping
     // class hints like "$NAME"), tokenize with the model's tokenizer, build the
@@ -77,19 +111,18 @@ RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
         for (const auto& phrase : sc.phrases) {
             if (is_class_hint(phrase))
                 continue;
-            std::vector<int> ids = engine_->encode_phrase(phrase);
+            std::vector<int> ids = encode_phrase(phrase);
             if (ids.empty())
                 continue;
             phrases.push_back(std::move(ids));
         }
     }
     if (phrases.empty()) {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true))
-            std::fprintf(
-                stderr,
-                "[asr] RNNT word boosting requested but no phrases could be tokenized "
-                "(no embedded SentencePiece tokenizer in the GGUF?); boosting disabled.\n");
+        std::fprintf(
+            stderr,
+            "[asr] RNNT word boosting requested but no phrases could be tokenized "
+            "(no embedded SentencePiece tokenizer or matching vocab pieces); "
+            "boosting disabled.\n");
         return;
     }
 

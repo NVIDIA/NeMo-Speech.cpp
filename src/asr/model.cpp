@@ -1715,12 +1715,15 @@ RnntModel::~RnntModel() = default;
 
 std::vector<int>
 RnntModel::encode_phrase(const std::string& text) const {
-    if (!spm_)
-        return {};
-    std::vector<int> ids;
-    if (!spm_->Encode(text, &ids).ok())
-        return {};
-    return ids;
+    if (spm_) {
+        std::vector<int> ids;
+        if (!spm_->Encode(text, &ids).ok())
+            return {};
+        return ids;
+    }
+    if (!vocab_.empty())
+        return encode_phrase_from_vocab(text, vocab_, rnnt_cfg_.blank_id);
+    return {};
 }
 
 void

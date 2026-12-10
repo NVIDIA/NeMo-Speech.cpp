@@ -217,8 +217,9 @@ class RnntModel final : public AsrModel, public RnntEngine {
 
     std::unique_ptr<Decoder> make_transducer_decoder(const DecoderConfig& cfg = {});
 
-    // Tokenize a word-boosting phrase with the embedded SentencePiece model.
-    // Empty when the GGUF carries no tokenizer model (boosting then no-ops).
+    // Tokenize a word-boosting phrase with the embedded SentencePiece model,
+    // falling back to longest-piece matching over `vocab_` when no tokenizer
+    // proto is embedded in the GGUF.
     std::vector<int> encode_phrase(const std::string& text) const override;
 
     // Full-utterance frontend + non-cache-aware encoder + joint encoder

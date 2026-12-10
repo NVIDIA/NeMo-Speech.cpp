@@ -16,8 +16,13 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <functional>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "fastconformer.h"
 #include "greedy_ctc_decoder.h"
@@ -908,6 +913,342 @@ test_tdt_duration_crosses_step_boundary() {
     check(dec.last_emit_frame() == 2, "tdt: carries duration across step boundaries");
 }
 
+// ---------------------------------------------------------------------------
+// RNNT word-boosting seam tests (#120):
+//   - Vocab-only fallback when no embedded SentencePiece tokenizer is present
+//   - Explicit DecoderConfig::tokenizer_path (--tokenizer) override
+//   - Per-request/per-decoder warning when boosting cannot encode any phrase
+// ---------------------------------------------------------------------------
+class BiasingMockRnntEngine : public RnntEngine {
+   public:
+    BiasingMockRnntEngine(std::vector<std::string> vocab, int blank_id)
+        : vocab_(std::move(vocab)) {
+        cfg_.d_model = 4;
+        cfg_.vocab_size = blank_id + 1;
+        cfg_.blank_id = blank_id;
+        cfg_.pred_hidden = 3;
+        cfg_.pred_num_layers = 1;
+        cfg_.joint_dim = 4;
+        cfg_.max_symbols_per_step = 4;
+    }
+
+    const RnntConfig& rnnt_config() const override { return cfg_; }
+    const std::vector<std::string>& vocab() const override { return vocab_; }
+
+    struct State : RnntStreamState {};
+    std::unique_ptr<RnntStreamState> make_rnnt_stream_state() override {
+        return std::make_unique<State>();
+    }
+    void predict_rnnt(RnntStreamState&, int, int) override {}
+
+    // Each unboosted frame has a logit vector; when logit_bias != nullptr
+    // (the blank-excluded re-rank pass), we add logit_bias to the same frame's
+    // logits and return the argmax, matching the real joint tail.
+    void joint_argmax(
+        RnntStreamState&, const float*, int joint_dim, int T, int32_t* token_ids,
+        const float* logit_bias = nullptr) override {
+        check(joint_dim == cfg_.joint_dim, "rnnt boost mock: projected width");
+        if (logit_bias != nullptr) {
+            ++boosted_joint_calls;
+            last_logit_bias.assign(logit_bias, logit_bias + cfg_.vocab_size);
+        } else {
+            ++unboosted_joint_calls;
+            if (!rounds.empty()) {
+                current_round_ = std::move(rounds.front());
+                rounds.pop_front();
+            } else {
+                current_round_.clear();
+            }
+        }
+        for (int i = 0; i < T; ++i) {
+            if (i >= static_cast<int>(current_round_.size())) {
+                token_ids[i] = cfg_.blank_id;
+                continue;
+            }
+            const auto& logits = current_round_[static_cast<size_t>(i)];
+            int best = cfg_.blank_id;
+            float best_val = -1e38f;
+            for (int v = 0; v < cfg_.vocab_size; ++v) {
+                float val = logits[static_cast<size_t>(v)];
+                if (logit_bias != nullptr)
+                    val += logit_bias[v];
+                if (val > best_val) {
+                    best_val = val;
+                    best = v;
+                }
+            }
+            token_ids[i] = best;
+        }
+    }
+
+    void joint_tdt_argmax(RnntStreamState&, const float*, int, int, int32_t*, int32_t*) override {
+        throw std::runtime_error("BiasingMockRnntEngine does not implement TDT");
+    }
+
+    std::vector<int> encode_phrase(const std::string& text) const override {
+        if (custom_encode)
+            return custom_encode(text);
+        return {};  // Simulates spm_ == nullptr (no embedded tokenizer)
+    }
+
+    // Helper: build a 1-frame logit vector favoring `winner`, with `runner_up`
+    // slightly behind so boosting can flip the argmax.
+    std::vector<float> make_logits(int winner, float win_score, int runner_up, float run_score) const {
+        std::vector<float> l(static_cast<size_t>(cfg_.vocab_size), -20.0f);
+        l[static_cast<size_t>(winner)] = win_score;
+        l[static_cast<size_t>(runner_up)] = run_score;
+        return l;
+    }
+
+    std::vector<float> make_blank_logits() const {
+        std::vector<float> l(static_cast<size_t>(cfg_.vocab_size), -20.0f);
+        l[static_cast<size_t>(cfg_.blank_id)] = 0.0f;
+        return l;
+    }
+
+    std::deque<std::vector<std::vector<float>>> rounds;
+    std::function<std::vector<int>(const std::string&)> custom_encode;
+    int unboosted_joint_calls = 0;
+    int boosted_joint_calls = 0;
+    std::vector<float> last_logit_bias;
+
+   private:
+    RnntConfig cfg_;
+    std::vector<std::string> vocab_;
+    std::vector<std::vector<float>> current_round_;
+};
+
+void
+test_rnnt_vocab_fallback_word_boosting() {
+    // Lowercase-only SentencePiece vocab with control tokens, whole-word and
+    // subword pieces, and no embedded SentencePieceProcessor (encode_phrase -> {}).
+    //   0: <unk>, 1: <s>, 2: </s>, 3: ▁weigh, 4: ▁way, 5: ▁t, 6: ank,
+    //   7: ▁thanks, 8: ▁, 9: t, 10: a, 11: n, 12: k, blank = 13
+    const std::vector<std::string> vocab = {
+        "<unk>", "<s>", "</s>",
+        "\xE2\x96\x81weigh", "\xE2\x96\x81way",
+        "\xE2\x96\x81t", "ank", "\xE2\x96\x81thanks",
+        "\xE2\x96\x81", "t", "a", "n", "k"};
+    constexpr int kBlankId = 13;
+
+    // (1) Multi-word phrase "weigh tank" -> ▁weigh (3), ▁t (5), ank (6).
+    // Longest-piece matching must pick ▁t (5) + ank (6) rather than ▁ + t + a + n + k.
+    // Unboosted logits slightly prefer ▁way (4) over ▁weigh (3), and ▁thanks (7)
+    // over ▁t (5). With boost=3.0, the boosting tree must flip both to emit
+    // [3, 5, 6] ("weigh tank").
+    {
+        BiasingMockRnntEngine eng(vocab, kBlankId);
+        RnntGreedyDecoder dec(&eng);
+        AsrRequestOptions opts;
+        opts.speech_contexts = {{{"weigh tank"}, 3.0f}};
+        dec.set_request_options(opts);
+
+        eng.rounds = {
+            {eng.make_logits(/*winner=*/4, 0.0f, /*runner_up=*/3, -1.0f)},
+            {eng.make_logits(/*winner=*/7, 0.0f, /*runner_up=*/5, -2.0f)},
+            {eng.make_logits(/*winner=*/7, 0.0f, /*runner_up=*/6, -2.0f)},
+            {eng.make_blank_logits()}};
+        std::vector<float> enc(4, 0.0f);
+        const auto emitted = dec.step(enc.data(), 4, 1, 0);
+        check(
+            eng.boosted_joint_calls > 0,
+            "rnnt vocab fallback: builds non-empty boosting tree without embedded spm");
+        check(
+            emitted == std::vector<int>({3, 5, 6}),
+            "rnnt vocab fallback: longest-piece 'weigh tank' biases argmax to [▁weigh, ▁t, ank]");
+    }
+
+    // (2) Case & whitespace normalization: "  Weigh   Tank  " on lowercase-only vocab.
+    {
+        BiasingMockRnntEngine eng(vocab, kBlankId);
+        RnntGreedyDecoder dec(&eng);
+        AsrRequestOptions opts;
+        opts.speech_contexts = {{{"  Weigh   Tank  "}, 3.0f}};
+        dec.set_request_options(opts);
+
+        eng.rounds = {
+            {eng.make_logits(/*winner=*/4, 0.0f, /*runner_up=*/3, -1.0f)},
+            {eng.make_logits(/*winner=*/7, 0.0f, /*runner_up=*/5, -2.0f)},
+            {eng.make_logits(/*winner=*/7, 0.0f, /*runner_up=*/6, -2.0f)},
+            {eng.make_blank_logits()}};
+        std::vector<float> enc(4, 0.0f);
+        const auto emitted = dec.step(enc.data(), 4, 1, 0);
+        check(
+            emitted == std::vector<int>({3, 5, 6}),
+            "rnnt vocab fallback: handles extra whitespace and case fallback cleanly");
+    }
+
+    // (3) Special control tokens (<unk>, <s>, </s>) must never be matched as pieces.
+    {
+        BiasingMockRnntEngine eng(vocab, kBlankId);
+        RnntGreedyDecoder dec(&eng);
+        AsrRequestOptions opts;
+        opts.speech_contexts = {{{"<unk>", "<s>", "</s>"}, 3.0f}};
+        dec.set_request_options(opts);
+
+        eng.rounds = {{eng.make_logits(/*winner=*/4, 0.0f, /*runner_up=*/0, -0.5f)},
+                      {eng.make_blank_logits()}};
+        std::vector<float> enc(4, 0.0f);
+        const auto emitted = dec.step(enc.data(), 4, 1, 0);
+        check(
+            eng.boosted_joint_calls == 0 && emitted == std::vector<int>({4}),
+            "rnnt vocab fallback: never matches special control tokens (<unk>, <s>, </s>)");
+    }
+}
+
+// Build a minimal valid SentencePiece Unigram ModelProto for testing
+// DecoderConfig::tokenizer_path without external model files.
+std::string
+build_minimal_spm_proto(const std::vector<std::string>& pieces) {
+    auto append_varint = [](std::string& out, uint64_t v) {
+        while (v >= 0x80) {
+            out.push_back(static_cast<char>((v & 0x7F) | 0x80));
+            v >>= 7;
+        }
+        out.push_back(static_cast<char>(v));
+    };
+    auto append_tag = [&](std::string& out, uint32_t field, uint32_t wire) {
+        append_varint(out, (static_cast<uint64_t>(field) << 3) | wire);
+    };
+    auto append_bytes = [&](std::string& out, uint32_t field, const std::string& data) {
+        append_tag(out, field, 2);
+        append_varint(out, data.size());
+        out.append(data);
+    };
+    auto append_float = [&](std::string& out, uint32_t field, float val) {
+        append_tag(out, field, 5);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFF));
+    };
+
+    std::string proto;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        std::string sp;
+        append_bytes(sp, 1, pieces[i]);
+        append_float(sp, 2, i < 3 ? 0.0f : -1.0f);
+        append_tag(sp, 3, 0);
+        append_varint(sp, i == 0 ? 2 : (i < 3 ? 3 : 1));  // UNKNOWN / CONTROL / NORMAL
+        append_bytes(proto, 1, sp);
+    }
+
+    std::string trainer;
+    append_tag(trainer, 3, 0);
+    append_varint(trainer, 1);  // UNIGRAM
+    append_tag(trainer, 4, 0);
+    append_varint(trainer, pieces.size());
+    append_tag(trainer, 40, 0);
+    append_varint(trainer, 0);  // unk_id
+    append_tag(trainer, 41, 0);
+    append_varint(trainer, 1);  // bos_id
+    append_tag(trainer, 42, 0);
+    append_varint(trainer, 2);  // eos_id
+    append_bytes(proto, 2, trainer);
+
+    std::string norm;
+    append_bytes(norm, 1, "identity");
+    append_tag(norm, 3, 0);
+    append_varint(norm, 1);  // add_dummy_prefix = true
+    append_tag(norm, 4, 0);
+    append_varint(norm, 1);  // remove_extra_whitespaces = true
+    append_bytes(proto, 3, norm);
+
+    return proto;
+}
+
+void
+test_rnnt_tokenizer_path_override() {
+    const std::vector<std::string> spm_pieces = {
+        "<unk>", "<s>", "</s>", "\xE2\x96\x81weigh", "\xE2\x96\x81tank", "\xE2\x96\x81way"};
+    const std::string tmp_path = "/tmp/test_rnnt_tokenizer_override.model";
+    {
+        std::ofstream f(tmp_path, std::ios::binary);
+        const std::string proto = build_minimal_spm_proto(spm_pieces);
+        f.write(proto.data(), static_cast<std::streamsize>(proto.size()));
+    }
+
+    // Engine's own encode_phrase returns a different token ({5} = "▁way"), so
+    // verifying that id 3 ("▁weigh") is boosted proves DecoderConfig::tokenizer_path
+    // actually overrides the engine tokenizer.
+    BiasingMockRnntEngine eng(spm_pieces, /*blank_id=*/6);
+    eng.custom_encode = [](const std::string&) { return std::vector<int>{5}; };
+
+    DecoderConfig cfg;
+    cfg.tokenizer_path = tmp_path;
+    RnntGreedyDecoder dec(&eng, cfg);
+
+    AsrRequestOptions opts;
+    opts.speech_contexts = {{{"weigh tank"}, 3.0f}};
+    dec.set_request_options(opts);
+
+    eng.rounds = {
+        {eng.make_logits(/*winner=*/5, 0.0f, /*runner_up=*/3, -1.0f)},
+        {eng.make_logits(/*winner=*/5, 0.0f, /*runner_up=*/4, -2.0f)},
+        {eng.make_blank_logits()}};
+    std::vector<float> enc(4, 0.0f);
+    const auto emitted = dec.step(enc.data(), 4, 1, 0);
+    std::remove(tmp_path.c_str());
+
+    check(
+        emitted == std::vector<int>({3, 4}),
+        "rnnt --tokenizer: explicit DecoderConfig::tokenizer_path overrides engine tokenizer");
+}
+
+#if !defined(_WIN32)
+std::string
+capture_stderr(const std::function<void()>& fn) {
+    std::fflush(stderr);
+    int pipefd[2];
+    if (pipe(pipefd) != 0)
+        return {};
+    const int saved = dup(STDERR_FILENO);
+    dup2(pipefd[1], STDERR_FILENO);
+    close(pipefd[1]);
+    fn();
+    std::fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    std::string out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) out.append(buf, static_cast<size_t>(n));
+    close(pipefd[0]);
+    return out;
+}
+
+void
+test_rnnt_boosting_disabled_warning_per_request() {
+    // Vocab cannot represent "zzz" at all -> boosting genuinely disabled.
+    const std::vector<std::string> vocab = {"<unk>", "\xE2\x96\x81" "a"};
+    AsrRequestOptions opts;
+    opts.speech_contexts = {{{"zzz"}, 3.0f}};
+
+    BiasingMockRnntEngine eng1(vocab, /*blank_id=*/2);
+    RnntGreedyDecoder dec1(&eng1);
+    const std::string err1 = capture_stderr([&] { dec1.set_request_options(opts); });
+
+    BiasingMockRnntEngine eng2(vocab, /*blank_id=*/2);
+    RnntGreedyDecoder dec2(&eng2);
+    const std::string err2 = capture_stderr([&] { dec2.set_request_options(opts); });
+
+    // Stepping across multiple frames must not spam warnings per frame.
+    eng2.rounds = {
+        {eng2.make_blank_logits(), eng2.make_blank_logits(), eng2.make_blank_logits()}};
+    std::vector<float> enc(3 * 4, 0.0f);
+    const std::string step_err = capture_stderr([&] { dec2.step(enc.data(), 4, 3, 0); });
+
+    check(
+        err1.find("boosting disabled") != std::string::npos,
+        "rnnt boost warning: first unencodable request warns to stderr");
+    check(
+        err2.find("boosting disabled") != std::string::npos,
+        "rnnt boost warning: second decoder/request also warns (not silenced globally)");
+    check(
+        step_err.empty(),
+        "rnnt boost warning: no per-frame log spam during step()");
+}
+#endif
+
 }  // namespace
 
 int
@@ -937,6 +1278,11 @@ main() {
     test_eos_flush_word_bounds();
     test_tdt_zero_duration_guard();
     test_tdt_duration_crosses_step_boundary();
+    test_rnnt_vocab_fallback_word_boosting();
+    test_rnnt_tokenizer_path_override();
+#if !defined(_WIN32)
+    test_rnnt_boosting_disabled_warning_per_request();
+#endif
     std::fprintf(stdout, g_fail ? "FAILED (%d)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

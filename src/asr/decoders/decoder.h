@@ -292,4 +292,10 @@ std::string detokenize_sentencepiece(
 void append_sentencepiece_tokens(
     std::string& text, const std::vector<int>& ids, const std::vector<std::string>& vocab);
 
+// Fallback phrase tokenization when no SentencePiece model proto is embedded in
+// the GGUF: deterministic longest-piece greedy match over `vocab`, handling
+// U+2581 ('▁') word boundaries and skipping `blank_id` and `<...>` control tokens.
+std::vector<int> encode_phrase_from_vocab(
+    const std::string& text, const std::vector<std::string>& vocab, int blank_id = -1);
+
 }  // namespace nemo_speech::asr
