@@ -57,9 +57,10 @@ curl -fsSL https://github.com/NVIDIA/NeMo-Speech.cpp/raw/main/scripts/install.sh
 ```
 
 On Linux aarch64, the CUDA release is selected by platform and driver:
-`cuda12` for Jetson Orin and `cuda13` for Jetson Thor or DGX Spark. Set
-`NEMO_SPEECH_CUDA_SERIES=12` or `13` only when automatic detection is not
-available.
+`linux-aarch64-cuda12` (`sm_87`) for Jetson Orin—including JetPack 7 systems
+running a CUDA 13 driver—and `linux-aarch64-cuda13` (`sm_110`/`sm_121`) for
+Jetson Thor or DGX Spark. Set `NEMO_SPEECH_CUDA_SERIES=12` or `13` only when
+automatic detection is not available.
 
 It installs without `sudo` and links the CLI into `~/.local/bin`. Run `--help`
 to see prefix, backend, PATH, and dry-run options. Downloaded archives are
