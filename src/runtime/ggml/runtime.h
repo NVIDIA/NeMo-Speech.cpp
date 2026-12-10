@@ -173,8 +173,8 @@ class GGUFLoader {
     std::string m_path;
     gguf_context_ptr m_context;
     std::unique_ptr<llama_file> m_file;
-    // Out-of-line dtor sees the complete llama_mmap type; never released by
-    // release_file_resources() — see loader.cpp for why.
+    // Out-of-line dtor sees the complete llama_mmap type; released by
+    // release_file_resources() when unshared (no zero-copy container holds it).
     std::shared_ptr<llama_mmap> m_mapping;
     std::map<std::string, std::tuple<ggml_type, uint64_t>> m_tensor_infos;
     // Per-tensor on-disk dimensionality.
@@ -265,6 +265,14 @@ void keep_cuda_graphs_resident();
 // Repack skinny-Q8 encoder weights into a separate buffer instead of in place. The
 // in-place copy races with llama.cpp's multi-stream scheduler in the same process.
 void keep_skinny_q8_weights_separate();
+
+// Whether NEMO_SPEECH_TRIM_WORKING_SET=1 is set in the environment (default off).
+bool trim_process_working_set_enabled();
+// On Windows, asks the OS to trim clean/unused pages from the process working
+// set when NEMO_SPEECH_TRIM_WORKING_SET=1 is set (via kernel32
+// SetProcessWorkingSetSizeEx, requiring no extra psapi.lib link). Returns false
+// when disabled or on non-Windows platforms.
+bool trim_process_working_set();
 
 struct Params {
     bool use_gpu = false;

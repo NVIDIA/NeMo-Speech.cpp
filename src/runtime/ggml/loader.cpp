@@ -5,12 +5,16 @@
 // Copyright (c) 2025 Jason Ni
 // Licensed under the MIT License. See THIRD_PARTY_NOTICES.md.
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 #include "llama-mmap.h"
 #include "runtime.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -94,8 +98,13 @@ GGUFLoader::GGUFLoader(const std::string& path) {
 
 void
 GGUFLoader::release_file_resources() {
-    // m_mapping is kept: zero-copy tensors point into it for the model's
-    // lifetime. Closing the fd here is safe independent of that.
+    // Drop the mmap mapping when no TensorContainer holds a zero-copy
+    // keepalive handle (e.g., GPU-only uploads). When shared with zero-copy
+    // tensors (use_count() > 1), keep m_mapping so later Sessions sharing this
+    // loader can still bind zero-copy. Closing the fd is safe either way.
+    if (m_mapping && m_mapping.use_count() == 1) {
+        m_mapping.reset();
+    }
     m_file.reset();
     std::vector<char>().swap(m_tensor_buffer);
 }
@@ -272,5 +281,23 @@ GGUFLoader::get_i32_array(const std::string& key) const {
     return out;
 }
 
+bool
+trim_process_working_set_enabled() {
+    const char* env = std::getenv("NEMO_SPEECH_TRIM_WORKING_SET");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+bool
+trim_process_working_set() {
+    if (!trim_process_working_set_enabled()) {
+        return false;
+    }
+#if defined(_WIN32)
+    return SetProcessWorkingSetSizeEx(
+               GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0) != 0;
+#else
+    return false;
+#endif
+}
 
 }  // namespace ggml_runtime

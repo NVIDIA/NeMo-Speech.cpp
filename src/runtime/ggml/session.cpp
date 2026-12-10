@@ -501,6 +501,7 @@ Session::setup() {
     if (gguf_loader != nullptr) {
         gguf_loader->release_file_resources();
     }
+    trim_process_working_set();
     if (memstats_enabled()) {
         fprintf(
             stderr, "[memstats] model-container device=%.2f MB\n",

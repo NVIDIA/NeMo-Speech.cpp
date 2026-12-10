@@ -42,6 +42,7 @@ Upstream switches that are useful for bisecting a CUDA problem:
 - `S2S_*`: VoiceChat tuning; see [VoiceChat configuration](../s2s/configuration.md).
 - `MAGPIETTS_LOGIT_DUMP` and `MAGPIETTS_FORCE_CODES`: file paths used for MagpieTTS parity testing.
 - `EDGE_SHIM_TRACE_SHAPES`: logs every call in the cuBLAS shim.
+- `NEMO_SPEECH_TRIM_WORKING_SET=1`: opt-in (default off) post-load working-set trim on Windows (`SetProcessWorkingSetSizeEx(GetCurrentProcess(), -1, -1, 0)` after `Session::setup()` releases GGUF file resources); no-op on non-Windows platforms.
 
 ## Backend coverage
 
