@@ -476,6 +476,14 @@ alignment_targets(
     const sentencepiece::SentencePieceProcessor& tokenizer, const std::string& transcript,
     int blank, int ctc_frames) {
     AlignmentTargets out;
+    for (size_t i = 0; i < transcript.size(); ++i) {
+        size_t end = 0;
+        int tag = 0;
+        if (speaker_tag_at(transcript, i, end, tag)) {
+            out.has_speaker_tags = true;
+            break;
+        }
+    }
     out.words = timestamp_units(parse_sot_words(transcript));
     for (int w = 0; w < static_cast<int>(out.words.size()); ++w) {
         const int tag = out.words[w].tag;
@@ -1205,6 +1213,113 @@ align_record(
         inputs.duration, inputs.time_offset);
     result.refinement = refine_word_timestamps(
         result.words, result.mapping, result.diarization, result.ctc_step, config.max_word_frames);
+    return result;
+}
+
+AlignmentResult
+align_record_global(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
+    AlignmentInputs no_spk = inputs;
+    no_spk.speaker_probs = nullptr;
+    no_spk.speaker_frames = 0;
+    no_spk.speakers = 0;
+
+    if (targets.words.empty() || targets.streams.empty())
+        return align_record(targets, no_spk, config);
+
+    const size_t nw = targets.words.size();
+    std::vector<std::vector<int>> word_labels(nw);
+    for (const auto& stream : targets.streams) {
+        for (size_t k = 1; k < stream.labels.size(); k += 2) {
+            const int local_word = stream.state_to_word[k];
+            if (local_word >= 0 && local_word < static_cast<int>(stream.words.size())) {
+                const int wi = stream.words[local_word];
+                if (wi >= 0 && wi < static_cast<int>(nw))
+                    word_labels[wi].push_back(stream.labels[k]);
+            }
+        }
+    }
+
+    AlignmentTargets merged;
+    merged.words = targets.words;
+    merged.columns = targets.columns;
+    merged.has_speaker_tags = false;
+
+    SpeakerStream all;
+    all.tag = 0;
+    all.labels.push_back(0);
+    all.state_to_word.push_back(-1);
+    for (size_t wi = 0; wi < nw; ++wi) {
+        all.words.push_back(static_cast<int>(wi));
+        for (int tok : word_labels[wi]) {
+            all.labels.push_back(tok);
+            all.labels.push_back(0);
+            all.state_to_word.push_back(static_cast<int>(wi));
+            all.state_to_word.push_back(-1);
+        }
+    }
+    merged.streams.push_back(std::move(all));
+
+    auto result = align_record(merged, no_spk, config);
+    result.mapping.clear();
+    for (const auto& stream : targets.streams) result.mapping.emplace_back(stream.tag, -1);
+
+    std::vector<float> speaker;
+    const int S = (targets.has_speaker_tags && inputs.speaker_probs && inputs.speaker_frames > 0 &&
+                   inputs.speakers > 0)
+                      ? inputs.speakers
+                      : 0;
+    if (S > 0)
+        speaker =
+            resample_speaker_probs(inputs.speaker_probs, inputs.speaker_frames, S, inputs.frames);
+
+    for (auto& row : result.words) {
+        if (row.word >= 0 && row.word < static_cast<int>(nw))
+            row.tag = targets.words[row.word].tag;
+        row.column = -1;
+        row.speaker_confidence = -1.0f;
+        if (S > 0 && row.start_frame >= 0 && row.end_frame >= row.start_frame &&
+            row.end_frame < inputs.frames) {
+            const int count = row.end_frame - row.start_frame + 1;
+            int best_c = -1;
+            double best_mean = 0.0;
+            for (int c = 0; c < S; ++c) {
+                double sum = 0.0;
+                for (int t = row.start_frame; t <= row.end_frame; ++t)
+                    sum += speaker[static_cast<size_t>(t) * S + c];
+                const double mean = sum / static_cast<double>(count);
+                if (best_c < 0 || mean > best_mean) {
+                    best_c = c;
+                    best_mean = mean;
+                }
+            }
+            if (best_c >= 0 && best_mean >= 0.01) {
+                row.column = best_c;
+                row.speaker_confidence = static_cast<float>(best_mean);
+            }
+        }
+    }
+    return result;
+}
+
+AlignmentResult
+align_transcript(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
+    if (targets.words.empty() || targets.streams.empty())
+        return align_record(targets, inputs, config);
+    // Without explicit <spk:N> tags (or with a single stream), restricting alignment to one
+    // Sortformer column drops speech from other speakers (#112).
+    if (!targets.has_speaker_tags || targets.streams.size() <= 1)
+        return align_record_global(targets, inputs, config);
+    auto result = align_record(targets, inputs, config);
+    if (transcript_order_holds(result.words))
+        return result;
+    // Per-speaker column restriction violated transcript order (e.g. >4 speakers reusing tags).
+    // Recover monotonic, globally accurate word boundaries via transcript-ordered CTC alignment.
+    auto global = align_record_global(targets, inputs, config);
+    if (global.failed_streams.empty() && transcript_order_holds(global.words) &&
+        global.words.size() == targets.words.size())
+        return global;
     return result;
 }
 

@@ -893,7 +893,7 @@ CtcTimestampModel::word_timestamps(
             inputs.label_speakers = ev.speakers;
             inputs.label_seconds = kLabelSeconds;
             inputs.duration = ev.duration_seconds;
-            const auto result = ts::align_record(p.targets, inputs, config);
+            const auto result = ts::align_transcript(p.targets, inputs, config);
             const std::string status = ts::alignment_status(result);
             if (status != "aligned") {
                 // The tags and the audio disagree about who speaks when: the per-speaker words are
