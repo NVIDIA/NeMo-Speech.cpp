@@ -40,7 +40,7 @@ MagpieEncoder::eval(
     const bool ok = compute_graph(
         model_, ctx, gf,
         {{"magpietts_encoder_tokens", tokens}, {"magpietts_encoder_positions", positions(n)}}, {},
-        threads, &allocr);
+        threads, &allocr, nullptr, true);
     if (!ok) {
         ggml_free(ctx);
         return false;
@@ -91,7 +91,7 @@ MagpieEncoder::evalDevice(
     const bool ok = compute_graph(
         model_, ctx, gf,
         {{"magpietts_encoder_tokens", tokens}, {"magpietts_encoder_positions", positions(n)}}, {},
-        threads, allocr, backend);
+        threads, allocr, backend, true);
     if (!ok) {
         ggml_free(ctx);
         return false;
