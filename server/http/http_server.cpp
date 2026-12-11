@@ -1250,6 +1250,10 @@ struct Server::Impl {
                 const auto kind = socket.read(message);
                 if (kind == httplib::ws::ReadResult::Fail)
                     break;
+                // Only after a WebSocket read timeout set on this socket; the
+                // connection is open and `message` still holds the last frame.
+                if (kind == httplib::ws::ReadResult::Timeout)
+                    continue;
                 try {
                     if (kind == httplib::ws::ReadResult::Binary) {
                         if (!append_audio(message))
@@ -1366,10 +1370,13 @@ bool
 Server::bind() {
     if (!impl_->server->bind_to_port(impl_->config.address, impl_->config.port))
         return false;
-    // httplib listens with a backlog of 5 pending connections: a burst of clients beyond that is
-    // reset before a worker sees it. Queue as many as the server has workers (Linux caps it at
-    // net.core.somaxconn); listening again on a listening socket changes only its backlog.
-    return ::listen(impl_->listen_socket, std::max(5, impl_->config.threads)) == 0;
+    // httplib listens with a backlog of CPPHTTPLIB_LISTEN_BACKLOG (128) pending connections: a
+    // burst of clients beyond that is reset before a worker sees it. Queue at least as many as the
+    // server has workers (Linux caps it at net.core.somaxconn); listening again on a listening
+    // socket changes only its backlog.
+    return ::listen(
+               impl_->listen_socket,
+               std::max<int>(CPPHTTPLIB_LISTEN_BACKLOG, impl_->config.threads)) == 0;
 }
 
 bool
