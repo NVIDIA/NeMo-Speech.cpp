@@ -38,3 +38,6 @@ auto& runtime_llama_format = ggml_runtime::format;
 #define format runtime_llama_format
 #define llama_log_internal runtime_llama_log
 #include "llama-mmap.cpp"  // NOLINT(bugprone-suspicious-include)
+// Unity builds compile other sources after this one in the same translation unit.
+#undef format
+#undef llama_log_internal

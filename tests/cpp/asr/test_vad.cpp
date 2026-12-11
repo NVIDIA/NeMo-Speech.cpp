@@ -14,6 +14,7 @@
 //
 // Usage: ./test_vad <vad.gguf> <audio.wav> [--gpu N] [--ref probs.txt] [--tol F]
 //                   [--n-mels N] [--hop N] [--vad-pad-ms F] [--vad-min-duration-off-ms F]
+//                   [--multistep-tol F]
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -94,7 +95,8 @@ check_primitive(
 // the production ownership pattern and catches stale SessionState bindings.
 static bool
 check_shared_states(
-    ggml_runtime::BackendManager& bm, const std::string& gguf, const std::vector<float>& audio) {
+    ggml_runtime::BackendManager& bm, const std::string& gguf, const std::vector<float>& audio,
+    double multistep_tol) {
     BatchingConfig batching;
     batching.enabled = true;
     batching.max_batch_size = 8;
@@ -166,19 +168,21 @@ check_shared_states(
                 std::abs(static_cast<double>(grouped_probs[i]) - sequential_probs[i]));
         }
     }
-    // The model's F16 matmuls go through cuBLAS with CUBLAS_COMPUTE_16F (ggml-cuda). With the
-    // CUDA toolkit's cuBLAS, a row's FP16 result can then depend on how many rows the call has,
-    // so grouped and single-window runs differ: up to 6.5e-3 measured (A30; 2.1e-3 on RTX PRO
-    // 6000), 0 on H100 and A5000. It is 0 everywhere with the in-tree cuBLAS shim, with
-    // CUBLAS_COMPUTE_16F_PEDANTIC, and on CPU. A recurrent state that is not carried across
-    // groups gives about 0.76, so 2e-2 still catches it.
-    const double multistep_tol = bm.gpu_backend_handle() ? 2e-2 : 1e-5;
+    // multistep_tol is 1e-5 unless --multistep-tol is given. The model's F16 matmuls go through
+    // cuBLAS with CUBLAS_COMPUTE_16F (ggml-cuda). With the CUDA toolkit's cuBLAS, a row's FP16
+    // result can then depend on how many rows the call has, so grouped and single-window runs
+    // differ: up to 6.5e-3 measured (A30; 2.1e-3 on RTX PRO 6000), 0 on H100 and A5000. It is 0
+    // everywhere with the in-tree cuBLAS shim, with CUBLAS_COMPUTE_16F_PEDANTIC, and on CPU.
+    // Runs on the toolkit's cuBLAS pass --multistep-tol 2e-2: a recurrent state that is not
+    // carried across groups gives about 0.76, so that value still catches it.
     std::fprintf(
         stdout, "[multi-step] windows=%d, max abs diff vs sequential %.3e (tol %.0e)\n", n_windows,
         multistep_max_abs, multistep_tol);
     if (grouped_probs.size() != sequential_probs.size() || multistep_max_abs > multistep_tol) {
         std::fprintf(
-            stderr, "FAIL: grouped VAD windows changed probabilities or recurrent state\n");
+            stderr,
+            "FAIL: grouped VAD windows changed probabilities or recurrent state (with the CUDA "
+            "toolkit's cuBLAS, pass --multistep-tol 2e-2)\n");
         return false;
     }
     std::fprintf(stdout, "[multi-step] PASS: grouped graph matches sequential recurrence\n");
@@ -283,7 +287,8 @@ main(int argc, char** argv) {
         std::fprintf(
             stderr,
             "Usage: %s <vad.gguf> <audio.wav> [--gpu N] [--ref probs.txt] [--tol F]\n"
-            "          [--n-mels N] [--hop N] [--vad-pad-ms F] [--vad-min-duration-off-ms F]\n",
+            "          [--n-mels N] [--hop N] [--vad-pad-ms F] [--vad-min-duration-off-ms F]\n"
+            "          [--multistep-tol F]\n",
             argv[0]);
         return 1;
     }
@@ -292,6 +297,7 @@ main(int argc, char** argv) {
     int gpu = 0, n_mels = 80, hop = 160;
     std::string ref_path;
     double tol = 1e-4;
+    double multistep_tol = 1e-5;
     VadMaskerCfg cfg;
     for (int i = 3; i < argc; i++) {
         std::string a = argv[i];
@@ -309,6 +315,8 @@ main(int argc, char** argv) {
             cfg.pad_onset_ms = cfg.pad_offset_ms = std::atof(argv[++i]);
         else if (a == "--vad-min-duration-off-ms" && i + 1 < argc)
             cfg.min_duration_off_ms = std::atof(argv[++i]);
+        else if (a == "--multistep-tol" && i + 1 < argc)
+            multistep_tol = std::atof(argv[++i]);
     }
 
     ggml_runtime::Params bm_params;
@@ -325,7 +333,7 @@ main(int argc, char** argv) {
     }
 
     const bool ok_primitive = check_primitive(bm, gguf_path, audio, sr, ref_path, tol);
-    const bool ok_shared = check_shared_states(bm, gguf_path, audio);
+    const bool ok_shared = check_shared_states(bm, gguf_path, audio, multistep_tol);
     const bool ok_masker = check_masker(bm, gguf_path, audio, n_mels, hop, cfg);
     if (!ok_primitive || !ok_shared || !ok_masker)
         return 3;
