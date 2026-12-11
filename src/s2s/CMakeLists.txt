@@ -26,10 +26,17 @@ target_include_directories(nemo_speech_s2s
 # The perception/RNN-T side reuses the ASR model implementation and its
 # dynamic batching infrastructure. llama.cpp supplies the Nemotron-H and
 # Gemma-3 recurrent backbones while sharing this project's patched ggml target.
+#
+# nemo_speech_runtime_ggml must come before llama on the link line. The runtime
+# archive compiles llama.cpp's llama-mmap.cpp with hidden visibility. If libllama
+# comes first, the runtime's llama_file references bind to libllama and stay
+# undefined in this library; an executable that also absorbs the runtime then gets
+# "hidden symbol llama_file::read_raw ... is referenced by DSO" from ld.
 target_link_libraries(nemo_speech_s2s
     PUBLIC
         nemo_speech_asr
     PRIVATE
+        nemo_speech_runtime_ggml
         llama
 )
 

@@ -8,13 +8,8 @@
 # BackendManager/GGUFLoader + generic NN building blocks). Built as a STATIC
 # position-independent lib; absorbed into each pipeline's shared library at
 # link time. NOT installed — internal implementation detail.
+# llama_mmap_unit.cpp compiles llama.cpp's llama-mmap.cpp (not the full `llama` target).
 file(GLOB RUNTIME_GGML_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
-
-# Reuses llama.cpp's llama_mmap (not the full `llama` target, nor
-# llama-impl.cpp, whose format() clashes with logging.cpp's — see llama_log_shim.cpp).
-list(APPEND RUNTIME_GGML_SOURCES
-    ${NEMO_SPEECH_LLAMA_CPP_DIR}/src/llama-mmap.cpp
-)
 
 add_library(nemo_speech_runtime_ggml STATIC ${RUNTIME_GGML_SOURCES})
 

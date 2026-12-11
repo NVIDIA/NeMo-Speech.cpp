@@ -237,10 +237,18 @@ log_benchmark(
               << " output_sample_rate=" << metadata.sample_rate << " elapsed_s=" << stats.elapsed_s
               << " tokenizer_ms=" << stats.tokenizer_ms << " encoder_ms=" << stats.encoder_ms
               << " decoder_ttft_ms=" << stats.decoder_ttft_ms
+              << " decoder_itl_avg_ms=" << stats.decoder_itl_avg_ms
+              << " decoder_itl_p95_ms=" << stats.decoder_itl_p95_ms
+              << " decoder_itl_p99_ms=" << stats.decoder_itl_p99_ms
               << " decoder_rtfx=" << stats.decoder_rtfx << " codec_ttfa_ms=" << stats.codec_ttfa_ms
+              << " codec_icl_avg_ms=" << stats.codec_icl_avg_ms
+              << " codec_icl_p95_ms=" << stats.codec_icl_p95_ms
+              << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
               << " codec_rtfx=" << stats.codec_rtfx << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms
-              << " e2e_rtfx=" << stats.e2e_rtfx << " codec_chunks=" << stats.chunks
-              << " e2e_chunks=" << stats.e2e_chunks << "\n";
+              << " e2e_icl_avg_ms=" << stats.e2e_icl_avg_ms
+              << " e2e_icl_p95_ms=" << stats.e2e_icl_p95_ms
+              << " e2e_icl_p99_ms=" << stats.e2e_icl_p99_ms << " e2e_rtfx=" << stats.e2e_rtfx
+              << " codec_chunks=" << stats.chunks << " e2e_chunks=" << stats.e2e_chunks << "\n";
 }
 
 }  // namespace

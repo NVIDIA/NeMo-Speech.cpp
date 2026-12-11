@@ -47,11 +47,10 @@ namespace ggml_runtime {
 GGMLF_ATTRIBUTE_FORMAT(5, 6)
 void log_internal(
     ggml_log_level level, const char* file, int line, const char* func, const char* format, ...);
-}  // namespace ggml_runtime
 
-// Kept in the global namespace because llama_file and other global-scope
-// helpers in loader.cpp call it for std::runtime_error messages.
+// printf-style std::string. Not in the global namespace: llama-impl.cpp defines ::format().
 std::string format(const char* fmt, ...);
+}  // namespace ggml_runtime
 
 #define GGMLF_LOG_ERROR(...) \
     ::ggml_runtime::log_internal(GGML_LOG_LEVEL_ERROR, __FILE__, __LINE__, __func__, __VA_ARGS__)
