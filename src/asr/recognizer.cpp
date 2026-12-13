@@ -139,13 +139,17 @@ resolve_salm_encoder(RecognizerConfig& cfg) {
 Recognizer::Recognizer(RecognizerConfig cfg)
     : bm_(make_backend(cfg.backend)), cfg_(std::move(cfg)),
       streaming_ingress_batches_(cfg_.batching), offline_ingress_batches_(cfg_.batching) {
-    if (cfg_.streaming.chunk_size <= 0.0f || cfg_.streaming.ctc_left_padding < 0.0f ||
-        cfg_.streaming.ctc_right_padding < 0.0f)
+    const auto& streaming = cfg_.streaming;
+    if (!std::isfinite(streaming.chunk_size) || !std::isfinite(streaming.ctc_left_padding) ||
+        !std::isfinite(streaming.ctc_right_padding) || cfg_.streaming.chunk_size <= 0.0f ||
+        cfg_.streaming.ctc_left_padding < 0.0f || cfg_.streaming.ctc_right_padding < 0.0f)
         throw std::invalid_argument(
             "invalid streaming geometry: chunk_size must be > 0 and paddings must be >= 0");
     if (!cfg_.salm.encoder_path.empty())
         throw std::invalid_argument("SALM must be loaded through EngineRegistry::load_asr");
     model_ = AsrModel::load(*bm_, cfg_.model.path, cfg_.batching);
+    if (model_->head_kind() == HeadKind::Ctc)
+        ctc_window_geometry(cfg_.streaming, *model_);
     model_name_ = cfg_.model.name.empty() ? model_->model_name() : cfg_.model.name;
     // Self-punctuating models must bypass the separate PnC model.
     postproc_ = std::make_unique<postproc::Postprocessor>(
@@ -155,6 +159,8 @@ Recognizer::Recognizer(RecognizerConfig cfg)
         (cfg_.vad.masker.mask_enable || (cfg_.endpointing.enable && cfg_.endpointing.vad_based));
     if (need_vad) {
         vad_model_ = std::make_shared<SileroVadModel>(*bm_, cfg_.vad.model_path, cfg_.batching);
+        if (vad_model_->config().sample_rate != model_->sample_rate())
+            throw std::invalid_argument("VAD and ASR model sample rates must match");
         GGMLF_LOG_INFO("[recognizer] VAD weights/session loaded once and shared across streams\n");
     }
 #ifdef NEMO_SPEECH_WITH_FLASHLIGHT
@@ -178,6 +184,8 @@ Recognizer::Recognizer(RecognizerConfig cfg)
         diar_model_ = std::make_unique<DiarModel>(*bm_, cfg_.diar.model_path, cfg_.batching);
         const DiarGeometry geo = diar_model_->resolved_geometry(cfg_.diar.resolved_geometry());
         const auto& diar_cfg = diar_model_->cfg();
+        if (diar_cfg.sample_rate != model_->sample_rate())
+            throw std::invalid_argument("diarization and ASR model sample rates must match");
         GGMLF_LOG_INFO(
             "[recognizer] diarizer loaded: %s (%s, speakers=%d, output=%.0fms, "
             "spkcache=%d fifo=%d chunk=%d lc=%d rc=%d)\n",
@@ -328,9 +336,12 @@ Recognizer::warmup() {
         runner->set_prompt_index(model_->prompt_index_for_lang("auto"));
     }
     const int sr = model_->sample_rate();
-    const float warmup_sec = std::max(
-        4.0f, cfg_.streaming.ctc_left_padding + cfg_.streaming.chunk_size +
-                  cfg_.streaming.ctc_right_padding);
+    const float warmup_sec =
+        model_->head_kind() != HeadKind::Ctc
+            ? 4.0f
+            : std::max(
+                  4.0f, cfg_.streaming.ctc_left_padding + cfg_.streaming.chunk_size +
+                            cfg_.streaming.ctc_right_padding);
     const int iters = std::max(1, static_cast<int>(warmup_sec * 10.0f + 0.999f));
     const size_t chunk_samples = std::max<size_t>(1, static_cast<size_t>(sr) / 10);
     std::vector<float> chunk(chunk_samples, 0.0f);

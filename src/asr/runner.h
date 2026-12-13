@@ -46,6 +46,20 @@ struct StreamingConfig {
     }
 };
 
+// All center chunks and left contexts start on the encoder clock. The right
+// context only supplies lookahead and can end on any sample.
+struct CtcWindowGeometry {
+    size_t chunk_samples;
+    size_t left_samples;
+    size_t right_samples;
+    int64_t frame_samples;
+    int chunk_frames;
+};
+
+CtcWindowGeometry ctc_window_geometry(
+    const StreamingConfig& cfg, int sample_rate, int hop, int subsampling);
+CtcWindowGeometry ctc_window_geometry(const StreamingConfig& cfg, const AsrModel& model);
+
 // Snapshot returned by step() and finalize().
 struct StreamingUpdate {
     // Tokens emitted by this call, in stream order.
@@ -110,7 +124,7 @@ class AsrRunner {
 //
 // Each encoder pass sees [left_pad | chunk | right_pad] seconds of audio
 // (RecognizerConfig::streaming), emits CTC output only for the center chunk.
-// Latency ~ chunk_size + ctc_right_padding. The decoder, VAD masker, and
+// Latency ~ chunk_size + ctc_right_padding + half an FFT. The decoder, VAD masker, and
 // endpointer are read from the same RecognizerConfig - there is no separate
 // per-runner config to keep in sync.
 class BufferedStreamRunner final : public AsrRunner {
@@ -161,15 +175,11 @@ class BufferedStreamRunner final : public AsrRunner {
     // active. Null for Flashlight, which requires full log probabilities.
     GreedyCtcDecoder* greedy_ctc_ = nullptr;
     AsrRequestOptions opts_;
-    int64_t enc_frame_samples_ = 1;  // subsampling_factor * FE hop (for frame_offset)
 
     // Streaming chunk geometry - derived from chunk_sec/* and sample_rate at ctor.
     int sample_rate_;
-    size_t chunk_samples_;
-    size_t left_samples_;
-    size_t right_samples_;
-    int left_out_frames_;
-    int chunk_out_frames_;
+    CtcWindowGeometry geometry_;
+    void observe_vad_until(size_t end);
 
     // Optional Silero VAD (per-stream; null unless masking or VAD-driven
     // endpointing needs it). Owns the speech/silence timeline; observed once
@@ -334,7 +344,6 @@ class CacheStreamRunner final : public AsrRunner {
     // after each chunk; on fire the runner emits is_final and resets
     // per-utterance output state, preserving encoder and predictor context.
     std::unique_ptr<VadEndpointer> endpointer_;
-    bool force_eou_pending_ = false;
     // VAD-driven EOU scan state: next global mel frame to scan, and the last
     // speech mel frame seen at or before the decode cursor.
     int64_t vad_scan_frame_ = 0;

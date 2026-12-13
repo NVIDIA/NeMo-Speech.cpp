@@ -6,6 +6,12 @@ target_link_libraries(test_ctc_offline PRIVATE nemo_speech_asr)
 add_executable(test_ctc_streaming test_ctc_streaming.cpp)
 target_link_libraries(test_ctc_streaming PRIVATE nemo_speech_asr)
 
+add_executable(test_ctc_windows test_ctc_windows.cpp)
+target_link_libraries(test_ctc_windows PRIVATE nemo_speech_asr)
+target_compile_definitions(test_ctc_windows PRIVATE
+    NEMO_SPEECH_TEST_FILES_DIR="${CMAKE_SOURCE_DIR}/test_files")
+add_test(NAME ctc_windows COMMAND test_ctc_windows $ENV{NEMO_SPEECH_TEST_CTC_MODEL})
+
 add_executable(test_rnnt_streaming test_rnnt_streaming.cpp)
 target_link_libraries(test_rnnt_streaming PRIVATE nemo_speech_asr)
 

@@ -49,6 +49,7 @@ class VadEndpointer {
     // fires regardless of silence/threshold (and regardless of `enable`),
     // then re-arms on the next speech.
     void force() { forced_ = true; }
+    bool force_pending() const { return forced_; }
 
     // New stream: clear all latched state. The per-request threshold override
     // survives (like the runner's opts_); a later set_stop_history_eou_ms(<=0)

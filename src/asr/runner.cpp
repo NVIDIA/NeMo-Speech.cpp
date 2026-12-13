@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <regex>
 #include <stdexcept>
 
@@ -144,13 +145,17 @@ build_vad_stack(
             shared_model =
                 std::make_shared<SileroVadModel>(model->backend_manager(), vad_model_path);
         }
+        if (shared_model->config().sample_rate != model->sample_rate())
+            throw std::invalid_argument("VAD and ASR model sample rates must match");
         vad = std::make_unique<SileroVad>(std::move(shared_model));
         vad->set_binarizer(vcfg.onset, vcfg.offset, model->fe().hop_length());
         if (want_mask) {
             masker = std::make_unique<VadMasker>(vad.get(), model->fe_config().n_mels, vcfg);
         }
     }
-    endpointer = std::make_unique<VadEndpointer>(ecfg);
+    auto policy = ecfg;
+    policy.vad_based = ecfg.vad_based && vad != nullptr;
+    endpointer = std::make_unique<VadEndpointer>(policy);
     if (ecfg.enable && ecfg.vad_based && !vad) {
         std::fprintf(
             stderr,
@@ -190,23 +195,49 @@ make_ctc_decoder(
 }
 }  // namespace
 
+CtcWindowGeometry
+ctc_window_geometry(const StreamingConfig& cfg, int sample_rate, int hop, int subsampling) {
+    if (sample_rate <= 0 || hop <= 0 || subsampling <= 0)
+        throw std::invalid_argument("invalid CTC model frame geometry");
+    const int64_t frame = static_cast<int64_t>(hop) * subsampling;
+    const auto samples = [sample_rate](float seconds) {
+        const double value = static_cast<double>(seconds) * sample_rate;
+        if (!std::isfinite(value) || value < 0 || value > std::numeric_limits<int>::max())
+            throw std::invalid_argument("invalid CTC window duration");
+        // Config durations are float seconds. Round once to the nearest sample.
+        return static_cast<int64_t>(std::round(value));
+    };
+    const int64_t chunk = samples(cfg.chunk_size);
+    const int64_t left = samples(cfg.ctc_left_padding);
+    const int64_t right = samples(cfg.ctc_right_padding);
+    if (chunk < frame || chunk % frame != 0 || left % frame != 0)
+        throw std::invalid_argument(
+            "CTC chunk size must be positive and both chunk size and left padding must be "
+            "multiples of the encoder frame (" +
+            std::to_string(frame) + " samples)");
+    if (left + chunk + right > std::numeric_limits<int>::max())
+        throw std::invalid_argument("CTC window too large");
+    return {
+        static_cast<size_t>(chunk), static_cast<size_t>(left), static_cast<size_t>(right), frame,
+        static_cast<int>(chunk / frame)};
+}
+
+CtcWindowGeometry
+ctc_window_geometry(const StreamingConfig& cfg, const AsrModel& model) {
+    auto g = ctc_window_geometry(
+        cfg, model.sample_rate(), model.fe().hop_length(), model.subsampling_factor());
+    if (exceeds_offline_position_limit(
+            model, g.left_samples + g.chunk_samples + g.right_samples, model.sample_rate()))
+        throw std::invalid_argument("CTC window exceeds the model position limit");
+    return g;
+}
+
 BufferedStreamRunner::BufferedStreamRunner(
     CtcModel* model, const RecognizerConfig& cfg,
     std::shared_ptr<const FlashlightResources> flashlight,
     std::shared_ptr<SileroVadModel> vad_model)
     : model_(model), sample_rate_(model->sample_rate()),
-      chunk_samples_(static_cast<size_t>(cfg.streaming.chunk_size * sample_rate_)),
-      left_samples_(static_cast<size_t>(cfg.streaming.ctc_left_padding * sample_rate_)),
-      right_samples_(static_cast<size_t>(cfg.streaming.ctc_right_padding * sample_rate_)),
-      emit_start_(0), finalized_(false) {
-    const float out_hz = 100.0f / static_cast<float>(model->subsampling_factor());
-    left_out_frames_ = static_cast<int>(cfg.streaming.ctc_left_padding * out_hz);
-    chunk_out_frames_ = static_cast<int>(cfg.streaming.chunk_size * out_hz);
-    // Audio samples per encoder output frame, for the frame_offset passed to
-    // the decoder (subsampling_factor * mel hop).
-    enc_frame_samples_ =
-        static_cast<int64_t>(model->subsampling_factor()) * model->fe().hop_length();
-
+      geometry_(ctc_window_geometry(cfg.streaming, *model)), emit_start_(0), finalized_(false) {
     head_ = make_ctc_decoder(model, cfg, std::move(flashlight));
     greedy_ctc_ = dynamic_cast<GreedyCtcDecoder*>(head_.get());
 
@@ -218,7 +249,7 @@ BufferedStreamRunner::BufferedStreamRunner(
     // non-VAD). Tell the head so a beam decoder can skip the per-frame argmax it
     // would otherwise run only to feed that signal (greedy derives it for free).
     if (head_) {
-        const bool token_silence_eou = cfg.endpointing.enable && !cfg.endpointing.vad_based;
+        const bool token_silence_eou = cfg.endpointing.enable && !endpointer_->config().vad_based;
         head_->set_track_speech_frame(token_silence_eou);
     }
 }
@@ -245,6 +276,15 @@ BufferedStreamRunner::feed_audio(const float* samples, size_t n_samples) {
     audio_buf_.insert(audio_buf_.end(), samples, samples + n_samples);
 }
 
+void
+BufferedStreamRunner::observe_vad_until(size_t end) {
+    if (vad_ && end > audio_fed_to_vad_) {
+        vad_->observe_audio(
+            audio_buf_.data() + (audio_fed_to_vad_ - audio_base_), end - audio_fed_to_vad_);
+        audio_fed_to_vad_ = end;
+    }
+}
+
 StreamingUpdate
 BufferedStreamRunner::step() {
     StreamingUpdate update;
@@ -252,31 +292,32 @@ BufferedStreamRunner::step() {
     if (finalized_)
         return update;
 
-    // Feed the shared Silero VAD the new monotonic audio once (inference +
-    // binarized timeline), consumed by the masker (apply) and the endpointer.
     const size_t audio_end = audio_base_ + audio_buf_.size();
-    if (vad_ && audio_end > audio_fed_to_vad_) {
-        vad_->observe_audio(
-            audio_buf_.data() + (audio_fed_to_vad_ - audio_base_), audio_end - audio_fed_to_vad_);
-        audio_fed_to_vad_ = audio_end;
-    }
-
+    // The last mel frame is centered at (or immediately before) the window end.
+    // Require its entire FFT on live input, regardless of packet boundaries.
+    // At EOS the remaining windows all see the same finite signal.
+    const size_t fft_lookahead = finalizing_ ? 0 : model_->fe().n_fft() / 2;
     // While enough audio is buffered to advance the emit cursor by one full
     // chunk with right_pad lookahead, process windows. The endpointer is
     // polled per window (not once per step) so a silence gap fully inside one
     // large feed still fires; an EOU breaks the loop, and the next
     // utterance's remaining windows decode on the next step() call.
-    while (emit_start_ + chunk_samples_ + right_samples_ <= audio_end) {
-        const size_t win_start = (emit_start_ >= left_samples_) ? (emit_start_ - left_samples_) : 0;
-        const size_t win_end = emit_start_ + chunk_samples_ + right_samples_;
+    while (geometry_.chunk_samples + geometry_.right_samples + fft_lookahead <=
+           audio_end - emit_start_) {
+        const size_t win_start =
+            (emit_start_ >= geometry_.left_samples) ? (emit_start_ - geometry_.left_samples) : 0;
+        const size_t win_end = emit_start_ + geometry_.chunk_samples + geometry_.right_samples;
 
+        // The masker may scan past the last frame. Never expose more VAD
+        // history to this window just because the client sent a larger packet.
+        observe_vad_until(win_end);
         auto chunk_update = process_window(win_start, win_end, /*is_last=*/false);
         update.new_token_ids.insert(
             update.new_token_ids.end(), chunk_update.new_token_ids.begin(),
             chunk_update.new_token_ids.end());
         update.transcript_so_far = transcript_;
-        emit_start_ += chunk_samples_;
-        if (poll_endpoint(update))
+        emit_start_ += geometry_.chunk_samples;
+        if (!endpointer_->force_pending() && poll_endpoint(update))
             break;
     }
     // Set on zero-window steps too: an EOU can fire without a new window.
@@ -358,7 +399,8 @@ BufferedStreamRunner::trim_buffers() {
     const int hop = model_->fe().hop_length();
     // Oldest sample any consumer can still read: the next window's left
     // context, the FE's incremental left edge, and un-observed VAD audio.
-    size_t keep_from = (emit_start_ >= left_samples_) ? (emit_start_ - left_samples_) : 0;
+    size_t keep_from =
+        (emit_start_ >= geometry_.left_samples) ? (emit_start_ - geometry_.left_samples) : 0;
     const int64_t fe_from = total_mel_frames_produced_ * hop - n_fft / 2;
     if (fe_from < static_cast<int64_t>(keep_from))
         keep_from = (fe_from > 0) ? static_cast<size_t>(fe_from) : 0;
@@ -370,7 +412,8 @@ BufferedStreamRunner::trim_buffers() {
     }
     // Mel cache (non-VAD path): windows never reach before the left context.
     const int64_t keep_frame = static_cast<int64_t>(
-        ((emit_start_ >= left_samples_) ? (emit_start_ - left_samples_) : 0) / hop);
+        ((emit_start_ >= geometry_.left_samples) ? (emit_start_ - geometry_.left_samples) : 0) /
+        hop);
     if (keep_frame > mel_base_frame_) {
         const size_t n_mels = static_cast<size_t>(model_->fe_config().n_mels);
         const size_t drop = static_cast<size_t>(keep_frame - mel_base_frame_) * n_mels;
@@ -430,6 +473,7 @@ BufferedStreamRunner::finalize() {
 
     // Flush Silero's trailing partial window BEFORE the tail decode so the
     // tail window's mask uses the refined speech bits.
+    observe_vad_until(audio_base_ + audio_buf_.size());
     if (vad_)
         vad_->flush_timeline();
 
@@ -437,7 +481,8 @@ BufferedStreamRunner::finalize() {
     // right_pad lookahead. The window ends at the audio frontier.
     const size_t audio_end = audio_base_ + audio_buf_.size();
     if (emit_start_ < audio_end) {
-        const size_t win_start = (emit_start_ >= left_samples_) ? (emit_start_ - left_samples_) : 0;
+        const size_t win_start =
+            (emit_start_ >= geometry_.left_samples) ? (emit_start_ - geometry_.left_samples) : 0;
         auto tail = process_window(win_start, audio_end, /*is_last=*/true);
         update.new_token_ids.insert(
             update.new_token_ids.end(), tail.new_token_ids.begin(), tail.new_token_ids.end());
@@ -560,18 +605,14 @@ BufferedStreamRunner::process_window(size_t win_start, size_t win_end, bool is_l
         return update;
 
     // Emit only the center chunk's CTC output. Skip the model output frames
-    // that correspond to audio in [win_start, emit_start_). In steady state
-    // emit_start_ - win_start == left_samples_, so skip_out == left_out_frames_;
-    // during startup win_start clamps at 0 while emit_start_ advances, so we
-    // must compute skip_out from the live offset to avoid re-emitting the
-    // window's leading frames every step.
-    const int skip_out = static_cast<int>(
-        static_cast<uint64_t>(emit_start_ - win_start) * chunk_out_frames_ / chunk_samples_);
+    // corresponding to [win_start, emit_start_), including the shorter
+    // context at startup. Both boundaries are aligned to the frame grid.
+    const int skip_out = static_cast<int>((emit_start_ - win_start) / geometry_.frame_samples);
     int T_eff;
     if (is_last) {
         T_eff = std::max(0, T_out - skip_out);
     } else {
-        T_eff = std::min(chunk_out_frames_, std::max(0, T_out - skip_out));
+        T_eff = std::min(geometry_.chunk_frames, std::max(0, T_out - skip_out));
     }
     if (T_eff <= 0)
         return update;
@@ -579,8 +620,7 @@ BufferedStreamRunner::process_window(size_t win_start, size_t win_end, bool is_l
     // frame_offset is the GLOBAL ENCODER-frame index of the first log-prob
     // column we hand the decoder (the center chunk start = emit_start_), so the
     // decoder can stamp token timestamps as frame_offset + local_t.
-    const int64_t frame_offset =
-        static_cast<int64_t>(emit_start_) / std::max<int64_t>(1, enc_frame_samples_);
+    const int64_t frame_offset = static_cast<int64_t>(emit_start_) / geometry_.frame_samples;
     std::vector<int> new_ids;
     if (greedy_ctc_) {
         new_ids = greedy_ctc_->step_compact(
@@ -871,7 +911,6 @@ CacheStreamRunner::set_request_options(const AsrRequestOptions& opts) {
 void
 CacheStreamRunner::force_eou() {
     if (endpointer_) {
-        force_eou_pending_ = true;
         endpointer_->force();
     }
 }
@@ -1095,7 +1134,7 @@ CacheStreamRunner::poll_endpoint(StreamingUpdate& update, bool after_chunk) {
     // A client-forced boundary publishes after all currently decodable audio,
     // not after the first chunk of a larger request. Keep any lookahead for
     // subsequent audio; only actual end-of-stream may synthesize an EOS tail.
-    if (force_eou_pending_ && after_chunk)
+    if (endpointer_->force_pending() && after_chunk)
         return false;
     const int sample_rate = model_->fe_config().sample_rate;
     const int hop = model_->fe().hop_length();
@@ -1124,7 +1163,6 @@ CacheStreamRunner::poll_endpoint(StreamingUpdate& update, bool after_chunk) {
     }
     if (!endpointer_->poll(now_ms, last_speech_ms))
         return false;
-    force_eou_pending_ = false;
     // EOU publishes a hypothesis; it does not end the acoustic stream. Keep
     // encoder caches, predictor state, mel overlap and the absolute clock.
     // Flushing synthetic EOS frames and resetting here changes recognition
@@ -1259,7 +1297,6 @@ CacheStreamRunner::reset() {
     audio_fed_to_vad_ = 0;
     if (endpointer_)
         endpointer_->reset();
-    force_eou_pending_ = false;
     vad_scan_frame_ = 0;
     vad_speech_seen_frame_ = -1;
     cache_filled_frames_ = 0;
