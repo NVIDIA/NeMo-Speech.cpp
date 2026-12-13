@@ -96,6 +96,7 @@ struct stream_latency_metrics {
 };
 
 struct stream_run_metrics {
+    bool cancelled = false;  // Written by the codec worker, read only after joining.
     int64_t start_us = 0;
     int chunks = 0;
     int e2e_chunks = 0;

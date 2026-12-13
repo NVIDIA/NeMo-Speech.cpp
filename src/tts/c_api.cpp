@@ -3,7 +3,6 @@
 // C ABI implementation: maps the generic nemo_speech_tts_* surface onto tts::Synthesizer.
 // Every exported function is noexcept in spirit: exceptions become a status plus
 // a thread-local last-error string. No C++ types or exceptions cross the ABI.
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "c_api_error.h"
 #include "nemo_speech/tts.h"
 #include "synthesizer.h"
 
@@ -27,12 +27,15 @@ struct nemo_speech_tts_synthesizer {
 
 namespace {
 
-thread_local std::string g_last_error;
+// The v1 defaults functions return these layouts by value. On the supported
+// 64-bit ABIs, changing any of these sizes requires new symbols.
+#if INTPTR_MAX == INT64_MAX
+static_assert(sizeof(nemo_speech_tts_runtime_config) == 96);
+static_assert(sizeof(nemo_speech_tts_synthesis_options) == 72);
+static_assert(sizeof(nemo_speech_tts_synthesis_stats) == 312);
+#endif
 
-void
-set_last_error(const std::string& m) {
-    g_last_error = m;
-}
+thread_local nemo_speech::common::CApiError g_last_error;
 
 // A field is present iff the caller's struct `size` covers it (append-only ABI:
 // a caller compiled against an older header sends a smaller size; missing tail
@@ -272,66 +275,61 @@ output_rate_of(const nemo_speech_tts_synthesis_options* o) {
                : 0;
 }
 
-nemo_speech_tts_synthesis_stats
-to_c_stats(const tts_core::MagpieSynthesisStats& s) {
-    nemo_speech_tts_synthesis_stats out;
-    std::memset(&out, 0, sizeof(out));
-    out.size = sizeof(out);
-    out.sample_rate = s.sample_rate;
-    out.generated_frames = s.generated_frames;
-    out.chunks = s.chunks;
-    out.e2e_chunks = s.e2e_chunks;
-    out.samples_written = s.samples_written;
-    out.tokenizer_ms = s.tokenizer_ms;
-    out.encoder_ms = s.encoder_ms;
-    out.audio_s = s.audio_s;
-    out.elapsed_s = s.elapsed_s;
-    out.rtf = s.rtf;
-    out.rtfx = s.rtfx;
-    out.ttfa_ms = s.ttfa_ms;
-    out.icl_avg_ms = s.icl_avg_ms;
-    out.icl_min_ms = s.icl_min_ms;
-    out.icl_max_ms = s.icl_max_ms;
-    out.decoder_audio_s = s.decoder_audio_s;
-    out.decoder_elapsed_s = s.decoder_elapsed_s;
-    out.decoder_rtfx = s.decoder_rtfx;
-    out.decoder_ttft_ms = s.decoder_ttft_ms;
-    out.decoder_itl_avg_ms = s.decoder_itl_avg_ms;
-    out.decoder_itl_min_ms = s.decoder_itl_min_ms;
-    out.decoder_itl_max_ms = s.decoder_itl_max_ms;
-    out.decoder_itl_p95_ms = s.decoder_itl_p95_ms;
-    out.decoder_itl_p99_ms = s.decoder_itl_p99_ms;
-    out.codec_audio_s = s.codec_audio_s;
-    out.codec_elapsed_s = s.codec_elapsed_s;
-    out.codec_rtfx = s.codec_rtfx;
-    out.codec_ttfa_ms = s.codec_ttfa_ms;
-    out.codec_icl_avg_ms = s.codec_icl_avg_ms;
-    out.codec_icl_min_ms = s.codec_icl_min_ms;
-    out.codec_icl_max_ms = s.codec_icl_max_ms;
-    out.codec_icl_p95_ms = s.codec_icl_p95_ms;
-    out.codec_icl_p99_ms = s.codec_icl_p99_ms;
-    out.e2e_ttfa_ms = s.e2e_ttfa_ms;
-    out.e2e_icl_avg_ms = s.e2e_icl_avg_ms;
-    out.e2e_icl_min_ms = s.e2e_icl_min_ms;
-    out.e2e_icl_max_ms = s.e2e_icl_max_ms;
-    out.e2e_icl_p95_ms = s.e2e_icl_p95_ms;
-    out.e2e_icl_p99_ms = s.e2e_icl_p99_ms;
-    out.e2e_rtfx = s.e2e_rtfx;
-    return out;
-}
-
 bool
 validate_stats_out(const nemo_speech_tts_synthesis_stats* stats_out) {
     return !stats_out || stats_out->size >= sizeof(size_t);
 }
 
+// size is the caller's capacity on every call, including reuse of an older
+// struct. Leave it and any incomplete field at the end of the prefix intact.
 void
-copy_stats(nemo_speech_tts_synthesis_stats* stats_out, const tts_core::MagpieSynthesisStats& s) {
-    if (!stats_out)
+copy_stats(nemo_speech_tts_synthesis_stats* out, const tts_core::MagpieSynthesisStats& s) {
+    if (!out)
         return;
-    nemo_speech_tts_synthesis_stats tmp = to_c_stats(s);
-    const size_t n = std::min(stats_out->size, sizeof(tmp));
-    std::memcpy(stats_out, &tmp, n);
+#define COPY_STAT(field)                                        \
+    if (HAS_FIELD(out, nemo_speech_tts_synthesis_stats, field)) \
+    out->field = s.field
+    COPY_STAT(sample_rate);
+    COPY_STAT(generated_frames);
+    COPY_STAT(chunks);
+    COPY_STAT(e2e_chunks);
+    COPY_STAT(samples_written);
+    COPY_STAT(tokenizer_ms);
+    COPY_STAT(encoder_ms);
+    COPY_STAT(audio_s);
+    COPY_STAT(elapsed_s);
+    COPY_STAT(rtf);
+    COPY_STAT(rtfx);
+    COPY_STAT(ttfa_ms);
+    COPY_STAT(icl_avg_ms);
+    COPY_STAT(icl_min_ms);
+    COPY_STAT(icl_max_ms);
+    COPY_STAT(decoder_audio_s);
+    COPY_STAT(decoder_elapsed_s);
+    COPY_STAT(decoder_rtfx);
+    COPY_STAT(decoder_ttft_ms);
+    COPY_STAT(decoder_itl_avg_ms);
+    COPY_STAT(decoder_itl_min_ms);
+    COPY_STAT(decoder_itl_max_ms);
+    COPY_STAT(decoder_itl_p95_ms);
+    COPY_STAT(decoder_itl_p99_ms);
+    COPY_STAT(codec_audio_s);
+    COPY_STAT(codec_elapsed_s);
+    COPY_STAT(codec_rtfx);
+    COPY_STAT(codec_ttfa_ms);
+    COPY_STAT(codec_icl_avg_ms);
+    COPY_STAT(codec_icl_min_ms);
+    COPY_STAT(codec_icl_max_ms);
+    COPY_STAT(codec_icl_p95_ms);
+    COPY_STAT(codec_icl_p99_ms);
+    COPY_STAT(e2e_ttfa_ms);
+    COPY_STAT(e2e_icl_avg_ms);
+    COPY_STAT(e2e_icl_min_ms);
+    COPY_STAT(e2e_icl_max_ms);
+    COPY_STAT(e2e_icl_p95_ms);
+    COPY_STAT(e2e_icl_p99_ms);
+    COPY_STAT(e2e_rtfx);
+#undef COPY_STAT
 }
 
 tts_core::Synthesizer::PcmCallback
@@ -353,19 +351,19 @@ guard(F&& f) {
         return f();
     }
     catch (const std::bad_alloc&) {
-        set_last_error("out of memory");
+        g_last_error.set("out of memory");
         return NEMO_SPEECH_TTS_ERROR_OUT_OF_MEMORY;
     }
     catch (const std::invalid_argument& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
     }
     catch (const std::exception& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_TTS_ERROR_RUNTIME;
     }
     catch (...) {
-        set_last_error("unknown error");
+        g_last_error.set("unknown error");
         return NEMO_SPEECH_TTS_ERROR_RUNTIME;
     }
 }
@@ -433,17 +431,19 @@ nemo_speech_tts_synthesis_stats_default(void) {
 nemo_speech_tts_status
 nemo_speech_tts_create(
     const nemo_speech_tts_synthesizer_config* cfg, nemo_speech_tts_synthesizer** out) {
-    if (!out)
+    if (!out) {
+        g_last_error.set("synthesizer output pointer is required");
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
+    }
     *out = nullptr;
     return guard([&] {
         tts_core::SynthesizerConfig synthesizer_config = synthesizer_config_of(cfg);
         if (synthesizer_config.runtime.magpie_model.empty()) {
-            set_last_error("synthesizer config: model.magpie_model is required");
+            g_last_error.set("synthesizer config: model.magpie_model is required");
             return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
         }
         if (synthesizer_config.runtime.codec_model.empty()) {
-            set_last_error("synthesizer config: model.codec_model is required");
+            g_last_error.set("synthesizer config: model.codec_model is required");
             return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
         }
         auto h = std::make_unique<nemo_speech_tts_synthesizer>();
@@ -483,10 +483,12 @@ nemo_speech_tts_synthesize_text(
     nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_synthesis_options* options,
     const char* text, nemo_speech_tts_pcm_callback callback, void* user_data,
     nemo_speech_tts_synthesis_stats* stats_out) {
-    if (!synthesizer)
+    if (!synthesizer) {
+        g_last_error.set("synthesizer is required");
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
+    }
     if (!validate_stats_out(stats_out)) {
-        set_last_error("stats_out.size must be at least sizeof(size_t)");
+        g_last_error.set("stats_out.size must be at least sizeof(size_t)");
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
     }
     return guard([&] {
@@ -499,7 +501,7 @@ nemo_speech_tts_synthesize_text(
         const tts_core::SynthesisResult result =
             synthesizer->synthesizer->synthesize(request, make_callback(callback, user_data));
         if (result.cancelled) {
-            set_last_error("synthesis cancelled");
+            g_last_error.set("synthesis cancelled");
             return NEMO_SPEECH_TTS_ERROR_CANCELLED;
         }
         copy_stats(stats_out, result.stats);
@@ -512,15 +514,17 @@ nemo_speech_tts_synthesize_tokens(
     nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_synthesis_options* options,
     const int32_t* tokens, size_t token_count, nemo_speech_tts_pcm_callback callback,
     void* user_data, nemo_speech_tts_synthesis_stats* stats_out) {
-    if (!synthesizer)
+    if (!synthesizer) {
+        g_last_error.set("synthesizer is required");
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
+    }
     if (!validate_stats_out(stats_out)) {
-        set_last_error("stats_out.size must be at least sizeof(size_t)");
+        g_last_error.set("stats_out.size must be at least sizeof(size_t)");
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
     }
     return guard([&] {
         if (!tokens || token_count == 0) {
-            set_last_error("text token list is empty");
+            g_last_error.set("text token list is empty");
             return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
         }
         const std::vector<int32_t> input(tokens, tokens + token_count);
@@ -528,7 +532,7 @@ nemo_speech_tts_synthesize_tokens(
             input, to_options(options), output_rate_of(options),
             make_callback(callback, user_data));
         if (result.cancelled) {
-            set_last_error("synthesis cancelled");
+            g_last_error.set("synthesis cancelled");
             return NEMO_SPEECH_TTS_ERROR_CANCELLED;
         }
         copy_stats(stats_out, result.stats);

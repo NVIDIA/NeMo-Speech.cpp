@@ -8,8 +8,10 @@
 //
 // Compatibility (v1):
 //   - Stable exported symbols: nemo_speech_tts_*; C++ exports are internal and unstable.
-//   - Config/stats structs are append-only and start with `size`; functions
-//     tolerate smaller input structs by defaulting missing tail fields.
+//   - Structs passed by pointer start with `size`. Absent input fields default.
+//     The runtime config, synthesis options and stats layouts are frozen,
+//     including padding, because v1 default functions return them by value.
+//     Use new types and versioned functions for extensions.
 //   - Status enum values are append-only.
 //   - Breaking changes require a new SONAME / v2 symbols.
 #ifndef NEMO_SPEECH_TTS_H
@@ -132,9 +134,15 @@ typedef struct nemo_speech_tts_synthesis_options {
 
 // Raw PCM callback. `pcm` is little-endian signed 16-bit mono at the requested
 // output sample rate (or nemo_speech_tts_sample_rate() when no override was supplied).
-// Return false to cancel synthesis.
+// The PCM buffer is valid only during this callback. Calls are serial on a
+// codec worker or, for the final resampled tail, the thread running synthesis.
+// Keep user_data and the synthesizer alive until synthesis returns. Do not
+// synchronously synthesize again on this handle or destroy it in a callback.
+// Returning false stops callbacks and returns NEMO_SPEECH_TTS_ERROR_CANCELLED.
 typedef bool (*nemo_speech_tts_pcm_callback)(const uint8_t* pcm, size_t n_bytes, void* user_data);
 
+// Set size to the writable capacity. Successful calls update complete fields
+// in that prefix and preserve size so the same object can be reused.
 typedef struct nemo_speech_tts_synthesis_stats {
     size_t size;
     int32_t sample_rate;

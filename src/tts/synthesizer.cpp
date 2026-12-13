@@ -16,6 +16,18 @@
 namespace nemo_speech::tts {
 namespace {
 
+// A worker calling back into the same synthesizer would wait on the runtime
+// mutex while the lock owner waits for that worker. Cover the resampler tail
+// as well, including callback exceptions and nested uses of other handles.
+thread_local const Synthesizer* callback_owner = nullptr;
+
+struct CallbackScope {
+    const Synthesizer* previous;
+    explicit CallbackScope(const Synthesizer* owner)
+        : previous(std::exchange(callback_owner, owner)) {}
+    ~CallbackScope() { callback_owner = previous; }
+};
+
 std::string
 lower_ascii(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
@@ -201,6 +213,8 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
 
 SynthesisResult
 Synthesizer::synthesize(const PreparedSynthesis& request, const PcmCallback& callback) {
+    if (callback_owner == this)
+        throw std::invalid_argument("cannot reenter a synthesizer from its PCM callback");
     SynthesisResult result;
     result.metadata = request.metadata;
     const int output_rate = request.metadata.sample_rate;
@@ -213,6 +227,7 @@ Synthesizer::synthesize(const PreparedSynthesis& request, const PcmCallback& cal
         result.output_samples += pcm.size() / 2;
         if (pcm.empty() || !callback)
             return true;
+        const CallbackScope scope(this);
         if (!callback(result.metadata, pcm)) {
             result.cancelled = true;
             return false;

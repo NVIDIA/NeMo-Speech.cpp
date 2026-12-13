@@ -14,6 +14,7 @@
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -570,7 +571,8 @@ struct stream_audio_outputs {
         }
 
         if (pcm_callback && !pcm_callback(bytes)) {
-            fprintf(stderr, "failed to write PCM callback output\n");
+            if (metrics)
+                metrics->cancelled = true;
             return false;
         }
 
@@ -819,7 +821,8 @@ struct codec_stream_worker {
     bool is_last_token_in = false;
     bool send_final_audio = false;
     bool final_audio_sent = false;
-    std::string error;
+    // Failure reporting must also work after a worker allocation failure.
+    char error[256]{};
     int read_idx = 0;
     int write_idx = 0;
     int last_token_id = -1;
@@ -842,6 +845,13 @@ struct codec_stream_worker {
           true_stateful(true_stateful_), verbose(verbose_) {
         max_buffered_frames = std::max<size_t>(1, queue_depth) * (size_t)chunk_size +
                               (size_t)history_size + (size_t)future_size + 1;
+    }
+
+    ~codec_stream_worker() {
+        // Exceptions on the producer (including prefetch launch) bypass the
+        // ordinary return paths. Wake the worker before destroying its inputs.
+        if (worker.joinable())
+            cancel();
     }
 
     void start() { worker = std::thread(&codec_stream_worker::run, this); }
@@ -937,13 +947,13 @@ struct codec_stream_worker {
         }
 
         std::lock_guard<std::mutex> lock(mutex);
-        if (failed && !error.empty()) {
-            fprintf(stderr, "codec worker failed: %s\n", error.c_str());
+        if (failed && error[0] && !(metrics && metrics->cancelled)) {
+            fprintf(stderr, "codec worker failed: %s\n", error);
         }
         return !failed;
     }
 
-    void cancel() {
+    void cancel() noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex);
             abort_requested = true;
@@ -957,13 +967,12 @@ struct codec_stream_worker {
         }
     }
 
-    void set_failed(const std::string& message) {
+    void set_failed(const char* message) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             failed = true;
-            if (error.empty()) {
-                error = message;
-            }
+            if (!error[0])
+                std::snprintf(error, sizeof(error), "%s", message);
             input_closed = true;
         }
         has_work.notify_all();
@@ -1302,8 +1311,6 @@ stream_magpie_to_audio(
     // the attention prior leaves chunk k; it is speculated with the default window and verified
     // at the boundary (any mismatch falls back to the regular synchronous path).
     struct chunk_prefetch_state {
-        std::thread thread;
-        bool launched = false;
         bool ok = false;
         size_t chunk_index = 0;
         int text_len = 0;
@@ -1312,14 +1319,9 @@ stream_magpie_to_audio(
         std::vector<float> prior;
         bool collect_alignment = false;
         std::vector<float> alignment;
-        void join() {
-            if (launched) {
-                thread.join();
-                launched = false;
-            }
-        }
-        ~chunk_prefetch_state() { join(); }
     } chunk_prefetch;
+    // Destroy first so exceptional exits also wait for writes to chunk_prefetch.
+    std::future<void> prefetch_task;
     const bool prefetch_enabled = longform_active && use_cuda_sampling &&
                                   params.use_local_transformer && params.use_cfg &&
                                   params.use_kv_cache && h.dec_kernel == 1 &&
@@ -1349,7 +1351,7 @@ stream_magpie_to_audio(
     }
     int absolute_token_offset = 0;
     auto start_chunk_prefetch = [&](size_t next_index, const std::vector<int32_t>& current_tokens) {
-        if (!prefetch_enabled || chunk_prefetch.launched || next_index >= token_chunks.size()) {
+        if (!prefetch_enabled || prefetch_task.valid() || next_index >= token_chunks.size()) {
             return;
         }
         const std::vector<int32_t>& next_tokens = token_chunks[next_index];
@@ -1394,8 +1396,8 @@ stream_magpie_to_audio(
         const int current_len = (int)next_tokens.size();
         const int speaker = params.speaker;
         const int threads = params.threads;
-        chunk_prefetch.thread = std::thread([&, window, history_context, history_context_len,
-                                             current_len, text_len, speaker, threads]() {
+        auto prefetch = [&, window, history_context, history_context_len, current_len, text_len,
+                         speaker, threads, prefetch_max_window]() {
             const ggml_nvtx::range nvtx_range("magpietts_stream_chunk_prefetch");
             MagpieStreamingWorkspace& ws = workspace;
             // pinned staging sized once for the widest window (cudaMallocHost holds the driver
@@ -1444,8 +1446,8 @@ stream_magpie_to_audio(
                 (attention.prior || attention.alignment_scores) ? &attention : nullptr,
                 ws.prefetch_staging, ws.prefetch_backend, &ws.prefetch_prefill_allocr,
                 &ws.prefetch_cross_allocr);
-        });
-        chunk_prefetch.launched = true;
+        };
+        prefetch_task = std::async(std::launch::async, std::move(prefetch));
     };
     const int64_t t_start = ggml_time_us();
     metrics.decoder.begin(t_start);
@@ -1512,8 +1514,8 @@ stream_magpie_to_audio(
 
             const int64_t encoder_start_us = ggml_time_us();
             bool adopted_prefetch = false;
-            if (chunk_prefetch.launched) {
-                chunk_prefetch.join();
+            if (prefetch_task.valid()) {
+                prefetch_task.get();  // join and propagate any worker exception
                 const std::vector<float>* live_prior = attention_prior.priorForStep(h, text_len);
                 const bool prior_matches = live_prior ? (*live_prior == chunk_prefetch.prior)
                                                       : chunk_prefetch.prior.empty();
@@ -1926,8 +1928,9 @@ stream_magpie_to_audio(
                     for (int lane = 0; lane < frames_to_emit; ++lane) {
                         const auto& frame = codec_frames[(size_t)lane];
                         if (!code_writer.write_frame(frame) || !codec_worker.write_frame(frame)) {
-                            fprintf(stderr, "failed to write streamed codec frame\n");
                             codec_worker.join();
+                            if (!metrics.cancelled)
+                                fprintf(stderr, "failed to write streamed codec frame\n");
                             return false;
                         }
                         ++frames_generated;

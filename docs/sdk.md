@@ -154,8 +154,12 @@ down) match HTTP 429 and 503.
   sets the number of decode contexts available in parallel.
 - **TTS:** create `nemo_speech_tts_synthesizer`, call `nemo_speech_tts_synthesize_text` or
   `nemo_speech_tts_synthesize_tokens`, consume each signed PCM16 chunk in the callback,
-  and destroy the synthesizer. Returning `false` from the callback cancels the
-  request.
+  and destroy the synthesizer after synthesis returns. Callbacks run serially on
+  a codec worker or, for the final resampled tail, the calling thread. Do not
+  start another synthesis on this handle in the callback. Returning `false`
+  ends the request with `NEMO_SPEECH_TTS_ERROR_CANCELLED`. Set `stats_out->size`
+  to the writable capacity once before use. The library preserves this value.
+  The v1 structs returned by value from TTS default functions have fixed layouts.
 
 ## Complete examples
 

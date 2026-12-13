@@ -56,6 +56,15 @@ endif()
 
 # C ABI tests. tts_c_smoke is compiled as C (proves include/nemo_speech/tts.h
 # is valid C) and links the unified TTS library; tts_c_dlopen loads it at runtime.
+add_executable(tts_c_contract ${CMAKE_SOURCE_DIR}/tests/c/tts_c_contract.c)
+target_link_libraries(tts_c_contract PRIVATE nemo_speech_tts_c)
+add_test(NAME tts_c_contract COMMAND tts_c_contract)
+if(DEFINED ENV{NEMO_SPEECH_TEST_MAGPIE} AND DEFINED ENV{NEMO_SPEECH_TEST_CODEC})
+    add_test(NAME tts_c_model_contract COMMAND tts_c_contract
+        "$ENV{NEMO_SPEECH_TEST_MAGPIE}" "$ENV{NEMO_SPEECH_TEST_CODEC}" $ENV{NEMO_SPEECH_TEST_TOKENIZER_DIR})
+    set_tests_properties(tts_c_model_contract PROPERTIES TIMEOUT 180)
+endif()
+
 add_executable(tts_c_smoke ${CMAKE_SOURCE_DIR}/tests/c/tts_c_smoke.c)
 target_link_libraries(tts_c_smoke PRIVATE nemo_speech_tts_c)
 # The C ABI .so links the TTS C++ libraries privately, so the CUDA::cuda_driver
@@ -63,6 +72,7 @@ target_link_libraries(tts_c_smoke PRIVATE nemo_speech_tts_c)
 # executable. Add the stub directly, matching the ASR C ABI smoke target.
 if(GGML_CUDA)
     target_link_libraries(tts_c_smoke PRIVATE CUDA::cuda_driver)
+    target_link_libraries(tts_c_contract PRIVATE CUDA::cuda_driver)
 endif()
 
 add_executable(tts_c_dlopen ${CMAKE_SOURCE_DIR}/tests/c/tts_c_dlopen.c)

@@ -869,6 +869,13 @@ magpietts_model_load_impl(
         return false;
     }
 
+    model.text_embedding = ggml_get_tensor(model.ctx, "text_embedding.weight");
+    if (!model.text_embedding || model.text_embedding->ne[0] != h.n_embd ||
+        model.text_embedding->ne[1] != h.text_vocab_size) {
+        fprintf(stderr, "Magpie text embedding dimensions disagree with model metadata\n");
+        return false;
+    }
+
     model.cuda_unified_memory = force_cpu ? false : magpietts_configure_unified_memory(uma_mode);
     ggml_backend_load_all();
     if (!force_cpu) {
@@ -956,7 +963,6 @@ magpietts_model_load_impl(
     }
     fclose(f);
 
-    model.text_embedding = require_tensor(model, "text_embedding.weight");
     model.baked_context = require_tensor(model, "baked_context_embedding.weight");
     model.final_proj_w = require_tensor(model, "final_proj.weight");
     model.final_proj_b = require_tensor(model, "final_proj.bias");
