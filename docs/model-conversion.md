@@ -63,7 +63,7 @@ an id of the checkpoint, and a decoder and encoder file of different checkpoints
 
 ```bash
 python3 convert_model.py checkpoints/salm --architecture salm --outfile models/salm.gguf
-# also writes models/salm-Encoder-F16.gguf
+# also writes models/salm-<id>-Encoder-F16.gguf
 nemo-speech serve --asr-model models/salm.gguf
 ```
 
@@ -76,7 +76,7 @@ experts); embeddings, the output head and the norms stay BF16/F32:
 | `iq4_nl` | IQ4_NL | Q8_0 | GPUs without NVFP4 (Ampere, Ada), CPU, Vulkan |
 | `q2_0` | Q2_0, IQ4_NL in the last five MoE layers | Q8_0 (also the embeddings and output head) | the smallest file, for smaller GPUs |
 
-The encoder file is the same for every `--outtype` (F16 encoder and F32 CTC head), named after the checkpoint, so
+The encoder file is the same for every `--outtype` (F16 encoder and F32 CTC head), named with a hash of the checkpoint weights and configuration, so
 decoders of several types share one. `--salm-encoder none` writes only the decoder, for a second `--outtype` of a
 checkpoint whose encoder file exists, and the decoder names the encoder file next to it; `--architecture pee`
 converts only the speech encoder.
@@ -86,7 +86,7 @@ weights: it converts to `--outtype nvfp4` only, and the other types convert from
 NVFP4 tensors keep their 4-bit values and scales, and each FP8 tensor keeps its 8-bit values (stored as BF16, which
 holds them exactly) with its scale, which the runtime applies after the matrix multiply; the MTP head's FP8 tensors are
 written dequantized, as BF16. The encoder file defaults to
-F32 (`<checkpoint>-Encoder-F32.gguf`), which holds the FP8 encoder weights exactly; `--salm-encoder f16` writes the
+F32 (`<checkpoint>-<id>-Encoder-F32.gguf`), which holds the FP8 encoder weights exactly; `--salm-encoder f16` writes the
 smaller F16 one.
 
 The conversion stages the checkpoint's decoder for llama.cpp's NemotronH converter (the pinned `llama.cpp`

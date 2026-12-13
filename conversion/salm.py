@@ -34,9 +34,9 @@ import hashlib
 import json
 import os
 import shutil
-import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .s2s_components.voicechat_source import (
@@ -120,8 +120,6 @@ def kept_expert_layers(profile: str, config: dict) -> list[int]:
 def stage(source: Path, staging: Path, weights: bool = True) -> None:
     """An HF-shaped directory for the converter: backbone config, the tokenizer without the audio locator (it
     has no embedding row) and, with `weights`, links to the checkpoint's safetensors."""
-    if staging.exists():
-        shutil.rmtree(staging)
     staging.mkdir(parents=True)
     config = backbone_config(source)
     if config.get("architectures") != ["NemotronHForCausalLM"]:
@@ -196,108 +194,108 @@ def convert(
             llama, quantizer, profile=profile, repo_root=repository, auto_build=auto_build_quantizer
         )
 
-    work = outfile.with_name(outfile.name + ".work")
-    speech = outfile.with_name(encoder_file_name(name, encoder)) if encoder != "none" else None
     identity = checkpoint_id(source)
-    if speech:  # first: about a minute, and a bad checkpoint fails before the decoder's long run
-        ctc_source = ctc_checkpoint(source)
-        if dry_run:
-            print(
-                f"[convert-salm] would write the encoder file {speech.name}: the {encoder.upper()} encoder"
-                + (f" and the CTC timestamp head of {ctc_source.name}" if ctc_source else "")
-            )
-        else:
-            from . import pee
-            from .salm_encoder import write_encoder_file
-
-            work.mkdir(parents=True, exist_ok=True)
-            print(f"[convert-salm] encoder -> {encoder.upper()} GGUF")
-            pee.convert(source, work / "encoder.gguf", "fp16" if encoder == "f16" else encoder)
-            if ctc_source:
-                from . import ctc_timestamp
-
-                print(f"[convert-salm] CTC timestamp head of {ctc_source.name}")
-                ctc_timestamp.convert(ctc_source, work / "ctc.gguf", name)
-            write_encoder_file(
-                work / "encoder.gguf",
-                work / "ctc.gguf" if ctc_source else None,
-                speech,
-                name=f"{name} Encoder {encoder.upper()}",
-                checkpoint_id=identity,
-            )
-
-    staging = work / "hf"
-    print(f"[convert-salm] staging the decoder of {source}")
-    stage(source, staging)
-    # a ModelOpt checkpoint's decoder comes straight from the converter (its weights are already quantized)
-    decoder = (
-        outfile.with_name(outfile.name + ".writing") if quantized else work / "decoder-bf16.gguf"
+    paired = (
+        encoder if encoder != "none" else reused_encoder(outfile.parent, name, identity, quantized)
     )
-    print(
-        f"[convert-salm] decoder -> {'GGUF with the checkpoint weights' if quantized else 'BF16 GGUF'} {decoder}"
-    )
-    paired = encoder if encoder != "none" else reused_encoder(outfile.parent, name, quantized)
-    if encoder == "none":
-        reused = outfile.with_name(encoder_file_name(name, paired))
+    paired_file = outfile.with_name(encoder_file_name(name, identity, paired))
+    if paired_file == outfile:
+        raise ValueError("SALM encoder and decoder paths must differ")
+    speech = paired_file if encoder != "none" else None
+    if not speech and not paired_file.is_file():
+        raise ValueError(f"--salm-encoder none requires the matching encoder {paired_file}")
+    with tempfile.TemporaryDirectory(dir=outfile.parent, prefix=".salm-") as temporary:
+        work = Path(temporary)
+        if (
+            speech
+        ):  # first: about a minute, and a bad checkpoint fails before the decoder's long run
+            ctc_source = ctc_checkpoint(source)
+            if dry_run:
+                print(
+                    f"[convert-salm] would write the encoder file {speech.name}: the {encoder.upper()} encoder"
+                    + (f" and the CTC timestamp head of {ctc_source.name}" if ctc_source else "")
+                )
+            else:
+                from . import pee
+                from .salm_encoder import write_encoder_file
+
+                print(f"[convert-salm] encoder -> {encoder.upper()} GGUF")
+                pee.convert(source, work / "encoder.gguf", "fp16" if encoder == "f16" else encoder)
+                if ctc_source:
+                    from . import ctc_timestamp
+
+                    print(f"[convert-salm] CTC timestamp head of {ctc_source.name}")
+                    ctc_timestamp.convert(ctc_source, work / "ctc.gguf", name)
+                write_encoder_file(
+                    work / "encoder.gguf",
+                    work / "ctc.gguf" if ctc_source else None,
+                    work / "combined.gguf",
+                    name=f"{name} Encoder {encoder.upper()}",
+                    checkpoint_id=identity,
+                )
+
+        staging = work / "hf"
+        print(f"[convert-salm] staging the decoder of {source}")
+        stage(source, staging)
+        # a ModelOpt checkpoint's decoder comes straight from the converter (its weights are already quantized)
+        decoder = work / "decoder-bf16.gguf"
         print(
-            f"[convert-salm] the decoder names the encoder file {reused.name}"
-            + ("" if reused.is_file() else " (not next to the output yet)")
+            f"[convert-salm] decoder -> {'GGUF with the checkpoint weights' if quantized else 'BF16 GGUF'} {decoder}"
         )
-    keys = decoder_keys(name, identity, paired)
-    command = [
-        sys.executable,
-        str(Path(__file__).with_name("salm_decoder_hf.py")),
-        str(llama),
-        str(staging),
-        "--outfile",
-        str(decoder),
-        "--outtype",
-        "bf16",
-        "--model-name",
-        f"{name} {profile.upper()}",
-        *[arg for key in keys for arg in ("--nemo-speech-key", key)],
-        *(["--dry-run"] if dry_run else []),
-    ]
-    try:
+        keys = decoder_keys(name, identity, paired)
+        command = [
+            sys.executable,
+            str(Path(__file__).with_name("salm_decoder_hf.py")),
+            str(llama),
+            str(staging),
+            "--outfile",
+            str(decoder),
+            "--outtype",
+            "bf16",
+            "--model-name",
+            f"{name} {profile.upper()}",
+            *[arg for key in keys for arg in ("--nemo-speech-key", key)],
+            *(["--dry-run"] if dry_run else []),
+        ]
         subprocess.run(command, check=True)
-    except BaseException:
-        if quantized:
-            decoder.unlink(missing_ok=True)
-        raise
-    if dry_run:  # tensor mapping checked, nothing written
-        shutil.rmtree(work, ignore_errors=True)
-        return
-    if quantized:
+        if dry_run:
+            return
+        if not quantized:
+            result = work / "quantized.gguf"
+            quantize_decoder(
+                decoder,
+                result,
+                profile,
+                quantize,
+                dense,
+                kept_expert_layers(profile, backbone_config(source)),
+                llama,
+            )
+            decoder = result
+        if not decoder.stat().st_size:
+            raise RuntimeError("empty SALM decoder")
+        # The published decoder is the commit point. Existing profiles always keep
+        # their own encoder, even when a later conversion of this name fails.
+        if speech:
+            (work / "combined.gguf").replace(speech)
         decoder.replace(outfile)
-        shutil.rmtree(work, ignore_errors=True)
         if speech:
             print(f"[convert-salm] {outfile.name} and its encoder file {speech.name}")
-        return
-    quantize_decoder(
-        decoder,
-        outfile,
-        profile,
-        quantize,
-        dense,
-        kept_expert_layers(profile, backbone_config(source)),
-        llama,
-    )
-    shutil.rmtree(work, ignore_errors=True)
-    if speech:
-        print(f"[convert-salm] {outfile.name} and its encoder file {speech.name}")
 
 
-def encoder_file_name(name: str, encoder: str = DEFAULT_ENCODER) -> str:
+def encoder_file_name(name: str, identity: str, encoder: str = DEFAULT_ENCODER) -> str:
     """The encoder file's name: the checkpoint's name and the encoder type, the same for every decoder."""
-    return f"{name}-Encoder-{encoder.upper()}.gguf"
+    return f"{name}-{identity}-Encoder-{encoder.upper()}.gguf"
 
 
-def reused_encoder(directory: Path, name: str, quantized: bool = False) -> str:
+def reused_encoder(directory: Path, name: str, identity: str, quantized: bool = False) -> str:
     """--salm-encoder none: the type of the encoder file the decoder pairs with, the checkpoint's encoder file in
     directory when there is one of a single type, otherwise the checkpoint's default (F32 for a ModelOpt checkpoint,
     F16 for the others)."""
     found = [
-        kind for kind in ("f16", "f32") if (directory / encoder_file_name(name, kind)).is_file()
+        kind
+        for kind in ("f16", "f32")
+        if (directory / encoder_file_name(name, identity, kind)).is_file()
     ]
     if len(found) == 1:
         return found[0]
@@ -309,26 +307,23 @@ def decoder_keys(name: str, identity: str, encoder: str = DEFAULT_ENCODER) -> li
     writes no encoder file (--salm-encoder none reuses the checkpoint's existing one)."""
     return [
         f"{CHECKPOINT_ID_KEY}={identity}",
-        f"{ENCODER_FILE_KEY}={encoder_file_name(name, encoder)}",
+        f"{ENCODER_FILE_KEY}={encoder_file_name(name, identity, encoder)}",
     ]
 
 
 def checkpoint_id(source: Path) -> str:
-    """An id of the checkpoint's weights: the names, types and shapes of the tensors of its safetensors and the first
-    and last 4 KiB of each tensor's data (a few MB read, against the whole file)."""
+    """Hash all weights and input configuration, including tokenizer and backbone."""
     digest = hashlib.sha256()
-    for path in sorted(source.glob("*.safetensors")):
-        with open(path, "rb") as f:
-            (size,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(size))
-            for tensor in sorted(k for k in header if k != "__metadata__"):
-                info = header[tensor]
-                begin, end = info["data_offsets"]
-                digest.update(f"{tensor}|{info['dtype']}|{info['shape']}|".encode())
-                f.seek(8 + size + begin)
-                digest.update(f.read(min(4096, end - begin)))
-                f.seek(8 + size + max(begin, end - 4096))
-                digest.update(f.read(min(4096, end - begin)))
+    inputs = list(source.glob("*.safetensors")) + list(source.glob("*.json"))
+    backbone = source / "llm_backbone" / "config.json"
+    if backbone.is_file():
+        inputs.append(backbone)
+    for path in sorted(inputs):
+        digest.update(path.relative_to(source).as_posix().encode() + b"\0")
+        digest.update(path.stat().st_size.to_bytes(8, "little"))
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(8 << 20), b""):
+                digest.update(block)
     return digest.hexdigest()[:32]
 
 

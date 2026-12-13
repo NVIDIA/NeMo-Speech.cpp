@@ -147,6 +147,7 @@ class ConverterContractTest(unittest.TestCase):
                 with redirect_stdout(io.StringIO()):
                     convert_asr(root, output, "rnnt", "q8_0")
                 tensors = {tensor.name: tensor for tensor in GGUFReader(output).tensors}
+                self.assertEqual(tensors["preprocessor.fb"].tensor_type, GGMLQuantizationType.F32)
                 self.assertEqual(tensors[linear].tensor_type, GGMLQuantizationType.Q8_0)
                 want = GGMLQuantizationType.F16 if streaming else GGMLQuantizationType.Q8_0
                 self.assertEqual(tensors[name].tensor_type, want)
@@ -347,27 +348,33 @@ class ConverterContractTest(unittest.TestCase):
         self.assertEqual(salm_encoder_type("nvfp4", quantized=True), "f32")
         self.assertEqual(salm_encoder_type("nvfp4", "f16", quantized=True), "f16")
         self.assertEqual(
-            salm_encoder_file_name("example-salm", "f16"),
-            "example-salm-Encoder-F16.gguf",
+            salm_encoder_file_name("example-salm", "0123", "f16"),
+            "example-salm-0123-Encoder-F16.gguf",
         )
         # --salm-encoder none names the encoder file next to the output: the one there, or else the default
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            self.assertEqual(salm_reused_encoder(root, "example-salm"), "f16")
-            self.assertEqual(salm_reused_encoder(root, "example-salm", quantized=True), "f32")
-            (root / "example-salm-Encoder-F32.gguf").touch()
-            self.assertEqual(salm_reused_encoder(root, "example-salm"), "f32")
-            (root / "example-salm-Encoder-F16.gguf").touch()
-            self.assertEqual(salm_reused_encoder(root, "example-salm"), "f16")
-            self.assertEqual(salm_reused_encoder(root, "example-salm", quantized=True), "f32")
-            (root / "example-salm-Encoder-F32.gguf").unlink()
-            self.assertEqual(salm_reused_encoder(root, "example-salm", quantized=True), "f16")
+            self.assertEqual(salm_reused_encoder(root, "example-salm", "0123"), "f16")
+            self.assertEqual(
+                salm_reused_encoder(root, "example-salm", "0123", quantized=True), "f32"
+            )
+            (root / "example-salm-0123-Encoder-F32.gguf").touch()
+            self.assertEqual(salm_reused_encoder(root, "example-salm", "0123"), "f32")
+            (root / "example-salm-0123-Encoder-F16.gguf").touch()
+            self.assertEqual(salm_reused_encoder(root, "example-salm", "0123"), "f16")
+            self.assertEqual(
+                salm_reused_encoder(root, "example-salm", "0123", quantized=True), "f32"
+            )
+            (root / "example-salm-0123-Encoder-F32.gguf").unlink()
+            self.assertEqual(
+                salm_reused_encoder(root, "example-salm", "0123", quantized=True), "f16"
+            )
         # every decoder names its encoder file, also one converted with --salm-encoder none
         self.assertEqual(
             salm_decoder_keys("example-salm", "0123"),
             [
                 "nemo_speech.checkpoint_id=0123",
-                "nemo_speech.speech_model=example-salm-Encoder-F16.gguf",
+                "nemo_speech.speech_model=example-salm-0123-Encoder-F16.gguf",
             ],
         )
 
@@ -419,7 +426,7 @@ class ConverterContractTest(unittest.TestCase):
         # the decoder names the encoder file it pairs with
         self.assertEqual(
             salm_decoder_keys("example-salm", "0123", "f32")[1],
-            "nemo_speech.speech_model=example-salm-Encoder-F32.gguf",
+            "nemo_speech.speech_model=example-salm-0123-Encoder-F32.gguf",
         )
 
     def test_salm_encoder_fp8_weights(self) -> None:
@@ -492,7 +499,7 @@ class ConverterContractTest(unittest.TestCase):
             safetensors(root / "a" / "model.safetensors", {"w": big, "v": np.ones(3, np.float32)})
             safetensors(root / "b" / "model.safetensors", {"w": big, "v": np.ones(3, np.float32)})
             changed = big.copy()
-            changed[-1] = -1  # in the last 4 KiB
+            changed[2048] = -1  # outside either 4 KiB edge
             safetensors(
                 root / "c" / "model.safetensors", {"w": changed, "v": np.ones(3, np.float32)}
             )
@@ -500,6 +507,70 @@ class ConverterContractTest(unittest.TestCase):
             self.assertEqual(ids[0], ids[1])
             self.assertNotEqual(ids[0], ids[2])
             self.assertEqual(len(ids[0]), 32)
+
+    def test_dry_run_preserves_outputs(self) -> None:
+        from conversion.registry import convert_model
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "output.gguf"
+            output.write_bytes(b"keep")
+            for architecture in ("asr", "diarization", "pee", "pnc", "vad", "tts", "codec", "nmt"):
+                with self.subTest(architecture=architecture), mock.patch(
+                    "conversion.registry.detect_architecture", return_value=(architecture, output)
+                ):
+                    with self.assertRaisesRegex(ValueError, "--dry-run"):
+                        convert_model(
+                            ConversionRequest(source=str(output), outfile=output, dry_run=True)
+                        )
+                    self.assertEqual(output.read_bytes(), b"keep")
+
+    def test_salm_private_staging_and_failed_publication(self) -> None:
+        from conversion import salm, salm_dflash2
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "config.json").write_text('{"architectures": ["DFlash2DraftModel"]}')
+            save_file({"w": torch.zeros(1)}, str(source / "model.safetensors"))
+            output = root / "output.gguf"
+            output.write_bytes(b"old decoder")
+            sentinel = root / "output.gguf.work" / "keep"
+            sentinel.parent.mkdir()
+            sentinel.write_bytes(b"untouched")
+            previous = root / salm.encoder_file_name("source", salm.checkpoint_id(source))
+            previous.write_bytes(b"old encoder")
+            save_file({"w": torch.ones(1)}, str(source / "model.safetensors"))
+            staged = []
+
+            def record_stage(_source, staging, **kwargs):
+                staged.append(staging.parent)
+
+            def write_encoder(_encoder, _ctc, dest, **kwargs):
+                dest.write_bytes(b"new encoder")
+
+            with mock.patch.object(
+                salm, "ensure_llama_checkout", return_value=root
+            ), mock.patch.object(salm, "stage", side_effect=record_stage), mock.patch.object(
+                salm, "ensure_quantizer"
+            ), mock.patch(
+                "conversion.pee.convert"
+            ), mock.patch(
+                "conversion.salm_encoder.write_encoder_file", side_effect=write_encoder
+            ), mock.patch(
+                "subprocess.run"
+            ) as run:
+                salm.convert(source, output, dry_run=True)
+                salm_dflash2.convert(source, source, output, llama_cpp=root, dry_run=True)
+                run.side_effect = RuntimeError("failed decoder")
+                with self.assertRaisesRegex(RuntimeError, "failed decoder"):
+                    salm.convert(source, output)
+            self.assertEqual(len(set(staged)), 3)
+            self.assertFalse(any(path.exists() for path in staged))
+            self.assertEqual(sentinel.read_bytes(), b"untouched")
+            self.assertEqual(previous.read_bytes(), b"old encoder")
+            self.assertEqual(output.read_bytes(), b"old decoder")
+            self.assertEqual(list(root.glob("*-Encoder-*.gguf")), [previous])
 
     def test_salm_encoder_file(self) -> None:
         sys.path.insert(0, str(ROOT / "llama.cpp" / "gguf-py"))
@@ -598,7 +669,7 @@ class ConverterContractTest(unittest.TestCase):
             (source / "llm_backbone" / "config.json").unlink()
             (source / "llm_backbone").rmdir()
             with self.assertRaises(RuntimeError):  # llm_config names an unsupported backbone
-                stage_salm(source, staging)
+                stage_salm(source, root / "bad-backbone")
 
     def test_s2s_channel_weights_come_from_source_config(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -772,7 +843,7 @@ class ConverterContractTest(unittest.TestCase):
             ):
                 self.assertEqual(
                     find_quantizer(llama_cpp, quantizer, profile="nvfp4"),
-                    quantizer,
+                    quantizer.resolve(),
                 )
 
     def test_q2_0_uses_only_the_converter_managed_quantizer(self) -> None:

@@ -990,13 +990,15 @@ write_verification_marker(const fs::path& path, const Artifact& artifact, const 
 
 bool
 valid_file(const fs::path& path, const Artifact& artifact, bool cache_hit = false) {
+    const char* verify = std::getenv("NEMO_SPEECH_VERIFY_CACHE");
+    const bool rehash = verify && std::strcmp(verify, "1") == 0;
     constexpr int max_attempts = 4;
     // Shared caches can expose a finishing writer or delayed filesystem metadata here.
     for (int attempt = 0; attempt < max_attempts; ++attempt) {
         FileState before{};
         if (!file_state(path, artifact.size, before))
             return false;
-        if (cache_hit && verification_marker_matches(path, artifact, before))
+        if (cache_hit && !rehash && verification_marker_matches(path, artifact, before))
             return true;
 
         const std::string actual_sha256 = sha256_file(path);

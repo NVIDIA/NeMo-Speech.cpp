@@ -233,6 +233,8 @@ def _convert_nmt(request: ConversionRequest, outtype: str) -> None:
 
 def convert_model(request: ConversionRequest) -> str:
     architecture, checkpoint = detect_architecture(request)
+    if request.dry_run and architecture not in ("salm", "dflash2", "s2s"):
+        raise ValueError(f"--dry-run is not supported for {architecture}")
     outtype = _normalized_outtype(architecture, request.outtype)
     request.outfile.parent.mkdir(parents=True, exist_ok=True)
 

@@ -28,7 +28,6 @@ inside the .nemo (presence of `joint` block ⇒ RNNT, `labels` only ⇒ CTC).
 """
 import math
 import re
-import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -393,6 +392,12 @@ def convert(
         raise ValueError(f"unknown Q8 layout {q8_layout!r}; choose block or planar")
     if q8_layout == "planar" and weight_type != "q8_0":
         raise ValueError("--q8-layout planar requires --weight-type q8_0")
+    try:
+        from librosa.filters import mel
+    except ImportError as error:
+        raise RuntimeError(
+            "ASR conversion requires librosa for the Slaney mel filterbank. Install requirements.txt."
+        ) from error
     print(
         f"[convert] weight_type = {weight_type} "
         f"(linear={linear_qtype.name}, default={default_qtype.name})"
@@ -652,27 +657,16 @@ def convert(
         fb_sr = int(pp_cfg.get("sample_rate", 16000))
         fb_n_fft = int(pp_cfg.get("n_fft", 512))
         fb_n_mels = int(pp_cfg.get("features", feat_in))
-        try:
-            import librosa  # type: ignore
-
-            fb = librosa.filters.mel(
-                sr=fb_sr,
-                n_fft=fb_n_fft,
-                n_mels=fb_n_mels,
-                fmin=0.0,
-                fmax=fb_sr / 2.0,
-                norm="slaney",
-                htk=False,
-            ).astype(np.float32)
-        except ImportError:
-            print(
-                "WARN: librosa not installed; skipping asr.preprocessor.fb. "
-                "Runtime will fall back to unit-peak triangles (lossy on noisy audio).",
-                file=sys.stderr,
-            )
-            fb = None
-        if fb is not None:
-            gw.add_tensor("preprocessor.fb", fb, raw_dtype=GGMLQuantizationType.F32)
+        fb = mel(
+            sr=fb_sr,
+            n_fft=fb_n_fft,
+            n_mels=fb_n_mels,
+            fmin=0.0,
+            fmax=fb_sr / 2.0,
+            norm="slaney",
+            htk=False,
+        ).astype(np.float32)
+        gw.add_tensor("preprocessor.fb", fb, raw_dtype=GGMLQuantizationType.F32)
 
         # ---- Walk state_dict and emit tensors ----
         remap = remap_for_ctc if head_type == "ctc" else remap_for_rnnt

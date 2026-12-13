@@ -14,9 +14,9 @@ speech-LLM checkpoint it was trained for, staged as for its decoder (conversion/
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 DRAFTER_ARCHITECTURES = ("Qwen3DFlash2DraftModel", "DFlash2DraftModel")
@@ -63,23 +63,24 @@ def convert(
         raise ValueError(
             f"dflash2 does not support --outtype {outtype}; choose {', '.join(OUTTYPES)}"
         )
-    work = outfile.with_name(outfile.name + ".work")
-    if work.exists():
-        shutil.rmtree(work)
-    drafter = work / "drafter"
-    drafter.mkdir(parents=True)
-    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    config["architectures"] = ["DFlash2DraftModel"]
-    (drafter / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    weights = sorted(source.glob("*.safetensors")) + sorted(source.glob("*.safetensors.index.json"))
-    if not any(w.suffix == ".safetensors" for w in weights):
-        raise RuntimeError(f"{source}: no safetensors")
-    for w in weights:
-        (drafter / w.name).symlink_to(w.resolve())
-    staged_target = work / "target"
-    stage(target, staged_target, weights=False)
-    print(f"[convert-dflash2] drafter {source} for the decoder of {target}")
-    try:
+    with tempfile.TemporaryDirectory(dir=outfile.parent, prefix=".dflash-") as temporary:
+        work = Path(temporary)
+        staged_output = work / "draft.gguf"
+        drafter = work / "drafter"
+        drafter.mkdir(parents=True)
+        config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+        config["architectures"] = ["DFlash2DraftModel"]
+        (drafter / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        weights = sorted(source.glob("*.safetensors")) + sorted(
+            source.glob("*.safetensors.index.json")
+        )
+        if not any(w.suffix == ".safetensors" for w in weights):
+            raise RuntimeError(f"{source}: no safetensors")
+        for w in weights:
+            (drafter / w.name).symlink_to(w.resolve())
+        staged_target = work / "target"
+        stage(target, staged_target, weights=False)
+        print(f"[convert-dflash2] drafter {source} for the decoder of {target}")
         subprocess.run(
             [
                 sys.executable,
@@ -90,12 +91,12 @@ def convert(
                 "--outtype",
                 outtype,
                 "--outfile",
-                str(outfile),
+                str(staged_output),
                 "--model-name",
                 f"{name or target.name} DFlash2 {outtype.upper()}",
                 *(["--dry-run"] if dry_run else []),
             ],
             check=True,
         )
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if not dry_run:
+            staged_output.replace(outfile)

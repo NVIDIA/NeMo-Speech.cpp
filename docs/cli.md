@@ -48,6 +48,11 @@ Set `NEMO_SPEECH_MODEL_DIR` to use another location. Passing an existing local
 GGUF path or tokenizer directory always takes precedence and does not use the
 network.
 
+The cache reuses a verified hash when the expected SHA-256, file size and
+modification time match the verification marker. Keep cached files immutable.
+For a shared cache or a restore that preserves timestamps, set
+`NEMO_SPEECH_VERIFY_CACHE=1` to recompute hashes on every cache lookup.
+
 ## Transcribe audio
 
 Transcribe one WAV file:

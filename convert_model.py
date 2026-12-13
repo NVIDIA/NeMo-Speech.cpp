@@ -66,7 +66,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--salm-encoder",
         choices=("f16", "f32", "none"),
-        help="speech-LLM: the encoder file next to the decoder (<checkpoint>-Encoder-F16.gguf): f16 (default), f32 "
+        help="speech-LLM: the encoder file next to the decoder (<checkpoint>-<id>-Encoder-F16.gguf): f16 (default), f32 "
         "(the default for a ModelOpt checkpoint, its FP8 encoder weights exactly); none: the decoder only (its "
         "encoder file exists)",
     )
@@ -96,7 +96,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="validate and print the S2S conversion plan without writing artifacts",
+        help="validate S2S, SALM or DFlash2 conversion without writing artifacts",
     )
     return parser.parse_args()
 

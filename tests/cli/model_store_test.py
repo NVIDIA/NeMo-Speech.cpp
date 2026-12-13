@@ -562,6 +562,21 @@ def main() -> None:
             assert destination.read_bytes() == PAYLOAD
             assert marker.read_text(encoding="utf-8").splitlines() != marker_lines
 
+            # A restore can change file contents while preserving both length and mtime.
+            restored_time = destination.stat().st_mtime_ns
+            destination.write_bytes(b"y" * len(PAYLOAD))
+            os.utime(destination, ns=(restored_time, restored_time))
+            verified = run(
+                binary,
+                {**environment, "NEMO_SPEECH_VERIFY_CACHE": "1"},
+                "--json",
+                "pull",
+                "tiny-asr",
+            )
+            assert verified.returncode == 0, verified.stderr
+            assert json.loads(verified.stdout)["artifacts"][0]["cached"] is False
+            assert destination.read_bytes() == PAYLOAD
+
             revision_index = json.loads(index.read_text(encoding="utf-8"))
             assert revision_index["models"][0]["revision"] == "0" * 40
             revision_index["models"][0]["artifacts"][0]["revision"] = ASR_ARTIFACT_REVISION
