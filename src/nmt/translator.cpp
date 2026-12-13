@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "generation.h"
+#include "ggml_device.h"
 #include "langpairs.h"
 #include "llama.h"
 #include "model_logging.h"
@@ -74,6 +75,7 @@ struct Translator::Impl {
 
     TranslatorConfig cfg;
     std::string model_name;
+    ggml_backend_dev_t devices[2]{};  // Null-terminated, lives as long as the model.
     model_ptr model;
     const llama_vocab* vocab = nullptr;
     std::vector<Slot> slots;
@@ -161,9 +163,18 @@ Translator::Translator(TranslatorConfig cfg) : impl_(std::make_unique<Impl>()) {
     impl_->model_name = path_stem(impl_->cfg.model.path);
 
     llama_model_params mp = llama_model_default_params();
-    const bool gpu = impl_->cfg.backend.gpu >= 0;
-    mp.n_gpu_layers = gpu ? 999 : 0;
-    mp.main_gpu = gpu ? impl_->cfg.backend.gpu : 0;
+    const int gpu = impl_->cfg.backend.gpu;
+    if (gpu == BackendConfig::automatic) {
+        impl_->devices[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (!impl_->devices[0])
+            impl_->devices[0] = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    } else if (gpu != -1) {
+        impl_->devices[0] = common::gpu_device(gpu);
+    }
+    mp.devices = impl_->devices;
+    mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+    mp.main_gpu = 0;  // Relative to our one-device list (empty on CPU).
+    mp.n_gpu_layers = impl_->devices[0] ? 999 : 0;
 
     impl_->model.reset(llama_model_load_from_file(impl_->cfg.model.path.c_str(), mp));
     if (!impl_->model)

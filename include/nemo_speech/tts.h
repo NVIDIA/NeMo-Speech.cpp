@@ -106,12 +106,18 @@ typedef struct nemo_speech_tts_runtime_config {
     bool lt_fp32;
 } nemo_speech_tts_runtime_config;
 
+typedef struct nemo_speech_tts_backend_config {
+    size_t size;
+    int32_t gpu;  // -1 = force CPU, >= 0 = ggml GPU index for Magpie and non-CPU codec
+} nemo_speech_tts_backend_config;
+
 typedef struct nemo_speech_tts_synthesizer_config {
     size_t size;
     const nemo_speech_tts_model_config* model;
     const nemo_speech_tts_runtime_config* runtime;
-    const char* default_language_code;  // NULL/"" = en-US
-    const char* default_voice_name;     // speaker name, model.name, or numeric index
+    const char* default_language_code;              // NULL/"" = en-US
+    const char* default_voice_name;                 // speaker name, model.name, or numeric index
+    const nemo_speech_tts_backend_config* backend;  // NULL = automatic device selection
 } nemo_speech_tts_synthesizer_config;
 
 // ---- Per-request options ----

@@ -217,6 +217,19 @@ tts_core::SynthesizerConfig
 synthesizer_config_of(const nemo_speech_tts_synthesizer_config* c) {
     tts_core::SynthesizerConfig cfg;
     cfg.runtime = to_config(c);
+    if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, backend) &&
+        HAS_FIELD(c->backend, nemo_speech_tts_backend_config, gpu)) {
+        const int gpu = c->backend->gpu;
+        if (gpu < -1)
+            throw std::invalid_argument("TTS GPU index must be -1 or nonnegative");
+        cfg.runtime.gpu_index = gpu;
+        if (gpu == -1) {
+            cfg.runtime.magpie_cpu = true;
+            cfg.runtime.codec_cpu = true;
+            cfg.runtime.lt_backend = tts_core::MagpieBackendPreference::Cpu;
+            cfg.runtime.sampling_backend = tts_core::MagpieBackendPreference::Cpu;
+        }
+    }
     cfg.tokenizer_model_dir = tokenizer_dir_of(c);
     if (c && HAS_FIELD(c, nemo_speech_tts_synthesizer_config, model) && c->model) {
         const auto* model = c->model;

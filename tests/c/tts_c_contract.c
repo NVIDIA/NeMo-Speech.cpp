@@ -93,6 +93,16 @@ main(int argc, char** argv) {
         nemo_speech_tts_synthesize_text(NULL, NULL, NULL, NULL, NULL, NULL) ==
         NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT);
     CHECK(strcmp(nemo_speech_tts_last_error(), "synthesizer is required") == 0);
+    nemo_speech_tts_synthesizer_config config = {0};
+    nemo_speech_tts_backend_config backend = {sizeof(backend), -3};
+    config.size = sizeof(config);
+    config.backend = &backend;
+    CHECK(nemo_speech_tts_create(&config, &synth) == NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT);
+    CHECK(strstr(nemo_speech_tts_last_error(), "GPU index"));
+    // A v1 client predating the backend pointer must never be read past its prefix.
+    config.size = offsetof(nemo_speech_tts_synthesizer_config, backend);
+    CHECK(nemo_speech_tts_create(&config, &synth) == NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT);
+    CHECK(strstr(nemo_speech_tts_last_error(), "magpie_model"));
     if (argc == 1)
         return 0;
 
@@ -102,7 +112,9 @@ main(int argc, char** argv) {
     model.magpie_model = argv[1];
     model.codec_model = argv[2];
     model.tokenizer_model_dir = argc == 4 ? argv[3] : NULL;
-    nemo_speech_tts_synthesizer_config config = {0};
+    backend.gpu = -1;
+    runtime.threads = 2;
+    runtime.codec_threads = 1;
     config.size = sizeof(config);
     config.model = &model;
     config.runtime = &runtime;

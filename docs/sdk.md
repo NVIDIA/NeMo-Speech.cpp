@@ -151,7 +151,9 @@ down) match HTTP 429 and 503.
 - **NMT:** create `nemo_speech_nmt_translator`, pass one or more strings to
   `nemo_speech_nmt_translate`, read the returned translations, destroy the result, and
   destroy the translator. Calls may be concurrent; `nemo_speech_nmt_pool_config.contexts`
-  sets the number of decode contexts available in parallel.
+  sets the number of decode contexts available in parallel. The prompt must
+  leave room for at least one token. Generation stops at the remaining context
+  capacity or `max_new_tokens`, whichever comes first.
 - **TTS:** create `nemo_speech_tts_synthesizer`, call `nemo_speech_tts_synthesize_text` or
   `nemo_speech_tts_synthesize_tokens`, consume each signed PCM16 chunk in the callback,
   and destroy the synthesizer after synthesis returns. Callbacks run serially on
@@ -160,6 +162,12 @@ down) match HTTP 429 and 503.
   ends the request with `NEMO_SPEECH_TTS_ERROR_CANCELLED`. Set `stats_out->size`
   to the writable capacity once before use. The library preserves this value.
   The v1 structs returned by value from TTS default functions have fixed layouts.
+
+To select one device for NMT or TTS, set the optional `backend` pointer in the
+creation config and initialize its `size`. Set `gpu` to `-1` for CPU or to a
+zero-based ggml GPU index. An unavailable explicit index returns an error.
+Omit `backend` for automatic selection. The TTS `codec_cpu` option can keep
+NanoCodec on CPU while Magpie runs on the selected GPU.
 
 ## Complete examples
 

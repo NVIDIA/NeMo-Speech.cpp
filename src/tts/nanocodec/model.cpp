@@ -22,6 +22,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml_device.h"
 #include "gguf.h"
 #include "model_logging.h"
 #include "nvtx_utils.h"
@@ -600,7 +601,7 @@ nc_prepare_cpu_conv_weights(nc_model& model, bool verbose) {
 
 static bool
 nc_model_load(
-    const std::string& fname, nc_model& model, bool force_cpu = false, bool verbose = false) {
+    const std::string& fname, nc_model& model, bool force_cpu, bool verbose, int gpu_index) {
     const ggml_nvtx::range nvtx_range("nanocodec_model_load");
     nemo_speech::common::ensure_ggml_logging(verbose);
 
@@ -637,15 +638,7 @@ nc_model_load(
     }
 
     ggml_backend_load_all();
-    if (!force_cpu) {
-        model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-        if (!model.backend) {
-            model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
-        }
-    }
-    if (!model.backend || force_cpu) {
-        model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    }
+    model.backend = nemo_speech::common::init_backend(force_cpu, gpu_index);
 #if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED)
     if (model.backend && ggml_backend_is_cuda(model.backend)) {
         // Above default-priority side streams (longform chunk prefetch) and below the
@@ -1823,12 +1816,12 @@ NanoCodecModel::operator=(NanoCodecModel&& other) noexcept {
 }
 
 bool
-NanoCodecModel::load(const std::string& path, bool force_cpu, bool verbose) {
+NanoCodecModel::load(const std::string& path, bool force_cpu, bool verbose, int gpu_index) {
     if (!impl_) {
         impl_ = std::make_unique<Impl>();
     }
     reset();
-    impl_->loaded = nc_model_load(path, impl_->model, force_cpu, verbose);
+    impl_->loaded = nc_model_load(path, impl_->model, force_cpu, verbose, gpu_index);
     if (!impl_->loaded) {
         reset();
     }

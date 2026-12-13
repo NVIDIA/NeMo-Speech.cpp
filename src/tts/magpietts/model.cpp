@@ -17,6 +17,7 @@
 
 #include "decoder.h"
 #include "encoder.h"
+#include "ggml_device.h"
 #include "graph.h"
 #include "lt.h"
 #include "model_logging.h"
@@ -625,7 +626,7 @@ load_transformer(
 
 static bool magpietts_model_load_impl(
     const std::string& fname, magpietts_model& model, magpietts_uma_mode uma_mode, bool force_cpu,
-    bool verbose);
+    bool verbose, int gpu_index);
 
 MagpieModel::~MagpieModel() {
     reset();
@@ -677,8 +678,9 @@ MagpieModel::operator=(MagpieModel&& other) noexcept {
 
 bool
 MagpieModel::load(
-    const std::string& fname, magpietts_uma_mode uma_mode, bool force_cpu, bool verbose) {
-    if (!magpietts_model_load_impl(fname, *this, uma_mode, force_cpu, verbose)) {
+    const std::string& fname, magpietts_uma_mode uma_mode, bool force_cpu, bool verbose,
+    int gpu_index) {
+    if (!magpietts_model_load_impl(fname, *this, uma_mode, force_cpu, verbose, gpu_index)) {
         reset();
         return false;
     }
@@ -724,7 +726,7 @@ MagpieModel::reset() {
 static bool
 magpietts_model_load_impl(
     const std::string& fname, magpietts_model& model, magpietts_uma_mode uma_mode, bool force_cpu,
-    bool verbose) {
+    bool verbose, int gpu_index) {
     const ggml_nvtx::range nvtx_range("magpietts_model_load");
     model.reset();
     nemo_speech::common::ensure_ggml_logging(verbose);
@@ -876,17 +878,12 @@ magpietts_model_load_impl(
         return false;
     }
 
-    model.cuda_unified_memory = force_cpu ? false : magpietts_configure_unified_memory(uma_mode);
     ggml_backend_load_all();
-    if (!force_cpu) {
-        model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
-        if (!model.backend) {
-            model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU, nullptr);
-        }
-    }
-    if (!model.backend) {
-        model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    }
+    // Validate an explicit ordinal before touching the process-wide UMA setting.
+    if (!force_cpu && gpu_index >= 0)
+        (void)nemo_speech::common::gpu_device(gpu_index);
+    model.cuda_unified_memory = force_cpu ? false : magpietts_configure_unified_memory(uma_mode);
+    model.backend = nemo_speech::common::init_backend(force_cpu, gpu_index);
 #if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED)
     if (model.backend && ggml_backend_is_cuda(model.backend)) {
         // The decoder/local-transformer stream is the latency-critical path; run it at the

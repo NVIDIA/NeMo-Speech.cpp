@@ -51,6 +51,7 @@ struct MagpieRuntimeConfig {
     bool lt_fp32 = false;
     bool use_kv_cache = true;
     bool use_stateful_codec = true;
+    int gpu_index = -1;  // Auto unless overridden below or explicitly set to a device.
     bool magpie_cpu = false;
     bool codec_cpu = false;
     bool flush_partial_chunk = true;

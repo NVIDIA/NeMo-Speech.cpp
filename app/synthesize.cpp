@@ -74,6 +74,8 @@ make_synthesizer_config(
             require_model_directory(parsed.tn_model_dir, "text normalization model").string();
     if (device_set) {
         const int gpu = parse_device(device_name, "--device");
+        if (device_name != "auto")
+            parsed.runtime.gpu_index = gpu;
         bool cuda_device = device_name == "cuda" || device_name.rfind("cuda:", 0) == 0;
 #if defined(NEMO_SPEECH_CLI_CUDA)
         cuda_device = cuda_device || device_name == "auto" || device_name == "gpu" ||

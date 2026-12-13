@@ -18,7 +18,7 @@
 
 int
 main(int argc, char** argv) {
-    int gpu = 0;
+    int gpu = -2;
     std::vector<const char*> pos;  // model, src, tgt, text...
     for (int i = 1; i < argc; i++) {
         if (std::strcmp(argv[i], "--gpu") == 0 && i + 1 < argc)
@@ -31,7 +31,7 @@ main(int argc, char** argv) {
             stderr,
             "Usage: %s <translate.gguf> <src> <tgt> <text> [<text> ...] [--gpu N]\n"
             "  src/tgt  two-character codes or a pair tag (e.g. en de, or en-de)\n"
-            "  --gpu N  GPU device index (default 0; -1 = CPU)\n",
+            "  --gpu N  GPU device index (default automatic, -1 = CPU)\n",
             argv[0]);
         return 1;
     }
@@ -51,7 +51,7 @@ main(int argc, char** argv) {
 
     nemo_speech_nmt_translator_config cfg = {};
     cfg.size = sizeof(cfg);
-    cfg.backend = &backend;
+    cfg.backend = gpu == -2 ? nullptr : &backend;
     cfg.model = &model;
 
     nemo_speech_nmt_translator* translator = nullptr;

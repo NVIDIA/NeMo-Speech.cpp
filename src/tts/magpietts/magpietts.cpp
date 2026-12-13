@@ -34,6 +34,8 @@
 #include "token_utils.h"
 #include "tts/nanocodec/model.h"
 #if defined(MAGPIETTS_CUDA_SAMPLING)
+#include <cuda_runtime_api.h>
+
 #include "magpietts_decoder_fused.h"
 #include "magpietts_lt_fused.h"
 #endif
@@ -140,6 +142,35 @@ select_token_chunks(
 }
 
 #if defined(MAGPIETTS_CUDA_SAMPLING)
+// Requests may arrive on a different host thread than model loading. ggml
+// switches devices internally but the CUDA sampler allocates and launches
+// directly, before its first ggml operation. Follow the physical device of the
+// embedding allocation, even when ggml exposes virtual ordinals.
+struct MagpieCudaDeviceScope {
+    int previous = -1;
+
+    bool bind(const magpietts_model& model) {
+        if (!magpietts_backend_is_cuda(model.backend))
+            return true;
+        cudaPointerAttributes attributes{};
+        int current = 0;
+        if (cudaPointerGetAttributes(&attributes, model.text_embedding->data) != cudaSuccess ||
+            cudaGetDevice(&current) != cudaSuccess ||
+            (current != attributes.device && cudaSetDevice(attributes.device) != cudaSuccess)) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (current != attributes.device)
+            previous = current;
+        return true;
+    }
+
+    ~MagpieCudaDeviceScope() {
+        if (previous >= 0 && cudaSetDevice(previous) != cudaSuccess)
+            (void)cudaGetLastError();
+    }
+};
+
 struct MagpieCudaSamplerDeleter {
     void operator()(magpietts_cuda_sampler* sampler) const { magpietts_cuda_sampler_free(sampler); }
 };
@@ -361,14 +392,14 @@ MagpieStreamingRuntime::~MagpieStreamingRuntime() = default;
 bool
 MagpieStreamingRuntime::load(
     const std::string& magpie_model, const std::string& codec_model, magpietts_uma_mode uma_mode,
-    bool magpie_cpu, bool codec_cpu, bool verbose) {
+    bool magpie_cpu, bool codec_cpu, bool verbose, int gpu_index) {
     magpie_ggml_logs.set_verbose(verbose);
     ggml_log_set(GgmlLogFilter::callback, &magpie_ggml_logs);
     impl_->workspace.reset();
-    if (!impl_->magpie.load(magpie_model, uma_mode, magpie_cpu, verbose)) {
+    if (!impl_->magpie.load(magpie_model, uma_mode, magpie_cpu, verbose, gpu_index)) {
         return false;
     }
-    if (!impl_->codec.load(codec_model, codec_cpu, verbose)) {
+    if (!impl_->codec.load(codec_model, codec_cpu, verbose, gpu_index)) {
         impl_->magpie.reset();
         return false;
     }
@@ -2085,6 +2116,11 @@ MagpieStreamingRuntime::synthesize(
     if (!impl_) {
         return false;
     }
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    MagpieCudaDeviceScope device_scope;
+    if (!device_scope.bind(impl_->magpie))
+        return false;
+#endif
     stream_audio_outputs outputs;
     outputs.sample_rate = impl_->codec.sampleRate();
     outputs.pcm_callback = pcm_callback;

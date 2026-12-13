@@ -42,6 +42,17 @@ main() {
     worker.join();
     CHECK(other && std::strstr(nemo_speech_nmt_last_error(), "output"));
 
+    // Reject a nonexistent ordinal before touching any weights, including CPU-only builds.
+    nemo_speech_nmt_backend_config backend{sizeof(backend), INT32_MAX};
+    nemo_speech_nmt_model_config model{sizeof(model), "missing.gguf", 1024};
+    nemo_speech_nmt_translator_config config{};
+    config.size = sizeof(config);
+    config.backend = &backend;
+    config.model = &model;
+    nemo_speech_nmt_translator* translator = nullptr;
+    CHECK(nemo_speech_nmt_create(&config, &translator) == NEMO_SPEECH_NMT_ERROR_INVALID_ARGUMENT);
+    CHECK(!translator && std::strstr(nemo_speech_nmt_last_error(), "GPU device index"));
+
     int sentinel = 0;
     auto* result = reinterpret_cast<nemo_speech_nmt_result*>(&sentinel);
     CHECK(

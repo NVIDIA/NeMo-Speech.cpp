@@ -183,15 +183,12 @@ main(int argc, char** argv) {
     tts_model.codec_model = args[3];
     tts_model.tokenizer_model_dir = args[4];
     nemo_speech_tts_runtime_config tts_runtime = nemo_speech_tts_runtime_config_default();
-    if (gpu < 0) {
-        tts_runtime.lt_backend = NEMO_SPEECH_TTS_BACKEND_CPU;
-        tts_runtime.sampling_backend = NEMO_SPEECH_TTS_BACKEND_CPU;
-        tts_runtime.codec_cpu = true;
-    }
+    nemo_speech_tts_backend_config tts_backend{sizeof(tts_backend), gpu};
     nemo_speech_tts_synthesizer_config tts_config{};
     tts_config.size = sizeof(tts_config);
     tts_config.model = &tts_model;
     tts_config.runtime = &tts_runtime;
+    tts_config.backend = &tts_backend;
     tts_config.default_language_code = args[7];
     nemo_speech_tts_synthesizer* synthesizer = nullptr;
     if (nemo_speech_tts_create(&tts_config, &synthesizer) != NEMO_SPEECH_TTS_OK) {

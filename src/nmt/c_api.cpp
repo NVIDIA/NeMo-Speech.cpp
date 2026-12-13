@@ -46,8 +46,11 @@ to_config(const nemo_speech_nmt_translator_config* c) {
         return cfg;
     if (HAS_FIELD(c, nemo_speech_nmt_translator_config, backend) && c->backend) {
         const auto* b = c->backend;
-        if (HAS_FIELD(b, nemo_speech_nmt_backend_config, gpu))
+        if (HAS_FIELD(b, nemo_speech_nmt_backend_config, gpu)) {
+            if (b->gpu < -1)
+                throw std::invalid_argument("NMT GPU index must be -1 or nonnegative");
             cfg.backend.gpu = b->gpu;
+        }
     }
     if (HAS_FIELD(c, nemo_speech_nmt_translator_config, model) && c->model) {
         const auto* m = c->model;

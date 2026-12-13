@@ -43,7 +43,8 @@ class NanoCodecModel {
     NanoCodecModel(const NanoCodecModel&) = delete;
     NanoCodecModel& operator=(const NanoCodecModel&) = delete;
 
-    bool load(const std::string& path, bool force_cpu = false, bool verbose = false);
+    bool load(
+        const std::string& path, bool force_cpu = false, bool verbose = false, int gpu_index = -1);
     void reset();
     bool loaded() const;
     // Whether the decoder runs on an accelerator backend (not the CPU).

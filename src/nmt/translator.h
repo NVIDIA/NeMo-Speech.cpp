@@ -17,7 +17,8 @@
 namespace nemo_speech::nmt {
 
 struct BackendConfig {
-    int gpu = 0;  // -1 = CPU
+    static constexpr int automatic = -2;
+    int gpu = automatic;  // -1 = CPU, >= 0 = explicit GPU ordinal
     void Register(common::ParameterParser& p) {
         p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
     }

@@ -643,6 +643,8 @@ run_server(int argc, char** argv) {
                    device_name.rfind("gpu:", 0) == 0;
 #endif
         if (device_set) {
+            if (device_name != "auto")
+                tts_config.runtime.gpu_index = gpu;
             if (!tts_cuda) {
                 tts_config.runtime.lt_backend = nemo_speech::tts::MagpieBackendPreference::Cpu;
                 tts_config.runtime.sampling_backend =
