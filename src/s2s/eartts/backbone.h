@@ -26,7 +26,8 @@ namespace nemo_speech::s2s {
 
 class EarTTSBackbone {
    public:
-    explicit EarTTSBackbone(const std::string& gguf_path, int max_streams = 1);
+    explicit EarTTSBackbone(
+        const std::string& gguf_path, int max_streams, ggml_backend_dev_t device);
     ~EarTTSBackbone();
 
     EarTTSBackbone(const EarTTSBackbone&) = delete;
@@ -36,6 +37,7 @@ class EarTTSBackbone {
 
     // Number of single-frame decode steps left after the immutable prompt.
     int step_capacity() const;
+    static constexpr int kPositionsPerSequence = 4500;
 
     // Decode the immutable voice prompt once into two reserved template
     // sequences. Every allocate_pair() clones this exact KV state.
@@ -93,7 +95,6 @@ class EarTTSBackbone {
     void fetch_last_hidden(float* out) const;
 
     static constexpr int kMaxBatchTokens = 512;
-    static constexpr int kPositionsPerSequence = 4500;
 
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;

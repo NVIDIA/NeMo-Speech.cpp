@@ -8,19 +8,14 @@
 #include <unordered_set>
 
 #include "llama_common.h"
+#include "s2s/contracts.h"
 
 namespace nemo_speech::s2s {
 
-LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams) {
-    ensure_llama_backend();
-
-    if (max_streams < 1)
-        throw std::invalid_argument("LLMBackbone: max_streams must be positive");
+LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams, ggml_backend_dev_t device) {
+    validate_stream_count(max_streams);
     n_seq_max_ = max_streams;
-
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 999;
-    model_ = llama_model_load_from_file(gguf_path.c_str(), mp);
+    model_ = load_backbone(gguf_path, device);
     if (!model_) {
         throw std::runtime_error("LLMBackbone: failed to load model from " + gguf_path);
     }
@@ -32,7 +27,7 @@ LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams) {
     llama_context_params cp = llama_context_default_params();
     // llama.cpp divides n_ctx across n_seq_max. Keep the original 5120-token
     // budget for every conversation as stream capacity grows.
-    cp.n_ctx = 5120 * static_cast<uint32_t>(n_seq_max_);
+    cp.n_ctx = kPositionsPerSequence * static_cast<uint32_t>(n_seq_max_);
     cp.n_seq_max = static_cast<uint32_t>(n_seq_max_);
     cp.n_batch = kMaxBatchTokens;
     cp.n_ubatch = kMaxBatchTokens;
@@ -70,8 +65,8 @@ LLMBackbone::map_slot(int64_t ext_seq_id) {
             "LLMBackbone: no free sequence slots (max " + std::to_string(n_seq_max_) + ")");
     }
     int slot = slot_pool_.back();
+    ext_to_slot_.emplace(ext_seq_id, slot);
     slot_pool_.pop_back();
-    ext_to_slot_[ext_seq_id] = slot;
     return slot;
 }
 
@@ -81,6 +76,8 @@ LLMBackbone::prefill(int64_t ext_seq_id, const float* embeds, int n_tokens) {
     const int slot = map_slot(ext_seq_id);
     llama_pos pos = slot_pos_.count(slot) ? slot_pos_[slot] : 0;
 
+    if (n_tokens <= 0 || n_tokens > kPositionsPerSequence - pos)
+        throw std::invalid_argument("LLMBackbone: prompt exceeds context capacity");
     for (int start = 0; start < n_tokens; start += kMaxBatchTokens) {
         const int n = std::min(kMaxBatchTokens, n_tokens - start);
 
@@ -139,6 +136,8 @@ LLMBackbone::step_batch(
             embeds + static_cast<size_t>(input) * n_embd_,
             static_cast<size_t>(n_embd_) * sizeof(float));
         batch_.pos[row] = slot_pos_.count(slot) ? slot_pos_[slot] : 0;
+        if (batch_.pos[row] >= kPositionsPerSequence)
+            throw std::runtime_error("LLMBackbone: context exhausted");
         batch_.n_seq_id[row] = 1;
         batch_.seq_id[row][0] = slot;
         batch_.logits[row] = 1;

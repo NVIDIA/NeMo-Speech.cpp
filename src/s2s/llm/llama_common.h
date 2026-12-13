@@ -9,6 +9,8 @@
 
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 
 #include "llama.h"
 #include "model_logging.h"
@@ -28,6 +30,26 @@ ensure_llama_backend() {
         llama_backend_init();
         std::atexit(llama_backend_free);
     });
+}
+
+// Use the exact device already selected by the perception backend. An explicit
+// empty device list prevents automatic offload on GPU-capable CPU deployments.
+inline llama_model*
+load_backbone(const std::string& path, ggml_backend_dev_t device) {
+    ensure_llama_backend();
+    ggml_backend_dev_t devices[] = {device, nullptr};
+    auto params = llama_model_default_params();
+    params.devices = devices;
+    params.split_mode = LLAMA_SPLIT_MODE_NONE;
+    params.main_gpu = 0;
+    params.n_gpu_layers = device ? 999 : 0;
+    auto* model = llama_model_load_from_file(path.c_str(), params);
+    if (model && (llama_model_n_embd_inp(model) != llama_model_n_embd(model) ||
+                  llama_model_n_embd_out(model) != llama_model_n_embd(model))) {
+        llama_model_free(model);
+        throw std::invalid_argument("S2S backbone requires equal input and output widths");
+    }
+    return model;
 }
 
 }  // namespace nemo_speech::s2s

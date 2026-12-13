@@ -24,7 +24,7 @@ namespace nemo_speech::s2s {
 
 class LLMBackbone {
    public:
-    explicit LLMBackbone(const std::string& gguf_path, int max_streams = 1);
+    explicit LLMBackbone(const std::string& gguf_path, int max_streams, ggml_backend_dev_t device);
     ~LLMBackbone();
 
     LLMBackbone(const LLMBackbone&) = delete;
@@ -32,6 +32,7 @@ class LLMBackbone {
 
     int n_embd() const { return n_embd_; }  // 4480 for NemotronH 9B
     int n_vocab() const { return n_vocab_; }
+    static constexpr int kPositionsPerSequence = 5120;
 
     // Decode `n_tokens` input embeddings (row-major [n_tokens, n_embd] f32)
     // into the sequence's KV state, chunked at 512 tokens per llama_decode.

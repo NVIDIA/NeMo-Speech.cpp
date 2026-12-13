@@ -25,6 +25,9 @@ class S2SPerception {
     int rnnt_dim() const { return model_->rnnt_config().joint_dim; }
     int sample_rate() const { return sample_rate_; }
     int subsampling() const { return subsampling_; }
+    int64_t frame_samples() const {
+        return static_cast<int64_t>(model_->fe().hop_length()) * subsampling_;
+    }
     int feat_in() const { return feat_in_; }
 
     // One stateless window encode. audio: float32 mono @16k.

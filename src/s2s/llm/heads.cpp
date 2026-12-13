@@ -84,8 +84,11 @@ LLMHeads::LLMHeads(gr::BackendManager& bm, const std::string& gguf_path) {
     user_channel_weight_ = loader_->get_f32("s2s_llm_aux.user_channel_weight", 1.0f);
     text_channel_weight_ = loader_->get_f32("s2s_llm_aux.text_channel_weight", 1.0f);
     function_channel_weight_ = loader_->get_f32("s2s_llm_aux.function_channel_weight", 2.0f);
-    if (hidden_ == 0 || vocab_ == 0)
-        throw std::runtime_error("llm_aux gguf missing s2s_llm_aux.{hidden_size,vocab_size}");
+    if (hidden_ <= 0 || vocab_ <= 0 || fn_out_ <= 0 || fn_out_ > vocab_)
+        throw std::runtime_error("llm_aux gguf has invalid hidden or vocabulary dimensions");
+    if (loader_->get_tensor_ne("embed_tokens.weight") != std::vector<int64_t>{hidden_, vocab_} ||
+        loader_->get_tensor_ne("function_head.weight") != std::vector<int64_t>{hidden_, fn_out_})
+        throw std::invalid_argument("S2S auxiliary dimensions do not match embedding tensors");
     if (!std::isfinite(user_channel_weight_) || !std::isfinite(text_channel_weight_) ||
         !std::isfinite(function_channel_weight_))
         throw std::runtime_error("llm_aux gguf contains a non-finite channel weight");

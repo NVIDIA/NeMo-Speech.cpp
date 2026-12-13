@@ -25,6 +25,12 @@ add_executable(test_audio_ingest
 target_link_libraries(test_audio_ingest PRIVATE nemo_speech_common)
 add_test(NAME audio_ingest COMMAND test_audio_ingest)
 
+if(TARGET nemo_speech_s2s)
+    add_executable(test_voicechat s2s/test_voicechat.cpp)
+    target_link_libraries(test_voicechat PRIVATE nemo_speech_s2s)
+    add_test(NAME voicechat_contracts COMMAND test_voicechat)
+endif()
+
 if(TARGET nemo_speech_http_server)
     add_executable(test_http_server_config
         ${CMAKE_SOURCE_DIR}/tests/cpp/common/test_http_server_config.cpp)

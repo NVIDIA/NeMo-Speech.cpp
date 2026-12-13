@@ -582,9 +582,10 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
     cfg_.tts_force_silence_on_pad =
         env_bool("S2S_INFERENCE_FORCE_SPEECH_SILENCE_ON_PAD", cfg_.tts_force_silence_on_pad);
     cfg_.tts_pad_tail_ratio = env_float("S2S_TTS_PAD_TAIL_RATIO", cfg_.tts_pad_tail_ratio);
-    cfg_.max_streams = env_int("S2S_MAX_STREAMS", cfg_.max_streams);
-    if (cfg_.max_streams < 1)
-        throw std::invalid_argument("S2SPipeline: max_streams must be positive");
+    validate_stream_count(cfg_.max_streams);
+    if (cfg_.max_steps <= 0 || cfg_.samples_per_chunk != 1280 || cfg_.steps_per_call != 2 ||
+        cfg_.max_chunks_for_inference < cfg_.steps_per_call || cfg_.max_chunks_for_inference > 70)
+        throw std::invalid_argument("S2SPipeline: unsupported streaming geometry");
 
     batching_cfg_.enabled = cfg_.max_streams > 1;
     batching_cfg_.max_batch_size = cfg_.max_streams;
@@ -597,8 +598,10 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
 
     perception_ = std::make_unique<S2SPerception>(bm, cfg.perception_gguf, batching_cfg_);
     llm_heads_ = std::make_unique<LLMHeads>(bm, cfg.llm_aux_gguf);
-    llm_ = std::make_unique<LLMBackbone>(cfg.llm_gguf, cfg_.max_streams);
-    tts_ = std::make_unique<EarTTSBackbone>(cfg.tts_backbone_gguf, cfg_.max_streams);
+    auto* gpu = bm.gpu_backend_handle();
+    auto* device = gpu ? ggml_backend_get_device(gpu) : nullptr;
+    llm_ = std::make_unique<LLMBackbone>(cfg.llm_gguf, cfg_.max_streams, device);
+    tts_ = std::make_unique<EarTTSBackbone>(cfg.tts_backbone_gguf, cfg_.max_streams, device);
     // Embedder and sampler share the side-network GGUF (~500 MB) via one loader.
     auto side_loader = std::make_shared<ggml_runtime::GGUFLoader>(cfg.tts_side_gguf);
     tts_embedder_ = std::make_unique<EarTTSEmbedder>(bm, side_loader);
@@ -611,35 +614,6 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
     cfg_.function_channel_weight = llm_heads_->function_channel_weight();
     if (tts_sampler_->has_default_guidance())
         cfg_.guidance_scale = tts_sampler_->default_guidance();
-
-    // Every conversation uses the same immutable voice prompt. Decode it once
-    // into reserved llama sequence rows; new streams clone the exact KV state.
-    // The prompt-final hidden state and deterministic step-0 noise are also
-    // identical, so cache the first acoustic frame codes once.
-    {
-        const int T = tts_prompt_->length();
-        const int H = tts_->n_embd();
-        std::vector<float> cond(static_cast<size_t>(T) * H), uncond(cond.size());
-        tts_embedder_->embed_pair(
-            tts_prompt_->acoustic_tokens().data(), tts_prompt_->text_tokens().data(),
-            tts_prompt_->text_mask().data(), tts_prompt_->bos_mask().data(), T, cond.data(),
-            uncond.data(),
-            tts_prompt_->has_audio_prompt_latent() ? tts_prompt_->audio_prompt_latent().data()
-                                                   : nullptr);
-        std::vector<float> h_cond(H), h_uncond(H);
-        tts_->initialize_prompt_template(
-            cond.data(), uncond.data(), T, h_cond.data(), h_uncond.data());
-        cfg_.max_steps = std::min(cfg_.max_steps, tts_->step_capacity());
-        if (cfg_.max_steps <= 0)
-            throw std::runtime_error("S2SPipeline: EarTTS prompt exhausts the position budget");
-        if (tts_sampler_->config().num_quantizers != codec_->config().n_quantizers)
-            throw std::runtime_error(
-                "S2SPipeline: TTS sampler and codec disagree on num_quantizers");
-        tts_initial_codes_.resize(tts_sampler_->config().num_quantizers);
-        tts_sampler_->sample(
-            h_cond.data(), h_uncond.data(), cfg_.guidance_scale, tts_seed_for_step(0), 1,
-            tts_initial_codes_.data());
-    }
 
     // The model runtime overrides the raw Hugging Face config after loading:
     //   bos="<s>" (1), eos="</s>" (2), pad="<SPECIAL_12>" (12).
@@ -675,6 +649,85 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
                 throw std::runtime_error("S2SPipeline: rnnt vocab entry is not a string");
             rnnt_vocab_.push_back(piece.get<std::string>());
         }
+    }
+
+    const auto& side = tts_sampler_->config();  // shared GGUF with the embedder
+    const auto& codec = codec_->config();
+    const auto& rnnt = perception_->rnnt_config();
+    const VoiceChatDimensions dims{
+        perception_->d_proj(),
+        llm_->n_embd(),
+        llm_heads_->hidden_size(),
+        llm_->n_vocab(),
+        llm_heads_->vocab_size(),
+        llm_heads_->fn_out_dim(),
+        tts_->n_embd(),
+        side.hidden,
+        side.char_cfg.subword_vocab,
+        tts_prompt_->hidden_size(),
+        tts_prompt_->num_quantizers(),
+        side.num_quantizers,
+        codec.n_quantizers,
+        side.codebook_size,
+        codec.codebook_size};
+    dims.validate({bos_id_, eos_id_, pad_id_, sotc_id_, eotc_id_});
+    // Flag tables may omit the extra sentinel row used by the character encoder.
+    const auto check_rows = [&](const std::string& name, int64_t rows) {
+        const auto shape = side_loader->get_tensor_ne(name);
+        if (shape.empty() || shape.back() < rows)
+            throw std::invalid_argument("S2S insufficient embedding rows in " + name);
+    };
+    check_rows("char.embed_subwords.weight", dims.llm_vocab);
+    check_rows("char.embed_subwords_mask.weight", dims.llm_vocab);
+    if (side.use_subword_flag)
+        check_rows("subword_flag_emb.is_continuation", dims.llm_vocab);
+    if (side.use_bos_eos)
+        check_rows("bos_eos_emb.special_flags", dims.llm_vocab);
+    for (int q = 0; q < side.num_quantizers; ++q)
+        check_rows("rvq_embs." + std::to_string(q) + ".weight", side.codebook_size + 1LL);
+    if (rnnt.blank_id < 0 || rnnt.blank_id >= rnnt.vocab_size ||
+        (!rnnt_vocab_.empty() && (rnnt_vocab_.size() < static_cast<size_t>(rnnt.vocab_size - 1) ||
+                                  rnnt_vocab_.size() > static_cast<size_t>(rnnt.vocab_size))))
+        throw std::invalid_argument("S2S RNN-T vocabulary does not match perception");
+    if (perception_->sample_rate() != 16000 ||
+        perception_->frame_samples() != cfg_.samples_per_chunk || codec.sample_rate <= 0 ||
+        16000LL * codec.samples_per_frame() != 1LL * cfg_.samples_per_chunk * codec.sample_rate)
+        throw std::invalid_argument("S2S perception and codec must use 80 ms frames");
+
+    if (tts_prompt_->length() >= EarTTSBackbone::kPositionsPerSequence)
+        throw std::invalid_argument("S2S voice prompt exhausts the position budget");
+    for (int id : tts_prompt_->text_tokens())
+        if (id < 0 || id >= dims.llm_vocab)
+            throw std::invalid_argument("S2S voice prompt text ID outside vocabulary");
+    // The masked code occupies one extra embedding row.
+    for (int code : tts_prompt_->acoustic_tokens())
+        if (code < 0 || code > side.codebook_size)
+            throw std::invalid_argument("S2S voice prompt acoustic ID outside codebook");
+
+    // Every conversation uses the same immutable voice prompt. Decode it once
+    // into reserved llama sequence rows; new streams clone the exact KV state.
+    // The prompt-final hidden state and deterministic step-0 noise are also
+    // identical, so cache the first acoustic frame codes once.
+    {
+        const int T = tts_prompt_->length();
+        const int H = tts_->n_embd();
+        std::vector<float> cond(static_cast<size_t>(T) * H), uncond(cond.size());
+        tts_embedder_->embed_pair(
+            tts_prompt_->acoustic_tokens().data(), tts_prompt_->text_tokens().data(),
+            tts_prompt_->text_mask().data(), tts_prompt_->bos_mask().data(), T, cond.data(),
+            uncond.data(),
+            tts_prompt_->has_audio_prompt_latent() ? tts_prompt_->audio_prompt_latent().data()
+                                                   : nullptr);
+        std::vector<float> h_cond(H), h_uncond(H);
+        tts_->initialize_prompt_template(
+            cond.data(), uncond.data(), T, h_cond.data(), h_uncond.data());
+        cfg_.max_steps = std::min(cfg_.max_steps, tts_->step_capacity());
+        if (cfg_.max_steps <= 0)
+            throw std::runtime_error("S2SPipeline: EarTTS prompt exhausts the position budget");
+        tts_initial_codes_.resize(tts_sampler_->config().num_quantizers);
+        tts_sampler_->sample(
+            h_cond.data(), h_uncond.data(), cfg_.guidance_scale, tts_seed_for_step(0), 1,
+            tts_initial_codes_.data());
     }
 
     if (cfg_.rnnt_punct_bias_enabled) {
@@ -729,6 +782,7 @@ S2SPipeline::create_stream(int64_t seq_id) {
     std::unique_ptr<S2SStream> st;
     try {
         st = std::unique_ptr<S2SStream>(new S2SStream(seq_id));
+        st->step_limit = std::min(cfg_.max_steps, LLMBackbone::kPositionsPerSequence);
         st->text_tokens.assign(cfg_.max_steps, pad_id_);
         st->function_tokens.assign(cfg_.max_steps, pad_id_);
         st->tts_force_silence.assign(cfg_.max_steps, 0);
@@ -757,11 +811,26 @@ S2SPipeline::create_stream(int64_t seq_id) {
     }
 }
 
+int
+S2SPipeline::prompt_step_limit(const std::string& prompt) const {
+    const int capacity = LLMBackbone::kPositionsPerSequence;
+    if (prompt.empty())
+        return std::min(cfg_.max_steps, capacity);
+    const auto body = llm_->text_to_ids(strip_tool_acks(prompt).first);
+    const int positions = prompt_positions(body.size(), capacity, cfg_.steps_per_call);
+    return std::min(cfg_.max_steps, capacity - positions);
+}
+
 void
 S2SPipeline::prefill_system_prompt(S2SStream& st, const std::string& prompt) {
+    if (!st.started || st.prefilled || !st.audio_buffer.empty())
+        throw std::invalid_argument("S2S prompt requires a new stream");
     if (prompt.empty())
         return;
     auto [stripped, acks_json] = strip_tool_acks(prompt);
+    const auto body = llm_->text_to_ids(stripped);
+    const int L =
+        prompt_positions(body.size(), LLMBackbone::kPositionsPerSequence, cfg_.steps_per_call);
 
     // Current schema: [{"name": "tool", "ack_messages": ["...", ...]}].
     if (!acks_json.empty()) {
@@ -785,12 +854,10 @@ S2SPipeline::prefill_system_prompt(S2SStream& st, const std::string& prompt) {
     // Prompt collation uses two identical copies.
     std::vector<int32_t> single_ids;
     single_ids.push_back(bos_id_);
-    auto body = llm_->text_to_ids(stripped);
     single_ids.insert(single_ids.end(), body.begin(), body.end());
     single_ids.push_back(eos_id_);
     std::vector<int32_t> ids = single_ids;
     ids.insert(ids.end(), single_ids.begin(), single_ids.end());
-    const int L = static_cast<int>(ids.size());
     const int H = llm_heads_->hidden_size();
 
     // E = embed(ids); E[1:] += pad_emb (text channel); E[0] += pad-as-"BOS";
@@ -808,6 +875,8 @@ S2SPipeline::prefill_system_prompt(S2SStream& st, const std::string& prompt) {
     }
 
     llm_->prefill(st.seq_id, E.data(), L);
+    st.step_limit = std::min(cfg_.max_steps, LLMBackbone::kPositionsPerSequence - L);
+    st.prefilled = true;
 }
 
 void
@@ -935,7 +1004,7 @@ S2SPipeline::sample_text_token(const float* logits, S2SStream& st) const {
 void
 S2SPipeline::llm_step(S2SStream& st, const float* encoded_audio, int n_frames, int step_offset) {
     const int t = st.decoder_global_step;
-    if (t >= cfg_.max_steps) {
+    if (t >= st.step_limit) {
         st.steps_exhausted = true;
         return;
     }
@@ -954,7 +1023,7 @@ S2SPipeline::tts_step(S2SStream& st) {
     if (st.steps_exhausted)
         return;
     const int t = st.decoder_global_step;
-    if (t >= cfg_.max_steps) {
+    if (t >= st.step_limit) {
         st.steps_exhausted = true;
         return;
     }
@@ -1439,7 +1508,7 @@ S2SPipeline::fast_extract_tool_tokens(S2SStream& st) {
         // The normal request timeout remains the escape path.
         if (st.extract_cancelled)
             break;
-        if (st.decoder_global_step >= cfg_.max_steps) {
+        if (st.decoder_global_step >= st.step_limit) {
             st.steps_exhausted = true;
             reset_fn_call_state(st);
             break;
@@ -1488,8 +1557,8 @@ S2SPipeline::fast_inject_response_tokens(S2SStream& st) {
     const int H = llm_heads_->hidden_size();
     std::vector<float> dummy(static_cast<size_t>(cfg_.max_chunks_for_inference) * H, 0.0f);
     while (st.fn_state == S2SStream::FnState::ProcessResponse) {
-        if (st.inject_cancelled || st.decoder_global_step >= cfg_.max_steps) {
-            if (st.decoder_global_step >= cfg_.max_steps)
+        if (st.inject_cancelled || st.decoder_global_step >= st.step_limit) {
+            if (st.decoder_global_step >= st.step_limit)
                 st.steps_exhausted = true;
             if (st.inject_cancelled)
                 reset_fn_call_state(st);
@@ -1527,7 +1596,7 @@ S2SPipeline::maybe_start_fast_paths(S2SStream& st) {
 // ---------------------------------------------------------------------------
 void
 S2SPipeline::decode_outputs(S2SStream& st, S2SChunkResult& out, int completed_steps) {
-    const int end_idx = std::min(st.decoder_global_step, cfg_.max_steps);
+    const int end_idx = std::min(st.decoder_global_step, st.step_limit);
     const int start_idx = std::max(0, end_idx - completed_steps);
     const int Q = codec_->config().n_quantizers;
 
@@ -1604,8 +1673,10 @@ S2SPipeline::process_chunk(
         }
     } total_log{dbg_total, tw0};
     S2SChunkResult out;
-    if (st.steps_exhausted)
-        throw std::runtime_error("S2SStream: step budget exhausted");
+    if (st.steps_exhausted || st.decoder_global_step >= st.step_limit) {
+        out.exhausted = true;
+        return out;
+    }
 
     // Fast-path gate: drop audio, return silence.
     if (st.extracting_tool || st.injecting_response) {
@@ -1728,7 +1799,7 @@ S2SPipeline::process_chunk(
         st.audio_chunk_idx = std::min(st.audio_chunk_idx + 1, cfg_.max_chunks_for_inference - 1);
         st.decoder_global_step++;
         completed_steps++;
-        if (st.decoder_global_step >= cfg_.max_steps) {
+        if (st.decoder_global_step >= st.step_limit) {
             st.steps_exhausted = true;
             break;
         }
@@ -1741,7 +1812,8 @@ S2SPipeline::process_chunk(
             stderr, "[s2s-timing] step=%d llm=%.1f tts=%.1f rnnt=%.1f codec+dec=%.1f\n",
             st.decoder_global_step, t_llm, t_tts, t_rnnt, ms_since(t_dec0));
     }
-    if (!st.steps_exhausted)
+    out.exhausted = st.steps_exhausted;
+    if (!out.exhausted)
         maybe_start_fast_paths(st);
     return out;
 }

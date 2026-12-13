@@ -32,6 +32,7 @@ class VoiceChat {
     VoiceChat& operator=(const VoiceChat&) = delete;
 
     std::unique_ptr<S2SStream> create_stream();
+    int prompt_step_limit(const std::string& prompt) const;
     void prefill_system_prompt(S2SStream& stream, const std::string& prompt);
     S2SChunkResult process_chunk(
         S2SStream& stream, const float* audio, int samples,

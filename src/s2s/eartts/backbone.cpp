@@ -7,15 +7,14 @@
 #include <stdexcept>
 
 #include "llm/llama_common.h"
+#include "s2s/contracts.h"
 
 namespace nemo_speech::s2s {
 
-EarTTSBackbone::EarTTSBackbone(const std::string& gguf_path, int max_streams) {
-    ensure_llama_backend();
-
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 999;
-    model_ = llama_model_load_from_file(gguf_path.c_str(), mp);
+EarTTSBackbone::EarTTSBackbone(
+    const std::string& gguf_path, int max_streams, ggml_backend_dev_t device) {
+    validate_stream_count(max_streams);
+    model_ = load_backbone(gguf_path, device);
     if (!model_) {
         throw std::runtime_error("EarTTSBackbone: failed to load model from " + gguf_path);
     }
@@ -29,8 +28,6 @@ EarTTSBackbone::EarTTSBackbone(const std::string& gguf_path, int max_streams) {
     }
 
     n_embd_ = llama_model_n_embd(model_);
-    if (max_streams < 1)
-        throw std::invalid_argument("EarTTSBackbone: max_streams must be positive");
     // Two reserved template rows plus cond+uncond for every live stream.
     n_seq_max_ = 2 * (max_streams + 1);
 

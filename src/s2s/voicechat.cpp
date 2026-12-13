@@ -4,7 +4,9 @@
 #include "voicechat.h"
 
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -14,12 +16,30 @@
 
 namespace nemo_speech::s2s {
 
+int
+voicechat_stream_limit() {
+    return static_cast<int>(llama_max_parallel_sequences() / 2) - 1;
+}
+
+void
+validate_stream_count(int count) {
+    if (count < 1 || count > voicechat_stream_limit())
+        throw std::invalid_argument(
+            "S2S max_streams must be between 1 and " + std::to_string(voicechat_stream_limit()));
+}
+
 VoiceChatConfig
 voicechat_config_from_model_dir(const std::string& model_dir, int gpu, int max_streams) {
     if (model_dir.empty())
         throw std::invalid_argument("S2S model directory must not be empty");
-    if (max_streams < 1)
-        throw std::invalid_argument("S2S max_streams must be positive");
+    // Resolve once, before the HTTP server sizes its worker pool.
+    if (const char* value = std::getenv("S2S_MAX_STREAMS")) {
+        const auto end = value + std::strlen(value);
+        const auto result = std::from_chars(value, end, max_streams);
+        if (result.ec != std::errc{} || result.ptr != end)
+            throw std::invalid_argument("S2S_MAX_STREAMS must be an integer");
+    }
+    validate_stream_count(max_streams);
 
     VoiceChatConfig config;
     config.gpu = gpu;
@@ -61,6 +81,11 @@ VoiceChat::~VoiceChat() = default;
 std::unique_ptr<S2SStream>
 VoiceChat::create_stream() {
     return impl_->pipeline->create_stream(impl_->next_stream_id.fetch_add(1));
+}
+
+int
+VoiceChat::prompt_step_limit(const std::string& prompt) const {
+    return impl_->pipeline->prompt_step_limit(prompt);
 }
 
 void

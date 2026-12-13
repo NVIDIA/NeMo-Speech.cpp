@@ -58,8 +58,8 @@ EarTTSConfig::from_gguf(const gr::GGUFLoader& loader) {
     c.char_cfg.subword_vocab =
         static_cast<int>(loader.get_u32("s2s_eartts_side.char.subword_vocab_size"));
 
-    if (c.hidden == 0 || c.latent == 0 || c.codebook_size == 0 || c.num_quantizers == 0 ||
-        c.num_iter == 0 || c.char_cfg.hidden == 0)
+    if (c.hidden <= 0 || c.latent <= 0 || c.codebook_size <= 0 || c.num_quantizers <= 0 ||
+        c.num_iter <= 0 || c.char_cfg.hidden <= 0 || c.char_cfg.subword_vocab <= 0)
         throw std::runtime_error("eartts gguf missing s2s_eartts_side.* metadata");
 
     // Precompute MaskGIT schedule (mirrors mog_sampler.py:258-265).

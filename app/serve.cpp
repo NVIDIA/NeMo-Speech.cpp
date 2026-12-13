@@ -266,7 +266,8 @@ run_server(int argc, char** argv) {
     parser.Register(
         "s2s.max_streams",
         [&](const std::string& value) {
-            voicechat_max_streams = parse_int(value, "s2s.max_streams", 1, 1024);
+            voicechat_max_streams =
+                parse_int(value, "s2s.max_streams", 1, nemo_speech::s2s::voicechat_stream_limit());
         },
         "Maximum resident VoiceChat conversations");
     parser.Register("s2s.verbose", &voicechat_verbose, "Enable verbose GGML/llama.cpp logging");
@@ -381,7 +382,8 @@ run_server(int argc, char** argv) {
         else if (arg == "--s2s-model-dir")
             voicechat_model_dir = value(i, arg);
         else if (arg == "--s2s-max-streams")
-            voicechat_max_streams = parse_int(value(i, arg), arg, 1, 1024);
+            voicechat_max_streams =
+                parse_int(value(i, arg), arg, 1, nemo_speech::s2s::voicechat_stream_limit());
 #endif
         else if (!arg.empty() && arg.front() == '-') {
             bool consumed = false;
@@ -550,9 +552,11 @@ run_server(int argc, char** argv) {
             return optional_model(
                 voicechat_model_dir, "", "VoiceChat model directory", voicechat_requested, true);
         });
+    nemo_speech::s2s::VoiceChatConfig voicechat_config;
     if (!voicechat_path.empty()) {
-        if (device_set)
-            voicechat_gpu = gpu;
+        voicechat_config = nemo_speech::s2s::voicechat_config_from_model_dir(
+            voicechat_path, device_set ? gpu : voicechat_gpu, voicechat_max_streams);
+        voicechat_max_streams = voicechat_config.pipeline.max_streams;
         if (!http_threads_set)
             server_config.threads = std::max(server_config.threads, voicechat_max_streams + 2);
         else if (server_config.threads < voicechat_max_streams) {
@@ -614,10 +618,8 @@ run_server(int argc, char** argv) {
     engines.set_device_label(device_set ? device_name : "auto");
 #if defined(NEMO_SPEECH_CLI_S2S)
     if (!voicechat_path.empty()) {
-        auto config = nemo_speech::s2s::voicechat_config_from_model_dir(
-            voicechat_path, voicechat_gpu, voicechat_max_streams);
-        config.verbose = cli_verbose() || voicechat_verbose;
-        engines.load_voicechat(std::move(config));
+        voicechat_config.verbose = cli_verbose() || voicechat_verbose;
+        engines.load_voicechat(std::move(voicechat_config));
     }
 #endif
 #if defined(NEMO_SPEECH_CLI_ASR)

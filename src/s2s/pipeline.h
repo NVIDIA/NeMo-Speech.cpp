@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "codec/codec.h"
+#include "contracts.h"
 #include "eartts/backbone.h"
 #include "eartts/embedder.h"
 #include "eartts/prompt.h"
@@ -83,6 +84,7 @@ struct S2SPipelineConfig {
 
 // One processed chunk's outputs (mirrors the Triton output tensors).
 struct S2SChunkResult {
+    bool exhausted = false;     // no further LLM positions are available
     bool skipped = false;       // start placeholder or not-enough-audio
     std::string text;           // agent text delta (specials rendered literal)
     std::string asr_text;       // RNN-T transcript delta
@@ -109,6 +111,8 @@ class S2SStream {
     std::vector<uint8_t> tts_force_silence;  // [max_steps]
     std::vector<int32_t> audio_tokens;       // [max_steps * Q]
     int decoder_global_step = 0;
+    int step_limit = 0;  // min(EarTTS capacity, LLM capacity after prompt)
+    bool prefilled = false;
     int audio_chunk_idx = 0;
 
     // TTS stream state.
@@ -188,6 +192,7 @@ class S2SPipeline {
     std::unique_ptr<S2SStream> create_stream(int64_t seq_id);
     // System-prompt prefill (call once right after create_stream when a
     // prompt is present). Strips <TOOL_ACK_MESSAGES> and registers acks.
+    int prompt_step_limit(const std::string& prompt) const;
     void prefill_system_prompt(S2SStream& st, const std::string& prompt);
     // Graceful completion publishes any gated RNN-T transcript tail before
     // releasing stream resources.
