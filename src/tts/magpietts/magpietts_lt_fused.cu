@@ -62,7 +62,6 @@ struct magpietts_lt_fused {
     bool prefetch_out = false;
     void* arena = nullptr;  // single allocation holding every scratch buffer (L2 access window)
     size_t arena_bytes = 0;
-    bool l2_window = false;  // persisting-L2 window enabled for the arena
 };
 
 // ---------------------------------------------------------------------------------------
@@ -975,27 +974,43 @@ ltf_chain_setup(magpietts_lt_fused* f, int grid) {
         return;
     }
     f->chain_grid = grid;
-    {
-        // Prefetch the output projection only if it stays comfortably L2-resident.
-        int l2 = 0;
-        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device);
-        const size_t out_q8 = (size_t)w.vocab * K;
-        f->prefetch_out = (size_t)l2 >= 4 * (out_q8 + out_q8 / 16);
+    // Cache hints are optional. Keep a failed capability query from leaking
+    // into the next kernel's CUDA error check.
+    int l2 = 0;
+    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
     }
-    // Pin the activation arena (~0.5 MB) in L2 while the 17 MB/round weight stream passes.
-    {
-        int max_persist = 0, max_window = 0;
-        cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, device);
-        cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, device);
-        if (max_persist > 0 && max_window > 0 && f->arena_bytes <= (size_t)max_window) {
-            size_t cur = 0;
-            cudaDeviceGetLimit(&cur, cudaLimitPersistingL2CacheSize);
-            const size_t want =
-                std::min<size_t>((size_t)max_persist, std::max<size_t>(cur, f->arena_bytes * 2));
-            if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want) == cudaSuccess)
-                f->l2_window = true;
-        }
+    const size_t out_q8 = (size_t)w.vocab * K;
+    f->prefetch_out = l2 > 0 && (size_t)l2 >= 4 * (out_q8 + out_q8 / 16);
+
+    // Only the embedding application owns the context-wide L2 reservation.
+    // Use an existing reservation on our private capture stream. Direct
+    // launches borrow a ggml stream whose access policy must remain untouched.
+    int max_window = 0;
+    if (cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize, device) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
     }
+    if (max_window <= 0 || f->arena_bytes > (size_t)max_window)
+        return;
+    size_t reserved = 0;
+    if (cudaDeviceGetLimit(&reserved, cudaLimitPersistingL2CacheSize) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (reserved < f->arena_bytes)
+        return;
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = f->arena;
+    attr.accessPolicyWindow.num_bytes = f->arena_bytes;
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    if (cudaStreamSetAttribute(f->capture_stream, cudaStreamAttributeAccessPolicyWindow, &attr) !=
+        cudaSuccess)
+        (void)cudaGetLastError();
 }
 
 magpietts_lt_fused*
@@ -1155,6 +1170,8 @@ void
 magpietts_lt_fused_free(magpietts_lt_fused* f) {
     if (!f)
         return;
+    if (f->capture_stream)
+        cudaStreamDestroy(f->capture_stream);
     if (f->arena) {
         cudaFree(f->arena);
         f->arena = nullptr;
@@ -1171,8 +1188,6 @@ magpietts_lt_fused_free(magpietts_lt_fused* f) {
     cudaFree(f->sample_counters);
     cudaFree(f->barrier);
     for (void* b : f->planar_buffers) cudaFree(b);
-    if (f->capture_stream)
-        cudaStreamDestroy(f->capture_stream);
     delete f;
 }
 
@@ -1446,15 +1461,6 @@ ltf_enqueue_chain(
         ltf_set_error(error, error_size, "fused local transformer: barrier reset failed", err);
         return false;
     }
-    if (f->l2_window) {
-        cudaStreamAttrValue attr{};
-        attr.accessPolicyWindow.base_ptr = f->arena;
-        attr.accessPolicyWindow.num_bytes = f->arena_bytes;
-        attr.accessPolicyWindow.hitRatio = 1.0f;
-        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-        cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
-    }
     if (f->chain_grid == ltf_chain_tier_large::grid) {
         ltf_chain_kernel<ltf_chain_tier_large>
             <<<f->chain_grid, LTF_THREADS, sizeof(ltf_chain_smem<ltf_chain_tier_large>), stream>>>(
@@ -1463,10 +1469,6 @@ ltf_enqueue_chain(
         ltf_chain_kernel<ltf_chain_tier_small>
             <<<f->chain_grid, LTF_THREADS, sizeof(ltf_chain_smem<ltf_chain_tier_small>), stream>>>(
                 a);
-    }
-    if (f->l2_window) {
-        cudaStreamAttrValue none{};
-        cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &none);
     }
     err = cudaGetLastError();
     if (err != cudaSuccess) {

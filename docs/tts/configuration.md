@@ -178,6 +178,15 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 
 ### Execution
 
+An explicit `--device gpu:N` selects the same ggml device for Magpie and
+NanoCodec unless the codec is forced to CPU. `--device cpu` runs both models
+on CPU. An unavailable GPU index fails initialization.
+
+The fused CUDA local transformer can use an existing persisting L2 reservation
+for its activation arena on its own capture stream. It leaves the CUDA
+context limit and ggml stream policies unchanged. If the host application
+has no reservation, inference runs without this optional cache hint.
+
 | key | CLI alias | default | meaning |
 |---|---|---|---|
 | `tts.threads` | `--threads` | `4` | CPU threads for Magpie + codec; use the dotted key with HTTP, where `--threads` controls request workers |
