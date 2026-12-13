@@ -13,7 +13,6 @@
 #include <mutex>
 #include <random>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "codec/codec.h"
@@ -26,6 +25,7 @@
 #include "llm/heads.h"
 #include "perception/perception.h"
 #include "runtime.h"
+#include "tool_task.h"
 
 namespace nemo_speech::s2s {
 
@@ -84,6 +84,9 @@ struct S2SPipelineConfig {
 
 // One processed chunk's outputs (mirrors the Triton output tensors).
 struct S2SChunkResult {
+    bool response_accepted = false;  // the caller can dequeue this group of tool replies
+    bool awaiting_response = false;
+    bool tool_busy = false;     // RNN-T processed audio, LLM and TTS skipped
     bool exhausted = false;     // no further LLM positions are available
     bool skipped = false;       // start placeholder or not-enough-audio
     std::string text;           // agent text delta (specials rendered literal)
@@ -93,6 +96,7 @@ struct S2SChunkResult {
 };
 
 class S2SPipeline;
+struct VoiceChatRuntime;
 
 // Per-conversation state. Created by S2SPipeline::create_stream().
 class S2SStream {
@@ -101,11 +105,15 @@ class S2SStream {
 
    private:
     friend class S2SPipeline;
+    friend class VoiceChat;
+    // VoiceChat-created streams retain the backend until their resources have been returned.
+    std::shared_ptr<VoiceChatRuntime> runtime;
+    S2SPipeline* owner = nullptr;
     explicit S2SStream(int64_t id) : seq_id(id), rng(std::random_device{}()) {}
 
     int64_t seq_id;
     std::mt19937_64 rng;
-    std::vector<float> audio_buffer;         // grows; only last window used
+    std::vector<float> audio_buffer;         // bounded real audio, independent of tool decode steps
     std::vector<int64_t> text_tokens;        // [max_steps]
     std::vector<int64_t> function_tokens;    // [max_steps]
     std::vector<uint8_t> tts_force_silence;  // [max_steps]
@@ -113,7 +121,7 @@ class S2SStream {
     int decoder_global_step = 0;
     int step_limit = 0;  // min(EarTTS capacity, LLM capacity after prompt)
     bool prefilled = false;
-    int audio_chunk_idx = 0;
+    size_t pending_samples = 0;
 
     // TTS stream state.
     bool tts_started = false;
@@ -170,11 +178,7 @@ class S2SStream {
     std::deque<int32_t> fn_ack_tokens;
     int fn_frames_in_state = 0;
     std::string pending_function_text;
-    std::atomic<bool> extracting_tool{false};
-    std::atomic<bool> injecting_response{false};
-    std::atomic<bool> extract_cancelled{false};
-    std::atomic<bool> inject_cancelled{false};
-    std::thread fast_path_thread;
+    ToolTask tool;
 
     // Tool-ack messages parsed from the system prompt.
     std::vector<std::pair<std::string, std::vector<std::string>>> tool_ack_messages;
@@ -188,7 +192,7 @@ class S2SPipeline {
     S2SPipeline(ggml_runtime::BackendManager& bm, const S2SPipelineConfig& cfg);
     ~S2SPipeline();
 
-    // Stream lifecycle.
+    // Direct users keep this pipeline alive until their last stream closes.
     std::unique_ptr<S2SStream> create_stream(int64_t seq_id);
     // System-prompt prefill (call once right after create_stream when a
     // prompt is present). Strips <TOOL_ACK_MESSAGES> and registers acks.
@@ -225,7 +229,8 @@ class S2SPipeline {
     void rnnt_eou_step(
         S2SStream& st, const float* asr_emb /*[F, joint_dim]*/, int n_frames, int step_offset);
     void rnnt_display_step(
-        S2SStream& st, const float* asr_emb /*[F, joint_dim]*/, int n_frames, int step_offset);
+        S2SStream& st, const float* asr_emb /*[F, joint_dim]*/, int n_frames, int step_offset,
+        bool agent_bos_fired);
     void apply_rnnt_turn_taking(S2SStream& st);
     void append_rnnt_display_output(
         S2SStream& st, bool agent_bos_fired, bool force_publish = false, bool close_turn = false);
@@ -237,7 +242,6 @@ class S2SPipeline {
     void maybe_start_fast_paths(S2SStream& st);
     void fast_extract_tool_tokens(S2SStream& st);
     void fast_inject_response_tokens(S2SStream& st);
-    void sync_audio_buffer_to_step(S2SStream& st);
     void parse_function_tokens(
         S2SStream& st, const std::vector<int32_t>& toks, std::string& out_function_text);
     int sample_text_token(const float* logits, S2SStream& st) const;

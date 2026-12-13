@@ -79,6 +79,9 @@ EarTTSBackbone::allocate_pair() {
             "EarTTSBackbone: no free seq slots for cond+uncond pair (need 2, have " +
             std::to_string(slot_pool_.size()) + ")");
     }
+    llama_memory_t mem = llama_get_memory(ctx_);
+    if (!mem)
+        throw std::runtime_error("EarTTSBackbone: llama_get_memory returned null");
     int s1 = slot_pool_.back();
     slot_pool_.pop_back();
     int s2 = slot_pool_.back();
@@ -88,9 +91,6 @@ EarTTSBackbone::allocate_pair() {
     // are always a consecutive pair; order them.
     const int cond = std::min(s1, s2);
     const int uncond = std::max(s1, s2);
-    llama_memory_t mem = llama_get_memory(ctx_);
-    if (!mem)
-        throw std::runtime_error("EarTTSBackbone: llama_get_memory returned null");
     llama_memory_seq_cp(mem, template_cond_slot_, cond, -1, -1);
     llama_memory_seq_cp(mem, template_uncond_slot_, uncond, -1, -1);
     slot_pos_[cond] = slot_pos_[template_cond_slot_];

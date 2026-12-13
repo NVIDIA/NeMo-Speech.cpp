@@ -47,8 +47,7 @@ class VoiceChat {
     int samples_per_step() const;
 
    private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<VoiceChatRuntime> impl_;
 };
 
 }  // namespace nemo_speech::s2s

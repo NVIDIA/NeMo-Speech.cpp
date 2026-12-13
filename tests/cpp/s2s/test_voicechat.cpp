@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 #include "s2s/voicechat.h"
 
@@ -79,12 +80,65 @@ check_configuration() {
     }
 }
 
+void
+check_worker() {
+    ToolTask worker;
+    std::promise<void> entered;
+    auto ready = entered.get_future();
+    worker.start([&] {
+        entered.set_value();
+        while (!worker.cancelled()) std::this_thread::yield();
+        throw std::invalid_argument("fake decode failure");
+    });
+    ready.wait();
+    require(!worker.poll(), "busy worker reported complete");
+    worker.cancel();
+    invalid([&] { worker.join(); });
+    require(worker.poll(), "failed worker left busy flag set");
+    worker.start([&] { require(!worker.cancelled(), "stale cancellation"); });
+    worker.join();
+}
+
+void
+check_model(const std::string& path) {
+    auto config = voicechat_config_from_model_dir(path, -1, 1);
+    config.pipeline.max_steps = 2;
+    VoiceChat chat(config);
+    std::string long_prompt;
+    for (int i = 0; i < 3000; ++i) long_prompt += " hello";
+    for (int i = 0; i < 3; ++i) {
+        auto stream = chat.create_stream();
+        if (i == 0)
+            continue;  // Abandon an admitted stream before prefill.
+        if (i == 1) {
+            invalid([&] { chat.prefill_system_prompt(*stream, long_prompt); });
+            chat.end_stream(*stream);
+            chat.end_stream(*stream);
+            continue;
+        }
+        chat.prefill_system_prompt(*stream, "Hello");
+        invalid([&] { chat.prefill_system_prompt(*stream, "Again"); });
+        std::vector<float> audio(chat.samples_per_step(), 0.0f);
+        const auto result =
+            chat.process_chunk(*stream, audio.data(), static_cast<int>(audio.size()));
+        require(result.exhausted && !result.audio.empty(), "final chunk did not honor step limit");
+        const auto after =
+            chat.process_chunk(*stream, audio.data(), static_cast<int>(audio.size()));
+        require(after.exhausted && after.audio.empty(), "decoded past budget");
+        chat.finish_stream(*stream);
+        auto next = chat.create_stream();  // The previous handle is still alive.
+    }
+}
+
 }  // namespace
 
 int
-main() {
+main(int argc, char** argv) {
     try {
         check_configuration();
+        check_worker();
+        if (argc > 1)
+            check_model(argv[1]);
         std::cout << "VoiceChat checks passed\n";
     }
     catch (const std::exception& e) {

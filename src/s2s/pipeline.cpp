@@ -522,10 +522,14 @@ class S2SPipeline::TTSStepBatcher {
 };
 
 S2SStream::~S2SStream() {
-    extract_cancelled = true;
-    inject_cancelled = true;
-    if (fast_path_thread.joinable())
-        fast_path_thread.join();
+    if (started) {
+        try {
+            owner->end_stream(*this);
+        }
+        catch (...) {
+            // Abandoned streams and partial construction cannot propagate cleanup failures.
+        }
+    }
 }
 
 S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
@@ -772,6 +776,7 @@ S2SPipeline::~S2SPipeline() = default;
 
 std::unique_ptr<S2SStream>
 S2SPipeline::create_stream(int64_t seq_id) {
+    auto st = std::unique_ptr<S2SStream>(new S2SStream(seq_id));
     int active = active_streams_.load(std::memory_order_relaxed);
     do {
         if (active >= cfg_.max_streams)
@@ -779,36 +784,27 @@ S2SPipeline::create_stream(int64_t seq_id) {
     } while (!active_streams_.compare_exchange_weak(
         active, active + 1, std::memory_order_acq_rel, std::memory_order_relaxed));
 
-    std::unique_ptr<S2SStream> st;
-    try {
-        st = std::unique_ptr<S2SStream>(new S2SStream(seq_id));
-        st->step_limit = std::min(cfg_.max_steps, LLMBackbone::kPositionsPerSequence);
-        st->text_tokens.assign(cfg_.max_steps, pad_id_);
-        st->function_tokens.assign(cfg_.max_steps, pad_id_);
-        st->tts_force_silence.assign(cfg_.max_steps, 0);
-        st->audio_tokens.assign(
-            static_cast<size_t>(cfg_.max_steps) * codec_->config().n_quantizers, 0);
-        const auto tts_pair = tts_->allocate_pair();
-        st->tts_cond_slot = tts_pair.first;
-        st->tts_uncond_slot = tts_pair.second;
-        st->tts_last_codes = tts_initial_codes_;
-        st->tts_started = true;
-        const auto& rc = perception_->rnnt_config();
-        for (auto* state : {&st->rnnt_eou, &st->rnnt_display}) {
-            state->engine_state = perception_->rnnt_engine().make_rnnt_stream_state();
-            state->prev_token = rc.blank_id;
-            state->active_bank = 0;
-            state->predictor_valid = false;
-        }
-        st->started = true;
-        return st;
+    // Arm rollback immediately after admission, including allocation failures.
+    st->owner = this;
+    st->started = true;
+    st->step_limit = std::min(cfg_.max_steps, LLMBackbone::kPositionsPerSequence);
+    st->text_tokens.assign(cfg_.max_steps, pad_id_);
+    st->function_tokens.assign(cfg_.max_steps, pad_id_);
+    st->tts_force_silence.assign(cfg_.max_steps, 0);
+    st->audio_tokens.assign(static_cast<size_t>(cfg_.max_steps) * codec_->config().n_quantizers, 0);
+    const auto tts_pair = tts_->allocate_pair();
+    st->tts_cond_slot = tts_pair.first;
+    st->tts_uncond_slot = tts_pair.second;
+    st->tts_started = true;
+    st->tts_last_codes = tts_initial_codes_;
+    const auto& rc = perception_->rnnt_config();
+    for (auto* state : {&st->rnnt_eou, &st->rnnt_display}) {
+        state->engine_state = perception_->rnnt_engine().make_rnnt_stream_state();
+        state->prev_token = rc.blank_id;
+        state->active_bank = 0;
+        state->predictor_valid = false;
     }
-    catch (...) {
-        if (st && st->tts_started)
-            tts_->free_pair(st->tts_cond_slot, st->tts_uncond_slot);
-        active_streams_.fetch_sub(1, std::memory_order_release);
-        throw;
-    }
+    return st;
 }
 
 int
@@ -823,7 +819,7 @@ S2SPipeline::prompt_step_limit(const std::string& prompt) const {
 
 void
 S2SPipeline::prefill_system_prompt(S2SStream& st, const std::string& prompt) {
-    if (!st.started || st.prefilled || !st.audio_buffer.empty())
+    if (st.owner != this || !st.started || st.prefilled || !st.audio_buffer.empty())
         throw std::invalid_argument("S2S prompt requires a new stream");
     if (prompt.empty())
         return;
@@ -883,16 +879,31 @@ void
 S2SPipeline::end_stream(S2SStream& st) {
     if (!st.started)
         return;
+    if (st.owner != this)
+        throw std::invalid_argument("S2S stream belongs to a different pipeline");
+    st.tool.stop();
     st.started = false;
-    active_streams_.fetch_sub(1, std::memory_order_relaxed);
-    st.extract_cancelled = true;
-    st.inject_cancelled = true;
-    if (st.fast_path_thread.joinable())
-        st.fast_path_thread.join();
-    llm_->cleanup(st.seq_id);
+    // Always attempt every release, then return admission last. Both predictor
+    // states hold arena slots until destruction, even after end_stream().
+    std::exception_ptr error;
+    auto release = [&](auto fn) {
+        try {
+            fn();
+        }
+        catch (...) {
+            if (!error)
+                error = std::current_exception();
+        }
+    };
+    release([&] { llm_->cleanup(st.seq_id); });
     if (st.tts_started)
-        tts_->free_pair(st.tts_cond_slot, st.tts_uncond_slot);
-    codec_->drop_stream(st.seq_id);
+        release([&] { tts_->free_pair(st.tts_cond_slot, st.tts_uncond_slot); });
+    release([&] { codec_->drop_stream(st.seq_id); });
+    st.rnnt_eou.engine_state.reset();
+    st.rnnt_display.engine_state.reset();
+    active_streams_.fetch_sub(1, std::memory_order_release);
+    if (error)
+        std::rethrow_exception(error);
 }
 
 S2SChunkResult
@@ -900,13 +911,12 @@ S2SPipeline::finish_stream(S2SStream& st) {
     S2SChunkResult out;
     if (!st.started)
         return out;
-
-    st.extract_cancelled = true;
-    st.inject_cancelled = true;
-    if (st.fast_path_thread.joinable())
-        st.fast_path_thread.join();
+    if (st.owner != this)
+        throw std::invalid_argument("S2S stream belongs to a different pipeline");
 
     try {
+        st.tool.cancel();
+        st.tool.join();
         append_rnnt_display_output(
             st, /*agent_bos_fired=*/false, /*force_publish=*/true, /*close_turn=*/true);
         out.asr_text = std::move(st.rnnt_display_pending_text);
@@ -1009,11 +1019,7 @@ S2SPipeline::llm_step(S2SStream& st, const float* encoded_audio, int n_frames, i
         return;
     }
     const int H = llm_heads_->hidden_size();
-    const int max_idx = cfg_.max_chunks_for_inference - 1;
-    int audio_idx = st.audio_chunk_idx;
-    if (audio_idx >= max_idx)
-        audio_idx = max_idx - (cfg_.steps_per_call - 1) + step_offset;
-    audio_idx = std::max(0, std::min(audio_idx, std::min(max_idx, n_frames - 1)));
+    const int audio_idx = std::max(0, n_frames - cfg_.steps_per_call + step_offset);
     const float* audio_row = encoded_audio + static_cast<size_t>(audio_idx) * H;
     llm_step_batcher_->run(st, audio_row, t, audio_idx);
 }
@@ -1136,15 +1142,12 @@ S2SPipeline::append_rnnt_display_output(
 }
 
 void
-S2SPipeline::rnnt_display_step(S2SStream& st, const float* asr_emb, int n_frames, int step_offset) {
-    if (st.steps_exhausted || asr_emb == nullptr || rnnt_vocab_.empty())
+S2SPipeline::rnnt_display_step(
+    S2SStream& st, const float* asr_emb, int n_frames, int step_offset, bool agent_bos_fired) {
+    if (asr_emb == nullptr || rnnt_vocab_.empty())
         return;
     const auto& rc = perception_->rnnt_config();
-    const int max_idx = cfg_.max_chunks_for_inference - 1;
-    int audio_idx = st.audio_chunk_idx;
-    if (audio_idx >= max_idx)
-        audio_idx = max_idx - (cfg_.steps_per_call - 1) + step_offset;
-    audio_idx = std::max(0, std::min(audio_idx, std::min(max_idx, n_frames - 1)));
+    const int audio_idx = std::max(0, n_frames - cfg_.steps_per_call + step_offset);
     const float* frame = asr_emb + static_cast<size_t>(audio_idx) * rc.joint_dim;
     auto& state = st.rnnt_display;
     RnntDecodeScope decode_scope(perception_->rnnt_engine());
@@ -1204,20 +1207,15 @@ S2SPipeline::rnnt_display_step(S2SStream& st, const float* asr_emb, int n_frames
     }
     state.y_sequence.insert(state.y_sequence.end(), emitted.begin(), emitted.end());
 
-    const bool agent_bos_fired = st.text_tokens[st.decoder_global_step] == bos_id_;
     append_rnnt_display_output(st, agent_bos_fired);
 }
 
 void
 S2SPipeline::rnnt_eou_step(S2SStream& st, const float* asr_emb, int n_frames, int step_offset) {
-    if (st.steps_exhausted || asr_emb == nullptr)
+    if (asr_emb == nullptr)
         return;
     const auto& rc = perception_->rnnt_config();
-    const int max_idx = cfg_.max_chunks_for_inference - 1;
-    int audio_idx = st.audio_chunk_idx;
-    if (audio_idx >= max_idx)
-        audio_idx = max_idx - (cfg_.steps_per_call - 1) + step_offset;
-    audio_idx = std::max(0, std::min(audio_idx, std::min(max_idx, n_frames - 1)));
+    const int audio_idx = std::max(0, n_frames - cfg_.steps_per_call + step_offset);
     const float* frame = asr_emb + static_cast<size_t>(audio_idx) * rc.joint_dim;
     auto& state = st.rnnt_eou;
     RnntDecodeScope decode_scope(perception_->rnnt_engine());
@@ -1238,12 +1236,8 @@ S2SPipeline::rnnt_eou_step(S2SStream& st, const float* asr_emb, int n_frames, in
         st.rnnt_silent_frames = 0;
         ++st.rnnt_consecutive_speech_frames;
         ++st.rnnt_nonblank_total;
-        if (st.rnnt_consecutive_speech_frames >= cfg_.rnnt_fc_interrupt_frames) {
-            if (st.extracting_tool && !st.extract_cancelled)
-                st.extract_cancelled = true;
-            if (st.injecting_response && !st.inject_cancelled)
-                st.inject_cancelled = true;
-        }
+        if (st.rnnt_consecutive_speech_frames >= cfg_.rnnt_fc_interrupt_frames)
+            st.tool.cancel();
     } else {
         st.rnnt_consecutive_speech_frames = 0;
         ++st.rnnt_silent_frames;
@@ -1491,23 +1485,14 @@ S2SPipeline::parse_function_tokens(
 }
 
 void
-S2SPipeline::sync_audio_buffer_to_step(S2SStream& st) {
-    const size_t want =
-        static_cast<size_t>(st.decoder_global_step + cfg_.steps_per_call) * cfg_.samples_per_chunk;
-    if (st.audio_buffer.size() < want)
-        st.audio_buffer.resize(want, 0.0f);
-}
-
-void
 S2SPipeline::fast_extract_tool_tokens(S2SStream& st) {
     const int H = llm_heads_->hidden_size();
     std::vector<float> dummy(static_cast<size_t>(cfg_.max_chunks_for_inference) * H, 0.0f);
     for (int iter = 0; iter < cfg_.max_tool_tokens; iter++) {
-        // Barge-in only stops this fast-path attempt. Keep the accumulated
-        // request and WaitingForRequest state so the next chunk can retry.
-        // The normal request timeout remains the escape path.
-        if (st.extract_cancelled)
+        if (st.tool.cancelled()) {
+            reset_fn_call_state(st);
             break;
+        }
         if (st.decoder_global_step >= st.step_limit) {
             st.steps_exhausted = true;
             reset_fn_call_state(st);
@@ -1516,7 +1501,6 @@ S2SPipeline::fast_extract_tool_tokens(S2SStream& st) {
         llm_step(st, dummy.data(), cfg_.max_chunks_for_inference, 0);
         const int t = st.decoder_global_step;
         const int32_t fn_token = static_cast<int32_t>(st.function_tokens[t]);
-        st.audio_chunk_idx = std::min(st.audio_chunk_idx + 1, cfg_.max_chunks_for_inference - 1);
         st.decoder_global_step++;
 
         if (fn_token == eotc_id_) {
@@ -1548,8 +1532,6 @@ S2SPipeline::fast_extract_tool_tokens(S2SStream& st) {
             reset_fn_call_state(st);
         }
     }
-    sync_audio_buffer_to_step(st);
-    st.extracting_tool = false;
 }
 
 void
@@ -1557,38 +1539,24 @@ S2SPipeline::fast_inject_response_tokens(S2SStream& st) {
     const int H = llm_heads_->hidden_size();
     std::vector<float> dummy(static_cast<size_t>(cfg_.max_chunks_for_inference) * H, 0.0f);
     while (st.fn_state == S2SStream::FnState::ProcessResponse) {
-        if (st.inject_cancelled || st.decoder_global_step >= st.step_limit) {
+        if (st.tool.cancelled() || st.decoder_global_step >= st.step_limit) {
             if (st.decoder_global_step >= st.step_limit)
                 st.steps_exhausted = true;
-            if (st.inject_cancelled)
+            if (st.tool.cancelled())
                 reset_fn_call_state(st);
             break;
         }
         llm_step(st, dummy.data(), cfg_.max_chunks_for_inference, 0);
-        st.audio_chunk_idx = std::min(st.audio_chunk_idx + 1, cfg_.max_chunks_for_inference - 1);
         st.decoder_global_step++;
     }
-    sync_audio_buffer_to_step(st);
-    st.injecting_response = false;
 }
 
 void
 S2SPipeline::maybe_start_fast_paths(S2SStream& st) {
-    if (st.fn_state == S2SStream::FnState::WaitingForRequest && !st.extracting_tool) {
-        st.extracting_tool = true;
-        st.extract_cancelled = false;
-        if (st.fast_path_thread.joinable())
-            st.fast_path_thread.join();
-        st.fast_path_thread = std::thread([this, &st] { fast_extract_tool_tokens(st); });
-    } else if (
-        st.fn_state == S2SStream::FnState::ProcessResponse && !st.fn_response_tokens.empty() &&
-        !st.injecting_response) {
-        st.injecting_response = true;
-        st.inject_cancelled = false;
-        if (st.fast_path_thread.joinable())
-            st.fast_path_thread.join();
-        st.fast_path_thread = std::thread([this, &st] { fast_inject_response_tokens(st); });
-    }
+    if (st.fn_state == S2SStream::FnState::WaitingForRequest)
+        st.tool.start([this, &st] { fast_extract_tool_tokens(st); });
+    else if (st.fn_state == S2SStream::FnState::ProcessResponse && !st.fn_response_tokens.empty())
+        st.tool.start([this, &st] { fast_inject_response_tokens(st); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1673,44 +1641,38 @@ S2SPipeline::process_chunk(
         }
     } total_log{dbg_total, tw0};
     S2SChunkResult out;
-    if (st.steps_exhausted || st.decoder_global_step >= st.step_limit) {
-        out.exhausted = true;
-        return out;
-    }
+    if (st.owner != this || !st.started)
+        throw std::invalid_argument("S2S stream is closed or belongs to a different pipeline");
+    const size_t chunk = static_cast<size_t>(cfg_.steps_per_call) * cfg_.samples_per_chunk;
+    if (!audio || n_samples <= 0 || static_cast<size_t>(n_samples) > chunk)
+        throw std::invalid_argument("S2S expected up to one chunk of audio");
 
-    // Fast-path gate: drop audio, return silence.
-    if (st.extracting_tool || st.injecting_response) {
-        out.audio.assign(
-            static_cast<size_t>(cfg_.steps_per_call) * codec_->samples_per_frame(), 0.0f);
-        return out;
-    }
-    if (st.fast_path_thread.joinable() && st.fn_state != S2SStream::FnState::Idle &&
-        !st.extracting_tool && !st.injecting_response) {
-        st.fast_path_thread.join();
-    }
-
-    st.audio_buffer.insert(st.audio_buffer.end(), audio, audio + n_samples);
-
-    // Tool-response intake accepts a raw JSON object/string or an already
-    // framed response, then normalizes it before tokenizing.
-    if (!function_response.empty()) {
-        const std::string formatted = format_tool_response(function_response);
-        auto body = llm_->text_to_ids(formatted);
-        st.fn_response_tokens.clear();
-        for (auto v : body) st.fn_response_tokens.push_back(v);
-        if (st.fn_state == S2SStream::FnState::WaitingForResponse) {
-            st.fn_state = S2SStream::FnState::ProcessResponse;
-            st.fn_frames_in_state = 0;
+    // Until the worker joins, only the audio window and RNN-T evidence belong to this thread.
+    out.tool_busy = !st.tool.poll();
+    if (!out.tool_busy) {
+        if (st.steps_exhausted || st.decoder_global_step >= st.step_limit) {
+            out.exhausted = true;
+            return out;
+        }
+        if (!function_response.empty() && st.fn_response_tokens.empty() &&
+            (st.fn_state == S2SStream::FnState::WaitingForResponse ||
+             st.fn_state == S2SStream::FnState::SpeakingAck)) {
+            auto body = llm_->text_to_ids(format_tool_response(function_response));
+            st.fn_response_tokens.assign(body.begin(), body.end());
+            out.response_accepted = true;
+            if (st.fn_state == S2SStream::FnState::WaitingForResponse) {
+                st.fn_state = S2SStream::FnState::ProcessResponse;
+                st.fn_frames_in_state = 0;
+            }
         }
     }
-
-    // Realtime gate.
-    const size_t min_samples =
-        static_cast<size_t>(st.decoder_global_step + cfg_.steps_per_call) * cfg_.samples_per_chunk;
-    if (st.audio_buffer.size() < min_samples) {
+    st.audio_buffer.insert(st.audio_buffer.end(), audio, audio + n_samples);
+    st.pending_samples += n_samples;
+    if (st.pending_samples < chunk) {
         out.skipped = true;
         return out;
     }
+    st.pending_samples -= chunk;
 
     // Establish one ingress wave for this request thread. Every native
     // microbatcher below sees the same target and releases as soon as all
@@ -1723,14 +1685,17 @@ S2SPipeline::process_chunk(
     const int cohort_size = ingress_batch_coordinator_->arrive(expected_streams);
     asr::ScopedBatchCohort batch_cohort(cohort_size);
 
-    // Window: last min(min_samples, max) samples, padded UP to one of four
+    // Rolling real audio window padded UP to one of four
     // fixed buckets (1.0 / 2.0 / 3.5 / 5.6 s) so the perception Sessions see
     // at most 4 input shapes — without this every chunk is a fresh shape and
     // each step pays a full graph rebuild + warmup (multi-second stalls).
     // Mirrors PerceptionGGMLAdapter's S2S_AUDIO_BUCKETS behavior.
     const size_t max_samples =
         static_cast<size_t>(cfg_.max_chunks_for_inference) * cfg_.samples_per_chunk;
-    const size_t window = std::min(min_samples, max_samples);
+    const size_t window = std::min(st.audio_buffer.size() - st.pending_samples, max_samples);
+    const size_t discard = st.audio_buffer.size() - st.pending_samples - window;
+    if (discard)
+        st.audio_buffer.erase(st.audio_buffer.begin(), st.audio_buffer.begin() + discard);
     static const size_t kBuckets[] = {16000, 32000, 56000, 89600};
     size_t bucket = kBuckets[3];
     for (size_t b : kBuckets)
@@ -1739,12 +1704,10 @@ S2SPipeline::process_chunk(
             break;
         }
     std::vector<float> padded(bucket, 0.0f);
-    std::memcpy(
-        padded.data(), st.audio_buffer.data() + (st.audio_buffer.size() - window),
-        window * sizeof(float));
+    std::memcpy(padded.data(), st.audio_buffer.data(), window * sizeof(float));
 
     // Perception over the bucketed window. Frames produced for the zero
-    // padding are sliced off so audio_chunk_idx indexing matches the real
+    // padding are sliced off so indexing matches the real
     // audio (mirrors the adapter's output slice).
     std::vector<float> encoded, asr_emb;
     int n_frames = 0;
@@ -1772,6 +1735,18 @@ S2SPipeline::process_chunk(
         return out;
     }
 
+    if (out.tool_busy) {
+        for (int step = 0; step < cfg_.steps_per_call; ++step) {
+            rnnt_eou_step(st, asr_emb.data(), n_frames, step);
+            rnnt_display_step(st, asr_emb.data(), n_frames, step, false);
+        }
+        out.asr_text = std::move(st.rnnt_display_pending_text);
+        st.rnnt_display_pending_text.clear();
+        out.audio.assign(
+            static_cast<size_t>(cfg_.steps_per_call) * codec_->samples_per_frame(), 0.0f);
+        return out;
+    }
+
     // Ordering: LLM -> RNN-T EOU evidence -> turn-token correction -> RNN-T
     // transcript display -> TTS. In particular, TTS must
     // see a BOS/EOS injected by RNN-T in this same 80 ms frame.
@@ -1791,12 +1766,12 @@ S2SPipeline::process_chunk(
         t0 = clk::now();
         rnnt_eou_step(st, asr_emb.data(), n_frames, step);
         apply_rnnt_turn_taking(st);
-        rnnt_display_step(st, asr_emb.data(), n_frames, step);
+        rnnt_display_step(
+            st, asr_emb.data(), n_frames, step, st.text_tokens[st.decoder_global_step] == bos_id_);
         t_rnnt += ms_since(t0);
         t0 = clk::now();
         tts_step(st);
         t_tts += ms_since(t0);
-        st.audio_chunk_idx = std::min(st.audio_chunk_idx + 1, cfg_.max_chunks_for_inference - 1);
         st.decoder_global_step++;
         completed_steps++;
         if (st.decoder_global_step >= st.step_limit) {
@@ -1812,6 +1787,8 @@ S2SPipeline::process_chunk(
             stderr, "[s2s-timing] step=%d llm=%.1f tts=%.1f rnnt=%.1f codec+dec=%.1f\n",
             st.decoder_global_step, t_llm, t_tts, t_rnnt, ms_since(t_dec0));
     }
+    out.awaiting_response = st.fn_state == S2SStream::FnState::WaitingForResponse ||
+                            st.fn_state == S2SStream::FnState::SpeakingAck;
     out.exhausted = st.steps_exhausted;
     if (!out.exhausted)
         maybe_start_fast_paths(st);

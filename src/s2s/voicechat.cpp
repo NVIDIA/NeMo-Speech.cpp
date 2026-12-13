@@ -55,8 +55,8 @@ voicechat_config_from_model_dir(const std::string& model_dir, int gpu, int max_s
     return config;
 }
 
-struct VoiceChat::Impl {
-    explicit Impl(VoiceChatConfig value) : voicechat_config(std::move(value)) {
+struct VoiceChatRuntime {
+    explicit VoiceChatRuntime(VoiceChatConfig value) : voicechat_config(std::move(value)) {
         configure_llama_logging(voicechat_config.verbose);
         ggml_runtime::keep_cuda_graphs_resident();
         ggml_runtime::Params params;
@@ -74,13 +74,16 @@ struct VoiceChat::Impl {
     std::once_flag warmup_once;
 };
 
-VoiceChat::VoiceChat(VoiceChatConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
+VoiceChat::VoiceChat(VoiceChatConfig config)
+    : impl_(std::make_shared<VoiceChatRuntime>(std::move(config))) {}
 
 VoiceChat::~VoiceChat() = default;
 
 std::unique_ptr<S2SStream>
 VoiceChat::create_stream() {
-    return impl_->pipeline->create_stream(impl_->next_stream_id.fetch_add(1));
+    auto stream = impl_->pipeline->create_stream(impl_->next_stream_id.fetch_add(1));
+    stream->runtime = impl_;
+    return stream;
 }
 
 int
