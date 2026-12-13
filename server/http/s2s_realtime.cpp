@@ -10,10 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "http_server.h"
 #include "json.h"
 #include "s2s/voicechat.h"
+#include "s2s_session.h"
 
 namespace nemo_speech::http {
 namespace {
@@ -143,9 +145,7 @@ encode_base64(const uint8_t* data, size_t size) {
 }
 
 std::vector<float>
-decode_pcm16(const std::string& bytes) {
-    if ((bytes.size() & 1u) != 0)
-        throw std::invalid_argument("PCM16 audio must contain complete samples");
+decode_pcm16(std::string_view bytes) {
     std::vector<float> samples(bytes.size() / 2);
     for (size_t i = 0; i < samples.size(); ++i) {
         const uint16_t bits = static_cast<uint8_t>(bytes[i * 2]) |
@@ -267,16 +267,6 @@ class RealtimeSession {
           input_resampler_(kDefaultClientRate, voicechat_->input_sample_rate()),
           output_resampler_(voicechat_->output_sample_rate(), kOutputRate) {}
 
-    ~RealtimeSession() {
-        if (stream_) {
-            try {
-                voicechat_->end_stream(*stream_);
-            }
-            catch (...) {
-            }
-        }
-    }
-
     bool start() {
         Value event(Value::Object{});
         event["type"] = "session.created";
@@ -339,14 +329,10 @@ class RealtimeSession {
         send(std::move(event));
     }
 
-    bool duration_exceeded() const {
-        return config_.realtime_s2s_max_session_seconds > 0 &&
-               input_samples_received_ >
-                   static_cast<uint64_t>(config_.realtime_s2s_max_session_seconds) * input_rate_;
-    }
+    bool duration_exceeded() const { return duration_exceeded_ || exhausted_; }
 
     void finish(bool graceful) {
-        if (graceful && chunks_received_ > 0) {
+        if (graceful && !exhausted_ && chunks_received_ > 0) {
             std::vector<float> flushed;
             input_resampler_.finish(&flushed);
             append_model_samples(flushed);
@@ -391,10 +377,11 @@ class RealtimeSession {
     void ensure_stream() {
         if (stream_)
             return;
-        stream_ = voicechat_->create_stream();
+        auto stream = voicechat_->create_stream();
         const std::string prompt = build_prompt(instructions_, tools_);
         if (!prompt.empty())
-            voicechat_->prefill_system_prompt(*stream_, prompt);
+            voicechat_->prefill_system_prompt(*stream, prompt);
+        stream_ = std::move(stream);
         prompt_applied_ = true;
     }
 
@@ -437,6 +424,8 @@ class RealtimeSession {
             emit_error("Instructions too long (max 32000 characters)", "instructions_too_long");
             return;
         }
+        // Check the tokenized, formatted prompt before releasing the current stream.
+        const int steps = voicechat_->prompt_step_limit(prompt);
         const bool prompt_changed = prompt != build_prompt(instructions_, tools_);
         if (requested_input_rate != input_rate_) {
             input_rate_ = requested_input_rate;
@@ -464,6 +453,12 @@ class RealtimeSession {
         effective["audio"] = std::move(audio);
         effective["instructions"] = instructions_;
         effective["tools"] = tools_;
+        const double seconds = static_cast<double>(steps) * voicechat_->config().samples_per_chunk /
+                               voicechat_->input_sample_rate();
+        effective["max_audio_duration_s"] =
+            config_.realtime_s2s_max_session_seconds > 0
+                ? std::min(seconds, static_cast<double>(config_.realtime_s2s_max_session_seconds))
+                : seconds;
         Value response(Value::Object{});
         response["type"] = "session.updated";
         response["session"] = std::move(effective);
@@ -479,9 +474,12 @@ class RealtimeSession {
         } else if (format.is_object()) {
             pcm = format.string_or("type").find("pcm") != std::string::npos;
             if (const Value* requested_rate = format.find("rate")) {
-                if (!requested_rate->is_number() ||
+                if (!requested_rate->is_number() || !std::isfinite(requested_rate->number()) ||
+                    requested_rate->number() < kMinInputRate ||
+                    requested_rate->number() > kMaxInputRate ||
                     requested_rate->number() != std::floor(requested_rate->number()))
-                    throw std::invalid_argument("audio sample rate must be an integer");
+                    throw std::invalid_argument(
+                        "audio sample rate must be an integer from 16000 to 48000 Hz");
                 rate = static_cast<int>(requested_rate->number());
             }
         }
@@ -500,8 +498,19 @@ class RealtimeSession {
         if (bytes.size() >
             config_.max_upload_bytes - std::min(audio_bytes_received_, config_.max_upload_bytes))
             throw std::invalid_argument("realtime audio exceeds the configured upload limit");
-        const auto input = decode_pcm16(bytes);
-        audio_bytes_received_ += bytes.size();
+        if ((bytes.size() & 1u) != 0)
+            throw std::invalid_argument("PCM16 audio must contain complete samples");
+        const uint64_t limit =
+            config_.realtime_s2s_max_session_seconds > 0
+                ? static_cast<uint64_t>(config_.realtime_s2s_max_session_seconds) * input_rate_
+                : std::numeric_limits<uint64_t>::max();
+        const size_t accepted =
+            accepted_audio_samples(input_samples_received_, bytes.size() / 2, limit);
+        duration_exceeded_ = accepted < bytes.size() / 2;
+        if (!accepted)
+            return;
+        const auto input = decode_pcm16(std::string_view(bytes).substr(0, accepted * 2));
+        audio_bytes_received_ += accepted * 2;
         input_samples_received_ += input.size();
         ++chunks_received_;
         std::vector<float> converted;
@@ -520,13 +529,13 @@ class RealtimeSession {
     void drain_model_input(bool pad_residual) {
         const size_t step = static_cast<size_t>(voicechat_->samples_per_step());
         size_t offset = 0;
-        while (model_input_.size() - offset >= step) {
+        while (!exhausted_ && model_input_.size() - offset >= step) {
             process_step(model_input_.data() + offset);
             offset += step;
         }
         if (offset != 0)
             model_input_.erase(model_input_.begin(), model_input_.begin() + offset);
-        if (pad_residual && !model_input_.empty()) {
+        if (!exhausted_ && pad_residual && !model_input_.empty()) {
             model_input_.resize(step, 0.0f);
             process_step(model_input_.data());
             model_input_.clear();
@@ -535,14 +544,17 @@ class RealtimeSession {
 
     void process_step(const float* audio) {
         ensure_stream();
-        std::string function_response;
-        if (!function_responses_.empty()) {
-            function_response = std::move(function_responses_.front());
-            function_responses_.pop_front();
-        }
         const auto result = voicechat_->process_chunk(
-            *stream_, audio, voicechat_->samples_per_step(), function_response);
-        ++inferences_;
+            *stream_, audio, voicechat_->samples_per_step(), tool_calls_.response());
+        tool_calls_.complete_step(
+            result.response_accepted, result.awaiting_response, result.tool_busy || result.skipped);
+        exhausted_ = result.exhausted;
+        if (result.tool_busy)
+            ++tool_busy_steps_;
+        else if (result.skipped)
+            ++chunks_dropped_;
+        else if (!result.exhausted || !result.audio.empty())
+            ++inferences_;
         if (!result.audio.empty()) {
             ensure_response_created();
             std::vector<float> converted;
@@ -736,6 +748,10 @@ class RealtimeSession {
             calls.push_back(std::move(parsed));
         else
             return;
+        if (calls.size() > config_.realtime_s2s_max_pending_function_responses) {
+            emit_error("Too many pending function responses", "function_response_limit_exceeded");
+            return;
+        }
         const std::string tool_response_id = id("response");
         int output_index = 0;
         for (const auto& call : calls) {
@@ -746,7 +762,9 @@ class RealtimeSession {
             event["response_id"] = tool_response_id;
             event["item_id"] = id("item");
             event["output_index"] = output_index++;
-            event["call_id"] = id("call");
+            const auto call_id = id("call");
+            tool_calls_.expect(call_id);
+            event["call_id"] = call_id;
             event["name"] = call.string_or("name");
             const Value* arguments = call.find("arguments");
             if (!arguments)
@@ -764,17 +782,10 @@ class RealtimeSession {
             emit_error("Tools are not set for this session", "tools_not_set");
             return;
         }
-        if (function_responses_.size() >= config_.realtime_s2s_max_pending_function_responses) {
-            emit_error("Too many pending function responses", "function_response_limit_exceeded");
-            return;
-        }
         const Value* output = item->find("output");
         if (!output)
-            function_responses_.emplace_back();
-        else if (output->is_string())
-            function_responses_.push_back(output->string());
-        else
-            function_responses_.push_back(output->dump());
+            throw std::invalid_argument("function_call_output requires an output");
+        tool_calls_.reply(item->string_or("call_id"), *output);
     }
 
     void emit_response_done() {
@@ -838,7 +849,8 @@ class RealtimeSession {
         Value stats(Value::Object{});
         stats["chunks_received"] = static_cast<double>(chunks_received_);
         stats["chunks_sent"] = static_cast<double>(chunks_sent_);
-        stats["chunks_dropped"] = 0;
+        stats["chunks_dropped"] = static_cast<double>(chunks_dropped_);
+        stats["tool_busy_steps"] = static_cast<double>(tool_busy_steps_);
         stats["triton_inferences"] = static_cast<double>(inferences_);
         const double seconds =
             static_cast<double>(input_samples_received_) / static_cast<double>(input_rate_);
@@ -859,7 +871,11 @@ class RealtimeSession {
     bool prompt_applied_ = false;
     Value tools_ = Value::Array{};
     std::string instructions_ = kDefaultInstructions;
-    std::deque<std::string> function_responses_;
+    PendingToolCalls tool_calls_;
+    bool duration_exceeded_ = false;
+    bool exhausted_ = false;
+    uint64_t chunks_dropped_ = 0;
+    uint64_t tool_busy_steps_ = 0;
     std::vector<float> model_input_;
     std::vector<float> output_buffer_;
     bool response_active_ = false;
@@ -927,6 +943,7 @@ handle_s2s_realtime(
             if (session.duration_exceeded()) {
                 session.emit_error(
                     "Session duration limit reached", "session_timeout", "invalid_request_error");
+                graceful_close = true;
                 break;
             }
         }

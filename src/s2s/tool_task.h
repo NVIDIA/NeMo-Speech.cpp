@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace nemo_speech::s2s {
@@ -31,8 +33,19 @@ class ToolTask {
     bool cancelled() const { return cancelled_.load(); }
 
     void join() {
-        if (task_.valid())
-            task_.get();  // Includes worker exceptions, delivered on the session thread.
+        if (!task_.valid())
+            return;
+        try {
+            task_.get();
+        }
+        catch (const std::exception& error) {
+            // A failed worker may have partially advanced its decoder. End the
+            // session even if a dependency reported invalid_argument.
+            throw std::runtime_error(std::string("VoiceChat tool decode failed: ") + error.what());
+        }
+        catch (...) {
+            throw std::runtime_error("VoiceChat tool decode failed");
+        }
     }
 
     void stop() {

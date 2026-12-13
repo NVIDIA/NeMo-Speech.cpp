@@ -152,5 +152,14 @@ named tool and send its result on the same socket:
 }
 ```
 
+Return exactly one output per `call_id`. If a request contains several calls,
+results may arrive in any order. The server waits for all of them and submits
+one group in request order on the next available audio step. Unknown, expired
+or repeated IDs produce an error. Keep streaming audio during tool execution
+so the server can detect interruptions. The `session.end` counter
+`tool_busy_steps` counts 160 ms audio steps processed by speech recognition
+while the tool worker owned the decoder. Those steps emit silence and are
+excluded from `triton_inferences`, which counts full model steps.
+
 See the [realtime API reference](../api.md#voicechat-websocket-v1realtime-and-realtime)
 for the complete server contract.

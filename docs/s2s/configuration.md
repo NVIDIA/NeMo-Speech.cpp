@@ -46,6 +46,13 @@ enough workers for the configured VoiceChat stream ceiling. An explicitly set
 `http.threads` value remains authoritative; it should be at least the intended
 number of simultaneous WebSocket sessions.
 
+EarTTS reserves a pair of sequences for the shared voice prompt and a pair
+per conversation. With the current backend limit of 256 sequences,
+`s2s.max_streams`, `--s2s-max-streams` and `S2S_MAX_STREAMS` accept 1 through
+127. Memory can impose a lower limit. The environment override applies before
+automatic HTTP worker sizing. Both backbones use the same single device as
+perception, including CPU mode.
+
 ## Realtime WebSocket settings
 
 These settings apply to `nemo-speech serve`:
@@ -55,6 +62,14 @@ These settings apply to `nemo-speech serve`:
 | `s2s.max_session_seconds` | `300` | Maximum cumulative input-audio duration per session |
 | `s2s.max_pending_function_responses` | `64` | Maximum queued tool responses per session |
 | `s2s.output_text_events` | `false` | Also emit legacy `response.output_text.*` events |
+
+The server validates the tokenized prompt, including both copies and their
+start and end markers. `session.updated.session.max_audio_duration_s` reports
+the initial upper bound after accounting for the prompt, EarTTS capacity
+and the configured duration limit. Accelerated tool decoding also consumes
+LLM positions and can shorten a session. If a packet crosses the configured
+duration, the server processes only the samples up to that limit, emits
+`session_timeout` and closes the session.
 
 The listener's `http.api-key`, upload limit, read timeout, write timeout, and
 TLS settings apply to VoiceChat sockets. Never put the configured, long-lived

@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "s2s/voicechat.h"
+#include "s2s_session.h"
 
 using namespace nemo_speech::s2s;
 
@@ -81,6 +82,39 @@ check_configuration() {
 }
 
 void
+check_transport() {
+    using nemo_speech::http::accepted_audio_samples;
+    using nemo_speech::http::PendingToolCalls;
+    PendingToolCalls calls;
+    calls.expect("a");
+    calls.expect("b");
+    invalid([&] { calls.reply("unknown", 0); });
+    calls.reply("b", "plain text");
+    invalid([&] { calls.reply("b", "duplicate"); });
+    require(calls.response().empty(), "partial reply group delivered");
+    calls.reply("a", R"({"id":1})");
+    const char* expected = R"(<TOOL_RESPONSE>[{"id":1},"plain text"]</TOOL_RESPONSE>)";
+    require(calls.response() == expected, "outputs lost their request ordering");
+    calls.complete_step(false, false, true);  // parallel inference
+    calls.complete_step(false, true, false);  // ack still pending
+    require(calls.response() == expected, "dropped replies before acknowledgement");
+    calls.complete_step(true, false, false);
+    require(calls.response().empty(), "reply delivered twice");
+    invalid([&] { calls.reply("a", 0); });
+    calls.expect("c");
+    calls.complete_step(false, false, false);  // request expired
+    invalid([&] { calls.reply("c", 0); });
+
+    for (size_t packet : {1, 2560, 16000, 40000}) {
+        uint64_t accepted = 0;
+        for (size_t i = 0; i < 32000; i += packet)
+            accepted += accepted_audio_samples(accepted, packet, 16000);
+        require(accepted == 16000, "duration depended on packet size");
+    }
+    require(accepted_audio_samples(16001, SIZE_MAX, 16000) == 0, "duration overflow");
+}
+
+void
 check_worker() {
     ToolTask worker;
     std::promise<void> entered;
@@ -93,7 +127,14 @@ check_worker() {
     ready.wait();
     require(!worker.poll(), "busy worker reported complete");
     worker.cancel();
-    invalid([&] { worker.join(); });
+    bool failed = false;
+    try {
+        worker.join();
+    }
+    catch (const std::runtime_error& error) {
+        failed = std::string(error.what()).find("fake decode failure") != std::string::npos;
+    }
+    require(failed, "worker exception did not reach the session");
     require(worker.poll(), "failed worker left busy flag set");
     worker.start([&] { require(!worker.cancelled(), "stale cancellation"); });
     worker.join();
@@ -137,6 +178,7 @@ main(int argc, char** argv) {
     try {
         check_configuration();
         check_worker();
+        check_transport();
         if (argc > 1)
             check_model(argv[1]);
         std::cout << "VoiceChat checks passed\n";
