@@ -33,10 +33,14 @@ class PendingToolCalls {
     std::string response() const {
         if (calls_.empty())
             return {};
-        json::Value::Array outputs;
+        if (std::any_of(calls_.begin(), calls_.end(), [](const Call& c) { return !c.output; }))
+            return {};
+        std::string outputs = "<TOOL_RESPONSE>[";
+        bool first = true;
         for (const auto& call : calls_) {
-            if (!call.output)
-                return {};
+            if (!first)
+                outputs += ',';
+            first = false;
             // OpenAI clients typically return JSON-encoded strings. Leave
             // non-JSON strings intact as a single tool result.
             if (call.output->is_string()) {
@@ -44,15 +48,17 @@ class PendingToolCalls {
                 if (calls_.size() == 1 && text.rfind("<TOOL_RESPONSE>", 0) == 0)
                     return text;
                 try {
-                    outputs.push_back(json::Value::parse(text));
+                    // Validate without re-encoding integer IDs through a double.
+                    (void)json::Value::parse(text);
+                    outputs += text;
                     continue;
                 }
                 catch (const std::runtime_error&) {
                 }
             }
-            outputs.push_back(*call.output);
+            outputs += call.output->dump();
         }
-        return "<TOOL_RESPONSE>" + json::Value(std::move(outputs)).dump() + "</TOOL_RESPONSE>";
+        return outputs + "]</TOOL_RESPONSE>";
     }
 
     void complete_step(bool accepted, bool awaiting, bool busy) {

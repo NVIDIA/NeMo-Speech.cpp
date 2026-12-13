@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -453,12 +452,8 @@ class RealtimeSession {
         effective["audio"] = std::move(audio);
         effective["instructions"] = instructions_;
         effective["tools"] = tools_;
-        const double seconds = static_cast<double>(steps) * voicechat_->config().samples_per_chunk /
-                               voicechat_->input_sample_rate();
-        effective["max_audio_duration_s"] =
-            config_.realtime_s2s_max_session_seconds > 0
-                ? std::min(seconds, static_cast<double>(config_.realtime_s2s_max_session_seconds))
-                : seconds;
+        prompt_steps_ = steps;
+        effective["max_audio_duration_s"] = static_cast<double>(max_input_samples()) / input_rate_;
         Value response(Value::Object{});
         response["type"] = "session.updated";
         response["session"] = std::move(effective);
@@ -492,6 +487,18 @@ class RealtimeSession {
         return rate;
     }
 
+    uint64_t max_input_samples() const {
+        const auto& cfg = voicechat_->config();
+        const int steps = prompt_steps_ > 0 ? prompt_steps_ : cfg.max_steps;
+        const uint64_t capacity = static_cast<uint64_t>(steps) * cfg.samples_per_chunk *
+                                  input_rate_ / voicechat_->input_sample_rate();
+        if (config_.realtime_s2s_max_session_seconds <= 0)
+            return capacity;
+        return std::min(
+            capacity,
+            static_cast<uint64_t>(config_.realtime_s2s_max_session_seconds) * input_rate_);
+    }
+
     void append_audio(const std::string& bytes) {
         if (bytes.empty())
             return;
@@ -500,12 +507,8 @@ class RealtimeSession {
             throw std::invalid_argument("realtime audio exceeds the configured upload limit");
         if ((bytes.size() & 1u) != 0)
             throw std::invalid_argument("PCM16 audio must contain complete samples");
-        const uint64_t limit =
-            config_.realtime_s2s_max_session_seconds > 0
-                ? static_cast<uint64_t>(config_.realtime_s2s_max_session_seconds) * input_rate_
-                : std::numeric_limits<uint64_t>::max();
         const size_t accepted =
-            accepted_audio_samples(input_samples_received_, bytes.size() / 2, limit);
+            accepted_audio_samples(input_samples_received_, bytes.size() / 2, max_input_samples());
         duration_exceeded_ = accepted < bytes.size() / 2;
         if (!accepted)
             return;
@@ -535,6 +538,10 @@ class RealtimeSession {
         }
         if (offset != 0)
             model_input_.erase(model_input_.begin(), model_input_.begin() + offset);
+        if (exhausted_ && !model_input_.empty()) {
+            chunks_dropped_ += (model_input_.size() + step - 1) / step;
+            model_input_.clear();
+        }
         if (!exhausted_ && pad_residual && !model_input_.empty()) {
             model_input_.resize(step, 0.0f);
             process_step(model_input_.data());
@@ -553,7 +560,7 @@ class RealtimeSession {
             ++tool_busy_steps_;
         else if (result.skipped)
             ++chunks_dropped_;
-        else if (!result.exhausted || !result.audio.empty())
+        else
             ++inferences_;
         if (!result.audio.empty()) {
             ensure_response_created();
@@ -872,6 +879,7 @@ class RealtimeSession {
     Value tools_ = Value::Array{};
     std::string instructions_ = kDefaultInstructions;
     PendingToolCalls tool_calls_;
+    int prompt_steps_ = 0;
     bool duration_exceeded_ = false;
     bool exhausted_ = false;
     uint64_t chunks_dropped_ = 0;

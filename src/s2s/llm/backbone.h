@@ -82,8 +82,8 @@ class LLMBackbone {
     int n_seq_max_ = 1;
 
     std::unordered_map<int64_t, int> ext_to_slot_;
-    std::unordered_map<int, llama_pos> slot_pos_;  // next position per slot
-    std::vector<int> slot_pool_;                   // descending: pop hands out slot 0 first
+    std::vector<llama_pos> slot_pos_;  // next position per slot
+    std::vector<int> slot_pool_;       // descending: pop hands out slot 0 first
     std::mutex mu_;
 };
 

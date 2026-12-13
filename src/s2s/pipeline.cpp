@@ -532,8 +532,7 @@ S2SStream::~S2SStream() {
     }
 }
 
-S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
-    : cfg_(cfg), bm_(&bm) {
+S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg) : cfg_(cfg) {
     auto env_int = [](const char* name, int current) {
         const char* value = std::getenv(name);
         return value ? std::atoi(value) : current;
@@ -587,8 +586,9 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
         env_bool("S2S_INFERENCE_FORCE_SPEECH_SILENCE_ON_PAD", cfg_.tts_force_silence_on_pad);
     cfg_.tts_pad_tail_ratio = env_float("S2S_TTS_PAD_TAIL_RATIO", cfg_.tts_pad_tail_ratio);
     validate_stream_count(cfg_.max_streams);
-    if (cfg_.max_steps <= 0 || cfg_.samples_per_chunk != 1280 || cfg_.steps_per_call != 2 ||
-        cfg_.max_chunks_for_inference < cfg_.steps_per_call || cfg_.max_chunks_for_inference > 70)
+    if (cfg_.max_steps < cfg_.steps_per_call || cfg_.samples_per_chunk != 1280 ||
+        cfg_.steps_per_call != 2 || cfg_.max_chunks_for_inference < cfg_.steps_per_call ||
+        cfg_.max_chunks_for_inference > 70)
         throw std::invalid_argument("S2SPipeline: unsupported streaming geometry");
 
     batching_cfg_.enabled = cfg_.max_streams > 1;
@@ -726,7 +726,7 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
         tts_->initialize_prompt_template(
             cond.data(), uncond.data(), T, h_cond.data(), h_uncond.data());
         cfg_.max_steps = std::min(cfg_.max_steps, tts_->step_capacity());
-        if (cfg_.max_steps <= 0)
+        if (cfg_.max_steps < cfg_.steps_per_call)
             throw std::runtime_error("S2SPipeline: EarTTS prompt exhausts the position budget");
         tts_initial_codes_.resize(tts_sampler_->config().num_quantizers);
         tts_sampler_->sample(
@@ -1648,10 +1648,17 @@ S2SPipeline::process_chunk(
         throw std::invalid_argument("S2S expected up to one chunk of audio");
 
     // Until the worker joins, only the audio window and RNN-T evidence belong to this thread.
-    out.tool_busy = !st.tool.poll();
+    try {
+        out.tool_busy = !st.tool.poll();
+    }
+    catch (...) {
+        end_stream(st);
+        throw;
+    }
     if (!out.tool_busy) {
         if (st.steps_exhausted || st.decoder_global_step >= st.step_limit) {
             out.exhausted = true;
+            out.skipped = true;
             return out;
         }
         if (!function_response.empty() && st.fn_response_tokens.empty() &&
@@ -1694,7 +1701,8 @@ S2SPipeline::process_chunk(
         static_cast<size_t>(cfg_.max_chunks_for_inference) * cfg_.samples_per_chunk;
     const size_t window = std::min(st.audio_buffer.size() - st.pending_samples, max_samples);
     const size_t discard = st.audio_buffer.size() - st.pending_samples - window;
-    if (discard)
+    // Compact once per window instead of moving up to 5.6 s of audio every chunk.
+    if (discard >= max_samples)
         st.audio_buffer.erase(st.audio_buffer.begin(), st.audio_buffer.begin() + discard);
     static const size_t kBuckets[] = {16000, 32000, 56000, 89600};
     size_t bucket = kBuckets[3];
@@ -1704,7 +1712,8 @@ S2SPipeline::process_chunk(
             break;
         }
     std::vector<float> padded(bucket, 0.0f);
-    std::memcpy(padded.data(), st.audio_buffer.data(), window * sizeof(float));
+    const auto offset = st.audio_buffer.size() - st.pending_samples - window;
+    std::memcpy(padded.data(), st.audio_buffer.data() + offset, window * sizeof(float));
 
     // Perception over the bucketed window. Frames produced for the zero
     // padding are sliced off so indexing matches the real

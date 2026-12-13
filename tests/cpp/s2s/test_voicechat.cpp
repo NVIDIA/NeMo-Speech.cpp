@@ -101,6 +101,12 @@ check_transport() {
     calls.complete_step(true, false, false);
     require(calls.response().empty(), "reply delivered twice");
     invalid([&] { calls.reply("a", 0); });
+    calls.expect("numeric");
+    calls.reply("numeric", "9007199254740993");
+    require(
+        calls.response() == "<TOOL_RESPONSE>[9007199254740993]</TOOL_RESPONSE>",
+        "tool identifier lost precision");
+    calls.complete_step(true, false, false);
     calls.expect("c");
     calls.complete_step(false, false, false);  // request expired
     invalid([&] { calls.reply("c", 0); });

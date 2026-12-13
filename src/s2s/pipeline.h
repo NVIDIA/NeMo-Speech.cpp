@@ -252,7 +252,6 @@ class S2SPipeline {
 
     S2SPipelineConfig cfg_;
     asr::BatchingConfig batching_cfg_;
-    ggml_runtime::BackendManager* bm_;
 
     std::unique_ptr<S2SPerception> perception_;
     std::unique_ptr<LLMBackbone> llm_;

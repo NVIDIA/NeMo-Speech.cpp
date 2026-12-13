@@ -15,6 +15,10 @@ namespace nemo_speech::s2s {
 LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams, ggml_backend_dev_t device) {
     validate_stream_count(max_streams);
     n_seq_max_ = max_streams;
+    slot_pos_.assign(n_seq_max_, 0);
+    slot_pool_.reserve(n_seq_max_);
+    for (int slot = n_seq_max_ - 1; slot >= 0; --slot) slot_pool_.push_back(slot);
+
     model_ = load_backbone(gguf_path, device);
     if (!model_) {
         throw std::runtime_error("LLMBackbone: failed to load model from " + gguf_path);
@@ -34,7 +38,9 @@ LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams, ggml_bac
     cp.embeddings = true;
 
     ctx_ = llama_init_from_model(model_, cp);
-    if (!ctx_) {
+    if (!ctx_ || !llama_get_memory(ctx_)) {
+        if (ctx_)
+            llama_free(ctx_);
         llama_model_free(model_);
         model_ = nullptr;
         throw std::runtime_error("LLMBackbone: failed to create llama context");
@@ -42,9 +48,6 @@ LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams, ggml_bac
     llama_set_embeddings(ctx_, true);
 
     batch_ = llama_batch_init(kMaxBatchTokens, n_embd_, 1);
-
-    slot_pool_.reserve(n_seq_max_);
-    for (int slot = n_seq_max_ - 1; slot >= 0; --slot) slot_pool_.push_back(slot);
 }
 
 LLMBackbone::~LLMBackbone() {
@@ -74,7 +77,7 @@ void
 LLMBackbone::prefill(int64_t ext_seq_id, const float* embeds, int n_tokens) {
     std::lock_guard<std::mutex> lock(mu_);
     const int slot = map_slot(ext_seq_id);
-    llama_pos pos = slot_pos_.count(slot) ? slot_pos_[slot] : 0;
+    llama_pos pos = slot_pos_[slot];
 
     if (n_tokens <= 0 || n_tokens > kPositionsPerSequence - pos)
         throw std::invalid_argument("LLMBackbone: prompt exceeds context capacity");
@@ -135,7 +138,7 @@ LLMBackbone::step_batch(
             batch_.embd + static_cast<size_t>(row) * n_embd_,
             embeds + static_cast<size_t>(input) * n_embd_,
             static_cast<size_t>(n_embd_) * sizeof(float));
-        batch_.pos[row] = slot_pos_.count(slot) ? slot_pos_[slot] : 0;
+        batch_.pos[row] = slot_pos_[slot];
         if (batch_.pos[row] >= kPositionsPerSequence)
             throw std::runtime_error("LLMBackbone: context exhausted");
         batch_.n_seq_id[row] = 1;
@@ -178,7 +181,7 @@ LLMBackbone::cleanup(int64_t ext_seq_id) {
         throw std::runtime_error("LLMBackbone: llama_get_memory returned null");
     llama_memory_seq_rm(mem, slot, -1, -1);
 
-    slot_pos_.erase(slot);
+    slot_pos_[slot] = 0;
     slot_pool_.push_back(slot);
 }
 

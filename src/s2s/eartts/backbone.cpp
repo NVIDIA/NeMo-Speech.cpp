@@ -14,6 +14,12 @@ namespace nemo_speech::s2s {
 EarTTSBackbone::EarTTSBackbone(
     const std::string& gguf_path, int max_streams, ggml_backend_dev_t device) {
     validate_stream_count(max_streams);
+    // Two reserved template rows plus cond+uncond for every live stream.
+    n_seq_max_ = 2 * (max_streams + 1);
+    slot_pos_.assign(n_seq_max_, 0);
+    slot_pool_.reserve(n_seq_max_ - 2);
+    for (int i = 2; i < n_seq_max_; i++) slot_pool_.push_back(i);
+
     model_ = load_backbone(gguf_path, device);
     if (!model_) {
         throw std::runtime_error("EarTTSBackbone: failed to load model from " + gguf_path);
@@ -28,8 +34,6 @@ EarTTSBackbone::EarTTSBackbone(
     }
 
     n_embd_ = llama_model_n_embd(model_);
-    // Two reserved template rows plus cond+uncond for every live stream.
-    n_seq_max_ = 2 * (max_streams + 1);
 
     llama_context_params cp = llama_context_default_params();
     // n_ctx is the TOTAL KV pool shared by all sequences: 4500 positions each.
@@ -40,7 +44,9 @@ EarTTSBackbone::EarTTSBackbone(
     cp.embeddings = true;
 
     ctx_ = llama_init_from_model(model_, cp);
-    if (!ctx_) {
+    if (!ctx_ || !llama_get_memory(ctx_)) {
+        if (ctx_)
+            llama_free(ctx_);
         llama_model_free(model_);
         model_ = nullptr;
         throw std::runtime_error("EarTTSBackbone: failed to create llama context");
@@ -48,10 +54,6 @@ EarTTSBackbone::EarTTSBackbone(
     llama_set_embeddings(ctx_, true);
 
     batch_ = llama_batch_init(kMaxBatchTokens, n_embd_, 1);
-
-    slot_pos_.assign(n_seq_max_, 0);
-    slot_pool_.reserve(n_seq_max_ - 2);
-    for (int i = 2; i < n_seq_max_; i++) slot_pool_.push_back(i);
 }
 
 EarTTSBackbone::~EarTTSBackbone() {
