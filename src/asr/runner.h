@@ -182,8 +182,8 @@ class BufferedStreamRunner final : public AsrRunner {
     void observe_vad_until(size_t end);
 
     // Optional Silero VAD (per-stream; null unless masking or VAD-driven
-    // endpointing needs it). Owns the speech/silence timeline; observed once
-    // per step and shared by the masker + endpointer (no double inference).
+    // endpointing needs it). The masker and endpointer share its timeline,
+    // advanced to each logical window end independently of input packets.
     std::unique_ptr<SileroVad> vad_;
     // Optional masker (null unless mask_enable). Borrows vad_; masks silence
     // mel frames in raw log-mel space before normalize + the encoder.

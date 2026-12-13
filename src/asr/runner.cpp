@@ -487,9 +487,10 @@ BufferedStreamRunner::finalize() {
         update.new_token_ids.insert(
             update.new_token_ids.end(), tail.new_token_ids.begin(), tail.new_token_ids.end());
         emit_start_ = audio_end;
-    } else if (head_) {
-        // No tail window (stream ended exactly on a chunk boundary): the head
-        // still needs its finalize (beam decoders commit the in-flight words).
+    }
+    // Commit the trailing word exactly once, even when the tail produces
+    // no complete mel frames or no encoder frames after left-context skip.
+    if (head_) {
         head_->finalize();
         const std::string ft = head_->final_transcript();
         if (!ft.empty())
@@ -497,8 +498,6 @@ BufferedStreamRunner::finalize() {
     }
 
     finalized_ = true;
-    // head_->finalize() already ran above (process_window is_last, or the
-    // else branch) so word_timings include the trailing word.
     fill_final_update(
         update, head_.get(), opts_.needs_word_timings(), transcript_,
         static_cast<float>(audio_end) / static_cast<float>(sample_rate_), opts_.max_alternatives);
@@ -632,15 +631,10 @@ BufferedStreamRunner::process_window(size_t win_start, size_t win_end, bool is_l
     for (int id : new_ids) all_tokens_.push_back(id);
     update.new_token_ids = std::move(new_ids);
 
-    if (is_last) {
-        head_->finalize();
-    }
-
     // Heads that own decoding internally (e.g. FlashlightDecoder with KenLM)
     // produce the transcript directly. Otherwise detokenize the accumulated
     // greedy token stream.
-    const std::string head_transcript =
-        is_last ? head_->final_transcript() : head_->partial_transcript();
+    const std::string head_transcript = head_->partial_transcript();
     if (!head_transcript.empty()) {
         transcript_ = head_transcript;
     } else {
@@ -910,9 +904,8 @@ CacheStreamRunner::set_request_options(const AsrRequestOptions& opts) {
 
 void
 CacheStreamRunner::force_eou() {
-    if (endpointer_) {
+    if (endpointer_)
         endpointer_->force();
-    }
 }
 
 void

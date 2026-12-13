@@ -62,8 +62,9 @@ the matching system driver and backend runtime on the target machine.
   Use the provided `*_default()` functions where available; they also set
   `size` and populate library defaults.
 - Model and startup configuration is copied by each `*_create` call. Opaque
-  ASR streams retain their recognizer resources until close. Destroy a model
-  handle only after all calls using that handle have returned.
+  ASR streams retain their recognizer resources until close. Other model
+  handles must outlive their streams or jobs. Wait for calls using a handle
+  to finish before destroying it.
 - A successful call that returns a result handle transfers that handle to the
   caller. Release it with the matching `*_result_destroy` or stream-close
   function.

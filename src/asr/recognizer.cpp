@@ -141,8 +141,8 @@ Recognizer::Recognizer(RecognizerConfig cfg)
       streaming_ingress_batches_(cfg_.batching), offline_ingress_batches_(cfg_.batching) {
     const auto& streaming = cfg_.streaming;
     if (!std::isfinite(streaming.chunk_size) || !std::isfinite(streaming.ctc_left_padding) ||
-        !std::isfinite(streaming.ctc_right_padding) || cfg_.streaming.chunk_size <= 0.0f ||
-        cfg_.streaming.ctc_left_padding < 0.0f || cfg_.streaming.ctc_right_padding < 0.0f)
+        !std::isfinite(streaming.ctc_right_padding) || streaming.chunk_size <= 0.0f ||
+        streaming.ctc_left_padding < 0.0f || streaming.ctc_right_padding < 0.0f)
         throw std::invalid_argument(
             "invalid streaming geometry: chunk_size must be > 0 and paddings must be >= 0");
     if (!cfg_.salm.encoder_path.empty())
@@ -336,14 +336,18 @@ Recognizer::warmup() {
         runner->set_prompt_index(model_->prompt_index_for_lang("auto"));
     }
     const int sr = model_->sample_rate();
-    const float warmup_sec =
-        model_->head_kind() != HeadKind::Ctc
-            ? 4.0f
-            : std::max(
-                  4.0f, cfg_.streaming.ctc_left_padding + cfg_.streaming.chunk_size +
-                            cfg_.streaming.ctc_right_padding);
-    const int iters = std::max(1, static_cast<int>(warmup_sec * 10.0f + 0.999f));
     const size_t chunk_samples = std::max<size_t>(1, static_cast<size_t>(sr) / 10);
+    size_t warmup_samples = static_cast<size_t>(sr) * 4;
+    if (model_->head_kind() == HeadKind::Ctc) {
+        // Include the first steady-state window with its full FFT lookahead.
+        // The left edge may only reach the requested pad after a partial step.
+        const auto g = ctc_window_geometry(cfg_.streaming, *model_);
+        const size_t startup = (g.left_samples + g.chunk_samples - 1) / g.chunk_samples;
+        warmup_samples = std::max(
+            warmup_samples,
+            (startup + 1) * g.chunk_samples + g.right_samples + model_->fe().n_fft() / 2);
+    }
+    const auto iters = static_cast<int>((warmup_samples + chunk_samples - 1) / chunk_samples);
     std::vector<float> chunk(chunk_samples, 0.0f);
     for (int i = 0; i < iters; ++i) {
         runner->feed_audio(chunk.data(), chunk.size());
@@ -479,8 +483,7 @@ RecognitionStream::push(const float* samples, size_t n, int sample_rate) {
     state_ = State::Failed;
     if (coordinate_ingress_)
         pending_cohort_target_ = recognizer_->arrive_streaming_ingress();
-    // The diarizer consumes the same model-rate audio the runner does, so it
-    // is fed after resampling, mirroring both paths below.
+    // Both consumers receive the same model-rate audio after resampling.
     const size_t input_count = n;
     if (resampler_) {
         resampled_audio_.clear();
