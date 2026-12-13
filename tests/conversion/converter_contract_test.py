@@ -800,7 +800,7 @@ class ConverterContractTest(unittest.TestCase):
 
     def test_q2_0_quantizer_is_rebuilt_from_patches(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             llama_cpp = root / "llama.cpp"
             llama_cpp.mkdir()
             (llama_cpp / "CMakeLists.txt").touch()
@@ -838,7 +838,7 @@ class ConverterContractTest(unittest.TestCase):
 
     def test_pinned_llama_checkout_is_initialized_automatically(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             llama_cpp = root / "llama.cpp"
             converter = llama_cpp / "convert_hf_to_gguf.py"
 
@@ -865,7 +865,7 @@ class ConverterContractTest(unittest.TestCase):
 
     def test_s2s_quantizer_is_built_automatically_when_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             llama_cpp = root / "llama.cpp"
             llama_cpp.mkdir()
             (llama_cpp / "CMakeLists.txt").touch()

@@ -54,8 +54,14 @@ function(nemo_speech_materialize_llama_cpp source_dir patch_dir dest_dir)
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" -C "${source_dir}" rev-parse HEAD
         OUTPUT_VARIABLE base RESULT_VARIABLE rc OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    # Git walks up to a parent checkout for unpacked dependencies.
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${source_dir}" rev-parse --show-toplevel
+        OUTPUT_VARIABLE toplevel OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    file(REAL_PATH "${source_dir}" source_root)
+    file(REAL_PATH "${toplevel}" git_root)
     set(have_git_metadata OFF)
-    if(rc EQUAL 0)
+    if(rc EQUAL 0 AND toplevel AND git_root STREQUAL source_root)
         set(have_git_metadata ON)
     else()
         file(GLOB_RECURSE tree_files RELATIVE "${source_dir}" LIST_DIRECTORIES false "${source_dir}/*")

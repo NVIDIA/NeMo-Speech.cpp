@@ -44,9 +44,11 @@ add_test(NAME asr_postprocessing COMMAND test_postproc)
 
 add_executable(test_audio_resampler test_audio_resampler.cpp)
 target_link_libraries(test_audio_resampler PRIVATE nemo_speech_common)
+add_test(NAME audio_resampler COMMAND test_audio_resampler)
 
 add_executable(test_audio_decoder test_audio_decoder.cpp)
 target_link_libraries(test_audio_decoder PRIVATE nemo_speech_common)
+add_test(NAME audio_decoder COMMAND test_audio_decoder)
 
 add_executable(test_decoders test_decoders.cpp)
 target_link_libraries(test_decoders PRIVATE nemo_speech_asr)
@@ -85,6 +87,7 @@ add_test(NAME live_transcript COMMAND test_live_transcript)
 
 add_executable(test_batching test_batching.cpp)
 target_link_libraries(test_batching PRIVATE nemo_speech_asr Threads::Threads)
+add_test(NAME batching COMMAND test_batching)
 
 # C ABI tests. asr_c_smoke is compiled as C (proves include/nemo_speech/asr.h
 # is valid C) and links only the C ABI lib; asr_c_dlopen loads it at runtime.
