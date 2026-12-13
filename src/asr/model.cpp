@@ -1333,6 +1333,7 @@ AsrModel::apply_model_mel_basis(MelSpectrogramExtractor& extractor) {
         const int n_mels = fe_cfg_.n_mels;
         const int n_bins = fe_cfg_.n_fft / 2 + 1;
         const size_t want = static_cast<size_t>(n_mels) * n_bins * sizeof(float);
+        loader_->require_tensor(fb_name, GGML_TYPE_F32, {n_bins, n_mels});
         const char* data = loader_->get_tensor_file_data(fb_name, want);
         extractor.set_mel_basis(reinterpret_cast<const float*>(data), n_mels, n_bins);
     }

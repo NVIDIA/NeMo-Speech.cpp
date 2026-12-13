@@ -32,6 +32,7 @@ constexpr size_t kBytesB = 16 * 2 * 2;             // F16 [16,2]
 bool
 write_synthetic_gguf(const std::string& path) {
     gguf_context_ptr gctx(gguf_init_empty());
+    gguf_set_val_u32(gctx.get(), "test.count", 2);
     ggml_init_params ip = {/*mem_size=*/1 << 20, /*mem_buffer=*/nullptr, /*no_alloc=*/false};
     ggml_context_ptr ctx(ggml_init(ip));
     ggml_tensor* a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 4);
@@ -60,11 +61,28 @@ test_synthetic(const fs::path& dir) {
     std::shared_ptr<void> keepalive;
     {
         ggml_runtime::GGUFLoader loader(path);
+        auto rejects = [](auto fn) {
+            try {
+                fn();
+            }
+            catch (const std::runtime_error&) {
+                return true;
+            }
+            return false;
+        };
+        loader.require_tensor("a", GGML_TYPE_F32, {8, 4, 1, 1});
+        if (loader.get_u32("test.count") != 2 || loader.get_i32("missing", 7) != 7 ||
+            !rejects([&] { loader.get_i32("test.count"); }) ||
+            !rejects([&] { loader.require_tensor("a", GGML_TYPE_F32, {4, 8}); }) ||
+            !rejects([&] { loader.get_tensor_file_data("a", kBytesA + 1); }))
+            return fail("invalid metadata, shape or oversized read accepted");
         if (!loader.is_mmapped()) {
             // The loader falls back to buffered reads where mmap is unavailable.
             std::fprintf(stdout, "[SKIP] mmap unavailable on this platform/filesystem\n");
             return kSkip;
         }
+        if (!rejects([&] { loader.mapped_tensor_ptr("a", kBytesA + 1); }))
+            return fail("mapped read crossed into adjacent tensor");
         mapped_a = loader.mapped_tensor_ptr("a", kBytesA);
         const void* mapped_b = loader.mapped_tensor_ptr("b", kBytesB);
         if (std::memcmp(mapped_a, loader.get_tensor_file_data("a", kBytesA), kBytesA) != 0 ||

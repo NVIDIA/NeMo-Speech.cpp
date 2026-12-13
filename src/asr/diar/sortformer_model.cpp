@@ -485,6 +485,7 @@ SortformerModel::SortformerModel(
 
     // Trained mel filterbank for the FE (kept on host; the FE consumes it).
     const int n_freq = cfg_.n_fft / 2 + 1;
+    loader_->require_tensor("preprocessor.fb", GGML_TYPE_F32, {n_freq, cfg_.n_mels});
     mel_basis_.resize(static_cast<size_t>(cfg_.n_mels) * n_freq);
     const char* fb = loader_->get_tensor_file_data("preprocessor.fb", mel_basis_.size() * 4);
     std::memcpy(mel_basis_.data(), fb, mel_basis_.size() * 4);

@@ -140,6 +140,7 @@ class GGUFLoader {
     // fully described by metadata keys) use this when declaring weights.
     std::vector<int64_t> get_tensor_ne(const std::string& tensor_name) const;
     bool has_tensor(const std::string& tensor_name) const;
+    void require_tensor(const std::string& name, ggml_type type, std::vector<int64_t> shape) const;
 
     // False when mmap is unsupported or failed; use get_tensor_file_data() then.
     bool is_mmapped() const;
@@ -170,7 +171,7 @@ class GGUFLoader {
     // Out-of-line dtor sees the complete llama_mmap type; never released by
     // release_file_resources() — see loader.cpp for why.
     std::shared_ptr<llama_mmap> m_mapping;
-    std::map<std::string, std::tuple<ggml_type, uint64_t>> m_tensor_infos;
+    std::map<std::string, std::tuple<ggml_type, uint64_t, size_t>> m_tensor_infos;
     // Per-tensor on-disk dimensionality.
     std::map<std::string, int> m_tensor_n_dims;
     std::map<std::string, std::vector<int64_t>> m_tensor_ne;

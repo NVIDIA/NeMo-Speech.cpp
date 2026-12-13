@@ -287,6 +287,8 @@ Session::dump_schedule(std::ostream& out, const std::string& session_label) cons
 
 void
 Session::bind_or_copy_tensor(ggml_bf_tensor t, const std::string& gguf_key) {
+    gguf_loader->require_tensor(
+        gguf_key, t.tensor->type, {t.tensor->ne, t.tensor->ne + GGML_MAX_DIMS});
     if (t.tensor->data == nullptr) {
         // Left unbound for zero-copy (see
         // TensorContainer::allocate_tensors_on_backend_buffers); bind directly.
@@ -319,6 +321,7 @@ Session::load_weight(const std::string& gguf_key) {
         // matches the on-disk byte size for any format (F32/F16/BF16/Q*).
         bind_or_copy_tensor(t, gguf_key);
     } else if (disk == GGML_TYPE_F32 && mem == GGML_TYPE_F16) {
+        gguf_loader->require_tensor(gguf_key, disk, {t.tensor->ne, t.tensor->ne + GGML_MAX_DIMS});
         // Converter quirk: some Conv weights are F32 on disk but wanted F16 in
         // memory. On-disk is 2x the F16 byte size.
         const char* data = gguf_loader->get_tensor_file_data(gguf_key, mem_bytes * 2);

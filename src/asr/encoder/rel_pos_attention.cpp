@@ -371,6 +371,7 @@ RelPositionMultiHeadAttention::set_data(Session* session) {
                     "fused qkv(" + name + "): " + key + " dtype " + std::to_string(int(disk)) +
                     " != fused dtype " + std::to_string(int(w.tensor->type)));
             }
+            session->gguf_loader->require_tensor(key, disk, {n_feat, n_feat});
             const char* data = session->gguf_loader->get_tensor_file_data(key, third);
             if (planar_q8) {
                 // Each source tensor is [qs_part][d_part]. Assemble the fused

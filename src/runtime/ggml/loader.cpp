@@ -40,6 +40,7 @@ GGUFLoader::GGUFLoader(const std::string& path) {
         throw std::runtime_error("Failed to load GGML file: " + path);
     }
 
+    ggml_context_ptr metadata(ctx);
     // Tensor metadata is owned by ctx, so capture dimensionality before freeing it.
     if (ctx != nullptr) {
         for (struct ggml_tensor* t = ggml_get_first_tensor(ctx); t != nullptr;
@@ -47,7 +48,7 @@ GGUFLoader::GGUFLoader(const std::string& path) {
             m_tensor_n_dims[t->name] = ggml_n_dims(t);
             m_tensor_ne[t->name] = std::vector<int64_t>(t->ne, t->ne + ggml_n_dims(t));
         }
-        ggml_free(ctx);
+        metadata.reset();
     }
 
     m_file = std::make_unique<llama_file>(path.c_str(), "rb");
@@ -57,26 +58,17 @@ GGUFLoader::GGUFLoader(const std::string& path) {
     GGMLF_LOG_INFO("GGUF has %d tensors\n", n_tensors);
 
     const uint64_t data_offset = gguf_get_data_offset(m_context.get());
-    // Pre-size the reusable read buffer; get_tensor_file_data grows it if needed.
-    uint64_t max_tensor_size = 0;
-    uint64_t last_tensor_offset = 0;
-    for (int i = 0; i < n_tensors; i++) {
-        auto tensor_name = gguf_get_tensor_name(m_context.get(), i);
-        auto tensor_type = gguf_get_tensor_type(m_context.get(), i);
-        const uint64_t tensor_offset = gguf_get_tensor_offset(m_context.get(), i) + data_offset;
+    // Grow the buffered-read scratch space only when a tensor is actually read.
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const std::string name = gguf_get_tensor_name(m_context.get(), i);
+        const uint64_t offset = gguf_get_tensor_offset(m_context.get(), i);
+        if (offset > UINT64_MAX - data_offset)
+            throw std::runtime_error("Tensor offset out of range: " + name);
         m_tensor_infos.emplace(
-            tensor_name, std::tuple<ggml_type, uint64_t>(tensor_type, tensor_offset));
-        if (last_tensor_offset != 0 && tensor_offset > last_tensor_offset) {
-            max_tensor_size = std::max(max_tensor_size, tensor_offset - last_tensor_offset);
-        }
-        last_tensor_offset = tensor_offset;
+            name, std::make_tuple(
+                      gguf_get_tensor_type(m_context.get(), i), data_offset + offset,
+                      gguf_get_tensor_size(m_context.get(), i)));
     }
-    if (m_file->size() > last_tensor_offset) {
-        max_tensor_size = std::max(max_tensor_size, m_file->size() - last_tensor_offset);
-    }
-    const uint64_t tensor_size_mb = max_tensor_size / 1024 / 1024;
-    GGMLF_LOG_INFO("Max tensor size: %zu MB\n", static_cast<size_t>(tensor_size_mb));
-    m_tensor_buffer.resize((tensor_size_mb + 1) * 1024 * 1024);
 
     // Lazily-faulted mmap (prefetch=0): clean, evictable pages instead of a
     // malloc'd copy. llama_mmap throws on failure (e.g. ENODEV); a null
@@ -121,7 +113,8 @@ GGUFLoader::mapped_tensor_ptr(const std::string& tensor_name, size_t size) const
     }
     const uint64_t offset = get_tensor_offset(tensor_name);
     // Same bound as get_tensor_file_data(); a truncated file must fail here, not fault later.
-    if (offset > m_mapping->size() || size > m_mapping->size() - offset) {
+    if (size > std::get<2>(m_tensor_infos.at(tensor_name)) || offset > m_mapping->size() ||
+        size > m_mapping->size() - offset) {
         throw std::runtime_error("Tensor data out of range: " + tensor_name);
     }
     return static_cast<char*>(m_mapping->addr()) + offset;
@@ -149,7 +142,8 @@ GGUFLoader::get_tensor_file_data(const std::string& tensor_name, size_t size) {
     auto tensor_info = it->second;
     auto tensor_offset = std::get<1>(tensor_info);
 
-    if (tensor_offset + size > m_file->size()) {
+    if (size > std::get<2>(tensor_info) || tensor_offset > m_file->size() ||
+        size > m_file->size() - tensor_offset) {
         throw std::runtime_error("Tensor data out of range: " + tensor_name);
     }
     if (size > m_tensor_buffer.size()) {
@@ -168,6 +162,19 @@ GGUFLoader::get_tensor_type(const std::string& tensor_name) {
     }
     auto tensor_info = it->second;
     return std::get<0>(tensor_info);
+}
+
+void
+GGUFLoader::require_tensor(
+    const std::string& name, ggml_type type, std::vector<int64_t> shape) const {
+    // A broadcast bias may insert unit axes and older pointwise convolutions
+    // retain a unit kernel axis. These preserve the order of all actual values.
+    auto stored = get_tensor_ne(name);
+    for (auto* dims : {&shape, &stored})
+        dims->erase(std::remove(dims->begin(), dims->end(), 1), dims->end());
+    auto it = m_tensor_infos.find(name);
+    if (it == m_tensor_infos.end() || std::get<0>(it->second) != type || stored != shape)
+        throw std::runtime_error("Unexpected tensor type or shape: " + name);
 }
 
 bool
@@ -197,6 +204,8 @@ GGUFLoader::get_u32(const std::string& key, uint32_t def) const {
     const int id = gguf_find_key(m_context.get(), key.c_str());
     if (id < 0)
         return def;
+    if (gguf_get_kv_type(m_context.get(), id) != GGUF_TYPE_UINT32)
+        throw std::runtime_error("Expected UINT32 metadata for " + key);
     return gguf_get_val_u32(m_context.get(), id);
 }
 
@@ -205,6 +214,8 @@ GGUFLoader::get_i32(const std::string& key, int32_t def) const {
     const int id = gguf_find_key(m_context.get(), key.c_str());
     if (id < 0)
         return def;
+    if (gguf_get_kv_type(m_context.get(), id) != GGUF_TYPE_INT32)
+        throw std::runtime_error("Expected INT32 metadata for " + key);
     return gguf_get_val_i32(m_context.get(), id);
 }
 
@@ -213,6 +224,8 @@ GGUFLoader::get_f32(const std::string& key, float def) const {
     const int id = gguf_find_key(m_context.get(), key.c_str());
     if (id < 0)
         return def;
+    if (gguf_get_kv_type(m_context.get(), id) != GGUF_TYPE_FLOAT32)
+        throw std::runtime_error("Expected FLOAT32 metadata for " + key);
     return gguf_get_val_f32(m_context.get(), id);
 }
 
@@ -221,6 +234,8 @@ GGUFLoader::get_bool(const std::string& key, bool def) const {
     const int id = gguf_find_key(m_context.get(), key.c_str());
     if (id < 0)
         return def;
+    if (gguf_get_kv_type(m_context.get(), id) != GGUF_TYPE_BOOL)
+        throw std::runtime_error("Expected BOOL metadata for " + key);
     return gguf_get_val_bool(m_context.get(), id);
 }
 
@@ -229,6 +244,8 @@ GGUFLoader::get_str(const std::string& key, const std::string& def) const {
     const int id = gguf_find_key(m_context.get(), key.c_str());
     if (id < 0)
         return def;
+    if (gguf_get_kv_type(m_context.get(), id) != GGUF_TYPE_STRING)
+        throw std::runtime_error("Expected STRING metadata for " + key);
     return std::string(gguf_get_val_str(m_context.get(), id));
 }
 
