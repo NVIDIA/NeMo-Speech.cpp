@@ -103,6 +103,11 @@ void
 drain_results(nemo_speech_asr_stream* stream, std::string& last_printed, bool diarize) {
     nemo_speech_asr_result* res = nullptr;
     while (nemo_speech_asr_stream_next(stream, &res) == NEMO_SPEECH_ASR_OK && res) {
+        const auto target = nemo_speech_asr_result_late_punctuation_target(res);
+        if (target)
+            std::fprintf(
+                stderr, "[append to final %llu] %s\n", static_cast<unsigned long long>(target),
+                nemo_speech_asr_result_late_punctuation(res));
         const char* text = nemo_speech_asr_result_transcript(res, 0);
         const bool is_final = nemo_speech_asr_result_is_final(res);
         const float t = nemo_speech_asr_result_audio_processed(res);

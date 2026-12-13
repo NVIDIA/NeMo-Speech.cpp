@@ -90,6 +90,13 @@ main(int argc, char** argv) {
     }
     if (check_salm_config() != 0)
         return 1;
+    nemo_speech_asr_stream* stale = (nemo_speech_asr_stream*)(uintptr_t)1;
+    if (nemo_speech_asr_streaming_recognize(NULL, NULL, &stale) !=
+            NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT ||
+        stale || !strstr(nemo_speech_asr_last_error(), "recognizer must not be NULL")) {
+        fprintf(stderr, "null handle left stale output or error text\n");
+        return 1;
+    }
     if (argc < 3) {
         printf("[link/header/SALM config OK] pass MODEL WAV to run recognition\n");
         return 0;
@@ -172,7 +179,44 @@ main(int argc, char** argv) {
         return 0;
     }
 
+    /* Exercise two fixed-stride contexts, including a missing tail field. */
+    const char* phrases[] = {"hello", "world"};
+    nemo_speech_asr_speech_context contexts[] = {
+        {sizeof(contexts[0]), phrases, 1, 3.f},
+        {offsetof(nemo_speech_asr_speech_context, boost), phrases + 1, 1, 0.f}};
+    opt.speech_contexts = contexts;
+    opt.speech_context_count = 2;
+    nemo_speech_asr_stream* empty = NULL;
+    if (nemo_speech_asr_streaming_recognize(rec, &opt, &empty) != NEMO_SPEECH_ASR_OK ||
+        nemo_speech_asr_stream_finish(empty) != NEMO_SPEECH_ASR_OK ||
+        nemo_speech_asr_stream_next(empty, &r) != NEMO_SPEECH_ASR_OK || !r ||
+        !nemo_speech_asr_result_is_final(r) || nemo_speech_asr_result_audio_processed(r) != 0)
+        return 1;
+    nemo_speech_asr_result_destroy(r);
+    nemo_speech_asr_stream_close(empty);
+    contexts[1].size = sizeof(size_t);
+    if (nemo_speech_asr_streaming_recognize(rec, &opt, &empty) !=
+            NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT ||
+        empty)
+        return 1;
+    opt.speech_contexts = NULL;
+    opt.speech_context_count = 0;
+
+    /* Resample a short input and reject writes once the tail has been flushed. */
+    const size_t short_n = n < 8000 ? n : 8000;
+    if (nemo_speech_asr_streaming_recognize(rec, NULL, &empty) != NEMO_SPEECH_ASR_OK ||
+        nemo_speech_asr_stream_push_f32(empty, audio, short_n, 8000) != NEMO_SPEECH_ASR_OK ||
+        nemo_speech_asr_stream_finish(empty) != NEMO_SPEECH_ASR_OK ||
+        nemo_speech_asr_stream_push_f32(empty, audio, 1, 8000) !=
+            NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT ||
+        nemo_speech_asr_stream_next(empty, &r) != NEMO_SPEECH_ASR_OK || !r ||
+        nemo_speech_asr_result_audio_processed(r) != (float)short_n / 8000.f)
+        return 1;
+    nemo_speech_asr_result_destroy(r);
+    nemo_speech_asr_stream_close(empty);
+
     /* ---- streaming (160 ms chunks) ---- */
+    opt.interim_results = false;
     nemo_speech_asr_stream* st = NULL;
     if (nemo_speech_asr_streaming_recognize(rec, &opt, &st) != NEMO_SPEECH_ASR_OK) {
         fprintf(stderr, "stream_open failed: %s\n", nemo_speech_asr_last_error());
@@ -195,6 +239,9 @@ main(int argc, char** argv) {
         nemo_speech_asr_destroy(rec);
         return 1;
     }
+    /* Stream retains the model, including the postprocessor and CPU backend. */
+    nemo_speech_asr_destroy(rec);
+    rec = NULL;
     const size_t chunk = 16000 * 160 / 1000; /* 160 ms */
     char streamed[8192];
     streamed[0] = '\0';
@@ -203,19 +250,32 @@ main(int argc, char** argv) {
         nemo_speech_asr_stream_push_f32(st, audio + pos, cn, 16000);
         nemo_speech_asr_result* sr = NULL;
         while (nemo_speech_asr_stream_next(st, &sr) == NEMO_SPEECH_ASR_OK && sr) {
-            if (nemo_speech_asr_result_is_final(sr)) {
-                strncat(
-                    streamed, nemo_speech_asr_result_transcript(sr, 0),
-                    sizeof(streamed) - strlen(streamed) - 1);
+            if (!nemo_speech_asr_result_is_final(sr)) {
+                fprintf(stderr, "interim_results=false yielded a partial\n");
+                return 1;
             }
+            strncat(
+                streamed, nemo_speech_asr_result_transcript(sr, 0),
+                sizeof(streamed) - strlen(streamed) - 1);
             nemo_speech_asr_result_destroy(sr);
             sr = NULL;
         }
     }
-    nemo_speech_asr_stream_finish(st);
+    if (nemo_speech_asr_stream_finish(st) != NEMO_SPEECH_ASR_OK ||
+        nemo_speech_asr_stream_finish(st) != NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT ||
+        nemo_speech_asr_stream_force_endpoint(st) != NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT ||
+        nemo_speech_asr_stream_push_f32(st, audio, 1, 16000) !=
+            NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT)
+        return 1;
+    int finals = 0;
     nemo_speech_asr_result* sr = NULL;
     while (nemo_speech_asr_stream_next(st, &sr) == NEMO_SPEECH_ASR_OK && sr) {
         if (nemo_speech_asr_result_is_final(sr)) {
+            ++finals;
+            if (nemo_speech_asr_result_final_id(sr) != 1 ||
+                nemo_speech_asr_result_late_punctuation_target(sr) != 0 ||
+                *nemo_speech_asr_result_late_punctuation(sr))
+                return 1;
             strncat(
                 streamed, nemo_speech_asr_result_transcript(sr, 0),
                 sizeof(streamed) - strlen(streamed) - 1);
@@ -223,6 +283,10 @@ main(int argc, char** argv) {
         nemo_speech_asr_result_destroy(sr);
         sr = NULL;
     }
+    if (finals != 1 ||
+        nemo_speech_asr_stream_finish(st) != NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT ||
+        nemo_speech_asr_stream_next(st, &sr) != NEMO_SPEECH_ASR_OK || sr)
+        return 1;
     nemo_speech_asr_stream_close(st);
     printf("streaming: %s\n", streamed);
 

@@ -62,7 +62,8 @@ the matching system driver and backend runtime on the target machine.
   Use the provided `*_default()` functions where available; they also set
   `size` and populate library defaults.
 - Model and startup configuration is copied by each `*_create` call. Opaque
-  model handles must outlive streams or jobs created from them.
+  ASR streams retain their recognizer resources until close. Destroy a model
+  handle only after all calls using that handle have returned.
 - A successful call that returns a result handle transfers that handle to the
   caller. Release it with the matching `*_result_destroy` or stream-close
   function.
@@ -129,6 +130,13 @@ For streaming ASR, create a stream with `nemo_speech_asr_streaming_recognize`, a
 `nemo_speech_asr_stream_push_f32` with calls to `nemo_speech_asr_stream_next`, call
 `nemo_speech_asr_stream_finish`, drain the remaining results with `next`, and release the
 stream with `nemo_speech_asr_stream_close`.
+
+The default options and a null options pointer deliver interims. Set
+`interim_results` to false for finals only. On every pull, including the
+last, append `nemo_speech_asr_result_late_punctuation` to the prior final whose
+`nemo_speech_asr_result_final_id` matches the nonzero
+`nemo_speech_asr_result_late_punctuation_target`. This also amends its last
+word. Finish once, then drain. Further writes and force requests are rejected.
 
 One ASR recognizer can serve independent calls from multiple threads. Drive an
 individual stream from one thread. Enabling `nemo_speech_asr_batching_config` on the

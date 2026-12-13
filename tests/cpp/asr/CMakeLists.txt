@@ -96,6 +96,11 @@ target_link_libraries(test_batching PRIVATE nemo_speech_asr Threads::Threads)
 # is valid C) and links only the C ABI lib; asr_c_dlopen loads it at runtime.
 add_executable(asr_c_smoke ${CMAKE_SOURCE_DIR}/tests/c/asr_c_smoke.c)
 target_link_libraries(asr_c_smoke PRIVATE nemo_speech_asr_c)
+add_test(NAME asr_c_api COMMAND asr_c_smoke)
+if(DEFINED ENV{NEMO_SPEECH_TEST_CTC_MODEL})
+    add_test(NAME asr_c_stream COMMAND asr_c_smoke "$ENV{NEMO_SPEECH_TEST_CTC_MODEL}"
+        "${CMAKE_SOURCE_DIR}/test_files/asr/wav/test/jfk.wav" -1)
+endif()
 # The C ABI .so links nemo_speech_asr PRIVATE (it hides the C++/CUDA ABI), so
 # the CUDA::cuda_driver stub that runtime_ggml re-links PUBLIC doesn't reach this
 # executable. Without it, ld can't resolve libggml-cuda's NEEDED libcuda.so.1 in

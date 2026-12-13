@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "c_api_error.h"
 #include "diar/diarizer.h"
 #include "errors.h"
 #include "nemo_speech/asr.h"
@@ -24,15 +25,20 @@
 namespace asr_core = nemo_speech::asr;
 
 struct nemo_speech_asr_recognizer {
-    std::unique_ptr<asr_core::Recognizer> impl;
+    std::shared_ptr<asr_core::Recognizer> impl;
 };
 struct nemo_speech_asr_stream {
+    // Declared before impl so the stream is torn down first.
+    std::shared_ptr<asr_core::Recognizer> owner;
     std::unique_ptr<asr_core::RecognitionStream> impl;
-    bool finished = false;
-    std::optional<asr_core::Result> pending_final;
+    uint64_t final_count = 0;
+    uint64_t last_text_final = 0;
+    std::optional<asr_core::Result> pending_result;
 };
 struct nemo_speech_asr_result {
     asr_core::Result value;
+    uint64_t final_id = 0;
+    uint64_t correction_target = 0;
 };
 struct nemo_speech_diar_model {
     std::shared_ptr<asr_core::Diarizer> impl;
@@ -46,10 +52,18 @@ struct nemo_speech_diar_stream {
 
 namespace {
 
-thread_local std::string g_last_error;
-void
-set_last_error(const std::string& m) {
-    g_last_error = m;
+// Defaults return by value and speech contexts are indexed as a C array.
+// Growing these requires new entry points, even with size-prefixed structs.
+static_assert(sizeof(nemo_speech_asr_recognition_options) == (sizeof(void*) == 8 ? 72 : 44));
+static_assert(sizeof(nemo_speech_asr_salm_config) == (sizeof(void*) == 8 ? 32 : 24));
+static_assert(sizeof(nemo_speech_asr_speech_context) == (sizeof(void*) == 8 ? 32 : 16));
+
+thread_local nemo_speech::common::CApiError g_last_error;
+
+nemo_speech_asr_status
+invalid(const char* message) noexcept {
+    g_last_error.set(message);
+    return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
 }
 
 // A field is present iff the caller's struct `size` covers it (append-only ABI:
@@ -227,12 +241,18 @@ to_options(const nemo_speech_asr_recognition_options* o) {
     if (HAS_FIELD(o, nemo_speech_asr_recognition_options, max_speaker_count) &&
         o->max_speaker_count > 0)
         opts.max_speaker_count = o->max_speaker_count;
-    if (HAS_FIELD(o, nemo_speech_asr_recognition_options, speech_context_count) &&
-        o->speech_contexts) {
+    if (HAS_FIELD(o, nemo_speech_asr_recognition_options, speech_context_count)) {
+        if (!o->speech_contexts && o->speech_context_count)
+            throw std::invalid_argument("speech_contexts must not be NULL with nonzero count");
         for (size_t i = 0; i < o->speech_context_count; ++i) {
             const nemo_speech_asr_speech_context& sc = o->speech_contexts[i];
             asr_core::AsrRequestOptions::Boost b;
-            b.boost = sc.boost;
+            if (!HAS_FIELD(&sc, nemo_speech_asr_speech_context, phrase_count))
+                throw std::invalid_argument("speech context size must include phrase_count");
+            if (HAS_FIELD(&sc, nemo_speech_asr_speech_context, boost))
+                b.boost = sc.boost;
+            if (sc.phrase_count && !sc.phrases)
+                throw std::invalid_argument("speech context phrases must not be NULL");
             if (sc.phrases) {
                 for (size_t j = 0; j < sc.phrase_count; ++j)
                     b.phrases.push_back(str_or_empty(sc.phrases[j]));
@@ -258,27 +278,27 @@ guard(F&& f) {
         return f();
     }
     catch (const std::bad_alloc&) {
-        set_last_error("out of memory");
+        g_last_error.set("out of memory");
         return NEMO_SPEECH_ASR_ERROR_OUT_OF_MEMORY;
     }
     catch (const std::invalid_argument& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
     }
     catch (const asr_core::ResourceExhausted& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_ASR_ERROR_RESOURCE_EXHAUSTED;
     }
     catch (const asr_core::Unavailable& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_ASR_ERROR_UNAVAILABLE;
     }
     catch (const std::exception& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_ASR_ERROR_RUNTIME;
     }
     catch (...) {
-        set_last_error("unknown error");
+        g_last_error.set("unknown error");
         return NEMO_SPEECH_ASR_ERROR_RUNTIME;
     }
 }
@@ -292,7 +312,8 @@ nemo_speech_asr_recognition_options_default(void) {
     nemo_speech_asr_recognition_options o;
     std::memset(&o, 0, sizeof(o));
     o.size = sizeof(o);
-    o.max_alternatives = 1;  // 1-best
+    o.interim_results = true;  // preserve existing delivery for default callers
+    o.max_alternatives = 1;    // 1-best
     return o;
 }
 
@@ -310,7 +331,7 @@ nemo_speech_asr_status
 nemo_speech_asr_create(
     const nemo_speech_asr_recognizer_config* cfg, nemo_speech_asr_recognizer** out) {
     if (!out)
-        return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
+        return invalid("out must not be NULL");
     *out = nullptr;
     return guard([&] {
         asr_core::RecognizerConfig rc = to_config(cfg);
@@ -320,19 +341,19 @@ nemo_speech_asr_create(
 #if defined(NEMO_SPEECH_C_API_SALM)
             // model.path is the LLM GGUF; the backend reports a missing one like every entrypoint.
             auto backend = nemo_speech::speechlm::make_salm_backend(rc);
-            h->impl = std::make_unique<asr_core::Recognizer>(std::move(rc), std::move(backend));
+            h->impl = std::make_shared<asr_core::Recognizer>(std::move(rc), std::move(backend));
 #else
-            set_last_error(
+            g_last_error.set(
                 "recognizer config: salm.encoder_path requires a library built with "
                 "NEMO_SPEECH_BUILD_SPEECHLM");
             return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
 #endif
         } else {
             if (rc.model.path.empty()) {
-                set_last_error("recognizer config: model.path is required");
+                g_last_error.set("recognizer config: model.path is required");
                 return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
             }
-            h->impl = std::make_unique<asr_core::Recognizer>(std::move(rc));
+            h->impl = std::make_shared<asr_core::Recognizer>(std::move(rc));
         }
         *out = h.release();
         return NEMO_SPEECH_ASR_OK;
@@ -348,12 +369,14 @@ nemo_speech_asr_status
 nemo_speech_asr_recognize_f32(
     nemo_speech_asr_recognizer* recognizer, const nemo_speech_asr_recognition_options* options,
     const float* samples, size_t n_samples, int32_t sample_rate, nemo_speech_asr_result** out) {
-    if (!recognizer || !out)
-        return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
+    if (!out)
+        return invalid("out must not be NULL");
     *out = nullptr;
+    if (!recognizer)
+        return invalid("recognizer must not be NULL");
     return guard([&] {
         if (!samples || n_samples == 0) {
-            set_last_error("empty audio");
+            g_last_error.set("empty audio");
             return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
         }
         auto r = std::make_unique<nemo_speech_asr_result>();
@@ -368,12 +391,17 @@ nemo_speech_asr_status
 nemo_speech_asr_streaming_recognize(
     nemo_speech_asr_recognizer* recognizer, const nemo_speech_asr_recognition_options* options,
     nemo_speech_asr_stream** out) {
-    if (!recognizer || !out)
-        return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
+    if (!out)
+        return invalid("out must not be NULL");
     *out = nullptr;
+    if (!recognizer)
+        return invalid("recognizer must not be NULL");
     return guard([&] {
         auto h = std::make_unique<nemo_speech_asr_stream>();
-        h->impl = recognizer->impl->streaming_recognize(to_options(options), lang_of(options));
+        h->owner = recognizer->impl;
+        h->impl = h->owner->streaming_recognize(to_options(options), lang_of(options));
+        if (HAS_FIELD(options, nemo_speech_asr_recognition_options, interim_results))
+            h->impl->set_interim_results(options->interim_results);
         *out = h.release();
         return NEMO_SPEECH_ASR_OK;
     });
@@ -383,14 +411,9 @@ nemo_speech_asr_status
 nemo_speech_asr_stream_push_f32(
     nemo_speech_asr_stream* stream, const float* samples, size_t n_samples, int32_t sample_rate) {
     if (!stream)
-        return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
+        return invalid("stream must not be NULL");
     return guard([&] {
-        if (samples == nullptr && n_samples > 0) {
-            set_last_error("audio samples must not be null when n_samples is nonzero");
-            return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
-        }
-        if (samples && n_samples)
-            stream->impl->push(samples, n_samples, sample_rate);
+        stream->impl->push(samples, n_samples, sample_rate);
         return NEMO_SPEECH_ASR_OK;
     });
 }
@@ -398,7 +421,7 @@ nemo_speech_asr_stream_push_f32(
 nemo_speech_asr_status
 nemo_speech_asr_stream_force_endpoint(nemo_speech_asr_stream* stream) {
     if (!stream)
-        return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
+        return invalid("stream must not be NULL");
     return guard([&] {
         stream->impl->force_endpoint();
         return NEMO_SPEECH_ASR_OK;
@@ -408,30 +431,35 @@ nemo_speech_asr_stream_force_endpoint(nemo_speech_asr_stream* stream) {
 nemo_speech_asr_status
 nemo_speech_asr_stream_finish(nemo_speech_asr_stream* stream) {
     if (!stream)
-        return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
+        return invalid("stream must not be NULL");
     return guard([&] {
-        stream->pending_final = stream->impl->finish();
-        stream->finished = true;
+        stream->pending_result = stream->impl->finish();
         return NEMO_SPEECH_ASR_OK;
     });
 }
 
 nemo_speech_asr_status
 nemo_speech_asr_stream_next(nemo_speech_asr_stream* stream, nemo_speech_asr_result** out) {
-    if (!stream || !out)
-        return NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT;
+    if (!out)
+        return invalid("out must not be NULL");
     *out = nullptr;
+    if (!stream)
+        return invalid("stream must not be NULL");
     return guard([&] {
-        std::optional<asr_core::Result> r;
-        if (stream->finished) {
-            r = std::move(stream->pending_final);
-            stream->pending_final.reset();
-        } else {
-            r = stream->impl->next();
-        }
-        if (r) {
+        // Leave a final pending if allocation fails so the caller can retry.
+        if (!stream->pending_result)
+            stream->pending_result = stream->impl->next();
+        if (stream->pending_result) {
             auto h = std::make_unique<nemo_speech_asr_result>();
-            h->value = std::move(*r);
+            h->value = std::move(*stream->pending_result);
+            stream->pending_result.reset();
+            if (!h->value.late_punctuation.empty())
+                h->correction_target = stream->last_text_final;
+            if (h->value.is_final) {
+                h->final_id = ++stream->final_count;
+                if (!h->value.alternatives.empty() && !h->value.alternatives[0].transcript.empty())
+                    stream->last_text_final = h->final_id;
+            }
             *out = h.release();
         }
         return NEMO_SPEECH_ASR_OK;
@@ -454,6 +482,18 @@ alt_at(const nemo_speech_asr_result* r, size_t alt) {
 bool
 nemo_speech_asr_result_is_final(const nemo_speech_asr_result* result) {
     return result ? result->value.is_final : false;
+}
+uint64_t
+nemo_speech_asr_result_final_id(const nemo_speech_asr_result* result) {
+    return result ? result->final_id : 0;
+}
+uint64_t
+nemo_speech_asr_result_late_punctuation_target(const nemo_speech_asr_result* result) {
+    return result ? result->correction_target : 0;
+}
+const char*
+nemo_speech_asr_result_late_punctuation(const nemo_speech_asr_result* result) {
+    return result ? result->value.late_punctuation.c_str() : "";
 }
 float
 nemo_speech_asr_result_audio_processed(const nemo_speech_asr_result* result) {
@@ -588,9 +628,10 @@ nemo_speech_diar_seconds_per_frame(const nemo_speech_diar_model* model) {
 nemo_speech_asr_status
 nemo_speech_diar_stream_open(nemo_speech_diar_model* model, nemo_speech_diar_stream** out) {
     return guard([&] {
+        if (out)
+            *out = nullptr;
         if (!model || !out)
             throw std::invalid_argument("model and out must not be NULL");
-        *out = nullptr;  // never leave a stale pointer on failure
         auto s = std::make_unique<nemo_speech_diar_stream>();
         s->impl = model->impl->streaming_diarize();
         *out = s.release();
@@ -631,9 +672,10 @@ nemo_speech_diar_offline_f32(
     nemo_speech_diar_model* model, const float* samples, size_t n_samples, int32_t sample_rate,
     nemo_speech_diar_stream** out) {
     return guard([&] {
+        if (out)
+            *out = nullptr;
         if (!model || !out)
             throw std::invalid_argument("model and out must not be NULL");
-        *out = nullptr;  // never leave a stale pointer on failure
         if (!samples && n_samples > 0)
             throw std::invalid_argument("samples must not be NULL");
         auto s = std::make_unique<nemo_speech_diar_stream>();

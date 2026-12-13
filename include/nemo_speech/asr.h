@@ -8,13 +8,15 @@
 // mirror Riva ASR (Recognize / StreamingRecognize / word time offsets / finals
 // / force_eou).
 //
-// Compatibility (v1):
-//   - Exported symbols: only nemo_speech_asr_*.
+// Compatibility (ASR SONAME 2):
+//   - Exported symbols: nemo_speech_asr_* and nemo_speech_diar_*.
 //   - Config structs are append-only and start with `size`; a function tolerates
 //     a smaller `size` by defaulting the missing tail fields. Subsystem configs
 //     are referenced by optional pointer (NULL = defaults).
 //   - Status enum values and result accessors are append-only.
-//   - Breaking changes require a new SONAME / v2 symbols.
+//   - Arrays of speech contexts and structs returned by value (recognition
+//     options and SALM config) have frozen layouts, including tail padding.
+//     Breaking changes require a new SONAME or versioned symbols.
 #ifndef NEMO_SPEECH_ASR_H
 #define NEMO_SPEECH_ASR_H
 
@@ -71,7 +73,9 @@ typedef struct nemo_speech_asr_model_config {
     const char* name;  // optional; NULL/"" = derived from model
 } nemo_speech_asr_model_config;
 
-// Streaming execution policy (latency/throughput), not model identity.
+// Streaming execution policy. CTC chunk_size and ctc_left_padding must cover
+// whole encoder frames (e.g. 80 ms for Parakeet 8x with a 10 ms hop).
+// The chunk is positive. Live windows wait for half an FFT after the right pad.
 typedef struct nemo_speech_asr_streaming_config {
     size_t size;
     float chunk_size;            // s (CTC buffered window)
@@ -196,9 +200,9 @@ typedef struct nemo_speech_asr_speech_context {
 
 typedef struct nemo_speech_asr_recognition_options {
     size_t size;
-    const char* request_id;     // echoed by transports; not used for state
-    const char* language_code;  // prompt selection; NULL/"" = auto/default
-    bool interim_results;
+    const char* request_id;             // echoed by transports; not used for state
+    const char* language_code;          // prompt selection; NULL/"" = auto/default
+    bool interim_results;               // true for NULL/default options, false delivers finals only
     bool enable_word_time_offsets;      // SALM: requires the CTC timestamp head (encoder file)
     bool enable_automatic_punctuation;  // SALM keeps the model's own punctuation either way
     bool verbatim_transcripts;
@@ -232,6 +236,8 @@ NEMO_SPEECH_ASR_API nemo_speech_asr_salm_config nemo_speech_asr_salm_config_defa
 NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_create(
     const nemo_speech_asr_recognizer_config* cfg, nemo_speech_asr_recognizer** out);
 
+// Existing streams retain the model until closed. Do not destroy the handle
+// while another thread is using that handle to open a stream or recognize.
 NEMO_SPEECH_ASR_API void nemo_speech_asr_destroy(nemo_speech_asr_recognizer* recognizer);
 
 // Offline (proto: Recognize): decode a whole utterance. `samples` is mono
@@ -245,6 +251,8 @@ NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_recognize_f32(
 
 // Start a streaming recognition; *out is a stream handle driven by the
 // nemo_speech_asr_stream_* calls below and released with nemo_speech_asr_stream_close.
+// Drive each stream, including close, from one thread. Independent streams
+// may run concurrently. Each stream retains its own reference to the model.
 NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_streaming_recognize(
     nemo_speech_asr_recognizer* recognizer, const nemo_speech_asr_recognition_options* options,
     nemo_speech_asr_stream** out);
@@ -255,12 +263,14 @@ NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_streaming_recognize(
 NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_stream_push_f32(
     nemo_speech_asr_stream* stream, const float* samples, size_t n_samples, int32_t sample_rate);
 
-// Latch an immediate end-of-utterance, honored on the next nemo_speech_asr_stream_next.
+// End the utterance after all currently decodable windows on the next pull.
+// Real lookahead stays buffered for the following utterance.
 NEMO_SPEECH_ASR_API nemo_speech_asr_status
 nemo_speech_asr_stream_force_endpoint(nemo_speech_asr_stream* stream);
 
 // No more audio: flush the tail. The end-of-stream final is then returned by
-// nemo_speech_asr_stream_next.
+// nemo_speech_asr_stream_next. Further push, force_endpoint and finish calls
+// return INVALID_ARGUMENT. Close and reopen the stream after a decode failure.
 NEMO_SPEECH_ASR_API nemo_speech_asr_status
 nemo_speech_asr_stream_finish(nemo_speech_asr_stream* stream);
 
@@ -279,6 +289,15 @@ NEMO_SPEECH_ASR_API void nemo_speech_asr_stream_close(nemo_speech_asr_stream* st
 // heads emit one hypothesis; beam N-best is wired but not yet implemented), so
 // passing 0 is the common case. is_final / audio_processed / channel_tag are
 // per-result.
+
+// Stream-local final IDs start at 1. Interims and offline results have ID 0.
+// On every pull (including the final), append late punctuation to the
+// indicated previous final and its last word. A zero target means no amendment.
+NEMO_SPEECH_ASR_API uint64_t nemo_speech_asr_result_final_id(const nemo_speech_asr_result* result);
+NEMO_SPEECH_ASR_API uint64_t
+nemo_speech_asr_result_late_punctuation_target(const nemo_speech_asr_result* result);
+NEMO_SPEECH_ASR_API const char* nemo_speech_asr_result_late_punctuation(
+    const nemo_speech_asr_result* result);
 
 NEMO_SPEECH_ASR_API bool nemo_speech_asr_result_is_final(const nemo_speech_asr_result* result);
 // Seconds of audio decoded so far, excluding audio buffered as lookahead; the

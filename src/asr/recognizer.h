@@ -169,6 +169,9 @@ class RecognitionStream {
     std::optional<Result> next();
     // No more audio: flush the tail and return the end-of-stream final Result.
     Result finish();
+    // Suppressing interims still advances decoding. Any late punctuation is
+    // carried forward to the next final.
+    void set_interim_results(bool on) { interim_results_ = on; }
 
     const AsrRequestOptions& options() const { return opts_; }
     // Interim results also carry word timings (when requested) and speaker tags.
@@ -203,7 +206,11 @@ class RecognitionStream {
     uint64_t input_samples_ = 0;  // pushed so far, at input_sample_rate_
     std::unique_ptr<audio::AudioResampler> resampler_;
     std::vector<float> resampled_audio_;
-    bool resampler_flushed_ = false;
+    enum class State { Open, Finished, Failed };
+    State state_ = State::Open;
+    void require_open() const;
+    std::optional<Result> decode_next();
+    bool interim_results_ = true;
     bool coordinate_ingress_ = true;
     int pending_cohort_target_ = 0;
     // High-water mark of audio_processed_sec returned by next(). A step that

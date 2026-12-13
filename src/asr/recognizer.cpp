@@ -448,7 +448,16 @@ RecognitionStream::~RecognitionStream() {
 }
 
 void
+RecognitionStream::require_open() const {
+    if (state_ == State::Finished)
+        throw std::invalid_argument("recognition stream already finished");
+    if (state_ == State::Failed)
+        throw std::invalid_argument("recognition stream failed; close it and open a new stream");
+}
+
+void
 RecognitionStream::push(const float* samples, size_t n, int sample_rate) {
+    require_open();
     if (n == 0)
         return;
     if (samples == nullptr)
@@ -459,34 +468,38 @@ RecognitionStream::push(const float* samples, size_t n, int sample_rate) {
     if (!audio::supported_input_sample_rate(rate))
         throw std::invalid_argument("input sample rate must be between 8000 and 96000 Hz");
     if (input_sample_rate_ == 0) {
-        input_sample_rate_ = rate;
         if (rate != recognizer_->sample_rate())
             resampler_ = std::make_unique<audio::AudioResampler>(rate, recognizer_->sample_rate());
+        input_sample_rate_ = rate;
     } else if (rate != input_sample_rate_) {
         throw std::invalid_argument("input sample rate cannot change within a stream");
     }
-    input_samples_ += n;
+    // Validation errors above are retryable. A failure after any stateful
+    // stage has advanced cannot be replayed without duplicating input.
+    state_ = State::Failed;
     if (coordinate_ingress_)
         pending_cohort_target_ = recognizer_->arrive_streaming_ingress();
     // The diarizer consumes the same model-rate audio the runner does, so it
     // is fed after resampling, mirroring both paths below.
-    if (!resampler_) {
+    const size_t input_count = n;
+    if (resampler_) {
+        resampled_audio_.clear();
+        resampler_->process(samples, n, &resampled_audio_);
+        samples = resampled_audio_.data();
+        n = resampled_audio_.size();
+    }
+    if (n) {
         runner_->feed_audio(samples, n);
         if (diar_)
             diar_->feed_audio(samples, n);
-        return;
     }
-    resampled_audio_.clear();
-    resampler_->process(samples, n, &resampled_audio_);
-    if (!resampled_audio_.empty()) {
-        runner_->feed_audio(resampled_audio_.data(), resampled_audio_.size());
-        if (diar_)
-            diar_->feed_audio(resampled_audio_.data(), resampled_audio_.size());
-    }
+    input_samples_ += input_count;
+    state_ = State::Open;
 }
 
 void
 RecognitionStream::force_endpoint() {
+    require_open();
     runner_->force_eou();
 }
 
@@ -645,6 +658,17 @@ RecognitionStream::flush_diar_deficit_(const StreamingUpdate& u) {
 
 std::optional<Result>
 RecognitionStream::next() {
+    if (state_ == State::Finished)
+        return std::nullopt;
+    require_open();
+    state_ = State::Failed;
+    auto result = decode_next();
+    state_ = State::Open;
+    return result;
+}
+
+std::optional<Result>
+RecognitionStream::decode_next() {
     // Inherit an enclosing cohort (e.g. Recognizer::recognize's ingress
     // result) when this stream has none of its own.
     const ScopedBatchCohort cohort_scope(
@@ -673,7 +697,7 @@ RecognitionStream::next() {
     // (suppressing unchanged transcripts on the wire) stays in the transport.
     const bool advanced = u.audio_processed_sec > last_processed_sec_;
     last_processed_sec_ = std::max(last_processed_sec_, u.audio_processed_sec);
-    if (advanced && !u.transcript_so_far.empty()) {
+    if (interim_results_ && advanced && !u.transcript_so_far.empty()) {
         pending_cohort_target_ = 0;
         auto result = build_result_(u, /*is_final=*/false);
         result.late_punctuation = std::exchange(late_punctuation_, {});
@@ -685,10 +709,12 @@ RecognitionStream::next() {
 
 Result
 RecognitionStream::finish() {
+    require_open();
+    state_ = State::Failed;
     const ScopedBatchCohort cohort_scope(
         pending_cohort_target_ > 0 ? pending_cohort_target_ : current_batch_cohort_target());
     pending_cohort_target_ = 0;
-    if (resampler_ && !resampler_flushed_) {
+    if (resampler_) {
         resampled_audio_.clear();
         resampler_->finish(&resampled_audio_);
         if (!resampled_audio_.empty()) {
@@ -696,7 +722,6 @@ RecognitionStream::finish() {
             if (diar_)
                 diar_->feed_audio(resampled_audio_.data(), resampled_audio_.size());
         }
-        resampler_flushed_ = true;
     }
     if (diar_)
         diar_->finish();  // flush the diarizer tail before tagging final words
@@ -708,6 +733,7 @@ RecognitionStream::finish() {
         result.audio_processed =
             static_cast<float>(static_cast<double>(input_samples_) / input_sample_rate_);
     result.late_punctuation = std::exchange(late_punctuation_, {}) + u.late_punctuation;
+    state_ = State::Finished;
     return result;
 }
 
