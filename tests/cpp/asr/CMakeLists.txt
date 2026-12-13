@@ -114,3 +114,7 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_test(NAME skinny_q8_dispatch COMMAND test_skinny_q8_dispatch)
     set_tests_properties(skinny_q8_dispatch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+add_executable(test_session_contract test_session_contract.cpp)
+target_link_libraries(test_session_contract PRIVATE nemo_speech_runtime_ggml)
+add_test(NAME session_contract COMMAND test_session_contract)

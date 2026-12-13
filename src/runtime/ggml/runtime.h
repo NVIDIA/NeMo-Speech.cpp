@@ -16,6 +16,7 @@
 #define NEMO_SPEECH_CUDA_FAST_PATHS 1
 #endif
 
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -201,8 +202,17 @@ struct DeviceTensor {
     ggml_tensor* tensor = nullptr;
     ggml_backend_buffer_type_t buft = nullptr;
     size_t byte_offset = 0;
+    // Session outputs borrow graph storage through one producer run. Tensors
+    // backed by an external owner (e.g. the PEE pool) have no generation.
+    std::weak_ptr<std::atomic<uint64_t>> producer = {};
+    uint64_t generation = 0;
 
     bool valid() const {
+        if (generation) {
+            auto current = producer.lock();
+            if (!current || current->load() != generation)
+                return false;
+        }
         return tensor != nullptr && buft != nullptr && tensor->buffer != nullptr &&
                tensor->data != nullptr;
     }
@@ -398,12 +408,16 @@ class TensorContainer {
 class SessionState {
    public:
     SessionState() = default;
-    explicit SessionState(std::unique_ptr<TensorContainer> tc) : tc_(std::move(tc)) {}
+    SessionState(
+        std::unique_ptr<TensorContainer> tc, const std::shared_ptr<std::atomic<uint64_t>>& owner)
+        : tc_(std::move(tc)), owner_(owner) {}
     bool valid() const { return tc_ != nullptr; }
     TensorContainer* container() const { return tc_.get(); }
 
    private:
+    friend class Session;
     std::unique_ptr<TensorContainer> tc_;
+    std::weak_ptr<std::atomic<uint64_t>> owner_;
 };
 
 class Session {
@@ -530,12 +544,14 @@ class Session {
         int64_t ne[4];
     };
     std::vector<StateSpec> state_specs_;
+    std::shared_ptr<std::atomic<uint64_t>> generation_ = std::make_shared<std::atomic<uint64_t>>(0);
 
     void run_impl(
         uint64_t key,
         const std::function<TensorBag(Session*, TensorContainer*)>& define_input_tensors,
-        const std::function<bool(Session*, TensorContainer*)>& set_input_data,
-        const std::function<bool(Session*, TensorBag, TensorContainer*)>& return_output,
+        const std::function<bool(Session*, TensorContainer*, bool)>& set_input_data,
+        const std::function<bool(Session*, const TensorBag&, TensorContainer*, bool)>&
+            return_output,
         SessionState* state);
 
     BackendManager* backend_manager_;

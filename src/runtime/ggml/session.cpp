@@ -134,7 +134,6 @@ build_graph_into(
     return expand_graph_into(input_tensors, output_tensors, fitted, dest_meta);
 }
 
-// Tensor- and Input-based cache keys must use the same signature.
 static inline void
 hash_tensor_sig(uint64_t& h, const char* name, ggml_type type, const int64_t ne[GGML_MAX_DIMS]) {
     auto mix = [&](uint64_t v) {
@@ -147,19 +146,19 @@ hash_tensor_sig(uint64_t& h, const char* name, ggml_type type, const int64_t ne[
     for (int d = 0; d < GGML_MAX_DIMS; ++d) mix((uint64_t)ne[d]);
 }
 
-static uint64_t
-hash_input_shapes(const TensorBag& bag) {
-    uint64_t h = 14695981039346656037ULL;  // FNV-1a offset basis
-    for (size_t i = 0; i < bag.tensor_count(); ++i) {
-        ggml_tensor* t = bag.get_tensor(i).tensor;
-        if (!t) {
-            h ^= 0xDEADBEEF;
-            h *= 1099511628211ULL;
-            continue;
-        }
-        hash_tensor_sig(h, t->name, t->type, t->ne);
+static size_t
+nbytes_of(const Session::Input& in) {
+    if (in.shape.empty() || in.shape.size() > GGML_MAX_DIMS ||
+        in.shape[0] % ggml_blck_size(in.dtype) != 0)
+        throw std::invalid_argument("Invalid input dimensions: " + in.name);
+    size_t n = ggml_type_size(in.dtype);
+    for (size_t i = 0; i < in.shape.size(); ++i) {
+        const int64_t d = i ? in.shape[i] : in.shape[i] / ggml_blck_size(in.dtype);
+        if (d <= 0 || static_cast<size_t>(d) > INT64_MAX / n)
+            throw std::invalid_argument("Invalid input extent: " + in.name);
+        n *= static_cast<size_t>(d);
     }
-    return h;
+    return n;
 }
 
 // Persistent inputs use their declared signature; per-call shapes are padded to four dims.
@@ -167,6 +166,10 @@ static uint64_t
 hash_inputs(Session* s, const std::vector<Session::Input>& inputs) {
     uint64_t h = 14695981039346656037ULL;
     for (const auto& in : inputs) {
+        // Storage is part of the graph even when name, dtype and shape match.
+        h ^= in.persistent ? 1u : in.device_tensor ? 2u : 0u;
+        h *= 1099511628211ULL;
+        const size_t bytes = in.persistent ? 0 : nbytes_of(in);
         if (in.persistent) {
             ggml_tensor* t = s->model_tensor_container->get_tensor_by_name(in.name).tensor;
             hash_tensor_sig(h, t->name, t->type, t->ne);
@@ -176,13 +179,17 @@ hash_inputs(Session* s, const std::vector<Session::Input>& inputs) {
             hash_tensor_sig(h, in.name.c_str(), in.dtype, ne);
         }
         if (in.device_tensor != nullptr) {
-            // Hashing runs before create_input_tensor's validation.
-            if (!in.device_tensor->valid()) {
+            const auto& src = *in.device_tensor;
+            if (in.persistent || in.upload || !in.gather.empty() || !src.valid() ||
+                src.tensor->type != in.dtype || src.byte_offset > ggml_nbytes(src.tensor) ||
+                bytes > ggml_nbytes(src.tensor) - src.byte_offset) {
                 throw std::runtime_error(
                     format("Session::Input '%s': invalid device tensor handle", in.name.c_str()));
             }
             const uintptr_t address = reinterpret_cast<uintptr_t>(in.device_tensor->tensor->data) +
                                       in.device_tensor->byte_offset;
+            h ^= reinterpret_cast<uintptr_t>(src.tensor->buffer);
+            h *= 1099511628211ULL;
             h ^= static_cast<uint64_t>(address);
             h *= 1099511628211ULL;
         }
@@ -407,23 +414,6 @@ create_input_tensor(TensorContainer* tc, const Session::Input& in) {
 
     if (in.device_tensor != nullptr) {
         const DeviceTensor& source = *in.device_tensor;
-        if (in.persistent || in.upload) {
-            throw std::runtime_error(format(
-                "Session::Input '%s': device input cannot be persistent or uploaded",
-                in.name.c_str()));
-        }
-        if (!source.valid() || source.tensor->type != in.dtype) {
-            throw std::runtime_error(format(
-                "Session::Input '%s': invalid device tensor or dtype mismatch", in.name.c_str()));
-        }
-        size_t want = ggml_type_size(in.dtype);
-        for (const int64_t dim : in.shape) want *= static_cast<size_t>(dim);
-        const size_t have = ggml_nbytes(source.tensor);
-        if (source.byte_offset > have || want > have - source.byte_offset) {
-            throw std::runtime_error(format(
-                "Session::Input '%s': device range [%zu, %zu) exceeds source size %zu",
-                in.name.c_str(), source.byte_offset, source.byte_offset + want, have));
-        }
         if (result.buft != source.buft) {
             throw std::runtime_error(format(
                 "Session::Input '%s': device buffer type does not match session placement",
@@ -433,13 +423,6 @@ create_input_tensor(TensorContainer* tc, const Session::Input& in) {
         result.tensor->data = static_cast<char*>(source.tensor->data) + source.byte_offset;
     }
     return result;
-}
-
-size_t
-nbytes_of(const Session::Input& in) {
-    size_t n = ggml_type_size(in.dtype);
-    for (auto d : in.shape) n *= static_cast<size_t>(d);
-    return n;
 }
 
 ggml_backend_t
@@ -470,9 +453,6 @@ void
 copy_device_range(
     ggml_backend_t backend, const DeviceTensor& src, size_t src_offset, ggml_tensor* dst,
     size_t dst_offset, size_t bytes) {
-    if (!src.valid() || src.byte_offset + src_offset + bytes > ggml_nbytes(src.tensor) ||
-        dst_offset + bytes > ggml_nbytes(dst))
-        throw std::runtime_error("Session::Input gather: range outside its tensors");
     ggml_tensor from = {}, to = {};
     from.type = to.type = GGML_TYPE_I8;
     from.ne[0] = to.ne[0] = static_cast<int64_t>(bytes);
@@ -494,18 +474,16 @@ copy_device_range(
 // Adapts Input and Output values to the callback-based implementation.
 void
 Session::run(const std::vector<Input>& inputs, std::vector<Output>& outputs, SessionState* state) {
+    // Cover validation and consumption with the same backend lock. A producer
+    // sharing this manager cannot recycle a borrowed buffer in between.
+    std::lock_guard<std::mutex> compute_lock(backend_manager_->compute_mutex());
+    ++*generation_;
     const uint64_t key = hash_inputs(this, inputs);
     run_impl(
         key,
         [&inputs](Session* s, TensorContainer* tc) {
             TensorBag bag;
             for (const auto& in : inputs) {
-                if (in.persistent && in.device_tensor != nullptr) {
-                    throw std::runtime_error(format(
-                        "Session::Input '%s': persistent and device bindings are mutually "
-                        "exclusive",
-                        in.name.c_str()));
-                }
                 if (in.persistent) {
                     // Tensor was declared in Module::define_tensors on
                     // model_tensor_container. Surface its metadata into the
@@ -517,14 +495,32 @@ Session::run(const std::vector<Input>& inputs, std::vector<Output>& outputs, Ses
             }
             return bag;
         },
-        [&inputs](Session* s, TensorContainer* tc) {
+        [&inputs](Session* s, TensorContainer* tc, bool validate) {
             bool transferred_host_data = false;
             for (const auto& in : inputs) {
                 if (in.device_tensor != nullptr) {
                     continue;
                 }
                 if (!in.gather.empty()) {
+                    if (in.persistent)
+                        throw std::invalid_argument(
+                            "Cannot gather into persistent input: " + in.name);
                     auto t = tc->get_tensor_by_name(in.name);
+                    if (validate) {
+                        const auto size = ggml_nbytes(t.tensor);
+                        for (const auto& r : in.gather) {
+                            if (!r.src || !r.src->valid())
+                                throw std::invalid_argument("Invalid gather source: " + in.name);
+                            const auto have = ggml_nbytes(r.src->tensor);
+                            if (r.src->byte_offset > have ||
+                                r.src_offset > have - r.src->byte_offset ||
+                                r.bytes > have - r.src->byte_offset - r.src_offset ||
+                                r.dst_offset > size || r.bytes > size - r.dst_offset)
+                                throw std::invalid_argument(
+                                    "Gather range outside tensor: " + in.name);
+                        }
+                        continue;
+                    }
                     ggml_backend_t backend = backend_for_tensor(s->backends, t.tensor);
                     for (const auto& r : in.gather)
                         copy_device_range(
@@ -541,11 +537,15 @@ Session::run(const std::vector<Input>& inputs, std::vector<Output>& outputs, Ses
                 // throwing.
                 const size_t have = nbytes_of(in);
                 const size_t want = ggml_nbytes(t.tensor);
+                if (!in.host_data || in.dtype != t.tensor->type)
+                    throw std::invalid_argument("Invalid host input or dtype: " + in.name);
                 if (have != want) {
                     throw std::runtime_error(format(
                         "Session::Input '%s': host size %zu != declared tensor size %zu",
                         in.name.c_str(), have, want));
                 }
+                if (validate)
+                    continue;
                 ggml_backend_t backend = backend_for_tensor(s->backends, t.tensor);
                 if (backend != nullptr && !in.synchronous_upload) {
                     ggml_backend_tensor_set_async(backend, t.tensor, in.host_data, 0, have);
@@ -556,7 +556,7 @@ Session::run(const std::vector<Input>& inputs, std::vector<Output>& outputs, Ses
             }
             return transferred_host_data;
         },
-        [&outputs](Session* s, TensorBag out_bag, TensorContainer* tc) {
+        [&outputs](Session* s, const TensorBag& out_bag, TensorContainer* tc, bool validate) {
             bool transferred_host_data = false;
             for (auto& out : outputs) {
                 if ((out.index < 0) == out.name.empty()) {
@@ -573,10 +573,11 @@ Session::run(const std::vector<Input>& inputs, std::vector<Output>& outputs, Ses
                 const size_t want = out.download_bytes
                                         ? std::min(out.download_bytes, ggml_nbytes(t.tensor))
                                         : ggml_nbytes(t.tensor);
-                if (out.device_tensor != nullptr) {
+                if (!validate && out.device_tensor != nullptr) {
                     // May reference scheduler-owned storage: valid only until
                     // the next run on this Session (async chaining contract).
-                    *out.device_tensor = DeviceTensor{t.tensor, t.buft, 0};
+                    *out.device_tensor =
+                        DeviceTensor{t.tensor, t.buft, 0, s->generation_, s->generation_->load()};
                 }
                 if (out.host_buffer != nullptr) {
                     if (out.nbytes < want) {
@@ -584,6 +585,8 @@ Session::run(const std::vector<Input>& inputs, std::vector<Output>& outputs, Ses
                             "Session::Output buffer too small for tensor (have %zu, need %zu)",
                             out.nbytes, want));
                     }
+                    if (validate)
+                        continue;
                     ggml_backend_t backend = backend_for_tensor(s->backends, t.tensor);
                     if (backend != nullptr) {
                         ggml_backend_tensor_get_async(backend, t.tensor, out.host_buffer, 0, want);
@@ -595,7 +598,8 @@ Session::run(const std::vector<Input>& inputs, std::vector<Output>& outputs, Ses
                     throw std::runtime_error(
                         "Session::Output requires a host buffer or a device tensor destination");
                 }
-                for (int i = 0; i < 4; ++i) out.out_shape[i] = t.tensor->ne[i];
+                if (!validate)
+                    for (int i = 0; i < 4; ++i) out.out_shape[i] = t.tensor->ne[i];
             }
             return transferred_host_data;
         },
@@ -645,12 +649,12 @@ Session::make_session_state() {
         ggml_tensor* t = tc->get_tensor_by_name(s.name).tensor;
         ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
     }
-    return SessionState(std::move(tc));
+    return SessionState(std::move(tc), generation_);
 }
 
 void
 Session::reset_session_state(SessionState& state) {
-    if (!state.valid())
+    if (!state.valid() || state.owner_.lock() != generation_)
         throw std::invalid_argument("Session::reset_session_state: invalid handle");
     std::lock_guard<std::mutex> compute_lock(backend_manager_->compute_mutex());
     TensorContainer* tc = state.container();
@@ -662,8 +666,10 @@ Session::reset_session_state(SessionState& state) {
 
 void
 Session::bind_state(SessionState* state) {
-    if (!state)
-        return;  // a model with state tensors must pass one; one without has none to bind
+    if (!state && state_specs_.empty())
+        return;
+    if (!state || !state->valid() || state->owner_.lock() != generation_)
+        throw std::invalid_argument("Session requires state created by this session");
     TensorContainer* tc = state->container();
     for (const auto& s : state_specs_) {
         ggml_tensor* tmpl = state_tensor_container->get_tensor_by_name(s.name).tensor;
@@ -715,12 +721,9 @@ Session::read_model_tensor(const std::string& name, void* host_buffer, size_t nb
 void
 Session::run_impl(
     uint64_t key, const std::function<TensorBag(Session*, TensorContainer*)>& define_input_tensors,
-    const std::function<bool(Session*, TensorContainer*)>& set_input_data,
-    const std::function<bool(Session*, TensorBag, TensorContainer*)>& return_output,
+    const std::function<bool(Session*, TensorContainer*, bool)>& set_input_data,
+    const std::function<bool(Session*, const TensorBag&, TensorContainer*, bool)>& return_output,
     SessionState* state) {
-    // Cache mutation, allocation, and compute share backend state.
-    std::lock_guard<std::mutex> compute_lock(backend_manager_->compute_mutex());
-
     // Bind shared state-tensor objects to this stream for the duration of the run.
     bind_state(state);
 
@@ -857,7 +860,10 @@ Session::run_impl(
     // failure rather than retried as a cache hit; a deterministic failure
     // (bad graph, undersized output) would otherwise never rebuild.
     try {
-        const bool host_input_pending = set_input_data(this, cr.container.get());
+        // Check all descriptors before the first transfer or state update.
+        set_input_data(this, cr.container.get(), true);
+        return_output(this, cr.output_tensors, cr.container.get(), true);
+        const bool host_input_pending = set_input_data(this, cr.container.get(), false);
         auto _t1 = _clk::now();
 
         // Valid single-backend placements can bypass scheduler allocation.
@@ -870,7 +876,7 @@ Session::run_impl(
             }
             auto _t3d = _clk::now();
             const bool host_output_pending =
-                return_output(this, cr.output_tensors, cr.container.get());
+                return_output(this, cr.output_tensors, cr.container.get(), false);
             if (host_input_pending || host_output_pending) {
                 ggml_backend_synchronize(cr.direct_backend);
             }
@@ -978,7 +984,7 @@ Session::run_impl(
         // Outputs are read before the guard resets the scheduler: in
         // sched_managed mode non-named output tensors live in the scheduler's
         // allocator.
-        const bool host_output_pending = return_output(this, cr.output_tensors, cr.container.get());
+        return_output(this, cr.output_tensors, cr.container.get(), false);
         // Scheduler-managed storage cannot be reset while the graph is still
         // using it. Cache hits eligible for asynchronous chaining take the
         // direct path above.
@@ -1001,6 +1007,10 @@ Session::run_impl(
         }
     }
     catch (...) {
+        // A reset only clears scheduler metadata. Drain direct and scheduled
+        // copies before a borrowed host buffer or graph entry can be released.
+        for (auto backend : backends) ggml_backend_synchronize(backend);
+        ++*generation_;
         if (fresh) {
             auto lru_it = std::find(run_cache_lru_.begin(), run_cache_lru_.end(), key);
             if (lru_it != run_cache_lru_.end())
