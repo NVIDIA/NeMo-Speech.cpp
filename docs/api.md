@@ -202,6 +202,17 @@ discards buffered audio (`input_audio_buffer.cleared`).
 | `speech_contexts` | array | none | word boosting, as in `/v1/audio/transcriptions` |
 | `prompt` | string | none | OpenAI-compat: one boosted phrase at boost 10 |
 
+A rejected update preserves the entire previous session configuration. An odd
+PCM16 byte count is rejected without consuming upload quota.
+
+Append each `delta` to the current partial text. When `replace` is true, replace
+that partial with `delta`. A completed event replaces the partial with its
+`transcript`. On either event, append any `late_punctuation` to the earlier
+completed transcript and last word identified by `late_punctuation_target`
+(the earlier event's `event_id`). This can happen on an empty final at commit.
+The Riva streaming adapter sends late punctuation as a separate final
+continuation without a leading space.
+
 Server events: `session.created`, `session.updated`,
 `conversation.item.input_audio_transcription.delta` (partials), `.completed`
 (finals, with `words` when requested), `input_audio_buffer.committed`,

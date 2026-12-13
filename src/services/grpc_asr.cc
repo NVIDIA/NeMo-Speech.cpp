@@ -324,22 +324,18 @@ class StreamingAsrSession {
             const auto& runtime = request.runtime_config();
             const auto force_it = runtime.find("force_eou");
             const bool forced = force_it != runtime.end() && force_it->second == "true";
+            audio_chunk_.clear();
+            if (request.has_audio_content() && !request.audio_content().empty())
+                decoder_->process(request.audio_content(), &audio_chunk_);
+            if (!audio_chunk_.empty()) {
+                const int sample_rate =
+                    decoder_->sample_rate() > 0 ? decoder_->sample_rate() : default_rate_;
+                stream_->push(audio_chunk_.data(), audio_chunk_.size(), sample_rate);
+            }
             if (forced)
                 stream_->force_endpoint();
-            if (!request.has_audio_content() || request.audio_content().empty()) {
-                if (forced)
-                    (void)drain_finals(responses);
-                return grpc::Status::OK;
-            }
-
-            audio_chunk_.clear();
-            decoder_->process(request.audio_content(), &audio_chunk_);
-            if (audio_chunk_.empty())
-                return grpc::Status::OK;
-            const int sample_rate =
-                decoder_->sample_rate() > 0 ? decoder_->sample_rate() : default_rate_;
-            stream_->push(audio_chunk_.data(), audio_chunk_.size(), sample_rate);
-            append_partial(drain_finals(responses), responses);
+            if (forced || !audio_chunk_.empty())
+                append_partial(drain_finals(responses), responses);
             return grpc::Status::OK;
         });
     }
@@ -362,6 +358,7 @@ class StreamingAsrSession {
             }
             const asr::Result result = stream_->finish();
             stream_.reset();
+            append_punctuation(result, responses);
             if (!result.alternatives.front().transcript.empty() || !any_final_)
                 append_final(result, responses);
             return grpc::Status::OK;
@@ -402,6 +399,24 @@ class StreamingAsrSession {
         add_request_id(response);
     }
 
+    // Riva finals are immutable and have no correction field. A punctuation-only
+    // continuation at the previous final's time appends without a leading space.
+    void append_punctuation(
+        const asr::Result& result, std::vector<nr_asr::StreamingRecognizeResponse>& responses) {
+        if (!any_final_ || result.late_punctuation.empty())
+            return;
+        if (responses.empty())
+            responses.emplace_back();
+        auto& response = responses.back();
+        auto* suffix = response.add_results();
+        suffix->set_is_final(true);
+        suffix->set_stability(1.f);
+        suffix->set_audio_processed(last_final_time_);
+        suffix->set_channel_tag(result.channel_tag);
+        suffix->add_alternatives()->set_transcript(result.late_punctuation);
+        add_request_id(response);
+    }
+
     void append_final(
         const asr::Result& result, std::vector<nr_asr::StreamingRecognizeResponse>& responses) {
         if (responses.empty())
@@ -419,18 +434,20 @@ class StreamingAsrSession {
         }
         add_request_id(response);
         last_emitted_transcript_.clear();
+        last_final_time_ = result.audio_processed;
         any_final_ = true;
     }
 
     std::optional<asr::Result> drain_finals(
         std::vector<nr_asr::StreamingRecognizeResponse>& responses) {
-        auto result = stream_->next();
-        while (result && result->is_final) {
+        while (auto result = stream_->next()) {
+            append_punctuation(*result, responses);
+            if (!result->is_final)
+                return result;
             if (!result->alternatives.front().transcript.empty())
                 append_final(*result, responses);
-            result = stream_->next();
         }
-        return result;
+        return std::nullopt;
     }
 
     asr::Recognizer* recognizer_ = nullptr;
@@ -444,6 +461,7 @@ class StreamingAsrSession {
     bool started_ = false;
     bool interim_results_ = false;
     bool any_final_ = false;
+    float last_final_time_ = 0.f;
 };
 
 }  // namespace

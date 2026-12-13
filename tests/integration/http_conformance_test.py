@@ -323,6 +323,24 @@ def main() -> None:
                     }
                 )
             )
+            events.append(json.loads(websocket.recv()))
+            require(events[-1].get("type") == "session.updated", "WebSocket update")
+            for rejected in (
+                b"\x00",
+                json.dumps({"type": "session.update", "session": {"sample_rate": 1e50}}),
+                json.dumps(
+                    {
+                        "type": "session.update",
+                        "session": {
+                            "sample_rate": 8000,
+                            "word_timestamps": False,
+                            "speech_contexts": {},
+                        },
+                    }
+                ),
+            ):
+                websocket.send(rejected)
+                require(json.loads(websocket.recv()).get("type") == "error", "expected rejection")
             websocket.send(
                 json.dumps(
                     {
@@ -346,6 +364,10 @@ def main() -> None:
         ]
         require(completed and completed[-1].get("transcript", "").strip(), "WebSocket final")
         require("words" in completed[-1], "WebSocket word timestamps")
+        require(
+            abs(completed[-1]["audio_processed"] - len(pcm) / 2 / sample_rate) < 0.001,
+            "invalid session update changed the input rate",
+        )
         if args.diar_model:
             require(
                 any(word.get("speaker", 0) > 0 for word in completed[-1]["words"]),

@@ -15,12 +15,16 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#if defined(NEMO_SPEECH_REGISTRY_ASR)
+#include "asr_realtime.h"
+#endif
 #include "audio_file.h"
 #include "audio_resampler.h"
 #include "engine_registry.h"
@@ -69,7 +73,7 @@ document.getElementById('diarize').onclick=async()=>{const f=document.getElement
     R"HTML(let live={};const liveOut=document.getElementById('asr-output'),listen=document.getElementById('listen'),stopListen=document.getElementById('stop-listening');
 const stopCapture=async()=>{live.processor?.disconnect();live.source?.disconnect();live.media?.getTracks().forEach(t=>t.stop());if(live.context?.state!=='closed')await live.context.close()};
 const resetLive=()=>{listen.disabled=false;stopListen.disabled=true;busy('asr-status',0)};
-listen.onclick=async()=>{try{const media=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true},video:false}),context=new AudioContext(),source=context.createMediaStreamSource(media),processor=context.createScriptProcessor(4096,1,1),speakers=asrSpeakers.checked,scheme=location.protocol==='https:'?'wss':'ws',key=new URLSearchParams(location.search).get('api_key'),url=`${scheme}://${location.host}/v1/audio/transcriptions/realtime${key?'?api_key='+encodeURIComponent(key):''}`,socket=new WebSocket(url);socket.binaryType='arraybuffer';const render=()=>{const final=(live.finals||[]).join('\n');liveOut.textContent=final+(final&&live.partial?'\n':'')+(live.partial||'')};socket.onopen=()=>socket.send(JSON.stringify({type:'session.update',session:{sample_rate:context.sampleRate,language:document.getElementById('asr-lang').value,automatic_punctuation:true,word_timestamps:speakers,speaker_diarization:speakers}}));socket.onmessage=e=>{const m=JSON.parse(e.data);if(m.type.endsWith('.delta')){live.partial=(live.partial||'')+(m.delta||'');render()}else if(m.type.endsWith('.completed')){live.finals.push(speakers?speakerTranscript(m.words,m.transcript||''):(m.transcript||''));live.partial='';render();if(m.words)timeline('asr-timeline',m.words)}else if(m.type==='input_audio_buffer.committed'){socket.close()}else if(m.type==='error'){liveOut.textContent=m.error.message;if(live.stopping)socket.close()}};socket.onclose=resetLive;processor.onaudioprocess=e=>{if(socket.readyState!==1||live.stopping)return;const f=e.inputBuffer.getChannelData(0),p=new Int16Array(f.length);for(let i=0;i<f.length;i++)p[i]=Math.max(-32768,Math.min(32767,Math.round(f[i]*32767)));socket.send(p.buffer)};source.connect(processor);processor.connect(context.destination);live={media,context,source,processor,socket,finals:[],partial:'',stopping:false};listen.disabled=true;stopListen.disabled=false;busy('asr-status',1,'Listening…')}catch(e){liveOut.textContent=e;resetLive()}};
+listen.onclick=async()=>{try{const media=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true},video:false}),context=new AudioContext(),source=context.createMediaStreamSource(media),processor=context.createScriptProcessor(4096,1,1),speakers=asrSpeakers.checked,scheme=location.protocol==='https:'?'wss':'ws',key=new URLSearchParams(location.search).get('api_key'),url=`${scheme}://${location.host}/v1/audio/transcriptions/realtime${key?'?api_key='+encodeURIComponent(key):''}`,socket=new WebSocket(url);socket.binaryType='arraybuffer';const render=()=>{const final=(live.finals||[]).join('\n');liveOut.textContent=final+(final&&live.partial?'\n':'')+(live.partial||'')};socket.onopen=()=>socket.send(JSON.stringify({type:'session.update',session:{sample_rate:context.sampleRate,language:document.getElementById('asr-lang').value,automatic_punctuation:true,word_timestamps:speakers,speaker_diarization:speakers}}));socket.onmessage=e=>{const m=JSON.parse(e.data);if(m.late_punctuation&&m.late_punctuation_target===live.lastTextFinal)live.finals[live.lastTextIndex]+=m.late_punctuation;if(m.type.endsWith('.delta')){live.partial=(m.replace?'':live.partial||'')+(m.delta||'');render()}else if(m.type.endsWith('.completed')){if(m.transcript){live.lastTextFinal=m.event_id;live.lastTextIndex=live.finals.length}live.finals.push(speakers?speakerTranscript(m.words,m.transcript||''):(m.transcript||''));live.partial='';render();if(m.words)timeline('asr-timeline',m.words)}else if(m.type==='input_audio_buffer.committed'){socket.close()}else if(m.type==='error'){liveOut.textContent=m.error.message;if(live.stopping)socket.close()}};socket.onclose=resetLive;processor.onaudioprocess=e=>{if(socket.readyState!==1||live.stopping)return;const f=e.inputBuffer.getChannelData(0),p=new Int16Array(f.length);for(let i=0;i<f.length;i++)p[i]=Math.max(-32768,Math.min(32767,Math.round(f[i]*32767)));socket.send(p.buffer)};source.connect(processor);processor.connect(context.destination);live={media,context,source,processor,socket,finals:[],partial:'',stopping:false};listen.disabled=true;stopListen.disabled=false;busy('asr-status',1,'Listening…')}catch(e){liveOut.textContent=e;resetLive()}};
 stopListen.onclick=async()=>{if(live.stopping)return;live.stopping=true;stopListen.disabled=true;busy('asr-status',1,'Finalizing…');await stopCapture();if(live.socket?.readyState===1)live.socket.send(JSON.stringify({type:'input_audio_buffer.commit'}));else{live.socket?.close();resetLive()}};
 document.getElementById('speak').onclick=async()=>{busy('tts-status',1);try{const r=await apiFetch('/v1/audio/speech',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({input:document.getElementById('tts-text').value,language:document.getElementById('tts-lang').value,voice:document.getElementById('tts-voice').value,response_format:'wav'})});if(!r.ok)throw Error(await r.text());const audio=await r.blob();downloadable('download-tts','speech.wav',audio,'audio/wav');document.getElementById('tts-audio').src=downloads['download-tts']}catch(e){alert(e)}finally{busy('tts-status',0)}};
 document.getElementById('translate').onclick=async()=>{busy('nmt-status',1);try{const r=await apiFetch('/v1/translations',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({input:document.getElementById('nmt-text').value,source_language:document.getElementById('nmt-from').value,target_language:document.getElementById('nmt-to').value})});const t=await r.text();if(!r.ok)throw Error(t);const j=JSON.parse(t);document.getElementById('nmt-output').textContent=j.translations.map(x=>x.text).join('\n')}catch(e){document.getElementById('nmt-output').textContent=e}finally{busy('nmt-status',0)}};
@@ -164,6 +168,17 @@ refuse_unknown_model(
     return true;
 }
 
+float
+finite_float(const Value& obj, const char* field, float fallback) {
+    const auto* value = obj.find(field);
+    if (!value)
+        return fallback;
+    if (!value->is_number() || !std::isfinite(value->number()) ||
+        std::abs(value->number()) > std::numeric_limits<float>::max())
+        throw std::invalid_argument(std::string(field) + " must be a finite float");
+    return static_cast<float>(value->number());
+}
+
 // `speech_contexts` - [{"phrases": ["..."], "boost": N}] - parsed into
 // recognition options. Same field name and shape as the gRPC RecognitionConfig
 // so word boosting reads identically across surfaces.
@@ -173,11 +188,17 @@ apply_speech_contexts(const Value& parsed, std::vector<asr::AsrRequestOptions::B
         throw std::invalid_argument("speech_contexts must be a JSON array");
     for (const Value& context : parsed.array()) {
         asr::AsrRequestOptions::Boost boost;
-        boost.boost = static_cast<float>(context.number_or("boost", 10.0));
+        if (!context.is_object())
+            throw std::invalid_argument("speech_contexts entries must be objects");
+        boost.boost = finite_float(context, "boost", 10.0f);
         if (const Value* phrases = context.find("phrases")) {
             if (!phrases->is_array())
                 throw std::invalid_argument("speech_contexts[].phrases must be an array");
-            for (const Value& phrase : phrases->array()) boost.phrases.push_back(phrase.string());
+            for (const Value& phrase : phrases->array()) {
+                if (!phrase.is_string())
+                    throw std::invalid_argument("speech_contexts phrases must be strings");
+                boost.phrases.push_back(phrase.string());
+            }
         }
         if (!boost.phrases.empty())
             out.push_back(std::move(boost));
@@ -269,6 +290,18 @@ decode_base64(const std::string& input) {
     return output;
 }
 
+int
+positive_integer(const Value& obj, const char* field, int fallback) {
+    const auto* value = obj.find(field);
+    if (!value)
+        return fallback;
+    if (!value->is_number() || !std::isfinite(value->number()) || value->number() < 1 ||
+        value->number() > std::numeric_limits<int>::max() ||
+        value->number() != std::floor(value->number()))
+        throw std::invalid_argument(std::string(field) + " must be a positive integer");
+    return static_cast<int>(value->number());
+}
+
 std::vector<float>
 pcm16_samples(const std::string& bytes) {
     if (bytes.size() % 2 != 0)
@@ -328,6 +361,94 @@ transcript_response(
 #endif
 
 }  // namespace
+
+#if defined(NEMO_SPEECH_REGISTRY_ASR)
+// The socket remains open after invalid input. Commit only a fully validated update.
+void
+update_asr_session(
+    const Value& update, bool has_diarizer, int& rate, asr::AsrRequestOptions& options) {
+    if (!update.is_object())
+        throw std::invalid_argument("session must be an object");
+    const int sample_rate = positive_integer(update, "sample_rate", rate);
+    if (!audio::supported_input_sample_rate(sample_rate))
+        throw std::invalid_argument("sample_rate must be between 8000 and 96000");
+    auto candidate = options;
+    for (const auto* key : {"language", "prompt"})
+        if (const auto* value = update.find(key); value && !value->is_string())
+            throw std::invalid_argument(std::string(key) + " must be a string");
+    candidate.language_code = update.string_or("language", candidate.language_code);
+    auto update_flag = [&](const char* key, bool& target) {
+        if (const auto* value = update.find(key)) {
+            if (!value->is_bool())
+                throw std::invalid_argument(std::string(key) + " must be a boolean");
+            target = value->boolean();
+        }
+    };
+    update_flag("automatic_punctuation", candidate.enable_automatic_punctuation);
+    update_flag("verbatim", candidate.verbatim_transcripts);
+    update_flag("word_timestamps", candidate.enable_word_time_offsets);
+    update_flag("speaker_diarization", candidate.enable_speaker_diarization);
+    update_flag("profanity_filter", candidate.profanity_filter);
+    if (candidate.enable_speaker_diarization && !has_diarizer)
+        throw std::invalid_argument("speaker diarization requires a loaded diarizer");
+    candidate.max_speaker_count =
+        positive_integer(update, "max_speaker_count", candidate.max_speaker_count);
+    candidate.stop_history_eou_ms =
+        finite_float(update, "endpointing_ms", candidate.stop_history_eou_ms);
+    if (update.find("prompt") || update.find("speech_contexts")) {
+        candidate.speech_contexts.clear();
+        const auto prompt = update.string_or("prompt");
+        if (!prompt.empty())
+            candidate.speech_contexts.push_back({{prompt}, 10.0f});
+        if (const Value* contexts = update.find("speech_contexts"))
+            apply_speech_contexts(*contexts, candidate.speech_contexts);
+    }
+    options = std::move(candidate);
+    rate = sample_rate;
+}
+
+Value
+RealtimeTranscript::event(const asr::Result& result, const std::string& id, bool word_timings) {
+    const auto& alternative = result.alternatives.front();
+    Value event(Value::Object{});
+    event["event_id"] = id;
+    if (!result.late_punctuation.empty() && !last_text_final.empty()) {
+        event["late_punctuation"] = result.late_punctuation;
+        event["late_punctuation_target"] = last_text_final;
+    }
+    event["type"] = result.is_final ? "conversation.item.input_audio_transcription.completed"
+                                    : "conversation.item.input_audio_transcription.delta";
+    if (result.is_final) {
+        event["transcript"] = alternative.transcript;
+        if (!alternative.transcript.empty()) {
+            last_text_final = id;
+        }
+        partial.clear();
+    } else {
+        const bool extends_previous = alternative.transcript.rfind(partial, 0) == 0;
+        event["delta"] = extends_previous ? alternative.transcript.substr(partial.size())
+                                          : alternative.transcript;
+        event["replace"] = !extends_previous;
+        partial = alternative.transcript;
+    }
+    event["audio_processed"] = result.audio_processed;
+    if (result.is_final && word_timings) {
+        Value::Array words;
+        for (const auto& word : alternative.words) {
+            Value item(Value::Object{});
+            item["word"] = word.word;
+            item["start"] = word.start_time / 1000.0;
+            item["end"] = word.end_time / 1000.0;
+            item["confidence"] = word.confidence;
+            if (word.speaker_tag > 0)
+                item["speaker"] = word.speaker_tag;
+            words.emplace_back(std::move(item));
+        }
+        event["words"] = std::move(words);
+    }
+    return event;
+}
+#endif
 
 // Magpie owns one mutable streaming workspace, so synthesis is serialized by the
 // runtime.  This coordinator sits in front of it when preemption is requested:
@@ -1168,12 +1289,11 @@ struct Server::Impl {
             options.enable_automatic_punctuation = true;
             int sample_rate = recognizer->sample_rate();
             std::unique_ptr<asr::RecognitionStream> stream;
-            std::string partial_transcript;
+            RealtimeTranscript transcript;
             size_t audio_bytes = 0;
-            auto ensure_stream = [&] {
-                if (!stream)
-                    stream = recognizer->streaming_recognize(
-                        options, options.language_code, /*coordinate_ingress=*/true);
+            auto open_stream = [&] {
+                return recognizer->streaming_recognize(
+                    options, options.language_code, /*coordinate_ingress=*/true);
             };
             auto send = [&](Value event) {
                 if (!event.find("event_id"))
@@ -1183,50 +1303,26 @@ struct Server::Impl {
             auto emit = [&](const asr::Result& result) {
                 if (result.alternatives.empty())
                     return true;
-                const auto& alternative = result.alternatives.front();
-                Value event(Value::Object{});
-                event["type"] = result.is_final
-                                    ? "conversation.item.input_audio_transcription.completed"
-                                    : "conversation.item.input_audio_transcription.delta";
-                if (result.is_final) {
-                    event["transcript"] = alternative.transcript;
-                    partial_transcript.clear();
-                } else {
-                    const bool extends_previous =
-                        alternative.transcript.rfind(partial_transcript, 0) == 0;
-                    event["delta"] = extends_previous
-                                         ? alternative.transcript.substr(partial_transcript.size())
-                                         : alternative.transcript;
-                    partial_transcript = alternative.transcript;
-                }
-                event["audio_processed"] = result.audio_processed;
-                if (result.is_final && options.needs_word_timings()) {
-                    Value::Array words;
-                    for (const auto& word : alternative.words) {
-                        Value item(Value::Object{});
-                        item["word"] = word.word;
-                        item["start"] = word.start_time / 1000.0;
-                        item["end"] = word.end_time / 1000.0;
-                        item["confidence"] = word.confidence;
-                        if (word.speaker_tag > 0)
-                            item["speaker"] = word.speaker_tag;
-                        words.emplace_back(std::move(item));
-                    }
-                    event["words"] = std::move(words);
-                }
-                return send(std::move(event));
+                return send(transcript.event(
+                    result, "event_" + std::to_string(request_id.fetch_add(1)),
+                    options.needs_word_timings()));
             };
             auto append_audio = [&](const std::string& pcm) {
                 if (pcm.size() > this->config.max_upload_bytes -
                                      std::min(audio_bytes, this->config.max_upload_bytes))
                     throw std::invalid_argument(
                         "realtime audio exceeds the configured upload limit");
-                audio_bytes += pcm.size();
                 const auto samples = pcm16_samples(pcm);
                 if (samples.empty())
                     return true;
-                ensure_stream();
-                stream->push(samples.data(), samples.size(), sample_rate);
+                if (!stream) {
+                    auto candidate = open_stream();
+                    candidate->push(samples.data(), samples.size(), sample_rate);
+                    stream = std::move(candidate);
+                } else {
+                    stream->push(samples.data(), samples.size(), sample_rate);
+                }
+                audio_bytes += pcm.size();
                 while (auto result = stream->next()) {
                     if (!emit(*result))
                         return false;
@@ -1269,35 +1365,9 @@ struct Server::Impl {
                         const Value* updated = event.find("session");
                         if (!updated)
                             updated = &event;
-                        sample_rate =
-                            static_cast<int>(updated->number_or("sample_rate", sample_rate));
-                        if (!audio::supported_input_sample_rate(sample_rate))
-                            throw std::invalid_argument(
-                                "sample_rate must be between 8000 and 96000");
-                        options.language_code =
-                            updated->string_or("language", options.language_code);
-                        options.enable_automatic_punctuation =
-                            updated->bool_or("automatic_punctuation", true);
-                        options.verbatim_transcripts = updated->bool_or("verbatim", false);
-                        options.enable_word_time_offsets =
-                            updated->bool_or("word_timestamps", false);
-                        options.enable_speaker_diarization =
-                            updated->bool_or("speaker_diarization", false);
-                        const double speakers =
-                            updated->number_or("max_speaker_count", options.max_speaker_count);
-                        if (speakers <= 0.0 || speakers != std::floor(speakers))
-                            throw std::invalid_argument(
-                                "max_speaker_count must be a positive integer");
-                        options.max_speaker_count = static_cast<int>(speakers);
-                        options.profanity_filter = updated->bool_or("profanity_filter", false);
-                        options.stop_history_eou_ms = static_cast<float>(
-                            updated->number_or("endpointing_ms", options.stop_history_eou_ms));
-                        options.speech_contexts.clear();
-                        const std::string prompt = updated->string_or("prompt", "");
-                        if (!prompt.empty())
-                            options.speech_contexts.push_back({{prompt}, 10.0f});
-                        if (const Value* contexts = updated->find("speech_contexts"))
-                            apply_speech_contexts(*contexts, options.speech_contexts);
+                        update_asr_session(
+                            *updated, recognizer->supports_speaker_diarization(), sample_rate,
+                            options);
                         Value response(Value::Object{});
                         response["type"] = "session.updated";
                         response["session"] = *updated;
@@ -1307,19 +1377,21 @@ struct Server::Impl {
                         if (!append_audio(decode_base64(event.string_or("audio"))))
                             break;
                     } else if (type == "input_audio_buffer.commit") {
-                        ensure_stream();
+                        if (!stream)
+                            stream = open_stream();
                         if (!emit(stream->finish()))
                             break;
                         stream.reset();
                         audio_bytes = 0;
+                        transcript = {};
                         Value committed(Value::Object{});
                         committed["type"] = "input_audio_buffer.committed";
                         if (!send(std::move(committed)))
                             break;
                     } else if (type == "input_audio_buffer.clear" || type == "response.cancel") {
                         stream.reset();
-                        partial_transcript.clear();
                         audio_bytes = 0;
+                        transcript = {};
                         Value cleared(Value::Object{});
                         cleared["type"] = "input_audio_buffer.cleared";
                         if (!send(std::move(cleared)))
