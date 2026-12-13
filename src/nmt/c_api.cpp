@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "c_api_error.h"
 #include "nemo_speech/nmt.h"
 #include "nmt_types.h"   // nmt::Translation
 #include "translator.h"  // nmt::Translator + nmt::TranslatorConfig
@@ -27,11 +28,7 @@ struct nemo_speech_nmt_result {
 
 namespace {
 
-thread_local std::string g_last_error;
-void
-set_last_error(const std::string& m) {
-    g_last_error = m;
-}
+thread_local nemo_speech::common::CApiError g_last_error;
 
 // A field is present iff the caller's struct `size` covers it (append-only ABI).
 #define HAS_FIELD(ptr, type, member) \
@@ -81,19 +78,19 @@ guard(F&& f) {
         return f();
     }
     catch (const std::bad_alloc&) {
-        set_last_error("out of memory");
+        g_last_error.set("out of memory");
         return NEMO_SPEECH_NMT_ERROR_OUT_OF_MEMORY;
     }
     catch (const std::invalid_argument& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_NMT_ERROR_INVALID_ARGUMENT;
     }
     catch (const std::exception& e) {
-        set_last_error(e.what());
+        g_last_error.set(e.what());
         return NEMO_SPEECH_NMT_ERROR_RUNTIME;
     }
     catch (...) {
-        set_last_error("unknown error");
+        g_last_error.set("unknown error");
         return NEMO_SPEECH_NMT_ERROR_RUNTIME;
     }
 }
@@ -105,13 +102,15 @@ extern "C" {
 nemo_speech_nmt_status
 nemo_speech_nmt_create(
     const nemo_speech_nmt_translator_config* cfg, nemo_speech_nmt_translator** out) {
-    if (!out)
+    if (!out) {
+        g_last_error.set("translator output pointer is required");
         return NEMO_SPEECH_NMT_ERROR_INVALID_ARGUMENT;
+    }
     *out = nullptr;
     return guard([&] {
         nmt_core::TranslatorConfig tc = to_config(cfg);
         if (tc.model.path.empty()) {
-            set_last_error("translator config: model.path is required");
+            g_last_error.set("translator config: model.path is required");
             return NEMO_SPEECH_NMT_ERROR_INVALID_ARGUMENT;
         }
         auto h = std::make_unique<nemo_speech_nmt_translator>();
@@ -130,9 +129,15 @@ nemo_speech_nmt_status
 nemo_speech_nmt_translate(
     nemo_speech_nmt_translator* translator, const char* const* texts, size_t n_texts,
     const char* source_language, const char* target_language, nemo_speech_nmt_result** out) {
-    if (!translator || !out || (!texts && n_texts > 0))
+    if (out)
+        *out = nullptr;
+    if (!translator || !out || (!texts && n_texts > 0)) {
+        g_last_error.set(
+            !translator ? "translator is required"
+            : !out      ? "translation output pointer is required"
+                        : "text array is required");
         return NEMO_SPEECH_NMT_ERROR_INVALID_ARGUMENT;
-    *out = nullptr;
+    }
     return guard([&] {
         std::vector<std::string> in;
         in.reserve(n_texts);

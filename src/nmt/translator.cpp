@@ -6,9 +6,11 @@
 #include <cctype>
 #include <condition_variable>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 
+#include "generation.h"
 #include "langpairs.h"
 #include "llama.h"
 #include "model_logging.h"
@@ -109,21 +111,19 @@ struct Translator::Impl {
     std::string run_one(const Slot& slot, const std::string& tag, const std::string& text) {
         const std::string prompt = langpairs::build_prompt(tag, text);
 
-        const int n = -llama_tokenize(
-            vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), nullptr, 0, false, true);
+        if (prompt.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+            throw std::invalid_argument("nmt: prompt is too large to tokenize");
+        const auto bytes = static_cast<int32_t>(prompt.size());
+        const int32_t count = llama_tokenize(vocab, prompt.c_str(), bytes, nullptr, 0, false, true);
+        if (count >= 0 || count == std::numeric_limits<int32_t>::min())
+            throw std::invalid_argument("nmt: cannot tokenize prompt");
+        const int n = -count;
+        const int limit = generation_limit(
+            n, std::min(cfg.model.n_ctx, static_cast<int>(llama_n_ctx(slot.ctx.get()))),
+            cfg.generation.max_new_tokens);
         std::vector<llama_token> tokens(n);
-        llama_tokenize(
-            vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), tokens.data(), n, false,
-            true);
-
-        // The whole prompt must fit the context (it stays resident in the KV
-        // cache while we generate). Fail with a clear message instead of a
-        // cryptic decode error when an over-long input exceeds n_ctx.
-        const int n_ctx = static_cast<int>(llama_n_ctx(slot.ctx.get()));
-        if (n >= n_ctx)
-            throw std::runtime_error(
-                "nmt: prompt too long (" + std::to_string(n) + " tokens) for context " +
-                std::to_string(n_ctx) + "; raise nmt.model.n_ctx");
+        if (llama_tokenize(vocab, prompt.c_str(), bytes, tokens.data(), n, false, true) != n)
+            throw std::runtime_error("nmt: inconsistent prompt token count");
 
         llama_memory_clear(llama_get_memory(slot.ctx.get()), true);
         // Prefill in batches: n_batch caps a single llama_decode, so a prompt
@@ -137,11 +137,13 @@ struct Translator::Impl {
         }
 
         std::string out;
-        for (int i = 0; i < cfg.generation.max_new_tokens; ++i) {
+        for (int i = 0; i < limit; ++i) {
             const llama_token tok = llama_sampler_sample(slot.smpl.get(), slot.ctx.get(), -1);
             if (llama_vocab_is_eog(vocab, tok))
                 break;
             out += detok(tok);
+            if (i + 1 == limit)
+                break;  // No subsequent sample can consume another set of logits.
             llama_token next = tok;
             if (llama_decode(slot.ctx.get(), llama_batch_get_one(&next, 1)) != 0)
                 throw std::runtime_error("nmt: decode failed");
@@ -151,6 +153,8 @@ struct Translator::Impl {
 };
 
 Translator::Translator(TranslatorConfig cfg) : impl_(std::make_unique<Impl>()) {
+    if (cfg.model.n_ctx <= 0 || cfg.generation.max_new_tokens <= 0)
+        throw std::invalid_argument("nmt: context length and generation limit must be positive");
     configure_llama_logging(cfg.verbose);
     ensure_backend();
     impl_->cfg = std::move(cfg);

@@ -83,6 +83,9 @@ NEMO_SPEECH_NMT_API nemo_speech_nmt_status nemo_speech_nmt_create(
 NEMO_SPEECH_NMT_API void nemo_speech_nmt_destroy(nemo_speech_nmt_translator* translator);
 
 // Translate each text from source to target language (proto: TranslateText).
+// A prompt filling the whole context returns INVALID_ARGUMENT. Otherwise
+// generation stops at EOG, max_new_tokens or the remaining context capacity,
+// whichever comes first, returning the text generated up to that point.
 // Languages are two-character codes or the model's pair tag (e.g. "en"/"de" or
 // "en-de"). On NEMO_SPEECH_NMT_OK, *out is a result handle with one translation per input
 // text, in order; the caller must destroy it. Unsupported language pairs return
