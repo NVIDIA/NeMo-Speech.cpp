@@ -6,18 +6,31 @@
 
 #include "graph.h"
 #include "nvtx_utils.h"
+#include "token_utils.h"
 
 namespace nemo_speech::tts {
+
+// File and prefetch callers can enter the encoder directly. Check the window
+// before narrowing its length or building either ggml_get_rows graph.
+static bool
+valid_window(const magpietts_hparams& h, const std::vector<int32_t>& tokens) {
+    if (h.n_ctx <= 0 || tokens.size() > static_cast<size_t>(h.n_ctx) ||
+        !valid_text_tokens(tokens, h.text_vocab_size)) {
+        fprintf(
+            stderr, "invalid Magpie token window (length %zu, vocabulary %d)\n", tokens.size(),
+            h.text_vocab_size);
+        return false;
+    }
+    return true;
+}
 
 bool
 MagpieEncoder::eval(
     const std::vector<int32_t>& tokens, int threads, std::vector<float>& out) const {
     const ggml_nvtx::range nvtx_range("magpietts_encoder_eval");
-    const int n = (int)tokens.size();
-    if (n <= 0 || n > model_.hparams.n_ctx) {
-        fprintf(stderr, "invalid token length %d (max %d)\n", n, model_.hparams.n_ctx);
+    if (!valid_window(model_.hparams, tokens))
         return false;
-    }
+    const int n = static_cast<int>(tokens.size());
 
     ggml_context* ctx = new_graph_context();
     ggml_cgraph* gf = ggml_new_graph_custom(ctx, MAGPIETTS_MAX_NODES, false);
@@ -60,11 +73,9 @@ MagpieEncoder::evalDevice(
     const std::vector<int32_t>& tokens, int threads, magpietts_backend_tensor& out,
     ggml_backend_t backend, ggml_gallocr_t* keep_allocr) const {
     const ggml_nvtx::range nvtx_range("magpietts_encoder_eval_device");
-    const int n = (int)tokens.size();
-    if (n <= 0 || n > model_.hparams.n_ctx) {
-        fprintf(stderr, "invalid token length %d (max %d)\n", n, model_.hparams.n_ctx);
+    if (!valid_window(model_.hparams, tokens))
         return false;
-    }
+    const int n = static_cast<int>(tokens.size());
     if (!out.alloc2d(model_, GGML_TYPE_F32, model_.hparams.n_embd, n, "text_cond_device")) {
         return false;
     }

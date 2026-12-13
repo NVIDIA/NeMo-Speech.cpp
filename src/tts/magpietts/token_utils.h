@@ -8,6 +8,15 @@
 
 namespace nemo_speech::tts {
 
+inline bool
+valid_text_tokens(const std::vector<int32_t>& tokens, int vocab_size) {
+    for (int32_t token : tokens) {
+        if (token < 0 || token >= vocab_size)
+            return false;
+    }
+    return !tokens.empty();
+}
+
 inline std::vector<int32_t>
 flatten_token_chunks(const std::vector<std::vector<int32_t>>& token_chunks) {
     std::vector<int32_t> tokens;

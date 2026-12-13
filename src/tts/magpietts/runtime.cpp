@@ -160,10 +160,8 @@ class MagpieTtsRuntime::Impl {
     MagpieSynthesisStats synthesize_impl(
         const std::vector<std::vector<int32_t>>& token_chunks, const std::vector<int32_t>& tokens,
         const MagpieSynthesisOptions& options, const MagpieTtsRuntime::PcmCallback& pcm_callback) {
-        for (int32_t token : tokens) {
-            if (token < 0 || token >= text_vocab_size_)
-                throw std::invalid_argument("text token ID outside the model vocabulary");
-        }
+        if (!valid_text_tokens(tokens, text_vocab_size_))
+            throw std::invalid_argument("text token ID outside the model vocabulary");
         std::lock_guard<std::mutex> lock(mutex_);
 
         magpie_stream_params params;

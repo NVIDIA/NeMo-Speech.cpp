@@ -6,6 +6,7 @@
 
 #include "tts/magpietts/lt.h"
 #include "tts/magpietts/model.h"
+#include "tts/magpietts/token_utils.h"
 
 namespace tts = nemo_speech::tts;
 
@@ -25,6 +26,14 @@ main() {
         tts::magpietts_tokenizer_profile_matches("v2607", v2602)) {
         std::fprintf(stderr, "tokenizer profile compatibility check failed\n");
         return 1;
+    }
+    for (int vocab : {v2602.text_vocab_size, v2607.text_vocab_size}) {
+        if (!tts::valid_text_tokens({0, vocab - 1}, vocab) ||
+            tts::valid_text_tokens({0, -1}, vocab) || tts::valid_text_tokens({vocab}, vocab) ||
+            tts::valid_text_tokens({}, vocab)) {
+            std::fprintf(stderr, "text token bounds check failed\n");
+            return 1;
+        }
     }
     v2607.text_vocab_size = 2362;
     if (!tts::magpietts_infer_tokenizer_profile(v2607).empty()) {
