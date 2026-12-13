@@ -348,8 +348,9 @@ Recognizer::warmup() {
     // twice: pass one grows all shared pools, pass two rebuilds stable graph
     // placements after that growth. CPU deployments retain the lightweight
     // scalar warmup.
-    const int warmup_batch =
-        std::min(cfg_.batching.max_batch_size, cfg_.batching.state_arena_slots);
+    const int warmup_batch = std::min(
+        {cfg_.batching.max_batch_size, cfg_.batching.state_arena_slots,
+         cfg_.batching.max_queue_depth});
     if (supports_streaming && model_->backend_manager().get_params().use_gpu &&
         cfg_.batching.enabled && warmup_batch > 1) {
         auto run_batch_warmup = [&] {
@@ -367,22 +368,34 @@ Recognizer::warmup() {
             std::vector<std::exception_ptr> errors(static_cast<size_t>(warmup_batch));
             std::vector<std::thread> threads;
             threads.reserve(static_cast<size_t>(warmup_batch));
-            for (int b = 0; b < warmup_batch; ++b) {
-                threads.emplace_back([&, b, batched_runner = std::move(runners[b])]() mutable {
-                    try {
-                        const ScopedBatchCohort cohort(warmup_batch);
-                        ready.fetch_add(1, std::memory_order_release);
-                        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
-                        for (int i = 0; i < iters; ++i) {
-                            batched_runner->feed_audio(chunk.data(), chunk.size());
-                            batched_runner->step();
+            bool abort_warmup = false;
+            try {
+                for (int b = 0; b < warmup_batch; ++b) {
+                    threads.emplace_back([&, b, batched_runner = std::move(runners[b])]() mutable {
+                        try {
+                            const ScopedBatchCohort cohort(warmup_batch);
+                            ready.fetch_add(1, std::memory_order_release);
+                            while (!start.load(std::memory_order_acquire))
+                                std::this_thread::yield();
+                            if (abort_warmup)
+                                return;
+                            for (int i = 0; i < iters; ++i) {
+                                batched_runner->feed_audio(chunk.data(), chunk.size());
+                                batched_runner->step();
+                            }
+                            batched_runner->finalize();
                         }
-                        batched_runner->finalize();
-                    }
-                    catch (...) {
-                        errors[static_cast<size_t>(b)] = std::current_exception();
-                    }
-                });
+                        catch (...) {
+                            errors[static_cast<size_t>(b)] = std::current_exception();
+                        }
+                    });
+                }
+            }
+            catch (...) {
+                abort_warmup = true;
+                start.store(true, std::memory_order_release);
+                for (auto& thread : threads) thread.join();
+                throw;
             }
             while (ready.load(std::memory_order_acquire) != warmup_batch) std::this_thread::yield();
             start.store(true, std::memory_order_release);

@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "errors.h"
 #include "parameter_parser.h"
 
 namespace nemo_speech::asr {
@@ -85,6 +86,7 @@ struct BatchMetrics {
     uint64_t execution_ns = 0;
     // Requests dropped because their client went away (AsrRequestOptions::cancelled).
     uint64_t cancelled_items = 0;
+    uint64_t failed_items = 0;
 };
 
 // A transport or pipeline coordinator can establish one expected cohort for
@@ -195,6 +197,9 @@ class IngressBatchCoordinator {
 template <class Key, class Request, class Result, class KeyEqual = std::equal_to<Key>>
 class MicroBatcher {
    public:
+    // The key must include all graph-affecting differences. Return one result
+    // per request in input order. A callback may use batcher-local scratch but
+    // must not submit synchronously to this same batcher.
     using RunBatch =
         std::function<std::vector<Result>(const Key&, std::vector<Request>&& requests)>;
 
@@ -221,11 +226,11 @@ class MicroBatcher {
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (stopping_)
-                    throw std::runtime_error("MicroBatcher: submit after shutdown");
+                    throw Unavailable("MicroBatcher: submit after shutdown");
             }
             std::vector<Request> requests;
             requests.push_back(std::move(request));
-            auto results = run_batch_(key, std::move(requests));
+            auto results = dispatch(key, std::move(requests));
             if (results.size() != 1)
                 throw std::runtime_error(
                     "MicroBatcher: scalar callback returned wrong result count");
@@ -236,11 +241,11 @@ class MicroBatcher {
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (stopping_)
-                    throw std::runtime_error("MicroBatcher: submit after shutdown");
+                    throw Unavailable("MicroBatcher: submit after shutdown");
             }
             std::vector<Request> requests;
             requests.push_back(std::move(request));
-            auto results = run_batch_(key, std::move(requests));
+            auto results = dispatch(key, std::move(requests));
             if (results.size() != 1)
                 throw std::runtime_error(
                     "MicroBatcher: scalar callback returned wrong result count");
@@ -253,15 +258,17 @@ class MicroBatcher {
 
         auto job = std::make_shared<Job>(
             std::move(key), std::move(request),
-            target_batch_size > 0 ? std::min(target_batch_size, cfg_.max_batch_size)
-                                  : cfg_.max_batch_size);
+            std::min(
+                cfg_.max_queue_depth, target_batch_size > 0
+                                          ? std::min(target_batch_size, cfg_.max_batch_size)
+                                          : cfg_.max_batch_size));
         std::future<Result> future = job->promise.get_future();
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_)
-                throw std::runtime_error("MicroBatcher: submit after shutdown");
+                throw Unavailable("MicroBatcher: submit after shutdown");
             if (queue_.size() >= static_cast<size_t>(cfg_.max_queue_depth))
-                throw std::runtime_error("MicroBatcher: queue is full");
+                throw ResourceExhausted("MicroBatcher: queue is full");
             queue_.push_back(job);
         }
         cv_.notify_one();
@@ -276,11 +283,11 @@ class MicroBatcher {
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (stopping_)
-                throw std::runtime_error("MicroBatcher: submit after shutdown");
+                throw Unavailable("MicroBatcher: submit after shutdown");
         }
         std::vector<Request> requests;
         requests.push_back(std::move(request));
-        auto results = run_batch_(key, std::move(requests));
+        auto results = dispatch(key, std::move(requests));
         if (results.size() != 1)
             throw std::runtime_error("MicroBatcher: inline callback returned wrong result count");
         record_batch(1);
@@ -328,7 +335,7 @@ class MicroBatcher {
     static BatchingConfig sanitize(BatchingConfig cfg) {
         cfg.max_batch_size = std::max(1, cfg.max_batch_size);
         cfg.max_queue_delay_us = std::max(0, cfg.max_queue_delay_us);
-        cfg.max_queue_depth = std::max(cfg.max_batch_size, cfg.max_queue_depth);
+        cfg.max_queue_depth = std::max(1, cfg.max_queue_depth);
         cfg.ingress_cohort_delay_us = std::max(0, cfg.ingress_cohort_delay_us);
         cfg.state_arena_slots = std::max(1, cfg.state_arena_slots);
         return cfg;
@@ -342,61 +349,78 @@ class MicroBatcher {
         return n;
     }
 
+    std::vector<Result> dispatch(const Key& key, std::vector<Request>&& requests) {
+        // Inline submissions can overlap one another and the worker. Keep the
+        // callback serial without holding the queue mutex during inference.
+        std::lock_guard<std::mutex> lock(callback_mu_);
+        return run_batch_(key, std::move(requests));
+    }
+
     void worker_loop() {
         for (;;) {
             std::vector<std::shared_ptr<Job>> jobs;
-            Key key{};
-            {
-                std::unique_lock<std::mutex> lock(mu_);
-                cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-                if (queue_.empty() && stopping_)
-                    return;
-
-                key = queue_.front()->key;
-                const size_t target = static_cast<size_t>(queue_.front()->target_batch_size);
-                const auto deadline =
-                    queue_.front()->queued_at + std::chrono::microseconds(cfg_.max_queue_delay_us);
-                cv_.wait_until(lock, deadline, [this, &key, target] {
-                    return stopping_ || compatible_count_locked(key) >= target;
-                });
-                const bool target_reached = compatible_count_locked(key) >= target;
-                const uint64_t queue_wait_ns =
-                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                              Clock::now() - queue_.front()->queued_at)
-                                              .count());
-
-                for (auto it = queue_.begin();
-                     it != queue_.end() &&
-                     jobs.size() < static_cast<size_t>(cfg_.max_batch_size);) {
-                    if (equal_((*it)->key, key)) {
-                        jobs.push_back(std::move(*it));
-                        it = queue_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                if (target_reached)
-                    target_reached_batches_.fetch_add(1, std::memory_order_relaxed);
-                else
-                    deadline_batches_.fetch_add(1, std::memory_order_relaxed);
-                requested_items_.fetch_add(target, std::memory_order_relaxed);
-                queue_wait_ns_.fetch_add(queue_wait_ns, std::memory_order_relaxed);
-            }
-
+            size_t delivered = 0;
             try {
+                Key key{};
+                {
+                    std::unique_lock<std::mutex> lock(mu_);
+                    cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                    if (queue_.empty() && stopping_)
+                        return;
+
+                    key = queue_.front()->key;
+                    const size_t target = static_cast<size_t>(queue_.front()->target_batch_size);
+                    const auto deadline = queue_.front()->queued_at +
+                                          std::chrono::microseconds(cfg_.max_queue_delay_us);
+                    cv_.wait_until(lock, deadline, [this, &key, target] {
+                        return stopping_ || compatible_count_locked(key) >= target;
+                    });
+                    const bool target_reached = compatible_count_locked(key) >= target;
+                    const uint64_t queue_wait_ns =
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  Clock::now() - queue_.front()->queued_at)
+                                                  .count());
+
+                    for (auto it = queue_.begin();
+                         it != queue_.end() &&
+                         jobs.size() < static_cast<size_t>(cfg_.max_batch_size);) {
+                        if (equal_((*it)->key, key)) {
+                            jobs.push_back(std::move(*it));
+                            it = queue_.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    if (target_reached)
+                        target_reached_batches_.fetch_add(1, std::memory_order_relaxed);
+                    else
+                        deadline_batches_.fetch_add(1, std::memory_order_relaxed);
+                    requested_items_.fetch_add(target, std::memory_order_relaxed);
+                    queue_wait_ns_.fetch_add(queue_wait_ns, std::memory_order_relaxed);
+                }
+
                 std::vector<Request> requests;
                 requests.reserve(jobs.size());
                 for (auto& job : jobs) requests.push_back(std::move(job->request));
-                auto results = run_batch_(key, std::move(requests));
+                auto results = dispatch(key, std::move(requests));
                 if (results.size() != jobs.size())
                     throw std::runtime_error("MicroBatcher: callback returned wrong result count");
                 record_batch(jobs.size());
-                for (size_t i = 0; i < jobs.size(); ++i)
-                    jobs[i]->promise.set_value(std::move(results[i]));
+                for (; delivered < jobs.size(); ++delivered)
+                    jobs[delivered]->promise.set_value(std::move(results[delivered]));
             }
             catch (...) {
                 const auto error = std::current_exception();
-                for (auto& job : jobs) job->promise.set_exception(error);
+                if (jobs.empty()) {
+                    // Key copy or collection failed before the first removal.
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (!queue_.empty()) {
+                        queue_.front()->promise.set_exception(error);
+                        queue_.pop_front();
+                    }
+                }
+                for (; delivered < jobs.size(); ++delivered)
+                    jobs[delivered]->promise.set_exception(error);
             }
         }
     }
@@ -414,6 +438,7 @@ class MicroBatcher {
 
     BatchingConfig cfg_;
     RunBatch run_batch_;
+    std::mutex callback_mu_;
     KeyEqual equal_;
     mutable std::shared_mutex lifecycle_mu_;
     mutable std::mutex mu_;

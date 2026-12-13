@@ -2032,7 +2032,9 @@ struct SalmEngine::Impl {
     // serve() holds only in-flight requests.
     void serve(const SalmPull& pull, const SalmDone& done, SalmStats* stats) {
         ggml_nvtx::range run_range("salm.run");
-        SalmStats st;
+        SalmStats local;
+        SalmStats& st = stats ? *stats : local;
+        st = {};
         timestamp_ready.clear();
         finished_reqs.clear();
         llama_memory_clear(llama_get_memory(ctx), true);
@@ -2814,8 +2816,6 @@ struct SalmEngine::Impl {
         while (aligning || !timestamp_ready.empty())
             harvest_timestamps(std::chrono::milliseconds(1));
         flush();
-        if (stats)
-            *stats = st;
     }
 };
 

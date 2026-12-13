@@ -190,10 +190,18 @@ class Postprocessor::Executor {
     Executor(int workers, int max_queue) : max_queue_(static_cast<size_t>(std::max(1, max_queue))) {
         workers = std::max(1, workers);
         threads_.reserve(static_cast<size_t>(workers));
-        for (int i = 0; i < workers; ++i) threads_.emplace_back([this] { worker(); });
+        try {
+            for (int i = 0; i < workers; ++i) threads_.emplace_back([this] { worker(); });
+        }
+        catch (...) {
+            shutdown();
+            throw;
+        }
     }
 
-    ~Executor() {
+    ~Executor() { shutdown(); }
+
+    void shutdown() {
         {
             std::lock_guard<std::mutex> lock(mu_);
             stopping_ = true;

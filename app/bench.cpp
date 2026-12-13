@@ -326,28 +326,35 @@ run_bench(int argc, char** argv) {
         const auto started = Clock::now();
         std::vector<std::thread> workers;
         workers.reserve(concurrency);
-        for (int thread = 0; thread < concurrency; ++thread) {
-            workers.emplace_back([&] {
-                try {
-                    for (;;) {
-                        const size_t work = next.fetch_add(1);
-                        if (work >= work_count)
-                            return;
-                        const auto item_start = Clock::now();
-                        results[work] = workload->run(work % inputs);
-                        results[work].input = work % inputs;
-                        latency[work] =
-                            std::chrono::duration<double, std::milli>(Clock::now() - item_start)
-                                .count();
+        try {
+            for (int thread = 0; thread < concurrency; ++thread) {
+                workers.emplace_back([&] {
+                    try {
+                        for (;;) {
+                            const size_t work = next.fetch_add(1);
+                            if (work >= work_count)
+                                return;
+                            const auto item_start = Clock::now();
+                            results[work] = workload->run(work % inputs);
+                            results[work].input = work % inputs;
+                            latency[work] =
+                                std::chrono::duration<double, std::milli>(Clock::now() - item_start)
+                                    .count();
+                        }
                     }
-                }
-                catch (...) {
-                    std::lock_guard<std::mutex> lock(failure_mutex);
-                    if (!failure)
-                        failure = std::current_exception();
-                    next = work_count;
-                }
-            });
+                    catch (...) {
+                        std::lock_guard<std::mutex> lock(failure_mutex);
+                        if (!failure)
+                            failure = std::current_exception();
+                        next = work_count;
+                    }
+                });
+            }
+        }
+        catch (...) {
+            next = work_count;
+            for (auto& worker : workers) worker.join();
+            throw;
         }
         for (auto& worker : workers) worker.join();
         if (failure)

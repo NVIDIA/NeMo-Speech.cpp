@@ -296,7 +296,6 @@ class RnntModel final : public AsrModel, public RnntEngine {
     std::unique_ptr<DecoderBatchers> decoder_batchers_;
     int decoder_arena_slots_ = 0;
     std::mutex decoder_slots_mu_;
-    std::condition_variable decoder_slots_cv_;
     std::vector<bool> decoder_slots_used_;
     std::vector<bool> decoder_slots_need_reset_;
     // Steps released by the admission barrier. This excludes the next ingress

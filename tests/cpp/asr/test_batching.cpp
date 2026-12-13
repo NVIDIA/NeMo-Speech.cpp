@@ -106,6 +106,47 @@ main() {
         ingress_a.get() == 2 && ingress_b.get() == 2,
         "concurrent ingress did not release a complete cohort");
 
+    // Saturate a depth-one queue while the worker callback is occupied.
+    // Inline and singleton submissions must not enter its scratch space.
+    BatchingConfig small = cfg;
+    small.max_queue_depth = 1;
+    std::promise<void> entered, release, rejected;
+    auto gate = release.get_future().share();
+    std::atomic<int> running{0};
+    std::atomic<bool> overlap{false};
+    MicroBatcher<int, int, int> limited(small, [&](int key, std::vector<int>&& batch) {
+        if (running.fetch_add(1) != 0)
+            overlap = true;
+        if (key == 0) {
+            entered.set_value();
+            gate.wait();
+        }
+        --running;
+        return std::move(batch);
+    });
+    auto first = std::async(std::launch::async, [&] { return limited.run(0, 3); });
+    entered.get_future().wait();
+    auto submit = [&] {
+        try {
+            return limited.run(1, 4);
+        }
+        catch (const nemo_speech::asr::ResourceExhausted&) {
+            rejected.set_value();
+            return 0;
+        }
+    };
+    auto direct = std::async(std::launch::async, [&] { return limited.run_inline(2, 5); });
+    auto singleton = std::async(std::launch::async, [&] { return limited.run(3, 6, 1); });
+    auto pending = std::async(std::launch::async, submit);
+    auto extra = std::async(std::launch::async, submit);
+    auto status = rejected.get_future().wait_for(std::chrono::seconds(3));
+    release.set_value();
+    require(status == std::future_status::ready, "pending limit promoted to maximum batch");
+    require(
+        first.get() == 3 && pending.get() + extra.get() == 4 && direct.get() == 5 &&
+            singleton.get() == 6 && !overlap.load(),
+        "batch callbacks overlapped or lost work");
+
     // Direct scalar and inline calls must reject work after shutdown without
     // entering the callback during owner teardown.
     BatchingConfig scalar_cfg;

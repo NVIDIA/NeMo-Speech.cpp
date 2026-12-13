@@ -26,6 +26,10 @@ void
 dump_batch_metrics(const asr::Recognizer& recognizer, const char* label) {
     if (std::getenv("NEMO_SPEECH_BATCH_METRICS") == nullptr)
         return;
+    const auto& limits = recognizer.config().batching;
+    std::cerr << "[grpc batch limits] " << label
+              << " queue_depth=" << std::max(1, limits.max_queue_depth)
+              << " state_slots=" << std::max(1, limits.state_arena_slots) << "\n";
     const auto print = [label](const char* stage, const asr::BatchMetrics& m) {
         const double mean = m.batches > 0 ? static_cast<double>(m.items) / m.batches : 0.0;
         const double requested =
@@ -44,7 +48,8 @@ dump_batch_metrics(const asr::Recognizer& recognizer, const char* label) {
                   << " full=" << m.capacity_batches << " ready_set=" << m.ready_set_batches
                   << " deadline=" << m.deadline_batches << " ready_mean=" << ready
                   << " compatible_mean=" << compatible << " wait_us=" << wait_us
-                  << " execution_us=" << execution_us << " cancelled=" << m.cancelled_items << "\n";
+                  << " execution_us=" << execution_us << " cancelled=" << m.cancelled_items
+                  << " failed=" << m.failed_items << "\n";
     };
     for (const auto& stage : recognizer.batch_metrics()) print(stage.first.c_str(), stage.second);
 }

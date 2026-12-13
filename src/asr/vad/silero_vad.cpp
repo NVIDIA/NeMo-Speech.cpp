@@ -328,7 +328,7 @@ SileroVadModel::make_state() {
         }
     }
     if (acquired < 0)
-        throw std::runtime_error("SileroVadModel: recurrent-state arena is full");
+        throw ResourceExhausted("SileroVadModel: recurrent-state arena is full");
     return State(this, acquired, reset);
 }
 

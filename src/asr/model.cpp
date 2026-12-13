@@ -478,11 +478,17 @@ class RnntModel::DecoderBatchers {
     DecoderBatchers(RnntModel* owner, const BatchingConfig& cfg)
         : owner_(owner), max_batch_size_(std::max(1, cfg.max_batch_size)),
           max_queue_delay_us_(std::max(0, cfg.max_queue_delay_us)),
-          max_queue_depth_(std::max(max_batch_size_, cfg.max_queue_depth)) {
+          max_queue_depth_(std::max(1, cfg.max_queue_depth)) {
         if (cfg.enabled && max_batch_size_ > 1) {
-            for (int i = 0; i < kExecutorCount; ++i)
-                executors_.emplace_back([this] { executor_loop(); });
-            scheduler_ = std::thread([this] { scheduler_loop(); });
+            try {
+                for (int i = 0; i < kExecutorCount; ++i)
+                    executors_.emplace_back([this] { executor_loop(); });
+                scheduler_ = std::thread([this] { scheduler_loop(); });
+            }
+            catch (...) {
+                shutdown();
+                throw;
+            }
         }
     }
 
@@ -588,6 +594,7 @@ class RnntModel::DecoderBatchers {
         a.compatible_items += b.compatible_items;
         a.execution_ns += b.execution_ns;
         a.cancelled_items += b.cancelled_items;
+        a.failed_items += b.failed_items;
         return a;
     }
     BatchMetrics predictor_metrics() const {
@@ -723,14 +730,14 @@ class RnntModel::DecoderBatchers {
     void reject_if_stopping() const {
         std::lock_guard<std::mutex> lock(mu_);
         if (stopping_)
-            throw std::runtime_error("RNNT decoder scheduler: submit after shutdown");
+            throw Unavailable("RNNT decoder scheduler: submit after shutdown");
     }
 
     void check_enqueue_locked() const {
         if (stopping_)
-            throw std::runtime_error("RNNT decoder scheduler: submit after shutdown");
+            throw Unavailable("RNNT decoder scheduler: submit after shutdown");
         if (pending_locked() >= static_cast<size_t>(max_queue_depth_))
-            throw std::runtime_error("RNNT decoder scheduler: queue is full");
+            throw ResourceExhausted("RNNT decoder scheduler: queue is full");
     }
 
     size_t pending_locked() const {
@@ -1157,6 +1164,9 @@ class RnntModel::DecoderBatchers {
             if (stopping_)
                 return;
             stopping_ = true;
+            // A failed launch leaves no scheduler to release waiting executors.
+            if (!scheduler_.joinable())
+                scheduling_done_ = true;
         }
         cv_.notify_all();
         if (scheduler_.joinable())
@@ -2015,28 +2025,16 @@ RnntModel::make_transducer_decoder(const DecoderConfig& cfg) {
 
 int
 RnntModel::acquire_decoder_slot(bool& needs_reset) {
-    int acquired = -1;
-    needs_reset = false;
-    std::unique_lock<std::mutex> lock(decoder_slots_mu_);
-    const auto claim_free = [&]() -> bool {
-        for (int slot = 0; slot < decoder_arena_slots_; ++slot) {
-            if (!decoder_slots_used_[static_cast<size_t>(slot)]) {
-                decoder_slots_used_[static_cast<size_t>(slot)] = true;
-                needs_reset = decoder_slots_need_reset_[static_cast<size_t>(slot)];
-                decoder_slots_need_reset_[static_cast<size_t>(slot)] = false;
-                acquired = slot;
-                return true;
-            }
+    std::lock_guard<std::mutex> lock(decoder_slots_mu_);
+    for (int slot = 0; slot < decoder_arena_slots_; ++slot) {
+        if (!decoder_slots_used_[slot]) {
+            decoder_slots_used_[slot] = true;
+            needs_reset = decoder_slots_need_reset_[slot];
+            decoder_slots_need_reset_[slot] = false;
+            return slot;
         }
-        return false;
-    };
-    // Block (bounded) when every slot is transiently held rather than failing:
-    // teardown frees slots on the RPC's own thread and lags admission under
-    // churn. The timeout only fires on genuine over-subscription.
-    decoder_slots_cv_.wait_for(lock, std::chrono::seconds(60), claim_free);
-    if (acquired < 0)
-        throw std::runtime_error("RnntModel: predictor-state arena is full");
-    return acquired;
+    }
+    throw ResourceExhausted("RnntModel: predictor-state arena is full");
 }
 
 void
@@ -2075,12 +2073,9 @@ RnntModel::zero_decoder_slots(std::vector<int> slots) {
 
 void
 RnntModel::release_decoder_slot(int slot) {
-    {
-        std::lock_guard<std::mutex> lock(decoder_slots_mu_);
-        decoder_slots_need_reset_[static_cast<size_t>(slot)] = true;
-        decoder_slots_used_[static_cast<size_t>(slot)] = false;
-    }
-    decoder_slots_cv_.notify_one();
+    std::lock_guard<std::mutex> lock(decoder_slots_mu_);
+    decoder_slots_need_reset_[static_cast<size_t>(slot)] = true;
+    decoder_slots_used_[static_cast<size_t>(slot)] = false;
 }
 
 BatchMetrics

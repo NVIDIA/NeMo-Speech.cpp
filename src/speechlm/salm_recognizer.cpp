@@ -248,31 +248,47 @@ class SalmRecognitionBackend final : public asr::OfflineRecognitionBackend {
         std::mt19937 rng(12345);
         std::normal_distribution<float> noise(0.0f, 0.02f);
         std::deque<Job> jobs;  // stable addresses for the queue
+        // Complete every potentially allocating preparation before publication.
+        std::vector<std::future<SalmResult>> futures;
+        futures.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (n == 1) {
+                audio[i].assign(static_cast<size_t>(rate), 0.0f);
+            } else {
+                audio[i].resize(static_cast<size_t>(rate) * (3 + (i * 7) % 28));
+                for (float& v : audio[i]) v = noise(rng);
+            }
+            SalmRequest r{"warmup", audio[i].data(), audio[i].size(), rate};
+            r.max_new_tokens = 4;
+            r.decode_without_voice = true;  // the noise clips must reach the decoder
+            jobs.push_back(Job{std::move(r), Clock::now(), {}, {}});
+            futures.push_back(jobs.back().result.get_future());
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stop_)
                 throw asr::Unavailable("SALM: backend is shutting down");
-            for (size_t i = 0; i < n; ++i) {
-                if (n == 1) {
-                    audio[i].assign(static_cast<size_t>(rate), 0.0f);
-                } else {
-                    audio[i].resize(static_cast<size_t>(rate) * (3 + (i * 7) % 28));
-                    for (float& v : audio[i]) v = noise(rng);
+            if (queue_.size() > max_queue_depth_ - n)
+                throw asr::ResourceExhausted("SALM: warmup exceeds queue capacity");
+            const size_t before = queue_.size();
+            try {
+                for (auto& job : jobs) {
+                    job.queued = Clock::now();
+                    queue_.push_back(&job);
                 }
-                SalmRequest r{"warmup", audio[i].data(), audio[i].size(), rate};
-                r.max_new_tokens = 4;
-                r.decode_without_voice = true;  // the noise clips must reach the decoder
-                jobs.push_back(Job{std::move(r), Clock::now(), {}, {}});
-                queue_.push_back(&jobs.back());
+            }
+            catch (...) {
+                while (queue_.size() > before) queue_.pop_back();
+                throw;
             }
         }
         cv_.notify_all();
         // The worker borrows `jobs` and `audio`: wait for every job before reporting a failure.
         std::string error;
         std::exception_ptr exception;
-        for (Job& job : jobs) {
+        for (auto& future : futures) {
             try {
-                const SalmResult result = job.result.get_future().get();
+                const SalmResult result = future.get();
                 if (error.empty() && !result.error.empty())
                     error = result.error;
             }
@@ -367,13 +383,21 @@ class SalmRecognitionBackend final : public asr::OfflineRecognitionBackend {
             ++metrics_.requested_items;
         }
         cv_.notify_all();
-        if (cancelled) {
-            while (future.wait_for(kCancelPoll) != std::future_status::ready) {
-                if (cancelled()) {
-                    cancel(job);
-                    break;
+        try {
+            if (cancelled) {
+                while (future.wait_for(kCancelPoll) != std::future_status::ready) {
+                    if (cancelled()) {
+                        cancel(job);
+                        break;
+                    }
                 }
             }
+        }
+        catch (...) {
+            // A throwing client callback or a failed cancellation post must
+            // not release the job or audio before the engine returns it.
+            future.wait();
+            throw;
         }
         SalmResult result = future.get();
         if (result.cancelled) {
@@ -385,6 +409,9 @@ class SalmRecognitionBackend final : public asr::OfflineRecognitionBackend {
 
     // The client of `job` (still waiting in submit) went away.
     void cancel(Job& job) {
+        SalmResult result;
+        result.cancelled = true;
+        result.error = "request cancelled";
         size_t queued_total = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -399,9 +426,6 @@ class SalmRecognitionBackend final : public asr::OfflineRecognitionBackend {
             queue_.erase(it);
             queued_total = ++cancelled_queued_;
         }
-        SalmResult result;
-        result.cancelled = true;
-        result.error = "request cancelled";
         job.result.set_value(std::move(result));
         std::fprintf(
             stderr, "[salm] cancelled 1 request before the engine took it; %zu in total\n",
@@ -430,55 +454,72 @@ class SalmRecognitionBackend final : public asr::OfflineRecognitionBackend {
     void serve() {
         std::unordered_map<size_t, Job*> in_flight;
         size_t next_ticket = 0;
+        SalmStats stats;
+        size_t refills = 0;
+        auto active_since = Clock::now();
+        // The engine updates stats on this worker thread. Publish deltas
+        // under the same mutex used for batch_metrics(), including before idle.
+        auto publish = [&] {
+            const auto now = Clock::now();
+            metrics_.batches += stats.refills - refills;
+            refills = stats.refills;
+            metrics_.max_observed_batch = std::max<uint64_t>(
+                metrics_.max_observed_batch, static_cast<uint64_t>(stats.peak_sequences));
+            metrics_.execution_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - active_since).count());
+            active_since = now;
+        };
         auto pull = [&](std::vector<SalmRequest>& out, size_t max, bool block) {
             std::unique_lock<std::mutex> lock(mutex_);
-            if (block)
+            if (block) {
+                publish();
                 cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                active_since = Clock::now();
+            }
             const auto now = Clock::now();
             while (out.size() < max && !queue_.empty()) {
                 Job* job = queue_.front();
+                // Until both allocations succeed the queue still owns completion.
+                out.push_back(job->request);
+                in_flight.emplace(next_ticket, job);
                 queue_.pop_front();
+                job->ticket = next_ticket++;
                 metrics_.queue_wait_ns += static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(now - job->queued)
                         .count());
-                job->ticket = next_ticket;
-                in_flight.emplace(next_ticket++, job);
-                out.push_back(job->request);
             }
             return !stop_;
         };
         auto done = [&](size_t ticket, SalmResult&& result) {
             const auto it = in_flight.find(ticket);
+            if (it == in_flight.end())
+                throw std::logic_error("SALM: duplicate or unknown completion");
             Job* job = it->second;
-            in_flight.erase(it);
+            std::lock_guard<std::mutex> lock(mutex_);
+            job->ticket.reset();
+            publish();
+            if (!result.cancelled) {
+                if (result.error.empty())
+                    ++metrics_.items;
+                else
+                    ++metrics_.failed_items;
+            }
             job->result.set_value(std::move(result));
+            in_flight.erase(it);
         };
-        SalmStats stats;
-        const auto started = Clock::now();
         try {
             engine_.serve(pull, done, &stats);
         }
         catch (...) {
-            // a failed engine fails what is queued too (no retry loop); the tickets of this
-            // serve() call are reset first, so no cancellation reaches the next one
             std::lock_guard<std::mutex> lock(mutex_);
+            publish();
+            metrics_.failed_items += in_flight.size() + queue_.size();
             for (auto& entry : in_flight) {
                 entry.second->ticket.reset();
                 entry.second->result.set_exception(std::current_exception());
             }
-            in_flight.clear();
             for (Job* job : queue_) job->result.set_exception(std::current_exception());
             queue_.clear();
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            metrics_.batches += stats.refills;
-            metrics_.items += next_ticket;
-            metrics_.max_observed_batch = std::max<uint64_t>(
-                metrics_.max_observed_batch, static_cast<uint64_t>(stats.peak_sequences));
-            metrics_.execution_ns += static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started)
-                    .count());
         }
     }
 

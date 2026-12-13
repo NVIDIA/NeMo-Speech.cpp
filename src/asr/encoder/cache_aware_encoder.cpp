@@ -305,7 +305,7 @@ CacheAwareEncoder::make_state() {
         }
     }
     if (acquired < 0)
-        throw std::runtime_error("CacheAwareEncoder: state arena is full");
+        throw ResourceExhausted("CacheAwareEncoder: state arena is full");
     return State(this, acquired, reset);
 }
 

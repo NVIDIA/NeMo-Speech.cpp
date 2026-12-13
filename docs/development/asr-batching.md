@@ -70,7 +70,7 @@ asr:
 | `enabled` | Enables batching; leave off for the lowest single-stream latency. |
 | `max_batch_size` | Caps one physical neural microbatch, not total active streams. |
 | `max_queue_delay_us` | Trades per-stage latency for more opportunities to combine compatible work. |
-| `max_queue_depth` | Bounds pending work and provides backpressure. |
+| `max_queue_depth` | Caps pending jobs per stage independently of batch size. A full queue returns resource exhaustion. |
 | `ingress_cohort_delay_us` | Aligns streaming audio arrivals before frontend and encoder work. |
 | `state_arena_slots` | Reserves recurrent/cache state rows; provision at least the maximum concurrent stateful streams. |
 | `offline_bucket_ms` | Silence-pads offline utterances to a duration multiple so similar lengths can share graph shapes; `0` disables bucketing. |
@@ -122,12 +122,12 @@ summaries.
   oldest compatible group reaches its deadline. It selects the largest ready
   group instead of waiting for an impossible batch of all active decoders.
 - Stateful RNNT/TDT encoder and decoder caches, plus VAD recurrent state, use
-  indexed device rows. Exhausting `state_arena_slots` rejects new stateful work
-  instead of silently reusing another stream's state. Released rows are marked
+  indexed device rows. Exhausting `state_arena_slots` immediately returns resource exhaustion. Released rows are marked
   dirty and cleared in coalesced ranges before their next use.
 - CUDA streaming and offline recognition use the GPU frontend even when
   batching is disabled. Batching combines compatible frontend work as well as
   encoder, predictor, joint, VAD, and PnC work.
+- Each microbatcher serializes queued and inline callbacks. Include every shape and option that affects graph compatibility in the key and preserve request order in the results.
 - Backend submission remains serialized. Bounded decoder execution slots
   overlap host packing and dependency wakeups, but the backend compute mutex
   still serializes each ggml graph. Throughput improves through fewer, wider
