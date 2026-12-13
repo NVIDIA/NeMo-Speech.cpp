@@ -244,6 +244,52 @@ replay_trim(size_t pushed, size_t push, size_t chunk, size_t lookback, size_t& p
 }
 
 void
+test_segment_history() {
+    constexpr double step = .01;
+    DiarSegmentHistory history(2, step);
+    std::vector<float> full, tail;
+    auto add = [&](int count, float a, float b) {
+        for (int i = 0; i < count; ++i) {
+            full.insert(full.end(), {a, b});
+            tail.insert(tail.end(), {a, b});
+        }
+    };
+    auto compare = [&] {
+        const auto all = diar_segments_from_probs(full.data(), full.size() / 2, 2, step, {});
+        const auto actual = history.segments(tail.data(), tail.size() / 2, {});
+        require(all.size() == actual.size(), "compaction changed segment count");
+        for (size_t i = 0; i < all.size(); ++i)
+            require(
+                all[i].speaker == actual[i].speaker && all[i].t0 == actual[i].t0 &&
+                    all[i].t1 == actual[i].t1,
+                "compaction changed speaker or time");
+    };
+    // No silence during an entire half hour. A word hold keeps its raw
+    // evidence. Releasing the hold permits compaction immediately.
+    add(180000, 1.f, 0.f);
+    history.compact(tail, 0, 60000);
+    require(history.frames() == 0, "dropped frames held for word tagging");
+    history.compact(tail, 180000, 60000);
+    require(history.frames() == 120000 && tail.size() == 120000, "continuous speech retained");
+    compare();
+    add(40, 0.f, 1.f);
+    history.compact(tail, 180040, 5);
+    add(80, 1.f, 0.f);
+    compare();  // a short gap straddles the cut
+    add(150, 0.f, 0.f);
+    history.compact(tail, 180260, 10);
+    add(100, .60f, 0.f);
+    compare();
+    DiarSegmentationCfg custom;
+    custom.onset = .57f;
+    auto segments = history.segments(tail.data(), tail.size() / 2, custom);
+    require(
+        segments.size() == 3 && segments.back().t0 > 1800,
+        "custom query lost frozen prefix or ignored retained tail");
+    compare();  // custom query did not mutate the history
+}
+
+void
 test_buffer_compaction() {
     std::vector<int> buf{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
     require(!compact_front(buf, 4) && buf.size() == 10, "compaction: a short dead prefix stays");
@@ -277,6 +323,7 @@ main() {
     test_finite_parity();
     test_invalid_rotary_geometry();
     test_buffer_compaction();
+    test_segment_history();
     if (!test_learned_silence_embedding()) {
         std::fprintf(stderr, "[FAIL] learned silence embedding was not retained\n");
         return 1;

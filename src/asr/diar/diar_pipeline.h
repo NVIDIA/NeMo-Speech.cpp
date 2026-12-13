@@ -120,6 +120,33 @@ std::vector<DiarSegment> diar_segments_from_probs(
     const float* probs, int64_t n_frames, int n_spk, double sec_per_frame,
     const DiarSegmentationCfg& cfg);
 
+// Consume stable probabilities once, carrying hysteresis and the last
+// mergeable turn per speaker across cuts. A query operates on a snapshot so
+// changing the tail thresholds never mutates an earlier or a future query.
+class DiarSegmentHistory {
+   public:
+    DiarSegmentHistory(int speakers, double frame_seconds)
+        : speakers_(speakers), frame_seconds_(frame_seconds) {}
+
+    int64_t frames() const { return frames_; }
+    void compact(std::vector<float>& probs, int64_t before_frame, int64_t retain_frames);
+    std::vector<DiarSegment> segments(
+        const float* tail, int64_t tail_frames, const DiarSegmentationCfg& cfg) const;
+
+   private:
+    struct Turn {
+        bool active = false;
+        double start = -1, end = 0, minimum = 0;
+    };
+    void advance(const float* probs, int64_t count, const DiarSegmentationCfg& cfg);
+    void emit(int speaker, double end);
+
+    std::vector<Turn> speakers_;
+    double frame_seconds_;
+    int64_t frames_ = 0;
+    std::vector<DiarSegment> closed_;
+};
+
 // Drops the first `dead` elements of `buf`, but only once they are at least as
 // many as the elements after them, so trimming after every chunk costs
 // amortized O(1) moves per element. Returns whether it erased.
@@ -151,7 +178,9 @@ class DiarStream {
 
     // Total emitted native-cadence frames (monotonic; includes frames whose raw
     // probabilities were compacted away, see below).
-    int64_t n_frames() const { return probs_base_ + static_cast<int64_t>(probs_.size()) / n_spk_; }
+    int64_t n_frames() const {
+        return history_.frames() + static_cast<int64_t>(probs_.size()) / n_spk_;
+    }
     // Frames before this frontier cannot be revised. V2 additionally excludes
     // its birth-gate history; V3 uses native probabilities with no birth gate.
     int64_t stable_frames() const;
@@ -159,21 +188,12 @@ class DiarStream {
     // [frame_probs_base(), n_frames()). For streams below the compaction
     // horizon frame_probs_base() is 0 and this is the whole timeline.
     const std::vector<float>& frame_probs() const { return probs_; }
-    int64_t frame_probs_base() const { return probs_base_; }
+    int64_t frame_probs_base() const { return history_.frames(); }
     double seconds_per_frame() const { return sec_per_frame_; }
 
-    // Long-stream memory bound. The raw probability timeline would otherwise
-    // grow forever (n_spk floats per native output frame) and every segments()
-    // call would re-segment all of it. Once more than `trigger_frames` are
-    // retained, the prefix up to an all-speaker-silent gap (leaving at least
-    // `retain_frames`)
-    // is converted to frozen segments (using the library-default segmentation
-    // config) and its raw probabilities are dropped. Cutting only inside a
-    // silent gap longer than the postprocessing's temporal reach makes
-    // frozen + recomputed-tail segments EXACTLY equal to a full recompute
-    // under the same config; a per-call segments() config only affects the
-    // retained tail. If no such gap exists yet, compaction retries later.
-    // Defaults retain roughly the latest 10 minutes after a 20-minute trigger.
+    // Above the trigger, fold stable, unheld frames into speaker turns
+    // using default thresholds. Sustained speech needs no silence gap.
+    // Defaults retain roughly 10 minutes after a 20-minute trigger.
     void set_compaction(int64_t trigger_frames, int64_t retain_frames);
     // Compaction never drops frames at or after `frame`. A caller that tags
     // words only once their result is final holds the first frame it may
@@ -227,9 +247,8 @@ class DiarStream {
     int64_t provisional_frames_ = 0;  // native-cadence tail replaced on replay
     bool finished_ = false;
 
-    std::vector<float> probs_;              // retained timeline tail (see frame_probs_base)
-    int64_t probs_base_ = 0;                // emitted frames compacted off the front
-    std::vector<DiarSegment> frozen_segs_;  // finalized segments before probs_base_
+    std::vector<float> probs_;  // retained timeline tail (see frame_probs_base)
+    DiarSegmentHistory history_;
     // Initialized to ~20 min trigger / ~10 min retained at native cadence.
     int64_t compact_trigger_frames_ = 0;
     int64_t compact_retain_frames_ = 0;

@@ -92,7 +92,7 @@ DiarStream::DiarStream(DiarModel& model, const DiarGeometry& geometry)
       state_(
           geo_, model.cfg().scoring, n_spk_, model.cfg().encoder.d_model,
           model.model().learnable_silence_embedding()),
-      birth_gate_(n_spk_) {
+      birth_gate_(n_spk_), history_(n_spk_, sec_per_frame_) {
     n_mels_ = m_.fe().n_mels();
     compact_trigger_frames_ = static_cast<int64_t>(std::ceil(20.0 * 60.0 / sec_per_frame_));
     compact_retain_frames_ = static_cast<int64_t>(std::ceil(10.0 * 60.0 / sec_per_frame_));
@@ -114,8 +114,7 @@ DiarStream::reset() {
     provisional_frames_ = 0;
     finished_ = false;
     probs_.clear();
-    probs_base_ = 0;
-    frozen_segs_.clear();
+    history_ = DiarSegmentHistory(n_spk_, sec_per_frame_);
     if (hold_from_ != std::numeric_limits<int64_t>::max())
         hold_from_ = 0;
 }
@@ -312,11 +311,11 @@ DiarStream::speaker_for_frames(int64_t start_frame, int64_t end_frame) const {
     // symmetrically, ranges before the retained window clamp to its first
     // frame. Callers that tag late hold their frames (hold_frames_from), so
     // the clamp only affects ranges nobody held.
-    start_frame = std::min(std::max<int64_t>(start_frame, probs_base_), n - 1);
+    start_frame = std::min(std::max<int64_t>(start_frame, frame_probs_base()), n - 1);
     end_frame = std::max(start_frame + 1, std::min(end_frame, n));
     std::vector<double> mean(n_spk_, 0.0);
     for (int64_t f = start_frame; f < end_frame; f++)
-        for (int s = 0; s < n_spk_; s++) mean[s] += probs_[(f - probs_base_) * n_spk_ + s];
+        for (int s = 0; s < n_spk_; s++) mean[s] += probs_[(f - frame_probs_base()) * n_spk_ + s];
     int best = 0;
     for (int s = 1; s < n_spk_; s++)
         if (mean[s] > mean[best])
@@ -342,62 +341,73 @@ std::vector<DiarSegment>
 nemo_speech::asr::diar_segments_from_probs(
     const float* probs, int64_t n_frames, int n_spk, double sec_per_frame,
     const DiarSegmentationCfg& cfg) {
-    std::vector<DiarSegment> out;
-    const int64_t n = n_frames;
-    const double total = n * sec_per_frame;
-    for (int s = 0; s < n_spk; s++) {
-        // 1. Onset/offset hysteresis + edge padding.
-        std::vector<std::pair<double, double>> segs;
-        bool active = false;
-        int64_t start = 0;
-        for (int64_t f = 0; f < n; f++) {
+    return DiarSegmentHistory(n_spk, sec_per_frame).segments(probs, n_frames, cfg);
+}
+
+void
+DiarSegmentHistory::emit(int speaker, double end) {
+    const auto& turn = speakers_[speaker];
+    if (turn.start >= 0 && end - turn.start >= turn.minimum)
+        closed_.push_back({turn.start, end, speaker});
+}
+
+void
+DiarSegmentHistory::advance(const float* probs, int64_t count, const DiarSegmentationCfg& cfg) {
+    const int n_spk = static_cast<int>(speakers_.size());
+    for (int s = 0; s < n_spk; ++s) {
+        auto& turn = speakers_[s];
+        for (int64_t f = 0; f < count; ++f) {
             const float p = probs[f * n_spk + s];
-            if (!active && p > cfg.onset) {
-                active = true;
-                start = f;
-            } else if (active && p < cfg.offset) {
-                active = false;
-                segs.emplace_back(
-                    std::max(0.0, start * sec_per_frame - cfg.pad_onset),
-                    std::min(total, f * sec_per_frame + cfg.pad_offset));
+            if (!turn.active && p > cfg.onset) {
+                const double start = std::max(0., (frames_ + f) * frame_seconds_ - cfg.pad_onset);
+                // A closed turn stays pending until the next onset rules out
+                // merging across a short gap. Filter duration after merging.
+                if (turn.start < 0 || start - turn.end >= cfg.min_duration_off) {
+                    emit(s, turn.end);
+                    turn = {true, start, 0., cfg.min_duration_on};
+                } else {
+                    turn.active = true;
+                }
+            } else if (turn.active && p < cfg.offset) {
+                turn.active = false;
+                turn.end = std::max(turn.end, (frames_ + f) * frame_seconds_ + cfg.pad_offset);
             }
         }
-        if (active)
-            segs.emplace_back(std::max(0.0, start * sec_per_frame - cfg.pad_onset), total);
-
-        // 2. Fill short gaps, 3. drop short segments (pyannote binarize order).
-        std::vector<std::pair<double, double>> merged;
-        for (const auto& sg : segs) {
-            if (!merged.empty() && sg.first - merged.back().second < cfg.min_duration_off)
-                merged.back().second = std::max(merged.back().second, sg.second);
-            else
-                merged.push_back(sg);
-        }
-        for (const auto& sg : merged)
-            if (sg.second - sg.first >= cfg.min_duration_on)
-                out.push_back({sg.first, sg.second, s});
     }
+    frames_ += count;
+}
+
+void
+DiarSegmentHistory::compact(
+    std::vector<float>& probs, int64_t before_frame, int64_t retain_frames) {
+    const int64_t retained = static_cast<int64_t>(probs.size() / speakers_.size());
+    const int64_t drop = std::min(before_frame - frames_, retained - retain_frames);
+    if (drop <= 0)
+        return;
+    advance(probs.data(), drop, {});
+    probs.erase(probs.begin(), probs.begin() + drop * speakers_.size());
+}
+
+std::vector<DiarSegment>
+DiarSegmentHistory::segments(
+    const float* tail, int64_t tail_frames, const DiarSegmentationCfg& cfg) const {
+    auto snapshot = *this;
+    snapshot.advance(tail, tail_frames, cfg);
+    const double total = snapshot.frames_ * frame_seconds_;
+    for (int s = 0; s < static_cast<int>(speakers_.size()); ++s) {
+        const auto& turn = snapshot.speakers_[s];
+        snapshot.emit(s, turn.active ? total : std::min(turn.end, total));
+    }
+    auto& out = snapshot.closed_;
     std::sort(out.begin(), out.end(), [](const DiarSegment& a, const DiarSegment& b) {
         return a.t0 < b.t0;
     });
-    return out;
+    return std::move(snapshot.closed_);
 }
 
 std::vector<DiarStream::Segment>
 DiarStream::segments(const DiarSegmentationCfg& cfg) const {
-    auto tail = diar_segments_from_probs(
-        probs_.data(), static_cast<int64_t>(probs_.size()) / n_spk_, n_spk_, sec_per_frame_, cfg);
-    if (frozen_segs_.empty())
-        return tail;
-    // Shift the tail onto the global clock and append after the frozen prefix.
-    // The compaction cut sits inside an all-speaker-silent gap wider than the
-    // postprocessing's temporal reach, so prefix and tail segments can never
-    // pad or merge across it; frozen ends strictly precede tail starts.
-    const double base_sec = probs_base_ * sec_per_frame_;
-    std::vector<Segment> out = frozen_segs_;
-    out.reserve(out.size() + tail.size());
-    for (auto& sg : tail) out.push_back({sg.t0 + base_sec, sg.t1 + base_sec, sg.speaker});
-    return out;
+    return history_.segments(probs_.data(), n_frames() - frame_probs_base(), cfg);
 }
 
 void
@@ -413,31 +423,8 @@ DiarStream::maybe_compact() {
     const int64_t retained = static_cast<int64_t>(probs_.size()) / n_spk_;
     if (retained <= compact_trigger_frames_)
         return;
-    // A cut is safe only where every speaker is silent for longer than the
-    // postprocessing's temporal reach: below min(onset, offset) nothing opens
-    // (> onset required) and anything open closes (< offset), and a gap wider
-    // than min_duration_off + both pads can never be bridged by merging or
-    // edge padding. Freezing the prefix at such a cut therefore yields
-    // exactly the segments a full recompute would produce there.
-    const DiarSegmentationCfg cfg;  // library defaults; see header contract
-    const float thr = std::min(cfg.onset, cfg.offset);
-    const int64_t gap_need = static_cast<int64_t>(
-        std::ceil((cfg.min_duration_off + cfg.pad_onset + cfg.pad_offset + 0.5) / sec_per_frame_));
-    const int64_t cut_limit = std::min(retained - compact_retain_frames_, hold_from_ - probs_base_);
-    int64_t run = 0, best_cut = -1;
-    for (int64_t f = 0; f < cut_limit; f++) {
-        bool silent = true;
-        for (int s = 0; s < n_spk_ && silent; s++) silent = probs_[f * n_spk_ + s] < thr;
-        run = silent ? run + 1 : 0;
-        if (run >= gap_need)
-            best_cut = f - gap_need / 2;  // middle of the gap
-    }
-    if (best_cut <= 0)
-        return;  // no safe gap yet; retry as more audio arrives
-    auto prefix = diar_segments_from_probs(probs_.data(), best_cut, n_spk_, sec_per_frame_, cfg);
-    const double base_sec = probs_base_ * sec_per_frame_;
-    for (const auto& sg : prefix)
-        frozen_segs_.push_back({sg.t0 + base_sec, sg.t1 + base_sec, sg.speaker});
-    probs_.erase(probs_.begin(), probs_.begin() + best_cut * n_spk_);
-    probs_base_ += best_cut;
+    // A V2 birth may relabel recent frames even while draining several
+    // chunks at EOS. Keep those frames and every untagged ASR word intact.
+    const int64_t stable = m_.cfg().is_v3() ? n_frames() : birth_gate_.settled_frames();
+    history_.compact(probs_, std::min(stable, hold_from_), compact_retain_frames_);
 }

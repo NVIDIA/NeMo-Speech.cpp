@@ -118,8 +118,8 @@ NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_diar_offline_f32(
 NEMO_SPEECH_ASR_API int64_t nemo_speech_diar_frame_count(const nemo_speech_diar_stream* stream);
 // First frame whose raw probabilities are still retained. 0 for offline jobs
 // and streams shorter than the compaction horizon (~20 min); long-lived
-// streams bound their memory by converting older probabilities into final
-// segments (still reported by nemo_speech_diar_segments), after which this advances.
+// streams fold stable probabilities into speaker turns, including an open
+// turn that can continue across the cut. Segment queries include that history.
 NEMO_SPEECH_ASR_API int64_t
 nemo_speech_diar_frame_probs_start(const nemo_speech_diar_stream* stream);
 // Copy the retained per-frame speaker probabilities (frame-major,
@@ -131,8 +131,9 @@ NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_diar_frame_probs(
 // Speaker segments under `cfg` (NULL = library defaults). Two-call pattern:
 // pass out=NULL to receive the count, then call again with a buffer of at
 // least *count segments. Segments are sorted by start time. On streams past
-// the compaction horizon, segments before frame_probs_start were finalized
-// with the library-default config; `cfg` applies to the retained tail.
+// the compaction horizon, frames before frame_probs_start have already
+// been processed with library defaults. The retained tail uses `cfg`,
+// continuing any active turn. A turn keeps the minimum duration at its onset.
 NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_diar_segments(
     const nemo_speech_diar_stream* stream, const nemo_speech_diar_segmentation_config* cfg,
     nemo_speech_diar_segment* out, size_t capacity, size_t* count);
