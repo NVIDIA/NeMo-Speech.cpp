@@ -40,6 +40,14 @@ if(TARGET nemo_speech_http_server)
     target_link_libraries(test_http_errors PRIVATE nemo_speech_http_server)
     add_test(NAME http_errors COMMAND test_http_errors)
 
+    if(NEMO_SPEECH_BUILD_TTS)
+        add_executable(test_tts_streaming
+            ${CMAKE_SOURCE_DIR}/tests/cpp/common/test_tts_streaming.cpp)
+        target_link_libraries(test_tts_streaming PRIVATE nemo_speech_http_server)
+        add_test(NAME tts_streaming COMMAND test_tts_streaming)
+        set_tests_properties(tts_streaming PROPERTIES TIMEOUT 30)
+    endif()
+
     if(NOT WIN32)  # the raw test client uses POSIX sockets
         find_package(Threads REQUIRED)
         add_executable(test_websocket_frames

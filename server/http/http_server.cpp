@@ -25,6 +25,9 @@
 #include "audio_resampler.h"
 #include "engine_registry.h"
 #include "http_errors.h"
+#if defined(NEMO_SPEECH_REGISTRY_TTS)
+#include "tts_streaming.h"
+#endif
 #include "json.h"
 #include "subtitles.h"
 #if defined(NEMO_SPEECH_REGISTRY_S2S)
@@ -397,6 +400,83 @@ struct Server::Impl {
         return served;
     }
 
+#if defined(NEMO_SPEECH_REGISTRY_TTS)
+    static tts::SynthesisRequest parse_tts(const Value& body, const tts::Synthesizer& synthesizer) {
+        tts::SynthesisRequest synthesis;
+        synthesis.text = body.string_or("input");
+        synthesis.language_code = body.string_or("language");
+        synthesis.voice_name = openai_voice(synthesizer, body.string_or("voice"));
+        if (const auto* sample_rate = body.find("sample_rate")) {
+            if (!sample_rate->is_number())
+                throw std::invalid_argument("sample_rate must be a positive integer");
+            const double requested_sample_rate = sample_rate->number();
+            if (requested_sample_rate != std::floor(requested_sample_rate))
+                throw std::invalid_argument("sample_rate must be a positive integer");
+            if (requested_sample_rate < 1 || requested_sample_rate > 96000)
+                throw std::invalid_argument("sample_rate must be between 1 and 96000");
+            synthesis.output_sample_rate = static_cast<int>(requested_sample_rate);
+        }
+        if (synthesis.text.empty())
+            throw std::invalid_argument("input is required");
+        const double speed = body.number_or("speed", 1.0);
+        if (std::abs(speed - 1.0) > 1e-9)
+            throw std::invalid_argument(
+                "this model does not support changing speech speed");
+        return synthesis;
+    }
+
+    void log_tts_benchmark(const tts::SynthesisResult& result) const {
+        if (this->config.tts_benchmark) {
+            const auto& stats = result.stats;
+            std::cerr << "[nemo_http][tts_benchmark]"
+                      << " text_chars=" << result.metadata.original_text.size()
+                      << " frames=" << stats.generated_frames
+                      << " audio_s=" << stats.audio_s
+                      << " decoder_ttft_ms=" << stats.decoder_ttft_ms
+                      << " decoder_itl_avg_ms=" << stats.decoder_itl_avg_ms
+                      << " decoder_itl_p95_ms=" << stats.decoder_itl_p95_ms
+                      << " decoder_itl_p99_ms=" << stats.decoder_itl_p99_ms
+                      << " codec_ttfa_ms=" << stats.codec_ttfa_ms
+                      << " codec_icl_avg_ms=" << stats.codec_icl_avg_ms
+                      << " codec_icl_p95_ms=" << stats.codec_icl_p95_ms
+                      << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
+                      << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms
+                      << " e2e_rtfx=" << stats.e2e_rtfx << '\n';
+        }
+    }
+
+    tts_streaming::Prepared prepare_stream(
+        std::shared_ptr<tts::Synthesizer> synthesizer, const tts::SynthesisRequest& synthesis) {
+        // Validate/tokenize before committing headers or speech.started.
+        auto prepared = synthesizer->prepare(synthesis);
+        const int rate = prepared.metadata.sample_rate;
+        return {rate, [this, synthesizer = std::move(synthesizer), prepared = std::move(prepared)](
+                          const tts_streaming::Pcm& pcm) {
+            uint64_t generation = 0;
+            if (this->config.preempt_tts) {
+                generation = this->tts_preemption.claim();
+                if (generation == 0) return tts_streaming::Result{true, 0};
+            }
+            TtsPreemptionLease lease(this->config.preempt_tts ? &this->tts_preemption : nullptr);
+            auto superseded = [&] {
+                return this->config.preempt_tts && this->tts_preemption.superseded(generation);
+            };
+            if (superseded()) return tts_streaming::Result{true, 0};
+            try {
+                const auto result = synthesizer->synthesize(prepared, [&](const auto&, const std::string& chunk) {
+                    return !superseded() && pcm(chunk);
+                });
+                const bool cancelled = result.cancelled || superseded();
+                if (!cancelled) log_tts_benchmark(result);
+                return tts_streaming::Result{cancelled, result.output_samples};
+            } catch (...) {
+                if (superseded()) return tts_streaming::Result{true, 0};
+                throw;
+            }
+        }};
+    }
+#endif
+
     Impl(EngineRegistry& engines, ServerConfig config)
         : models(engines), config(std::move(config)) {
         if (this->config.preempt_tts && this->config.threads < 2) {
@@ -471,7 +551,8 @@ struct Server::Impl {
                 const std::string expected = "Bearer " + this->config.api_key;
                 const bool is_realtime = request.path == "/v1/realtime" ||
                                          request.path == "/realtime" ||
-                                         request.path == "/v1/audio/transcriptions/realtime";
+                                         request.path == "/v1/audio/transcriptions/realtime" ||
+                                         request.path == "/v1/audio/speech/realtime";
                 const bool query_authorized =
                     is_realtime && request.has_param("api_key") &&
                     request.get_param_value("api_key") == this->config.api_key;
@@ -591,6 +672,7 @@ struct Server::Impl {
                 item["object"] = "model";
                 item["owned_by"] = "local";
                 item["capability"] = "speech";
+                item["streaming"] = true;
                 item["device"] = this->models.device_label();
                 Value::Array voices;
                 for (const auto& voice : model->speaker_names()) voices.emplace_back(voice);
@@ -740,29 +822,19 @@ struct Server::Impl {
 #if defined(NEMO_SPEECH_REGISTRY_TTS)
                 const Value body = Value::parse(request.body);
                 auto synthesizer = this->models.tts();
-                tts::SynthesisRequest synthesis;
-                synthesis.text = body.string_or("input");
-                synthesis.language_code = body.string_or("language");
-                synthesis.voice_name = openai_voice(*synthesizer, body.string_or("voice"));
-                if (const auto* sample_rate = body.find("sample_rate")) {
-                    if (!sample_rate->is_number())
-                        throw std::invalid_argument("sample_rate must be a positive integer");
-                    const double requested_sample_rate = sample_rate->number();
-                    if (requested_sample_rate != std::floor(requested_sample_rate))
-                        throw std::invalid_argument("sample_rate must be a positive integer");
-                    if (requested_sample_rate < 1 || requested_sample_rate > 96000)
-                        throw std::invalid_argument("sample_rate must be between 1 and 96000");
-                    synthesis.output_sample_rate = static_cast<int>(requested_sample_rate);
-                }
-                if (synthesis.text.empty())
-                    throw std::invalid_argument("input is required");
-                const double speed = body.number_or("speed", 1.0);
-                if (std::abs(speed - 1.0) > 1e-9)
-                    throw std::invalid_argument(
-                        "this model does not support changing speech speed");
-                const std::string format = body.string_or("response_format", "wav");
+                auto synthesis = parse_tts(body, *synthesizer);
+                if (const auto* stream = body.find("stream"); stream && !stream->is_bool())
+                    throw std::invalid_argument("stream must be a boolean");
+                const bool stream = body.bool_or("stream");
+                const std::string format = body.string_or("response_format", stream ? "pcm" : "wav");
                 if (format != "wav" && format != "pcm")
                     throw std::invalid_argument("response_format must be wav or pcm");
+                if (stream) {
+                    if (format != "pcm")
+                        throw std::invalid_argument("streaming synthesis requires response_format=pcm");
+                    tts_streaming::install_http(response, prepare_stream(synthesizer, synthesis));
+                    return;
+                }
 
                 uint64_t generation = 0;
                 if (this->config.preempt_tts) {
@@ -798,23 +870,7 @@ struct Server::Impl {
                     fail(response, 409, "TTS synthesis was canceled by a newer request");
                     return;
                 }
-                if (this->config.tts_benchmark) {
-                    const auto& stats = result.stats;
-                    std::cerr << "[nemo_http][tts_benchmark]"
-                              << " text_chars=" << result.metadata.original_text.size()
-                              << " frames=" << stats.generated_frames
-                              << " audio_s=" << stats.audio_s
-                              << " decoder_ttft_ms=" << stats.decoder_ttft_ms
-                              << " decoder_itl_avg_ms=" << stats.decoder_itl_avg_ms
-                              << " decoder_itl_p95_ms=" << stats.decoder_itl_p95_ms
-                              << " decoder_itl_p99_ms=" << stats.decoder_itl_p99_ms
-                              << " codec_ttfa_ms=" << stats.codec_ttfa_ms
-                              << " codec_icl_avg_ms=" << stats.codec_icl_avg_ms
-                              << " codec_icl_p95_ms=" << stats.codec_icl_p95_ms
-                              << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
-                              << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms
-                              << " e2e_rtfx=" << stats.e2e_rtfx << '\n';
-                }
+                log_tts_benchmark(result);
                 if (format == "pcm")
                     response.set_content(std::move(pcm), "audio/pcm");
                 else
@@ -1128,6 +1184,25 @@ struct Server::Impl {
         }
         catch (const std::exception&) {
         }
+#endif
+
+#if defined(NEMO_SPEECH_REGISTRY_TTS)
+        server->WebSocket("/v1/audio/speech/realtime",
+            [this](const httplib::Request& request, httplib::ws::WebSocket& socket) {
+                // WebSocket upgrades also check the key here, as in the ASR route.
+                if (!this->config.api_key.empty() &&
+                    request.get_header_value("Authorization") != "Bearer " + this->config.api_key &&
+                    !(request.has_param("api_key") &&
+                      request.get_param_value("api_key") == this->config.api_key)) {
+                    socket.close(httplib::ws::CloseStatus::PolicyViolation, "invalid bearer token");
+                    return;
+                }
+                tts_streaming::websocket(socket, [this](const Value& body) {
+                    auto synthesizer = this->models.tts();
+                    auto synthesis = parse_tts(body, *synthesizer);
+                    return prepare_stream(std::move(synthesizer), synthesis);
+                }, this->config.max_upload_bytes);
+            });
 #endif
 
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
