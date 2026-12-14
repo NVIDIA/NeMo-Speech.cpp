@@ -97,6 +97,19 @@ exceeds_offline_position_limit(const AsrModel& model, size_t n_samples, int inpu
     return frames > enc.pos_emb_max_len;
 }
 
+bool
+should_use_streaming_for_offline_recognize(
+    HeadKind head_kind, bool supports_cache_streaming, bool exceeds_offline_limit, bool is_vulkan) {
+    // Cache-aware streaming encoders stream arbitrarily long audio in O(T), and
+    // Vulkan RNNT was validated on the cache-aware graph. CTC only has the
+    // sliding-window BufferedStreamRunner (~25x redundant encoder compute at
+    // default 0.16 s stride / 4 s window), so CTC and offline-only transducers
+    // stay on OfflineRunner (which splits at quiet points past pos_emb_max_len).
+    if (head_kind == HeadKind::Ctc || !supports_cache_streaming)
+        return false;
+    return exceeds_offline_limit || is_vulkan;
+}
+
 namespace {
 
 using ggml_runtime::GgufHeader;
@@ -749,15 +762,11 @@ Recognizer::recognize(
     const bool vulkan =
         gpu != nullptr && std::string(ggml_backend_name(gpu)).rfind("Vulkan", 0) == 0;
     const bool exceeds_offline_limit = exceeds_offline_position_limit(*model_, n, sample_rate);
-    const bool supports_streaming =
-        model_->head_kind() == HeadKind::Ctc ||
+    const bool supports_cache_streaming =
+        model_->head_kind() != HeadKind::Ctc &&
         static_cast<RnntModel*>(model_.get())->supports_cache_streaming();
-    // Vulkan RNNT support was originally validated on the cache-aware graph.
-    // Keep that compatibility route until the offline graph has Vulkan parity
-    // coverage; CTC and offline-only TDT remain offline.
-    const bool use_streaming =
-        (exceeds_offline_limit || (vulkan && model_->head_kind() != HeadKind::Ctc)) &&
-        supports_streaming;
+    const bool use_streaming = should_use_streaming_for_offline_recognize(
+        model_->head_kind(), supports_cache_streaming, exceeds_offline_limit, vulkan);
     std::unique_ptr<AsrRunner> runner;
     if (use_streaming) {
         runner = make_runner();
