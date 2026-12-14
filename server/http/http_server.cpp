@@ -420,8 +420,7 @@ struct Server::Impl {
             throw std::invalid_argument("input is required");
         const double speed = body.number_or("speed", 1.0);
         if (std::abs(speed - 1.0) > 1e-9)
-            throw std::invalid_argument(
-                "this model does not support changing speech speed");
+            throw std::invalid_argument("this model does not support changing speech speed");
         return synthesis;
     }
 
@@ -430,8 +429,7 @@ struct Server::Impl {
             const auto& stats = result.stats;
             std::cerr << "[nemo_http][tts_benchmark]"
                       << " text_chars=" << result.metadata.original_text.size()
-                      << " frames=" << stats.generated_frames
-                      << " audio_s=" << stats.audio_s
+                      << " frames=" << stats.generated_frames << " audio_s=" << stats.audio_s
                       << " decoder_ttft_ms=" << stats.decoder_ttft_ms
                       << " decoder_itl_avg_ms=" << stats.decoder_itl_avg_ms
                       << " decoder_itl_p95_ms=" << stats.decoder_itl_p95_ms
@@ -440,8 +438,8 @@ struct Server::Impl {
                       << " codec_icl_avg_ms=" << stats.codec_icl_avg_ms
                       << " codec_icl_p95_ms=" << stats.codec_icl_p95_ms
                       << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
-                      << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms
-                      << " e2e_rtfx=" << stats.e2e_rtfx << '\n';
+                      << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms << " e2e_rtfx=" << stats.e2e_rtfx
+                      << '\n';
         }
     }
 
@@ -450,30 +448,38 @@ struct Server::Impl {
         // Validate/tokenize before committing headers or speech.started.
         auto prepared = synthesizer->prepare(synthesis);
         const int rate = prepared.metadata.sample_rate;
-        return {rate, [this, synthesizer = std::move(synthesizer), prepared = std::move(prepared)](
-                          const tts_streaming::Pcm& pcm) {
-            uint64_t generation = 0;
-            if (this->config.preempt_tts) {
-                generation = this->tts_preemption.claim();
-                if (generation == 0) return tts_streaming::Result{true, 0};
-            }
-            TtsPreemptionLease lease(this->config.preempt_tts ? &this->tts_preemption : nullptr);
-            auto superseded = [&] {
-                return this->config.preempt_tts && this->tts_preemption.superseded(generation);
-            };
-            if (superseded()) return tts_streaming::Result{true, 0};
-            try {
-                const auto result = synthesizer->synthesize(prepared, [&](const auto&, const std::string& chunk) {
-                    return !superseded() && pcm(chunk);
-                });
-                const bool cancelled = result.cancelled || superseded();
-                if (!cancelled) log_tts_benchmark(result);
-                return tts_streaming::Result{cancelled, result.output_samples};
-            } catch (...) {
-                if (superseded()) return tts_streaming::Result{true, 0};
-                throw;
-            }
-        }};
+        return {
+            rate, [this, synthesizer = std::move(synthesizer),
+                   prepared = std::move(prepared)](const tts_streaming::Pcm& pcm) {
+                uint64_t generation = 0;
+                if (this->config.preempt_tts) {
+                    generation = this->tts_preemption.claim();
+                    if (generation == 0)
+                        return tts_streaming::Result{true, 0};
+                }
+                TtsPreemptionLease lease(
+                    this->config.preempt_tts ? &this->tts_preemption : nullptr);
+                auto superseded = [&] {
+                    return this->config.preempt_tts && this->tts_preemption.superseded(generation);
+                };
+                if (superseded())
+                    return tts_streaming::Result{true, 0};
+                try {
+                    const auto result = synthesizer->synthesize(
+                        prepared, [&](const auto&, const std::string& chunk) {
+                            return !superseded() && pcm(chunk);
+                        });
+                    const bool cancelled = result.cancelled || superseded();
+                    if (!cancelled)
+                        log_tts_benchmark(result);
+                    return tts_streaming::Result{cancelled, result.output_samples};
+                }
+                catch (...) {
+                    if (superseded())
+                        return tts_streaming::Result{true, 0};
+                    throw;
+                }
+            }};
     }
 #endif
 
@@ -826,12 +832,14 @@ struct Server::Impl {
                 if (const auto* stream = body.find("stream"); stream && !stream->is_bool())
                     throw std::invalid_argument("stream must be a boolean");
                 const bool stream = body.bool_or("stream");
-                const std::string format = body.string_or("response_format", stream ? "pcm" : "wav");
+                const std::string format =
+                    body.string_or("response_format", stream ? "pcm" : "wav");
                 if (format != "wav" && format != "pcm")
                     throw std::invalid_argument("response_format must be wav or pcm");
                 if (stream) {
                     if (format != "pcm")
-                        throw std::invalid_argument("streaming synthesis requires response_format=pcm");
+                        throw std::invalid_argument(
+                            "streaming synthesis requires response_format=pcm");
                     tts_streaming::install_http(response, prepare_stream(synthesizer, synthesis));
                     return;
                 }
@@ -1187,7 +1195,8 @@ struct Server::Impl {
 #endif
 
 #if defined(NEMO_SPEECH_REGISTRY_TTS)
-        server->WebSocket("/v1/audio/speech/realtime",
+        server->WebSocket(
+            "/v1/audio/speech/realtime",
             [this](const httplib::Request& request, httplib::ws::WebSocket& socket) {
                 // WebSocket upgrades also check the key here, as in the ASR route.
                 if (!this->config.api_key.empty() &&
@@ -1197,11 +1206,14 @@ struct Server::Impl {
                     socket.close(httplib::ws::CloseStatus::PolicyViolation, "invalid bearer token");
                     return;
                 }
-                tts_streaming::websocket(socket, [this](const Value& body) {
-                    auto synthesizer = this->models.tts();
-                    auto synthesis = parse_tts(body, *synthesizer);
-                    return prepare_stream(std::move(synthesizer), synthesis);
-                }, this->config.max_upload_bytes);
+                tts_streaming::websocket(
+                    socket,
+                    [this](const Value& body) {
+                        auto synthesizer = this->models.tts();
+                        auto synthesis = parse_tts(body, *synthesizer);
+                        return prepare_stream(std::move(synthesizer), synthesis);
+                    },
+                    this->config.max_upload_bytes);
             });
 #endif
 
