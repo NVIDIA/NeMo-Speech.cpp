@@ -25,6 +25,12 @@ add_executable(test_audio_ingest
 target_link_libraries(test_audio_ingest PRIVATE nemo_speech_common)
 add_test(NAME audio_ingest COMMAND test_audio_ingest)
 
+find_package(Threads REQUIRED)
+add_executable(test_cpu_session_threads
+    ${CMAKE_SOURCE_DIR}/tests/cpp/common/test_cpu_session_threads.cpp)
+target_link_libraries(test_cpu_session_threads PRIVATE nemo_speech_runtime_ggml Threads::Threads)
+add_test(NAME cpu_session_threads COMMAND test_cpu_session_threads)
+
 if(TARGET nemo_speech_http_server)
     add_executable(test_http_server_config
         ${CMAKE_SOURCE_DIR}/tests/cpp/common/test_http_server_config.cpp)

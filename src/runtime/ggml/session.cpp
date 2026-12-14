@@ -965,8 +965,24 @@ Session::run_impl(
         }
 
         auto _t2 = _clk::now();
-        if (!ggml_graph_compute_helper_async(
-                sched.get(), cr.gf, backend_manager_->get_params().n_threads)) {
+        const int n_threads = backend_manager_->get_params().n_threads;
+        const bool single_non_cpu_split =
+            ggml_backend_sched_get_n_splits(sched.get()) == 1 && ggml_graph_n_nodes(cr.gf) > 0 &&
+            [&]() {
+                ggml_backend_t b =
+                    ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(cr.gf, 0));
+                ggml_backend_dev_t dev = b ? ggml_backend_get_device(b) : nullptr;
+                return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+            }();
+        bool compute_ok = false;
+        if (n_threads > 1 && !single_non_cpu_split) {
+            backend_manager_->run_on_cpu_compute_thread([&]() {
+                compute_ok = ggml_graph_compute_helper_async(sched.get(), cr.gf, n_threads);
+            });
+        } else {
+            compute_ok = ggml_graph_compute_helper_async(sched.get(), cr.gf, n_threads);
+        }
+        if (!compute_ok) {
             GGMLF_LOG_ERROR("Failed to compute graph\n");
             throw std::runtime_error("failed to compute graph");
         }

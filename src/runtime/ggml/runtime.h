@@ -298,10 +298,17 @@ class BackendManager {
     // separate managers for independent execution lanes.
     std::mutex& compute_mutex() { return compute_mu_; }
 
+    // Runs `fn` on a single persistent worker thread owned by this manager so
+    // OpenMP runtimes (e.g. GNU libgomp) allocate one thread pool per manager
+    // rather than one per caller pthread.
+    void run_on_cpu_compute_thread(std::function<void()> fn);
+
     // Non-owning handle to this manager's GPU backend, or nullptr for CPU-only use.
     ggml_backend_t gpu_backend_handle() const { return gpu_backend; }
 
    private:
+    struct CpuComputeExecutor;
+
     Params params;
     ggml_backend_t borrowed_gpu_backend_ = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -309,6 +316,8 @@ class BackendManager {
     ggml_backend_t gpu_backend = nullptr;
     buft_list_t buft_list;
     std::mutex compute_mu_;
+    std::once_flag cpu_executor_once_;
+    std::unique_ptr<CpuComputeExecutor> cpu_executor_;
 };
 
 // Grow-only device buffers shared by every cached run's named tensors (inputs and registered aux

@@ -5,8 +5,11 @@
 // Copyright (c) 2025 Jason Ni
 // Licensed under the MIT License. See THIRD_PARTY_NOTICES.md.
 #include <algorithm>
+#include <condition_variable>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
+#include <thread>
 
 #include "model_logging.h"
 #include "runtime.h"
@@ -172,7 +175,91 @@ BackendManager::get_backends() {
     return handles;
 }
 
-BackendManager::~BackendManager() = default;
+BackendManager::~BackendManager() {
+    // Stop and join the CPU compute thread (and any per-thread OpenMP pool
+    // attached to it) before tearing down backend handles.
+    cpu_executor_.reset();
+}
+
+struct BackendManager::CpuComputeExecutor {
+    std::mutex call_mu;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::function<void()> task;
+    std::exception_ptr err;
+    bool has_task = false;
+    bool done = false;
+    bool stop = false;
+    std::thread worker;
+    std::thread::id worker_tid_;
+
+    CpuComputeExecutor() : worker([this] { loop(); }), worker_tid_(worker.get_id()) {}
+
+    ~CpuComputeExecutor() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stop = true;
+        }
+        cv.notify_one();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void run(std::function<void()> fn) {
+        if (std::this_thread::get_id() == worker_tid_) {
+            fn();
+            return;
+        }
+        std::lock_guard<std::mutex> call_lock(call_mu);
+        std::exception_ptr captured;
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            task = std::move(fn);
+            err = nullptr;
+            done = false;
+            has_task = true;
+            cv.notify_one();
+            cv.wait(lock, [this] { return done; });
+            captured = err;
+            err = nullptr;
+        }
+        if (captured) {
+            std::rethrow_exception(captured);
+        }
+    }
+
+    void loop() {
+        std::unique_lock<std::mutex> lock(mu);
+        for (;;) {
+            cv.wait(lock, [this] { return has_task || stop; });
+            if (stop && !has_task) {
+                return;
+            }
+            auto fn = std::move(task);
+            has_task = false;
+            lock.unlock();
+            std::exception_ptr local_err;
+            try {
+                fn();
+            }
+            catch (...) {
+                local_err = std::current_exception();
+            }
+            lock.lock();
+            err = local_err;
+            done = true;
+            cv.notify_one();
+        }
+    }
+};
+
+void
+BackendManager::run_on_cpu_compute_thread(std::function<void()> fn) {
+    std::call_once(
+        cpu_executor_once_, [this] { cpu_executor_ = std::make_unique<CpuComputeExecutor>(); });
+    cpu_executor_->run(std::move(fn));
+}
 
 buft_list_t
 BackendManager::get_buft_list() {
