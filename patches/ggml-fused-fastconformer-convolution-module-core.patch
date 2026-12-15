@@ -184,7 +184,7 @@ index 0000000000000000000000000000000000000000..1af63846dc3f79d5b49bac16c7579949
 +
 +void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 28ca291277042b01c7eee6debcf3cde53d448f8c..9b828151f6a885f25a77e70899948146b04d81fc 100644
+index 9df5e29dfec2ec7f051c61aff49e87fcf3135856..f0eb9e76a8d28ba554a3f7fd0783f23535569973 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -50,6 +50,7 @@
@@ -195,7 +195,7 @@ index 28ca291277042b01c7eee6debcf3cde53d448f8c..9b828151f6a885f25a77e70899948146
  #include "ggml-cuda/snake.cuh"
  #include "ggml-cuda/softcap.cuh"
  #include "ggml-cuda/softmax.cuh"
-@@ -2506,6 +2507,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2510,6 +2511,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_CONV1D_FUSED:
              ggml_cuda_op_conv1d_fused(ctx, dst);
              break;
@@ -205,7 +205,7 @@ index 28ca291277042b01c7eee6debcf3cde53d448f8c..9b828151f6a885f25a77e70899948146
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6538,6 +6542,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6546,6 +6550,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0;  // d_k power of two
          case GGML_OP_CONV1D_FUSED:
              return ggml_cuda_conv1d_fused_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);

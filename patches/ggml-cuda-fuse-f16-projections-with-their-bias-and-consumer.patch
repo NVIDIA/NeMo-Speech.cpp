@@ -23,10 +23,10 @@ Upstream: candidate (needs a test-backend-ops case for each pattern).
 
 diff --git a/ggml/src/ggml-cuda/gemm-epilogue.cu b/ggml/src/ggml-cuda/gemm-epilogue.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..94bdff95fb9d1447fbce7761efa258f3c8aebc9e
+index 0000000000000000000000000000000000000000..835570f481087c16c03b0fe3572330f8456be266
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gemm-epilogue.cu
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,194 @@
 +#include "gemm-epilogue.cuh"
 +#include "convert.cuh"
 +#include "unary.cuh"
@@ -41,7 +41,8 @@ index 0000000000000000000000000000000000000000..94bdff95fb9d1447fbce7761efa258f3
 +        return false;
 +    }
 +    const ggml_tensor * b = bias_add->src[0] == mm ? bias_add->src[1] : bias_add->src[1] == mm ? bias_add->src[0] : nullptr;
-+    if (b == nullptr || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || ggml_nelements(b) != mm->ne[0]) {
++    if (b == nullptr || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) ||
++        !ggml_is_vector(b) || b->ne[0] != mm->ne[0]) {
 +        return false;
 +    }
 +    *bias = b;
@@ -251,7 +252,7 @@ index 0000000000000000000000000000000000000000..91582940ea3cb5e9e0ddf70a8b73d096
 +        const ggml_tensor * residual, ggml_tensor * r_out, const ggml_tensor * gamma, const ggml_tensor * beta,
 +        float eps, ggml_tensor * ln_out);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fd9e5cba3cece3025f20ec0746fb15d432544fbe..28ca291277042b01c7eee6debcf3cde53d448f8c 100644
+index fd9e5cba3cece3025f20ec0746fb15d432544fbe..9df5e29dfec2ec7f051c61aff49e87fcf3135856 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -49,6 +49,7 @@
@@ -262,13 +263,55 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..28ca291277042b01c7eee6debcf3cde5
  #include "ggml-cuda/snake.cuh"
  #include "ggml-cuda/softcap.cuh"
  #include "ggml-cuda/softmax.cuh"
-@@ -4683,6 +4684,130 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -1472,6 +1473,10 @@ static void launch_f32_add_bias_round_bf16_to_f32(
+     }
+ }
+ 
++static bool ggml_cuda_cublas_f16_uses_f32_output(const int cc) {
++    return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
++}
++
+ template<ggml_type compute_type>
+ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     using traits = batched_mul_mat_traits<compute_type>;
+@@ -1576,7 +1581,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+     bool prefer_f32_output = false;
+     if (compute_type == GGML_TYPE_F16) {
+-        prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
++        prefer_f32_output = ggml_cuda_cublas_f16_uses_f32_output(cc);
+     } else if (compute_type == GGML_TYPE_BF16) {
+         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+     }
+@@ -3564,16 +3569,16 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+ 
+         const ggml_tensor * gamma =
+             mul->src[0] == norm ? mul->src[1] : (mul->src[1] == norm ? mul->src[0] : nullptr);
+-        if (gamma == nullptr || gamma->type != GGML_TYPE_F32 ||
+-            ggml_nelements(gamma) != norm->ne[0] || !ggml_is_contiguous(gamma)) {
++        if (gamma == nullptr || gamma->type != GGML_TYPE_F32 || !ggml_is_vector(gamma) ||
++            gamma->ne[0] != norm->ne[0] || !ggml_is_contiguous(gamma)) {
+             return false;
+         }
+ 
+         if (add) {
+             const ggml_tensor * beta =
+                 add->src[0] == mul ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
+-            if (beta == nullptr || beta->type != GGML_TYPE_F32 ||
+-                ggml_nelements(beta) != norm->ne[0] || !ggml_is_contiguous(beta)) {
++            if (beta == nullptr || beta->type != GGML_TYPE_F32 || !ggml_is_vector(beta) ||
++                beta->ne[0] != norm->ne[0] || !ggml_is_contiguous(beta)) {
+                 return false;
+             }
+         }
+@@ -4683,6 +4688,134 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          return fused_node_count - 1;
      }
  
 +    // F16 projection + bias + its consumer (SiLU into the next F16 projection, or the scaled
 +    // residual add): one GEMM into F16 and one epilogue pass, bit-identical to the unfused ops.
 +    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && fast_fp16_hardware_available(cc) &&
++        !ggml_cuda_cublas_f16_uses_f32_output(cc) &&
 +        ggml_cuda_gemm_epilogue_supported(node, cgraph->nodes[i + 1])) {
 +        ggml_tensor * bias_add = cgraph->nodes[i + 1];
 +        // ggml_can_fuse rejects views as intermediate nodes. An in-place bias add is a view of
@@ -332,7 +375,8 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..28ca291277042b01c7eee6debcf3cde5
 +            const ggml_tensor * gamma = mul->src[0] == norm ? mul->src[1] : mul->src[1] == norm ? mul->src[0] : nullptr;
 +            const ggml_tensor * beta = shift->src[0] == mul ? shift->src[1] : shift->src[1] == mul ? shift->src[0] : nullptr;
 +            const auto row_vector = [&](const ggml_tensor * t) {
-+                return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == add->ne[0];
++                return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
++                       ggml_is_vector(t) && t->ne[0] == add->ne[0];
 +            };
 +            if (!row_vector(gamma) || !row_vector(beta) || !ggml_are_same_shape(shift, add) || !ggml_is_contiguous(shift) ||
 +                shift->type != GGML_TYPE_F32) {
@@ -352,12 +396,14 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..28ca291277042b01c7eee6debcf3cde5
 +                const char * b0 = (const char *) b->data;
 +                return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 +            };
-+            if ((residual && overlaps(out, residual)) || (add_uses == 2 && overlaps(out, add))) {
++            // A graph output must be written even when LayerNorm is its only graph reader.
++            ggml_tensor * residual_out = add_uses == 2 || (add->flags & GGML_TENSOR_FLAG_OUTPUT) ? add : nullptr;
++            if ((residual && overlaps(out, residual)) || (residual_out && overlaps(out, residual_out))) {
 +                return 0;
 +            }
 +            float eps;
 +            memcpy(&eps, norm->op_params, sizeof(float));
-+            ggml_cuda_op_gemm_bias_residual_ln(*cuda_ctx, node, bias_add, scale, residual, add_uses == 2 ? add : nullptr,
++            ggml_cuda_op_gemm_bias_residual_ln(*cuda_ctx, node, bias_add, scale, residual, residual_out,
 +                                               gamma, beta, eps, out);
 +            return extra;
 +        };
@@ -393,3 +439,28 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..28ca291277042b01c7eee6debcf3cde5
      // A 16-bit projection immediately following SiLU would otherwise launch an
      // F32 SiLU kernel and then a separate input conversion.
      if (ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_CPY })) {
+@@ -4850,9 +4983,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         ggml_tensor * add  = cgraph->nodes[i + 2];
+         ggml_tensor * cast = cgraph->nodes[i + 3];
+         const ggml_tensor * gamma =
+-            mul->src[0] == norm ? mul->src[1] : mul->src[0];
++            mul->src[0] == norm ? mul->src[1] : (mul->src[1] == norm ? mul->src[0] : nullptr);
+         const ggml_tensor * beta =
+-            add->src[0] == mul ? add->src[1] : add->src[0];
++            add->src[0] == mul ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
+         const bool cast_supported =
+             cast->type == GGML_TYPE_F16 ||
+             (cast->type == GGML_TYPE_BF16 && native_bf16);
+@@ -4860,9 +4993,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+             cast_supported && cast->src[0] == add && norm->src[0]->type == GGML_TYPE_F32 &&
+             norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+             add->type == GGML_TYPE_F32 &&
+-            gamma->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 &&
+-            ggml_nelements(gamma) == norm->ne[0] &&
+-            ggml_nelements(beta) == norm->ne[0] &&
++            gamma && beta && gamma->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 &&
++            ggml_is_vector(gamma) && gamma->ne[0] == norm->ne[0] &&
++            ggml_is_vector(beta) && beta->ne[0] == norm->ne[0] &&
+             ggml_is_contiguous(gamma) && ggml_is_contiguous(beta) &&
+             ggml_is_contiguous(mul) && ggml_is_contiguous(add) &&
+             ggml_is_contiguous(cast) && ggml_are_same_shape(norm, cast);

@@ -139,10 +139,10 @@ index 4c2d21705834107a707159763eeb3d6c3750ca2a..f8b2c1b259a2783722525206c77647ff
  void ggml_cuda_op_conv_stem(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 +void ggml_cuda_op_conv_pointwise(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 15e66eda12732921684b9b46fdc95e1302ad733b..ebdbca520f36aef1c59ff5676ab8ae8abd45e62a 100644
+index 2c7e22489869ca52ac74c5c532a27f361e7492e6..6148fed7955f2ab7a5ba2bfe2ba106ae2272ff12 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2513,6 +2513,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2517,6 +2517,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_CONV_STEM:
              ggml_cuda_op_conv_stem(ctx, dst);
              break;
@@ -152,7 +152,7 @@ index 15e66eda12732921684b9b46fdc95e1302ad733b..ebdbca520f36aef1c59ff5676ab8ae8a
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6548,6 +6551,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6556,6 +6559,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_CONFORMER_CONV_DW:
              return op->src[2]->ne[0] <= CONFORMER_CONV_DW_MAX_K;
          case GGML_OP_CONV_STEM:
