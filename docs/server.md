@@ -99,7 +99,7 @@ HTTP listener settings use the same precedence:
 | `--cors-origin` / `http.cors-origin` | none | allowed browser origin |
 | `--no-ui` / `http.playground` | playground on | disable the embedded playground |
 | `--threads` / `http.threads` | `4` | base HTTP worker count (elastic pool grows up to `http.threads + http.max-realtime-sessions`); with a SALM model, `asr.salm.max_sequences + 8` and at least 256 |
-| `--http.max-realtime-sessions` / `http.max-realtime-sessions` | `64` | maximum concurrent realtime WebSocket sessions (ASR and VoiceChat); excess sessions are rejected with `429` |
+| `--http.max-realtime-sessions` / `http.max-realtime-sessions` | `64` | maximum concurrent realtime WebSocket sessions (ASR and VoiceChat); excess sessions receive a `resource_exhausted` WebSocket error event and are closed with `PolicyViolation` |
 | `--max-upload-mb` / `http.max-upload-mb` | `512` | request-body limit |
 | `--read-timeout` / `http.read-timeout` | `30` | socket read timeout in seconds |
 | `--write-timeout` / `http.write-timeout` | `30` | socket write timeout in seconds |
@@ -222,8 +222,8 @@ and grows elastically up to `http.threads + http.max-realtime-sessions` on
 demand so long-lived realtime WebSocket sessions do not starve request/response
 traffic. `http.max-realtime-sessions` (64 by default) bounds concurrent
 realtime WebSocket sessions across both ASR and VoiceChat routes; sessions
-beyond it are rejected with a `resource_exhausted` error event (`429`) instead
-of waiting.
+beyond it receive a `resource_exhausted` WebSocket error event and are closed
+with `PolicyViolation` instead of waiting.
 VoiceChat sessions accept 300 seconds of input audio by default; configure the
 limit with `s2s.max_session_seconds`. Unless `http.threads` is set explicitly,
 the server reserves enough workers for `s2s.max_streams` plus listener work.
