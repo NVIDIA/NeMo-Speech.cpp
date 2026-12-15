@@ -198,6 +198,23 @@ test_policy_inert() {
         check(
             !ep.ineffective() && ep.eou_fires() == 0, "policy/inert: reset clears the diagnostic");
     }
+    // observe() at finalize(): a stream just below the diagnostic window stays
+    // non-inert when synthetic cache-flush padding is excluded; observing a
+    // final drained tail with speech+silence records speech without firing EOU.
+    {
+        VadEndpointer ep(VadEndpointerCfg{true, true, 800.0f});
+        const double just_below_ms = 800.0 + VadEndpointer::kInertWarnMs - 50.0;
+        ep.observe(just_below_ms, just_below_ms - 100.0);
+        check(
+            !ep.ineffective() && ep.eou_fires() == 0,
+            "policy/inert: real duration below window stays non-inert without padding");
+        // Direct finalize() after speech (at 1000 ms) + long silence past window:
+        // speech is still recorded, no EOU is fired, and ineffective() reflects the stream.
+        VadEndpointer ep2(VadEndpointerCfg{true, true, 800.0f});
+        ep2.observe(800.0 + VadEndpointer::kInertWarnMs + 500.0, 1000.0);
+        check(ep2.eou_fires() == 0, "policy/inert: observe() never fires an EOU");
+        check(ep2.ineffective(), "policy/inert: observe() preserves speech seen before silence");
+    }
 }
 
 // ---------------------------------------------------------------------------

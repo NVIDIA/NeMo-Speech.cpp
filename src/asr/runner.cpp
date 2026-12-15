@@ -355,6 +355,33 @@ scan_vad_speech(SileroVad& vad, int64_t decoded_mel, int64_t& scan_frame, int64_
     scan_frame = std::max(scan_frame, scan_end);
 }
 
+struct EndpointClock {
+    double now_ms = 0.0;
+    double last_speech_ms = 0.0;
+};
+
+// Shared VAD / token-silence clock sampling for both runners' poll_endpoint()
+// and finalize() diagnostic paths so timeline calculations cannot drift.
+static EndpointClock
+sample_endpoint_clock(
+    const VadEndpointer& endpointer, SileroVad* vad, int64_t decoded_mel, double mel_ms,
+    double token_now_ms, int64_t last_token_frame, double frame_ms, int64_t& vad_scan_frame,
+    int64_t& vad_speech_seen_frame) {
+    EndpointClock clk;
+    if (vad && endpointer.config().vad_based) {
+        scan_vad_speech(*vad, decoded_mel, vad_scan_frame, vad_speech_seen_frame);
+        clk.now_ms = static_cast<double>(decoded_mel) * mel_ms;
+        clk.last_speech_ms = (vad_speech_seen_frame < 0)
+                                 ? 0.0
+                                 : static_cast<double>(vad_speech_seen_frame + 1) * mel_ms;
+    } else {
+        clk.now_ms = token_now_ms;
+        clk.last_speech_ms =
+            (last_token_frame < 0) ? 0.0 : static_cast<double>(last_token_frame + 1) * frame_ms;
+    }
+    return clk;
+}
+
 bool
 BufferedStreamRunner::poll_endpoint(StreamingUpdate& update) {
     // No EOU during finalize() (it drains via step()): the end-of-stream final
@@ -366,27 +393,14 @@ BufferedStreamRunner::poll_endpoint(StreamingUpdate& update) {
     // which exceeds the EOU threshold, so a frontier-clocked fire would
     // finalize before the utterance tail is decoded and leak its words into
     // the next utterance.
-    double now_ms = 0.0, last_speech_ms = 0.0;
-    if (vad_ && endpointer_->config().vad_based) {
-        // VAD-driven: scan the Silero speech bits over the newly decoded mel
-        // frames; last speech is the latest speech frame at/before the cursor.
-        const int hop = model_->fe().hop_length();
-        const double mel_ms = 1000.0 * hop / sample_rate_;
-        const int64_t decoded_mel = static_cast<int64_t>(emit_start_) / hop;
-        scan_vad_speech(*vad_, decoded_mel, vad_scan_frame_, vad_speech_seen_frame_);
-        now_ms = static_cast<double>(decoded_mel) * mel_ms;
-        last_speech_ms = (vad_speech_seen_frame_ < 0)
-                             ? 0.0
-                             : static_cast<double>(vad_speech_seen_frame_ + 1) * mel_ms;
-    } else {
-        // Token-silence: time since the decoder's last speech evidence (exact
-        // emission frame - works for greedy AND beam heads, whose step()
-        // returns no token ids).
-        const double frame_ms = model_->ms_per_enc_frame();
-        now_ms = static_cast<double>(emit_start_) / sample_rate_ * 1000.0;
-        const int64_t lef = head_ ? head_->last_emit_frame() : -1;
-        last_speech_ms = (lef < 0) ? 0.0 : static_cast<double>(lef + 1) * frame_ms;
-    }
+    const int hop = model_->fe().hop_length();
+    const EndpointClock clk = sample_endpoint_clock(
+        *endpointer_, vad_.get(), static_cast<int64_t>(emit_start_) / hop,
+        1000.0 * hop / sample_rate_, static_cast<double>(emit_start_) / sample_rate_ * 1000.0,
+        head_ ? head_->last_emit_frame() : -1, model_->ms_per_enc_frame(), vad_scan_frame_,
+        vad_speech_seen_frame_);
+    const double now_ms = clk.now_ms;
+    const double last_speech_ms = clk.last_speech_ms;
     if (!endpointer_->poll(now_ms, last_speech_ms))
         return false;
     // Keep the masker FSM + cursors: the stream continues into the next
@@ -428,8 +442,11 @@ BufferedStreamRunner::trim_buffers() {
         const int64_t margin =
             std::max<int64_t>(256, vad_masker_ ? 2 * vad_masker_->max_scan() : 0);
         const int64_t g = keep_frame - margin;
-        if (g > 0)
+        if (g > 0) {
+            if (endpointer_ && endpointer_->config().vad_based)
+                scan_vad_speech(*vad_, g, vad_scan_frame_, vad_speech_seen_frame_);
             vad_->discard_timeline_before(g);
+        }
     }
 }
 
@@ -504,24 +521,13 @@ BufferedStreamRunner::finalize() {
     // tail in the diagnostic counters (without firing an EOU) so streams that
     // cross the observation window during finalize() are judged accurately.
     if (endpointer_) {
-        double now_ms = 0.0;
-        double last_speech_ms = 0.0;
-        if (vad_ && endpointer_->config().vad_based) {
-            const int hop = model_->fe().hop_length();
-            const double mel_ms = 1000.0 * hop / sample_rate_;
-            const int64_t decoded_mel = static_cast<int64_t>(emit_start_) / hop;
-            scan_vad_speech(*vad_, decoded_mel, vad_scan_frame_, vad_speech_seen_frame_);
-            now_ms = static_cast<double>(decoded_mel) * mel_ms;
-            last_speech_ms = (vad_speech_seen_frame_ < 0)
-                                 ? 0.0
-                                 : static_cast<double>(vad_speech_seen_frame_ + 1) * mel_ms;
-        } else {
-            const double frame_ms = model_->ms_per_enc_frame();
-            now_ms = static_cast<double>(emit_start_) / sample_rate_ * 1000.0;
-            const int64_t lef = head_ ? head_->last_emit_frame() : -1;
-            last_speech_ms = (lef < 0) ? 0.0 : static_cast<double>(lef + 1) * frame_ms;
-        }
-        endpointer_->observe(now_ms, last_speech_ms);
+        const int hop = model_->fe().hop_length();
+        const EndpointClock clk = sample_endpoint_clock(
+            *endpointer_, vad_.get(), static_cast<int64_t>(emit_start_) / hop,
+            1000.0 * hop / sample_rate_, static_cast<double>(emit_start_) / sample_rate_ * 1000.0,
+            head_ ? head_->last_emit_frame() : -1, model_->ms_per_enc_frame(), vad_scan_frame_,
+            vad_speech_seen_frame_);
+        endpointer_->observe(clk.now_ms, clk.last_speech_ms);
         report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
     }
     bound_update_words(update, real_frame_limit());
@@ -1171,26 +1177,12 @@ CacheStreamRunner::poll_endpoint(StreamingUpdate& update, bool after_chunk) {
     // the raw-audio frontier; see BufferedStreamRunner::poll_endpoint. The
     // cache-aware decode lag is only ~1 chunk, but the clocks must agree for
     // the threshold to hold its meaning.
-    double now_ms = 0.0, last_speech_ms = 0.0;
-    if (vad_ && endpointer_->config().vad_based) {
-        // VAD-driven: scan the Silero speech bits over the newly decoded mel
-        // frames. Causal encoder frame f ends at mel f*sub (inclusive), so
-        // the shorter first chunk shifts the exclusive frontier by sub-1.
-        const double mel_ms = 1000.0 * hop / sample_rate;
-        const int64_t decoded_mel = enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_);
-        scan_vad_speech(*vad_, decoded_mel, vad_scan_frame_, vad_speech_seen_frame_);
-        now_ms = static_cast<double>(decoded_mel) * mel_ms;
-        last_speech_ms = (vad_speech_seen_frame_ < 0)
-                             ? 0.0
-                             : static_cast<double>(vad_speech_seen_frame_ + 1) * mel_ms;
-    } else {
-        // Sentence punctuation must not prolong silence or re-arm an endpoint.
-        const double frame_ms = model_->ms_per_enc_frame();
-        now_ms = static_cast<double>(total_frames_emitted_) * frame_ms;
-        const int64_t lef = head_ ? head_->last_speech_frame() : -1;
-        last_speech_ms = (lef < 0) ? 0.0 : static_cast<double>(lef + 1) * frame_ms;
-    }
-    if (!endpointer_->poll(now_ms, last_speech_ms))
+    const double frame_ms = model_->ms_per_enc_frame();
+    const EndpointClock clk = sample_endpoint_clock(
+        *endpointer_, vad_.get(), enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_),
+        1000.0 * hop / sample_rate, static_cast<double>(total_frames_emitted_) * frame_ms,
+        head_ ? head_->last_speech_frame() : -1, frame_ms, vad_scan_frame_, vad_speech_seen_frame_);
+    if (!endpointer_->poll(clk.now_ms, clk.last_speech_ms))
         return false;
     force_eou_pending_ = false;
     // EOU publishes a hypothesis; it does not end the acoustic stream. Keep
@@ -1231,8 +1223,11 @@ CacheStreamRunner::trim_buffers() {
             std::max<int64_t>(256, vad_masker_ ? 2 * vad_masker_->max_scan() : 0);
         const int64_t decoded_mel = enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_);
         const int64_t g = decoded_mel - margin;
-        if (g > 0)
+        if (g > 0) {
+            if (endpointer_ && endpointer_->config().vad_based)
+                scan_vad_speech(*vad_, g, vad_scan_frame_, vad_speech_seen_frame_);
             vad_->discard_timeline_before(g);
+        }
     }
 }
 
@@ -1312,27 +1307,20 @@ CacheStreamRunner::finalize() {
         update.late_punctuation += head_->take_late_punctuation(/*end_of_stream=*/true);
     // Judge effectiveness once, on the whole stream: include the final drained
     // tail in the diagnostic counters (without firing an EOU) so streams that
-    // cross the observation window during finalize() are judged accurately.
+    // cross the observation window during finalize() are judged accurately,
+    // excluding synthetic cache-flush padding frames.
     if (endpointer_) {
-        double now_ms = 0.0;
-        double last_speech_ms = 0.0;
-        if (vad_ && endpointer_->config().vad_based) {
-            const int sample_rate = model_->fe_config().sample_rate;
-            const int hop = model_->fe().hop_length();
-            const double mel_ms = 1000.0 * hop / sample_rate;
-            const int64_t decoded_mel = enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_);
-            scan_vad_speech(*vad_, decoded_mel, vad_scan_frame_, vad_speech_seen_frame_);
-            now_ms = static_cast<double>(decoded_mel) * mel_ms;
-            last_speech_ms = (vad_speech_seen_frame_ < 0)
-                                 ? 0.0
-                                 : static_cast<double>(vad_speech_seen_frame_ + 1) * mel_ms;
-        } else {
-            const double frame_ms = model_->ms_per_enc_frame();
-            now_ms = static_cast<double>(total_frames_emitted_) * frame_ms;
-            const int64_t lef = head_ ? head_->last_speech_frame() : -1;
-            last_speech_ms = (lef < 0) ? 0.0 : static_cast<double>(lef + 1) * frame_ms;
-        }
-        endpointer_->observe(now_ms, last_speech_ms);
+        const int sample_rate = model_->fe_config().sample_rate;
+        const int hop = model_->fe().hop_length();
+        const double frame_ms = model_->ms_per_enc_frame();
+        const int64_t real_frames = std::min(total_frames_emitted_, real_frame_limit());
+        const int64_t real_mel =
+            std::min(enc_cfg_.cache_decoded_mel_frames(real_frames), total_mel_frames_produced_);
+        const EndpointClock clk = sample_endpoint_clock(
+            *endpointer_, vad_.get(), real_mel, 1000.0 * hop / sample_rate,
+            static_cast<double>(real_frames) * frame_ms, head_ ? head_->last_speech_frame() : -1,
+            frame_ms, vad_scan_frame_, vad_speech_seen_frame_);
+        endpointer_->observe(clk.now_ms, clk.last_speech_ms);
         report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
     }
     bound_update_words(update, real_frame_limit());
