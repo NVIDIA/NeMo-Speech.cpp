@@ -4,6 +4,7 @@
 #include "grpc_asr.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -16,6 +17,7 @@
 #include "audio_ingest.h"
 #include "audio_resampler.h"
 #include "grpc_status.h"
+#include "model.h"
 #include "types.h"  // AsrRequestOptions, Result
 
 namespace nemo_speech {
@@ -164,7 +166,7 @@ add_detected_languages(
 
 // Mirror per-request RecognitionConfig knobs into the runner-facing options.
 asr::AsrRequestOptions
-extract_options(const nr_asr::RecognitionConfig& cfg) {
+extract_options(const nr_asr::RecognitionConfig& cfg, const asr::AsrModel* model) {
     asr::AsrRequestOptions o;
     // max_alternatives: proto default 0 means "unset" -> 1-best. N-best beyond 1
     // only takes effect once a beam decoder implements it (see Decoder).
@@ -205,17 +207,22 @@ extract_options(const nr_asr::RecognitionConfig& cfg) {
             }
         }
     }
-    // Models that translate natively (Canary): custom_configuration["target_language"]
-    // requests speech translation; "pnc" and "timestamps" ("true"/"false") override
-    // enable_automatic_punctuation and enable_word_time_offsets.
     const auto& cc = cfg.custom_configuration();
-    auto flag = [](const std::string& v) { return v == "1" || v == "true" || v == "yes"; };
     if (auto it = cc.find("target_language"); it != cc.end())
         o.target_language = it->second;
-    if (auto it = cc.find("pnc"); it != cc.end())
-        o.enable_automatic_punctuation = flag(it->second);
-    if (auto it = cc.find("timestamps"); it != cc.end())
-        o.enable_word_time_offsets = flag(it->second);
+    // Canary's prompt flags can override the standard Riva config fields.
+    if (model && model->head_kind() == asr::HeadKind::Aed) {
+        const auto enabled = [](std::string value) {
+            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return value == "1" || value == "true" || value == "yes";
+        };
+        if (auto it = cc.find("pnc"); it != cc.end())
+            o.enable_automatic_punctuation = enabled(it->second);
+        if (auto it = cc.find("timestamps"); it != cc.end())
+            o.enable_word_time_offsets = enabled(it->second);
+    }
     return o;
 }
 
@@ -305,7 +312,7 @@ class StreamingAsrSession {
                 return status;
 
             interim_results_ = config.interim_results();
-            options_ = extract_options(recognition);
+            options_ = extract_options(recognition, recognizer_->model());
             request_id_ = first.has_id() ? first.id().value() : std::string();
             // Without a configured rate the WAV header decides; headerless G.711 is then 8 kHz
             // telephony audio and headerless PCM takes the model rate.
@@ -484,7 +491,7 @@ GrpcAsrService::Recognize(
         auto status = validate_config(req->config(), /*streaming=*/false);
         if (!status.ok())
             return status;
-        asr::AsrRequestOptions opts = extract_options(req->config());
+        asr::AsrRequestOptions opts = extract_options(req->config(), recognizer_->model());
         // A cancelled call (client gone, deadline) drops its request (speech-LLM backends).
         opts.cancelled = [ctx] { return ctx->IsCancelled(); };
 

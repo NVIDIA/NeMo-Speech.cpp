@@ -101,9 +101,10 @@ smaller.
 
 `--language` is required and selects the source language. `--translate-to`
 translates natively instead of cascading through an NMT model; the HTTP
-`/v1/audio/translations` endpoint and gRPC `custom_configuration`
-(`target_language`, `pnc`, `timestamps`) do the same.
-`enable_automatic_punctuation` maps to the PnC prompt flag.
+`/v1/audio/translations` endpoint and gRPC `custom_configuration` field
+`target_language` do the same. For Canary, the gRPC keys `pnc` and
+`timestamps` accept case-insensitive boolean values such as `true` and `False`
+and override `enable_automatic_punctuation` and `enable_word_time_offsets`.
 
 Inference is offline only. Audio longer than 40 s is split at quiet points and
 the segments are decoded in turn; `--stream` buffers the whole input first.
