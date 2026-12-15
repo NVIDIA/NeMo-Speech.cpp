@@ -80,7 +80,8 @@ static size_t
 sched_graph_ceiling() {
     static const size_t ceiling = []() -> size_t {
         const char* env = std::getenv("NEMO_SPEECH_SCHED_GRAPH_SIZE");
-        if (env == nullptr || *env == '\0') return kSchedGraphCeilingDefault;
+        if (env == nullptr || *env == '\0')
+            return kSchedGraphCeilingDefault;
         char* end = nullptr;
         // Require a plain decimal integer: strtoull would otherwise skip leading whitespace
         // and accept a '-' (wrapping it around), turning a typo into an absurd ceiling.
@@ -114,8 +115,8 @@ sched_bookkeeping_bytes(size_t capacity) {
     static constexpr size_t kMaxSplitInputs = 30;
     const size_t split_slots = capacity * kMaxSplitInputs * 2;
     const size_t nodes_size = capacity + split_slots;
-    return split_slots * sizeof(ggml_tensor) +
-           ggml_graph_overhead_custom(capacity, false) + 4 * nodes_size * sizeof(int);
+    return split_slots * sizeof(ggml_tensor) + ggml_graph_overhead_custom(capacity, false) +
+           4 * nodes_size * sizeof(int);
 }
 
 static bool
@@ -140,8 +141,7 @@ Session::init_schedule() {
     sched_pool_generation_ = 0;
     // Graph-sizing scratch is allocated on demand.
     if (memstats_enabled()) {
-        fprintf(
-            stderr, "[memstats] session-init sched=lazy ceiling=%zu\n", sched_graph_ceiling());
+        fprintf(stderr, "[memstats] session-init sched=lazy ceiling=%zu\n", sched_graph_ceiling());
     }
 }
 
@@ -163,7 +163,8 @@ Session::ensure_sched_capacity(size_t graph_tensors) {
     // dependency nodes CUDA's graph_optimize inserts. Same ratio the fixed constant applied,
     // at the right scale instead of 24x the graph.
     const size_t needed = graph_tensors + std::max<size_t>(64, graph_tensors / 8);
-    if (sched && sched_capacity_ >= needed) return;
+    if (sched && sched_capacity_ >= needed)
+        return;
     // Round up in coarse steps rather than doubling. A batch sweep asks for shapes whose
     // graphs differ by a handful of tensors, and a doubling overshoot (76 MB between two
     // graphs one tensor apart) for no benefit. Rounding to 512-node multiples with one step
@@ -171,8 +172,12 @@ Session::ensure_sched_capacity(size_t graph_tensors) {
     // Never shrinks: a capacity already paid for is reused.
     constexpr size_t kGrowthStep = 512;
     const size_t capacity = (needed + 2 * kGrowthStep - 1) / kGrowthStep * kGrowthStep;
-    sched.reset(ggml_backend_sched_new(
-        backends.data(), nullptr, backends.size(), capacity, false, false));
+    sched.reset(
+        ggml_backend_sched_new(backends.data(), nullptr, backends.size(), capacity, false, false));
+    if (!sched) {
+        sched_capacity_ = 0;
+        throw std::runtime_error("failed to create backend scheduler");
+    }
     sched_capacity_ = capacity;
     // The old scheduler owned the allocator pools that cached graphs' intermediates were
     // placed in; freeing it leaves those pointers dangling, so every cached placement is
@@ -249,16 +254,20 @@ count_graph_tensors(const TensorBag& output_tensors) {
     std::unordered_set<const ggml_tensor*> seen;
     for (size_t i = 0; i < output_tensors.tensor_count(); ++i) {
         const ggml_tensor* t = output_tensors.get_tensor(i).tensor;
-        if (t != nullptr) pending.push_back(t);
+        if (t != nullptr)
+            pending.push_back(t);
     }
     while (!pending.empty()) {
         const ggml_tensor* t = pending.back();
         pending.pop_back();
-        if (t == nullptr || !seen.insert(t).second) continue;
+        if (t == nullptr || !seen.insert(t).second)
+            continue;
         for (int i = 0; i < GGML_MAX_SRC; ++i) {
-            if (t->src[i] != nullptr) pending.push_back(t->src[i]);
+            if (t->src[i] != nullptr)
+                pending.push_back(t->src[i]);
         }
-        if (t->view_src != nullptr) pending.push_back(t->view_src);
+        if (t->view_src != nullptr)
+            pending.push_back(t->view_src);
     }
     return seen.size();
 }
@@ -937,8 +946,9 @@ Session::run_impl(
             for (int i = 0; i < nn; ++i) {
                 ggml_tensor* node = ggml_graph_node(cr.gf, i);
                 cr.src_snapshot[static_cast<size_t>(i)].node = node;
-                std::copy(node->src, node->src + GGML_MAX_SRC,
-                          cr.src_snapshot[static_cast<size_t>(i)].src.begin());
+                std::copy(
+                    node->src, node->src + GGML_MAX_SRC,
+                    cr.src_snapshot[static_cast<size_t>(i)].src.begin());
             }
         }
 
@@ -1065,6 +1075,13 @@ Session::run_impl(
         sched_guard.s = sched.get();
         if (!ggml_backend_sched_alloc_graph(sched.get(), cr.gf)) {
             GGMLF_LOG_ERROR("Failed to allocate graph\n");
+            // A failed alloc_graph can leave sched->galloc partially torn down;
+            // ggml_backend_sched_reset does not repair it, so the next run would
+            // SIGSEGV inside ggml_gallocr_alloc_graph. Disarm the reset guard,
+            // drop the scheduler, and clear cached placements (which pointed into
+            // its buffers) so the next run rebuilds cleanly via ensure_sched_capacity().
+            sched_guard.s = nullptr;
+            init_schedule();
             throw std::runtime_error("failed to allocate graph");
         }
 
