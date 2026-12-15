@@ -102,6 +102,17 @@ bool conv1d_fused_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
 
+bool kq_mask_supports(const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void kq_mask_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool ssm_gate_norm_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void ssm_gate_norm_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool ssm_conv_ragged_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void ssm_conv_ragged_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
 int try_fuse_conv_transpose_1d_grouped2(
     const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgraph* cgraph, int node_idx);
 int try_fuse_half_snake(

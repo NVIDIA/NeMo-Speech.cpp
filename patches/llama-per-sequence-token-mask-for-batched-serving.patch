@@ -96,10 +96,10 @@ index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..3f2f12c8ec0cb7d860b6c899f82e6ce9
      // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
      std::map<llama_seq_id, std::vector<float>> embd_seq;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 37e26174030515bfd8c843cf02e3f95a5685ea86..47d71b7e106b95e2f4729e5f40cf55fb34e694a4 100644
+index 5f6492815360d1d26ccbcb5429e6d1f1b6667e74..24ee139397e198bf1d5856c05960e6af5bb71c24 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1614,6 +1614,38 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+@@ -1615,6 +1615,38 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
      return res;
  }
  
@@ -138,7 +138,7 @@ index 37e26174030515bfd8c843cf02e3f95a5685ea86..47d71b7e106b95e2f4729e5f40cf55fb
  void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
      // set the inputs only for the active samplers in the current ubatch
      std::unordered_set<llama_seq_id> active_samplers;
-@@ -1851,6 +1883,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1852,6 +1884,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      h_nextn_dev      (params.h_nextn_dev),
      h_nextn_src      (params.h_nextn_src),
      samplers         (params.samplers),
@@ -147,7 +147,7 @@ index 37e26174030515bfd8c843cf02e3f95a5685ea86..47d71b7e106b95e2f4729e5f40cf55fb
      cb_func          (params.cb),
      res              (params.res),
      ctx0             (res->get_ctx()),
-@@ -4872,6 +4906,27 @@ void llm_graph_context::build_sampling() const {
+@@ -4873,6 +4907,27 @@ void llm_graph_context::build_sampling() const {
      // sampler graphs or full-vocabulary D2H transfers. Only sequences with another sampler (temperature
      // sampling) get their own sampler graph, on their rows only.
      if (n_rows > 0 && cparams.serving.batched) {
@@ -175,7 +175,7 @@ index 37e26174030515bfd8c843cf02e3f95a5685ea86..47d71b7e106b95e2f4729e5f40cf55fb
          auto is_greedy = [](llama_sampler * sampler) {
              if (std::strcmp(llama_sampler_name(sampler), "chain") == 0) {
                  if (llama_sampler_chain_n(sampler) != 1) return false;
-@@ -4881,7 +4936,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4882,7 +4937,7 @@ void llm_graph_context::build_sampling() const {
              if (name[0] == '+') ++name;
              return std::strcmp(name, "greedy") == 0;
          };
@@ -184,7 +184,7 @@ index 37e26174030515bfd8c843cf02e3f95a5685ea86..47d71b7e106b95e2f4729e5f40cf55fb
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);
-@@ -4902,7 +4957,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4903,7 +4958,7 @@ void llm_graph_context::build_sampling() const {
                  sampler->iface->backend_reset(sampler);
              }
              for (uint32_t row : rows) {

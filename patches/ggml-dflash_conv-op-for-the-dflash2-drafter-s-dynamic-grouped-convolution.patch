@@ -11,18 +11,19 @@ Upstream: candidate for upstream's DFlash2 drafter, which builds this from gener
 test-backend-ops cases).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index ef9d9861921c8c8a9bd05301be421d62a4447f53..7dc9a4725a4f8a2f692a522c3f7903907242fd39 100644
+index 2c166b47d633a674c3d54acf917036b1962137d6..c61ca6eca0f51226bbd72f70ad9b46114b0a5a67 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -437,6 +437,7 @@ extern "C" {
+@@ -435,6 +435,8 @@ extern "C" {
  
-         GGML_OP_BUILD_KQ_MASK,
-         GGML_OP_SSM_GATE_NORM,
+         GGML_OP_SIGMOID_BACK,
+ 
 +        GGML_OP_DFLASH_CONV,
- 
++
          GGML_OP_COUNT,
      };
-@@ -2337,6 +2338,14 @@ extern "C" {
+ 
+@@ -2368,6 +2370,14 @@ extern "C" {
              struct ggml_context * ctx, struct ggml_tensor * key_pos, struct ggml_tensor * key_seq,
              struct ggml_tensor * query, struct ggml_tensor * seq_off, struct ggml_tensor * seq_cells, enum ggml_type type);
  
@@ -38,32 +39,31 @@ index ef9d9861921c8c8a9bd05301be421d62a4447f53..7dc9a4725a4f8a2f692a522c3f790390
      // sequence, rollback]. scan's initial states must already be gathered in
      // sequence order and must not alias dst; input ids are then unnecessary.
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index d09c76625d536eec2333b2a0e2db52e4572670e7..2024d6307dfec79e4432a88dad76e0c5d9b38e03 100644
+index 4632df162c4bd894453eabd1dc2ce5ac03300cc9..4937441a2c9cc145e45002a68fdf30437563ad9a 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2076,6 +2076,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2072,6 +2072,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
-                 GGML_ABORT("BUILD_KQ_MASK has no CPU path (CUDA-only)");
+                 ggml_compute_forward_flash_attn_ext(params, tensor);
              } break;
 +        case GGML_OP_DFLASH_CONV:
 +            {
 +                GGML_ABORT("DFLASH_CONV has no CPU path (CUDA-only)");
 +            } break;
-         case GGML_OP_SSM_GATE_NORM:
+         case GGML_OP_FLASH_ATTN_BACK:
              {
-                 GGML_ABORT("SSM_GATE_NORM has no CPU path (CUDA-only)");
+                 int32_t t = ggml_get_op_params_i32(tensor, 0);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index c081409f15209f35fdd89f96aa5a3af17f276055..0eb0f2879dc4312729162e063d522e21cf25ff46 100644
+index 4abc2ccb2b3cb1be06920911b9121b870a34af14..bd910656048725cfee521e681bf4b0d58d0ca5f6 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -440,7 +440,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -440,6 +440,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
          }
      }
  
--    if (op->op == GGML_OP_BUILD_KQ_MASK || op->op == GGML_OP_SSM_GATE_NORM) return false;
-+    if (op->op == GGML_OP_BUILD_KQ_MASK || op->op == GGML_OP_SSM_GATE_NORM || op->op == GGML_OP_DFLASH_CONV) return false;
-     if ((op->op == GGML_OP_SSM_SCAN && (op->src[7] || op->src[8])) || (op->op == GGML_OP_SSM_CONV && op->src[3])) {
-         return false; // packed Mamba operators currently have a CUDA implementation
++    if (op->op == GGML_OP_DFLASH_CONV) return false;
+     if (op->op == GGML_OP_SSM_SCAN && (op->src[7] || op->src[8])) {
+         return false; // the packed Mamba scan currently has a CUDA implementation
      }
 diff --git a/ggml/src/ggml-cuda/dflash-conv.cu b/ggml/src/ggml-cuda/dflash-conv.cu
 new file mode 100644
@@ -134,10 +134,10 @@ index 0000000000000000000000000000000000000000..9a7620630606f5b94132bfe00762f53e
 +
 +void ggml_cuda_op_dflash_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2b879819b34dcb48a0773b2dec6a59516aaef699..6fb0a5783cfb1829462ab7f4514bd2f2c4f54b91 100644
+index 68ac5b7177d3e1cc448e5e58eaa961f162bbd215..8feb7268f85d226d40ae5425cee044dcf78627a9 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -62,6 +62,7 @@
+@@ -60,6 +60,7 @@
  #include "ggml-cuda/sum.cuh"
  #include "ggml-cuda/sumrows.cuh"
  #include "ggml-cuda/top-k.cuh"
@@ -145,56 +145,58 @@ index 2b879819b34dcb48a0773b2dec6a59516aaef699..6fb0a5783cfb1829462ab7f4514bd2f2
  #include "ggml-cuda/mean.cuh"
  #include "ggml-cuda/tsembd.cuh"
  #include "ggml-cuda/topk-moe.cuh"
-@@ -3142,6 +3143,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -3140,6 +3141,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_MEAN:
              ggml_cuda_op_mean(ctx, dst);
              break;
 +        case GGML_OP_DFLASH_CONV:
 +            ggml_cuda_op_dflash_conv(ctx, dst);
 +            break;
-         case GGML_OP_BUILD_KQ_MASK:
-             ggml_cuda_op_build_kq_mask(ctx, dst);
+         case GGML_OP_SSM_CONV:
+             ggml_cuda_op_ssm_conv(ctx, dst);
              break;
-@@ -7136,6 +7140,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -7126,6 +7130,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
+             }
          }
-         case GGML_OP_BUILD_KQ_MASK:
-             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
 +        case GGML_OP_DFLASH_CONV:
 +            // ggml_cuda_op_dflash_conv: up to 8 taps, one grid row per token
 +            return op->src[1]->ne[1] >= 1 && op->src[1]->ne[1] <= 8 && op->ne[1] <= 65535;
-         case GGML_OP_SSM_GATE_NORM:
-             return op->type == GGML_TYPE_F32;
          case GGML_OP_SSM_CONV: {
+             // assumes d_inner % threads == 0
+             return op->src[0]->ne[1] % 128 == 0;
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 5eac3a7382e2c61121afc20d695209c17eb43bff..d6b50b272063fe876056340054be96828bbef2be 100644
+index eb797301068414fd61f3d9fc700423fa4292a108..01cf1b97938c294057411aa6ccabc3b703a8a521 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1121,9 +1121,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SLEEP",
  
-     "BUILD_KQ_MASK",
-     "SSM_GATE_NORM",
+     "SIGMOID_BACK",
++
 +    "DFLASH_CONV",
  };
  
--static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
-+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1241,9 +1242,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sleep(x)",
  
-     "build_kq_mask(pos,seq,query)",
-     "ssm_gate_norm(y,x,D,z,w)",
+     "sigmoid_back(x)",
++
 +    "dflash_conv(x,coef,base)",
  };
  
--static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
-+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5693,6 +5695,22 @@ struct ggml_tensor * ggml_build_kq_mask(
-     return r;
+@@ -5697,6 +5701,22 @@ bool ggml_is_kq_mask_meta(const struct ggml_tensor * tensor) {
+     return params != NULL && params->meta == 1;
  }
  
 +struct ggml_tensor * ggml_dflash_conv(

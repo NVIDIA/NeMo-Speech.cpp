@@ -19,6 +19,7 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
             fused_attention.cu
             nanocodec_ops.cu
             registry.cu
+            serving_ops.cu
             voicechat_fusions.cu
         )
     endif()

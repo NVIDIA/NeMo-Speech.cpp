@@ -12,10 +12,10 @@ ggml_argmax is unchanged.
 Upstream: stays here (greedy decoding of BF16 speech-LLM checkpoints).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 7dc9a4725a4f8a2f692a522c3f7903907242fd39..9ffd5fc5bef048fee610b5acbead4a57897e1c9e 100644
+index c61ca6eca0f51226bbd72f70ad9b46114b0a5a67..8a8f4238d87203d42fb844e13ac18183637877f5 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -904,6 +904,11 @@ extern "C" {
+@@ -902,6 +902,11 @@ extern "C" {
              struct ggml_context * ctx,
              struct ggml_tensor  * a);
  
@@ -146,10 +146,10 @@ index f28690f6821598f97921b7e0098caa800bccfd3e..92756b22f316ad5c5e5b8ec5ca21ea29
              return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
                  && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index d6b50b272063fe876056340054be96828bbef2be..4b6704cc2f0c438a6534cbec242ce2643e8ef33d 100644
+index 01cf1b97938c294057411aa6ccabc3b703a8a521..ebcadfb212098b55d8b5a9f7bc80fc5736de3cc1 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -2556,6 +2556,16 @@ struct ggml_tensor * ggml_argmax(
+@@ -2552,6 +2552,16 @@ struct ggml_tensor * ggml_argmax(
      return result;
  }
  

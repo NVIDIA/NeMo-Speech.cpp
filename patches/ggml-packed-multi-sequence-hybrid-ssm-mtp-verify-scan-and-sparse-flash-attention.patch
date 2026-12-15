@@ -4,9 +4,11 @@ Subject: ggml: packed multi-sequence hybrid SSM, MTP verify scan, and sparse fla
 Consolidates NeMo's packed multi-sequence hybrid-model serving kernels
 into one cohesive patch:
 
-- Ragged Mamba2 SSM/conv and device KQ-mask ops (GGML_OP_BUILD_KQ_MASK,
-  GGML_OP_SSM_GATE_NORM, ssm-ssd-ragged.cu, ssm-gate-norm.cu) for packed
-  multi-sequence batches.
+- Ragged Mamba2 scan for packed multi-sequence batches (ssm-ssd-ragged.cu).
+- Graph builders for the device KQ mask, the Mamba-2 output gate and the
+  packed Mamba conv. They are custom ops (ggml_custom_op_ext) with the ids in
+  ggml.h, so they add no op to the enum and no mode to an upstream op; the
+  kernels are registered from outside ggml-cuda.
 - Tensor-core MTP verify scan folded directly into ssm-ssd-ragged.cu.
 - Sparse flash attention over per-sequence KV cell lists (compact mask,
   chunked cell gather, stream-K split).
@@ -15,23 +17,47 @@ Upstream: not planned in this form (packed hybrid-model serving kernels).
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 40ead65b984e64566bdee832a85d06bd1f2434f0..ef9d9861921c8c8a9bd05301be421d62a4447f53 100644
+index 40ead65b984e64566bdee832a85d06bd1f2434f0..2c166b47d633a674c3d54acf917036b1962137d6 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -435,6 +435,9 @@ extern "C" {
- 
-         GGML_OP_SIGMOID_BACK,
- 
-+        GGML_OP_BUILD_KQ_MASK,
-+        GGML_OP_SSM_GATE_NORM,
-+
-         GGML_OP_COUNT,
-     };
- 
-@@ -2320,6 +2323,64 @@ extern "C" {
+@@ -2320,6 +2320,98 @@ extern "C" {
              struct ggml_tensor  * sx,
              struct ggml_tensor  * c);
  
++    // The KQ mask, the Mamba-2 output gate and the packed Mamba conv are custom ops (ggml_custom_op_ext) with these
++    // ids: a backend runs them through its custom op registry, and they have no CPU implementation.
++    #define GGML_NEMO_OP_BUILD_KQ_MASK 0x4E4D2001u
++    #define GGML_NEMO_OP_SSM_GATE_NORM 0x4E4D2002u
++    #define GGML_NEMO_OP_SSM_CONV_RAGGED 0x4E4D2003u
++
++    struct ggml_kq_mask_params {
++        int32_t n_kv_seq_max; // per-sequence KV bound for sparse flash attention (0: none)
++        int32_t meta;         // 1: metadata only, the rows have zero stride (ggml_build_kq_mask_meta)
++        int32_t rows_per_seq; // query rows per sequence of the batch, rounded up (0: unknown)
++    };
++
++    struct ggml_ssm_gate_norm_params {
++        int32_t n_group;
++        float   eps;
++    };
++
++    // Sources of a packed Mamba conv: 0 x, 1 kernel, 2 states or state rows, 3 offsets, 4 bias, 5 ids, 6 history.
++    enum ggml_ssm_conv_ragged_mode {
++        GGML_SSM_CONV_RAGGED_PACKED  = 0, // ggml_ssm_conv_ragged
++        GGML_SSM_CONV_RAGGED_INPLACE = 1, // ggml_ssm_conv_ragged_inplace
++        GGML_SSM_CONV_RAGGED_VERIFY  = 2, // ggml_ssm_conv_ragged_verify
++    };
++
++    struct ggml_ssm_conv_ragged_params {
++        int32_t K;         // state snapshots after the token results (packed mode)
++        int32_t bias_silu; // 1: bias add and SiLU fused into the token output (ggml_ssm_conv_ragged_set_bias_silu)
++        int32_t mode;      // enum ggml_ssm_conv_ragged_mode
++    };
++
++    // The parameters of a ggml_build_kq_mask / ggml_build_kq_mask_meta node, NULL for any other tensor.
++    GGML_API struct ggml_kq_mask_params * ggml_kq_mask_get_params(const struct ggml_tensor * tensor);
++    GGML_API bool ggml_is_kq_mask_meta(const struct ggml_tensor * tensor);
++
 +    // Packed Mamba2 inputs; offsets contains n_sequences+1 cumulative token counts.
 +    // Outputs concatenate token results and K final/rollback state snapshots.
 +    // Causal mask from key positions, key sequence-membership words [nkv,nwords],
@@ -40,7 +66,7 @@ index 40ead65b984e64566bdee832a85d06bd1f2434f0..ef9d9861921c8c8a9bd05301be421d62
 +            struct ggml_context * ctx, struct ggml_tensor * key_pos,
 +            struct ggml_tensor * key_seq, struct ggml_tensor * query,
 +            enum ggml_type type);
-+    // Mask with the same shape and op as ggml_build_kq_mask, but only metadata: rows have zero stride.
++    // Mask with the same shape and op id as ggml_build_kq_mask, but only metadata: rows have zero stride.
 +    // seq_off I32 [n_seq+1] and seq_cells I32 [n_kv] list the cells of each sequence sorted by position.
 +    GGML_API struct ggml_tensor * ggml_build_kq_mask_meta(
 +            struct ggml_context * ctx, struct ggml_tensor * key_pos, struct ggml_tensor * key_seq,
@@ -93,123 +119,22 @@ index 40ead65b984e64566bdee832a85d06bd1f2434f0..ef9d9861921c8c8a9bd05301be421d62
      GGML_API struct ggml_tensor * ggml_ssm_scan(
              struct ggml_context * ctx,
              struct ggml_tensor  * s,
-diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 4632df162c4bd894453eabd1dc2ce5ac03300cc9..d09c76625d536eec2333b2a0e2db52e4572670e7 100644
---- a/ggml/src/ggml-cpu/ggml-cpu.c
-+++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2072,6 +2072,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
-             {
-                 ggml_compute_forward_flash_attn_ext(params, tensor);
-             } break;
-+        case GGML_OP_BUILD_KQ_MASK:
-+            {
-+                GGML_ABORT("BUILD_KQ_MASK has no CPU path (CUDA-only)");
-+            } break;
-+        case GGML_OP_SSM_GATE_NORM:
-+            {
-+                GGML_ABORT("SSM_GATE_NORM has no CPU path (CUDA-only)");
-+            } break;
-         case GGML_OP_FLASH_ATTN_BACK:
-             {
-                 int32_t t = ggml_get_op_params_i32(tensor, 0);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 9168ae59ae2f249b52cd38a7b1520111b71b7f3d..c081409f15209f35fdd89f96aa5a3af17f276055 100644
+index 9168ae59ae2f249b52cd38a7b1520111b71b7f3d..4abc2ccb2b3cb1be06920911b9121b870a34af14 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -440,6 +440,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -440,6 +440,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
          }
      }
  
-+    if (op->op == GGML_OP_BUILD_KQ_MASK || op->op == GGML_OP_SSM_GATE_NORM) return false;
-+    if ((op->op == GGML_OP_SSM_SCAN && (op->src[7] || op->src[8])) || (op->op == GGML_OP_SSM_CONV && op->src[3])) {
-+        return false; // packed Mamba operators currently have a CUDA implementation
++    if (op->op == GGML_OP_SSM_SCAN && (op->src[7] || op->src[8])) {
++        return false; // the packed Mamba scan currently has a CUDA implementation
 +    }
      switch (op->op) {
          case GGML_OP_CUSTOM: {
              ggml_custom_op_t fun = nullptr;
-diff --git a/ggml/src/ggml-cuda/build-kq-mask.cu b/ggml/src/ggml-cuda/build-kq-mask.cu
-new file mode 100644
-index 0000000000000000000000000000000000000000..1768951e8cd401f426d470e6af170786e4ce461d
---- /dev/null
-+++ b/ggml/src/ggml-cuda/build-kq-mask.cu
-@@ -0,0 +1,61 @@
-+#include "build-kq-mask.cuh"
-+
-+// Each CTA writes a contiguous stripe of one query's mask. Only compact integer
-+// metadata crosses PCIe; the dense FP16/F32 mask stays entirely on the device.
-+template<typename T>
-+static __global__ void build_kq_mask(const int32_t * pos, const uint32_t * seq,
-+        const int32_t * query, T * out, int64_t nk) {
-+    const int64_t k = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
-+    const int q = blockIdx.y;
-+    if (k >= nk) return;
-+    const int qp = query[2*q], qs = query[2*q+1];
-+    const bool visible = (seq[int64_t(qs/32)*nk+k] & (uint32_t(1) << (qs%32))) && pos[k] <= qp;
-+    out[int64_t(q)*nk+k] = (T)(visible ? 0.0f : -INFINITY);
-+}
-+
-+// Dense mask from the per-sequence cell lists (src[3] offsets, src[4] cells): row q is -inf except the cells of its
-+// own sequence at or before its position. Needs no membership words, so the host does not upload them.
-+static __global__ void build_kq_mask_lists(const int32_t * pos, const int32_t * query, const int32_t * seq_off,
-+        const int32_t * seq_cells, half * out, int64_t nk) {
-+    const int q = blockIdx.x;
-+    const int qp = query[2*q], qs = query[2*q+1];
-+    half * row = out + int64_t(q)*nk;
-+    for (int64_t k = threadIdx.x; k < nk; k += blockDim.x) row[k] = half(-INFINITY);
-+    __syncthreads();
-+    const int b = seq_off[qs], e = seq_off[qs + 1];
-+    for (int i = b + threadIdx.x; i < e; i += blockDim.x) {
-+        const int c = seq_cells[i];
-+        if (pos[c] <= qp) row[c] = half(0.0f);
-+    }
-+}
-+
-+void ggml_cuda_build_dense_kq_mask(const ggml_tensor * meta, half * out, cudaStream_t stream) {
-+    if (meta->src[3] && meta->src[4]) {
-+        build_kq_mask_lists<<<meta->ne[1], 256, 0, stream>>>((const int32_t *) meta->src[0]->data,
-+            (const int32_t *) meta->src[2]->data, (const int32_t *) meta->src[3]->data,
-+            (const int32_t *) meta->src[4]->data, out, meta->ne[0]);
-+        CUDA_CHECK(cudaGetLastError());
-+        return;
-+    }
-+    const dim3 grid((meta->ne[0]+255)/256, meta->ne[1]);
-+    build_kq_mask<<<grid, 256, 0, stream>>>((const int32_t *) meta->src[0]->data,
-+            (const uint32_t *) meta->src[1]->data, (const int32_t *) meta->src[2]->data, out, meta->ne[0]);
-+    CUDA_CHECK(cudaGetLastError());
-+}
-+
-+void ggml_cuda_op_build_kq_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    if (ggml_get_op_params_i32(dst, 1) == 1) {
-+        return; // metadata only, flash attention reads the sources
-+    }
-+    const dim3 grid((dst->ne[0]+255)/256, dst->ne[1]);
-+    if (dst->type == GGML_TYPE_F16) {
-+        build_kq_mask<<<grid, 256, 0, ctx.stream()>>>((const int32_t *) dst->src[0]->data,
-+                (const uint32_t *) dst->src[1]->data, (const int32_t *) dst->src[2]->data,
-+                (half *) dst->data, dst->ne[0]);
-+    } else {
-+        build_kq_mask<<<grid, 256, 0, ctx.stream()>>>((const int32_t *) dst->src[0]->data,
-+                (const uint32_t *) dst->src[1]->data, (const int32_t *) dst->src[2]->data,
-+                (float *) dst->data, dst->ne[0]);
-+    }
-+    CUDA_CHECK(cudaGetLastError());
-+}
-diff --git a/ggml/src/ggml-cuda/build-kq-mask.cuh b/ggml/src/ggml-cuda/build-kq-mask.cuh
-new file mode 100644
-index 0000000000000000000000000000000000000000..956024228685b300346b56687bef518103037d7a
---- /dev/null
-+++ b/ggml/src/ggml-cuda/build-kq-mask.cuh
-@@ -0,0 +1,8 @@
-+#pragma once
-+
-+#include "common.cuh"
-+
-+void ggml_cuda_op_build_kq_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
-+
-+// Dense [n_kv, n_tokens] mask of a metadata-only mask node into out.
-+void ggml_cuda_build_dense_kq_mask(const ggml_tensor * meta, half * out, cudaStream_t stream);
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
-index 59fd16abdf365565b974eaeedf63787cfff24fad..ca3048b3675d3a474cb8908061ce22e0f1b95497 100644
+index 59fd16abdf365565b974eaeedf63787cfff24fad..f8c3185df68e0d211b537baf6c1a32d8cd4db987 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
 @@ -1028,8 +1028,17 @@ static __global__ void flash_attn_mask_to_KV_max(
@@ -226,7 +151,7 @@ index 59fd16abdf365565b974eaeedf63787cfff24fad..ca3048b3675d3a474cb8908061ce22e0
 -        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 +        const ggml_tensor * mask, int32_t * indices, int32_t * counts, half * compact, int32_t n_queries, int32_t ncols1,
 +        int32_t n_kv_max, cudaStream_t stream);
-+// Dense F16 mask from a metadata mask (GGML_OP_BUILD_KQ_MASK with per-sequence cell lists), for dense kernels.
++// Dense F16 mask from a metadata mask (ggml_build_kq_mask_meta, per-sequence cell lists), for dense kernels.
 +void ggml_cuda_build_dense_kq_mask(const ggml_tensor * meta, half * out, cudaStream_t stream);
  
  template<int D, int ncols1, int ncols2> // D == head size
@@ -411,7 +336,7 @@ index 59fd16abdf365565b974eaeedf63787cfff24fad..ca3048b3675d3a474cb8908061ce22e0
  
      // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
      int32_t n_kv_max = 0;
-+    const bool mask_meta = mask && mask->op == GGML_OP_BUILD_KQ_MASK && ggml_get_op_params_i32(mask, 1) == 1;
++    const bool mask_meta = ggml_is_kq_mask_meta(mask);
 +    // a metadata mask selects cells by index: it has no meaning over the columns of kv_rows
 +    GGML_ASSERT(!mask_meta || !kv_rows);
 +    const char * mask_data = mask ? (const char *) mask->data : nullptr;
@@ -721,7 +646,7 @@ index 5c7a37fb8f0ea95cd78817a572d21b3962934277..d5c82758e4f956f54385b684512fa336
      int       kbc_tile = kbc;
      if (rotate && kb0_start != 0) {
 diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
-index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff025074572 100644
+index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..2e00d4905c822d33c31a3944c3aa415497eb240d 100644
 --- a/ggml/src/ggml-cuda/fattn.cu
 +++ b/ggml/src/ggml-cuda/fattn.cu
 @@ -11,8 +11,8 @@
@@ -772,11 +697,11 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
      }
      if (tid == 0) {
          counts_ptr[int64_t(sequence)*gridDim.x + group] = count;
-@@ -103,14 +117,101 @@ static __global__ void flash_attn_mask_to_sparse_indices(
+@@ -103,14 +117,125 @@ static __global__ void flash_attn_mask_to_sparse_indices(
      // the dependent grid reads indices, signal once the row is complete
      ggml_cuda_pdl_lc();
  }
-+// Tile index lists straight from the per-sequence cell lists of a metadata mask (GGML_OP_BUILD_KQ_MASK with lists):
++// Tile index lists straight from the per-sequence cell lists of a metadata mask (ggml_build_kq_mask_meta):
 +// blockIdx.x is a group of ncols1 queries, blockIdx.y a chunk of its list slots. A group takes, for each of its sequences,
 +// that sequence's cells up to the group's largest query position in it; the compact mask marks the slots each query can
 +// see. Slots past the count are padded up to FATTN_SPARSE_PAD.
@@ -852,6 +777,30 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
 +}
  #endif // !defined(GGML_USE_MUSA)
  
++// Dense mask from the per-sequence cell lists (src[3] offsets, src[4] cells): row q is -inf except the cells of its
++// own sequence at or before its position.
++static __global__ void build_kq_mask_lists(const int32_t * pos, const int32_t * query, const int32_t * seq_off,
++        const int32_t * seq_cells, half * out, int64_t nk) {
++    const int q = blockIdx.x;
++    const int qp = query[2*q], qs = query[2*q+1];
++    half * row = out + int64_t(q)*nk;
++    for (int64_t k = threadIdx.x; k < nk; k += blockDim.x) row[k] = half(-INFINITY);
++    __syncthreads();
++    const int b = seq_off[qs], e = seq_off[qs + 1];
++    for (int i = b + threadIdx.x; i < e; i += blockDim.x) {
++        const int c = seq_cells[i];
++        if (pos[c] <= qp) row[c] = half(0.0f);
++    }
++}
++
++void ggml_cuda_build_dense_kq_mask(const ggml_tensor * meta, half * out, cudaStream_t stream) {
++    GGML_ASSERT(ggml_is_kq_mask_meta(meta) && meta->src[3] && meta->src[4]);
++    build_kq_mask_lists<<<meta->ne[1], 256, 0, stream>>>((const int32_t *) meta->src[0]->data,
++        (const int32_t *) meta->src[2]->data, (const int32_t *) meta->src[3]->data,
++        (const int32_t *) meta->src[4]->data, out, meta->ne[0]);
++    CUDA_CHECK(cudaGetLastError());
++}
++
  void ggml_cuda_flash_attn_ext_compact_mask(
 -        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
 +        const ggml_tensor * mask, int32_t * indices, int32_t * counts, half * compact, int32_t n_queries, int32_t ncols1,
@@ -861,7 +810,7 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
 +    GGML_UNUSED_VARS(mask, indices, counts, compact, n_queries, ncols1, n_kv_max, stream);
      GGML_ABORT("sparse flash attention is not supported on MUSA");
  #else
-+    if (mask->op == GGML_OP_BUILD_KQ_MASK && ggml_get_op_params_i32(mask, 1) == 1) {
++    if (ggml_is_kq_mask_meta(mask)) {
 +        // metadata mask: [0] cell positions, [2] (pos, seq) per query, [3] list offsets, [4] cells per sequence
 +        GGML_ASSERT(mask->ne[3] == 1 && ncols1 <= 32);
 +        const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, (n_kv_max + FLASH_ATTN_LISTS_CHUNK - 1)/FLASH_ATTN_LISTS_CHUNK, 1);
@@ -876,7 +825,7 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
      const int64_t s31 = mask->nb[1] / sizeof(half);
      const int64_t s33 = mask->nb[3] / sizeof(half);
      const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
-@@ -122,7 +223,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+@@ -122,7 +247,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
                          n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                               flash_attn_mask_to_sparse_indices<8, false>;
      ggml_cuda_kernel_launch(kernel, launch_params,
@@ -885,14 +834,14 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
      CUDA_CHECK(cudaGetLastError());
  #endif // !defined(GGML_USE_MUSA)
  }
-@@ -151,11 +252,16 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+@@ -151,11 +276,16 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
  
      // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
      const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 +    // From per-sequence cell lists a tile gathers only its own sequences' cells and stops at their count, a subset of
 +    // the occupied span the dense pass reads for every tile: gather once the span holds two of the longest sequences.
 +    // A dense mask is gathered at its full width, so it keeps the bound on the gather width.
-+    const bool lists = mask != nullptr && mask->op == GGML_OP_BUILD_KQ_MASK && ggml_get_op_params_i32(mask, 1) == 1;
++    const bool lists = ggml_is_kq_mask_meta(mask);
 +    const int64_t min_span = lists ? 2*(int64_t) n_kv_max : (GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
  
      return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
@@ -903,7 +852,7 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
  #endif // !defined(GGML_USE_MUSA)
  }
  
-@@ -198,6 +304,22 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
+@@ -198,6 +328,22 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
      ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
  }
  
@@ -917,8 +866,8 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
 +// counts.
 +static bool ggml_cuda_flash_attn_ext_mma_f16_sparse_lists_one_row_gqa16(const int cc, const ggml_tensor * dst, const int gqa_ratio) {
 +    const ggml_tensor * mask = dst->src[3];
-+    const bool lists = mask != nullptr && mask->op == GGML_OP_BUILD_KQ_MASK && ggml_get_op_params_i32(mask, 1) == 1;
-+    return lists && ggml_get_op_params_i32(mask, 2) == 1 && gqa_ratio % 16 == 0 &&
++    const bool lists = ggml_is_kq_mask_meta(mask);
++    return lists && ggml_kq_mask_get_params(mask)->rows_per_seq == 1 && gqa_ratio % 16 == 0 &&
 +        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16);
 +}
 +#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -926,7 +875,7 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
  template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
  static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-@@ -276,6 +398,15 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
+@@ -276,6 +422,15 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
          }
      }
  
@@ -942,303 +891,6 @@ index d1cdcd856beb5b8a1d1aa71e96841036c17d86a2..cbf85d46a9c0b406af47bb87ef967ff0
      if (use_gqa_opt && gqa_ratio > 4) {
          ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
          return;
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 68ac5b7177d3e1cc448e5e58eaa961f162bbd215..2b879819b34dcb48a0773b2dec6a59516aaef699 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -9,10 +9,12 @@
- #include "ggml-cuda/add-id.cuh"
- #include "ggml-cuda/arange.cuh"
- #include "ggml-cuda/argmax.cuh"
-+#include "ggml-cuda/ssm-gate-norm.cuh"
- #include "ggml-cuda/gemv-thin-f32.cuh"
- #include "ggml-cuda/argsort.cuh"
- #include "ggml-cuda/batch-copy.cuh"
- #include "ggml-cuda/binbcast.cuh"
-+#include "ggml-cuda/build-kq-mask.cuh"
- #include "ggml-cuda/clamp.cuh"
- #include "ggml-cuda/col2im-1d.cuh"
- #include "ggml-cuda/concat.cuh"
-@@ -3140,6 +3142,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
-         case GGML_OP_MEAN:
-             ggml_cuda_op_mean(ctx, dst);
-             break;
-+        case GGML_OP_BUILD_KQ_MASK:
-+            ggml_cuda_op_build_kq_mask(ctx, dst);
-+            break;
-+        case GGML_OP_SSM_GATE_NORM:
-+            ggml_cuda_op_ssm_gate_norm(ctx, dst);
-+            break;
-         case GGML_OP_SSM_CONV:
-             ggml_cuda_op_ssm_conv(ctx, dst);
-             break;
-@@ -7126,7 +7134,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
-                 return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
-             }
-         }
-+        case GGML_OP_BUILD_KQ_MASK:
-+            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
-+        case GGML_OP_SSM_GATE_NORM:
-+            return op->type == GGML_TYPE_F32;
-         case GGML_OP_SSM_CONV: {
-+            if (op->src[3]) return op->src[0]->type == GGML_TYPE_F32;
-             // assumes d_inner % threads == 0
-             return op->src[0]->ne[1] % 128 == 0;
-         }
-diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
-index 0e77a3b221af70c38cc488a09322268794449c23..94231af6140ab87026664353f075885777c96c2a 100644
---- a/ggml/src/ggml-cuda/ssm-conv.cu
-+++ b/ggml/src/ggml-cuda/ssm-conv.cu
-@@ -2,6 +2,158 @@
- #include "ssm-conv.cuh"
- #include "unary.cuh"
- 
-+// Packed convolution: sequence boundaries are runtime data, not graph shapes.
-+template <bool bias_silu>
-+static __global__ void ssm_conv_ragged_f32(const float * x, const float * w, const float * states,
-+        const int * offsets, float * y, int channels, int tokens, int sequences, int width, int stride,
-+        const float * bias) {
-+    const int ch = blockIdx.x*blockDim.x + threadIdx.x;
-+    if (ch >= channels) return;
-+    const int first = blockIdx.y*32;
-+    int lo = 0, hi = sequences;
-+    while (lo+1 < hi) { const int mid = (lo+hi)/2; if (offsets[mid] <= first) lo=mid; else hi=mid; }
-+    int seq = lo;
-+    for (int t = first; t < min(tokens, first+32); ++t) {
-+        while (seq+1 < sequences && t >= offsets[seq+1]) ++seq;
-+        const int local = t-offsets[seq];
-+        float sum = 0;
-+        for (int j = 0; j < width; ++j) {
-+            const int pos = local+j-(width-1);
-+            const float v = pos >= 0 ? x[(int64_t)(offsets[seq]+pos)*stride+ch]
-+                : states[(seq*channels+ch)*(width-1)+pos+width-1];
-+            sum += v*w[ch*width+j];
-+        }
-+        if constexpr (bias_silu) {
-+            sum += bias[ch];
-+            sum = sum / (1.0f + expf(-sum));
-+        }
-+        y[(int64_t)t*channels+ch] = sum;
-+    }
-+}
-+
-+// Final conv states (the last width-1 inputs of each sequence) into out[slot][seq] rows.
-+static __global__ void ssm_conv_ragged_states(const float * x, const float * states, const int * offsets,
-+        float * out, int channels, int sequences, int width, int stride, int K) {
-+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
-+    const int D = channels*(width-1);
-+    if (i >= K*sequences*D) return;
-+    const int j = i % (width-1), ch = (i/(width-1)) % channels;
-+    const int seq = (i/D) % sequences, slot = i/(D*sequences);
-+    const int end = max(0, offsets[seq+1]-offsets[seq]-slot);
-+    const int pos = end-(width-1)+j;
-+    const float v = pos >= 0 ? x[(int64_t)(offsets[seq]+pos)*stride+ch]
-+        : states[(seq*channels+ch)*(width-1)+pos+width-1];
-+    out[i] = v;
-+}
-+
-+// One token per sequence (decode): y and the shifted state window in one pass, state rows addressed by cell id
-+// (read row ids[s], write row ids[n_seq + s]; pinned recurrent cells).
-+template <bool bias_silu>
-+static __global__ void ssm_conv_decode_inplace_f32(const float * __restrict__ x, int stride, const float * __restrict__ w,
-+        float * rows, int64_t row_stride, const int * __restrict__ ids, const int * __restrict__ offsets, int n_seq,
-+        int channels, float * __restrict__ y, const float * __restrict__ bias) {
-+    constexpr int W = 4;
-+    const int ch = blockIdx.x*blockDim.x + threadIdx.x, seq = blockIdx.y;
-+    if (ch >= channels) return;
-+    const int t = offsets[seq];
-+    const float * src = rows + (int64_t) ids[seq]*row_stride + (int64_t) ch*(W-1);
-+    float * dst = rows + (int64_t) ids[n_seq + seq]*row_stride + (int64_t) ch*(W-1);
-+    const float s0 = src[0], s1 = src[1], s2 = src[2];
-+    const float xt = x[(int64_t) t*stride + ch];
-+    const float4 wv = *(const float4 *) (w + (int64_t) ch*W);
-+    float sum = s0*wv.x + s1*wv.y + s2*wv.z + xt*wv.w;
-+    if constexpr (bias_silu) {
-+        sum += bias[ch];
-+        sum = sum / (1.0f + expf(-sum));
-+    }
-+    y[(int64_t) t*channels + ch] = sum;
-+    dst[0] = s1; dst[1] = s2; dst[2] = xt;
-+}
-+
-+// MTP verify (serving mtp_replay): each sequence brings seg tokens. First commit the previous call's accepted inputs:
-+// the window advances by adv = ids[2n + s] rows of the input history (hist row of the write cell, [MAXT][channels]).
-+// Then y for the seg new tokens; their inputs replace the history and the stored window stays at the committed point.
-+template <bool bias_silu>
-+static __global__ void ssm_conv_verify_f32(const float * __restrict__ x, int stride, const float * __restrict__ w,
-+        float * rows, int64_t row_stride, float * hist, int64_t hist_stride, int maxt, const int * __restrict__ ids,
-+        const int * __restrict__ offsets, int n_seq, int channels, float * __restrict__ y, const float * __restrict__ bias) {
-+    constexpr int W = 4;
-+    const int ch = blockIdx.x*blockDim.x + threadIdx.x, seq = blockIdx.y;
-+    if (ch >= channels) return;
-+    const int rid = ids[seq], wid = ids[n_seq + seq], adv = rid == wid ? ids[2*n_seq + seq] : 0;
-+    const float * src = rows + (int64_t) rid*row_stride + (int64_t) ch*(W-1);
-+    float * dst = rows + (int64_t) wid*row_stride + (int64_t) ch*(W-1);
-+    float * hrow = hist + (int64_t) wid*hist_stride + ch;
-+    float s0 = src[0], s1 = src[1], s2 = src[2];
-+    for (int k = 0; k < adv && k < maxt; ++k) { s0 = s1; s1 = s2; s2 = hrow[(int64_t) k*channels]; }
-+    dst[0] = s0; dst[1] = s1; dst[2] = s2;
-+    const float4 wv = *(const float4 *) (w + (int64_t) ch*W);
-+    const int t0 = offsets[seq], seg = min(offsets[seq+1] - t0, maxt);
-+    for (int i = 0; i < seg; ++i) {
-+        const float xt = x[(int64_t) (t0 + i)*stride + ch];
-+        float sum = s0*wv.x + s1*wv.y + s2*wv.z + xt*wv.w;
-+        if constexpr (bias_silu) {
-+            sum += bias[ch];
-+            sum = sum / (1.0f + expf(-sum));
-+        }
-+        y[(int64_t) (t0 + i)*channels + ch] = sum;
-+        hrow[(int64_t) i*channels] = xt;
-+        s0 = s1; s1 = s2; s2 = xt;
-+    }
-+}
-+
-+static void ssm_conv_ragged_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    const auto * x = dst->src[0], * w = dst->src[1], * state = dst->src[2], * offsets = dst->src[3];
-+    if (ggml_get_op_params_i32(dst, 2) == 3) {  // MTP verify (ggml_ssm_conv_ragged_verify)
-+        const int channels = x->ne[0], n_seq = offsets->ne[0]-1, width = w->ne[0], stride = x->nb[1]/sizeof(float);
-+        const ggml_tensor * hist = dst->src[6], * ids = dst->src[5];
-+        GGML_ASSERT(width == 4 && x->nb[0] == sizeof(float) && ids && ids->ne[0] == 3*n_seq && hist && hist->type == GGML_TYPE_F32);
-+        const int maxt = (int) (hist->ne[0] / channels);
-+        const dim3 grid((channels+127)/128, n_seq);
-+        const bool bs = ggml_get_op_params_i32(dst, 1) == 1;
-+        auto * fn = bs ? ssm_conv_verify_f32<true> : ssm_conv_verify_f32<false>;
-+        fn<<<grid,128,0,ctx.stream()>>>((const float *)x->data, stride, (const float *)w->data, (float *)state->data,
-+            state->nb[1]/sizeof(float), (float *)hist->data, hist->nb[1]/sizeof(float), maxt, (const int *)ids->data,
-+            (const int *)offsets->data, n_seq, channels, (float *)dst->data, bs ? (const float *)dst->src[4]->data : nullptr);
-+        return;
-+    }
-+    if (ggml_get_op_params_i32(dst, 2) == 2) {  // decode, in place (ggml_ssm_conv_ragged_inplace)
-+        const int channels = x->ne[0], n_seq = offsets->ne[0]-1, width = w->ne[0], stride = x->nb[1]/sizeof(float);
-+        GGML_ASSERT(width == 4 && x->ne[1] == n_seq && x->nb[0] == sizeof(float) && dst->src[5]);
-+        const dim3 grid((channels+127)/128, n_seq);
-+        const int64_t row_stride = state->nb[1]/sizeof(float);
-+        const bool bs = ggml_get_op_params_i32(dst, 1) == 1;
-+        auto * fn = bs ? ssm_conv_decode_inplace_f32<true> : ssm_conv_decode_inplace_f32<false>;
-+        fn<<<grid,128,0,ctx.stream()>>>((const float *)x->data, stride, (const float *)w->data, (float *)state->data,
-+            row_stride, (const int *)dst->src[5]->data, (const int *)offsets->data, n_seq, channels, (float *)dst->data,
-+            bs ? (const float *)dst->src[4]->data : nullptr);
-+        return;
-+    }
-+    const int channels=x->ne[0], tokens=x->ne[1], sequences=offsets->ne[0]-1, width=w->ne[0];
-+    const int K=ggml_get_op_params_i32(dst, 0);
-+    const int stride=x->nb[1]/sizeof(float);
-+    GGML_ASSERT(x->nb[0] == sizeof(float) && ggml_is_contiguous(w) && ggml_is_contiguous(state));
-+    GGML_ASSERT(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
-+    const dim3 grid((channels+127)/128, (tokens+31)/32);
-+    const bool bias_silu = ggml_get_op_params_i32(dst, 1) == 1;
-+    GGML_ASSERT(!bias_silu || dst->src[4] != nullptr);
-+    const float * bias = bias_silu ? (const float *) dst->src[4]->data : nullptr;
-+    const float * xd = (const float *) x->data;
-+    float * yd = (float *) dst->data;
-+    if (bias_silu) {
-+        ssm_conv_ragged_f32<true><<<grid,128,0,ctx.stream()>>>(xd,(const float *)w->data,
-+            (const float *)state->data,(const int *)offsets->data,yd,channels,tokens,sequences,width,stride,bias);
-+    } else {
-+        ssm_conv_ragged_f32<false><<<grid,128,0,ctx.stream()>>>(xd,(const float *)w->data,
-+            (const float *)state->data,(const int *)offsets->data,yd,channels,tokens,sequences,width,stride,nullptr);
-+    }
-+    const int count=K*sequences*channels*(width-1);
-+    float * sout = (float *) dst->data + (size_t) channels*tokens;
-+    ssm_conv_ragged_states<<<(count+255)/256,256,0,ctx.stream()>>>(xd,
-+        (const float *)state->data,(const int *)offsets->data,sout,
-+        channels,sequences,width,stride,K);
-+}
-+
- template <bool apply_silu, size_t split_d_inner, size_t d_conv>
- static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
-                                     const float * bias_ptr,
-@@ -160,6 +312,12 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
- }
- 
- void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
-+    if (dst->src[3]) {
-+        GGML_ASSERT(!silu_dst && !bias_add_node);
-+        ssm_conv_ragged_cuda(ctx, dst);
-+        return;
-+    }
-+
-     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
-     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
-     const bool fuse_bias = bias_add_node != nullptr;
-diff --git a/ggml/src/ggml-cuda/ssm-gate-norm.cu b/ggml/src/ggml-cuda/ssm-gate-norm.cu
-new file mode 100644
-index 0000000000000000000000000000000000000000..6d23011d0e9a7544441f289fcbf5e535b3738c54
---- /dev/null
-+++ b/ggml/src/ggml-cuda/ssm-gate-norm.cu
-@@ -0,0 +1,62 @@
-+#include "ssm-gate-norm.cuh"
-+
-+// One block per (group, token): v = (y + x*D[head]) * silu(z); out = v * rsqrt(mean(v^2) + eps) * w.
-+// Replaces mul, add, cont(z), swiglu, rms_norm and the weight mul of the unfused Mamba-2 output path.
-+template <int NPT>
-+static __global__ void ssm_gate_norm_f32(const float * __restrict__ y, const float * __restrict__ x,
-+        const float * __restrict__ D, const float * __restrict__ z, const float * __restrict__ w,
-+        float * __restrict__ out, const int head_dim, const int gs, const int64_t y_h, const int64_t y_t,
-+        const int64_t x_h, const int64_t x_t, const int64_t z_h, const int64_t z_t, const int64_t o_t, const float eps) {
-+    const int g = blockIdx.x;
-+    const int64_t t = blockIdx.y;
-+    float v[NPT];
-+    float ss = 0.0f;
-+#pragma unroll
-+    for (int k = 0; k < NPT; ++k) {
-+        const int c = g*gs + threadIdx.x + k*blockDim.x;
-+        v[k] = 0.0f;
-+        if (threadIdx.x + k*blockDim.x < gs) {
-+            const int h = c / head_dim, p = c % head_dim;
-+            const float zz = z[t*z_t + h*z_h + p];
-+            const float val = (y[t*y_t + h*y_h + p] + x[t*x_t + h*x_h + p]*D[h]) * (zz / (1.0f + expf(-zz)));
-+            v[k] = val;
-+            ss += val*val;
-+        }
-+    }
-+    ss = warp_reduce_sum(ss);
-+    __shared__ float s_part[32];
-+    const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
-+    if (lane == 0) s_part[warp] = ss;
-+    __syncthreads();
-+    if (warp == 0) {
-+        ss = lane < (int) (blockDim.x / WARP_SIZE) ? s_part[lane] : 0.0f;
-+        ss = warp_reduce_sum(ss);
-+        if (lane == 0) s_part[0] = ss;
-+    }
-+    __syncthreads();
-+    const float scale = rsqrtf(s_part[0] / gs + eps);
-+#pragma unroll
-+    for (int k = 0; k < NPT; ++k) {
-+        const int c = g*gs + threadIdx.x + k*blockDim.x;
-+        if (threadIdx.x + k*blockDim.x < gs) out[t*o_t + c] = v[k] * scale * w[c];
-+    }
-+}
-+
-+void ggml_cuda_op_ssm_gate_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    const ggml_tensor * y = dst->src[0], * x = dst->src[1], * D = dst->src[2], * z = dst->src[3], * w = dst->src[4];
-+    const int n_group = ggml_get_op_params_i32(dst, 0);
-+    const float eps = ggml_get_op_params_f32(dst, 1);
-+    const int head_dim = (int) y->ne[0], n_head = (int) y->ne[1];
-+    const int64_t T = y->ne[2];
-+    const int gs = head_dim*n_head / n_group;
-+    const int threads = 256;
-+    GGML_ASSERT(gs <= threads*4);
-+    const dim3 grid(n_group, (unsigned) T);
-+    const auto e = [](const ggml_tensor * t, int i) { return (int64_t) (t->nb[i] / sizeof(float)); };
-+#define LAUNCH(NPT) ssm_gate_norm_f32<NPT><<<grid, threads, 0, ctx.stream()>>>((const float *) y->data, \
-+        (const float *) x->data, (const float *) D->data, (const float *) z->data, (const float *) w->data, \
-+        (float *) dst->data, head_dim, gs, e(y,1), e(y,2), e(x,1), e(x,2), e(z,1), e(z,2), e(dst,1), eps)
-+    if (gs <= threads) { LAUNCH(1); } else if (gs <= 2*threads) { LAUNCH(2); } else { LAUNCH(4); }
-+#undef LAUNCH
-+    CUDA_CHECK(cudaGetLastError());
-+}
-diff --git a/ggml/src/ggml-cuda/ssm-gate-norm.cuh b/ggml/src/ggml-cuda/ssm-gate-norm.cuh
-new file mode 100644
-index 0000000000000000000000000000000000000000..9d171068feb1ef99beecbf2b599f8eeb08c75a56
---- /dev/null
-+++ b/ggml/src/ggml-cuda/ssm-gate-norm.cuh
-@@ -0,0 +1,4 @@
-+#pragma once
-+#include "common.cuh"
-+
-+void ggml_cuda_op_ssm_gate_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ssm-scan.cu b/ggml/src/ggml-cuda/ssm-scan.cu
 index b88c9d6ea749190b7f6105b447dcc0ffd13945d3..0ba888aec24841fee0269ed9aa03338b1736b901 100644
 --- a/ggml/src/ggml-cuda/ssm-scan.cu
@@ -2604,47 +2256,19 @@ index eeabf416328d21b9b341fdfe01e35484fe9391a5..c7f126e9a990992cdb743bcf2bd4ce98
                          head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
                          f.write(SOURCE_FATTN_MMA_CASE.format(
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c17eb43bff 100644
+index 89e92c521cf01917a6f4e43ce43169d4882648a9..eb797301068414fd61f3d9fc700423fa4292a108 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1118,9 +1118,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
-     "SLEEP",
- 
-     "SIGMOID_BACK",
-+
-+    "BUILD_KQ_MASK",
-+    "SSM_GATE_NORM",
- };
- 
--static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
-+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
- 
- static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "none",
-@@ -1235,9 +1238,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "sleep(x)",
- 
-     "sigmoid_back(x)",
-+
-+    "build_kq_mask(pos,seq,query)",
-+    "ssm_gate_norm(y,x,D,z,w)",
- };
- 
--static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
-+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
- 
- static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
- 
-@@ -5458,7 +5464,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
+@@ -5458,7 +5458,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
  
      if (mask) {
          GGML_ASSERT(mask->type == GGML_TYPE_F16);
 -        GGML_ASSERT(ggml_is_contiguous(mask));
-+        GGML_ASSERT(ggml_is_contiguous(mask) || (mask->op == GGML_OP_BUILD_KQ_MASK && ggml_get_op_params_i32(mask, 1) == 1));
++        GGML_ASSERT(ggml_is_contiguous(mask) || ggml_is_kq_mask_meta(mask));
          //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
  
          GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
-@@ -5672,6 +5678,172 @@ struct ggml_tensor * ggml_ssm_conv(
+@@ -5672,6 +5672,175 @@ struct ggml_tensor * ggml_ssm_conv(
      return result;
  }
  
@@ -2655,12 +2279,22 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c1
 +    // key_seq->ne[0] == 1: no membership words (per-sequence cell lists, ggml_build_kq_mask_meta)
 +    GGML_ASSERT((key_pos->ne[0] == key_seq->ne[0] || key_seq->ne[0] == 1) && query->ne[0] == 2);
 +    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
-+    struct ggml_tensor * r = ggml_new_tensor_2d(ctx, type, key_pos->ne[0], query->ne[1]);
-+    r->op = GGML_OP_BUILD_KQ_MASK;
-+    r->src[0] = key_pos;
-+    r->src[1] = key_seq;
-+    r->src[2] = query;
-+    return r;
++    struct ggml_tensor * args[3] = { key_pos, key_seq, query };
++    const struct ggml_kq_mask_params params = { 0, 0, 0 };
++    return ggml_custom_op_ext(ctx, type, key_pos->ne[0], query->ne[1], 1, 1, args, 3,
++            GGML_NEMO_OP_BUILD_KQ_MASK, &params, sizeof(params));
++}
++
++struct ggml_kq_mask_params * ggml_kq_mask_get_params(const struct ggml_tensor * tensor) {
++    if (ggml_custom_op_ext_id(tensor) != GGML_NEMO_OP_BUILD_KQ_MASK) {
++        return NULL;
++    }
++    return (struct ggml_kq_mask_params *) ggml_custom_op_ext_params(tensor);
++}
++
++bool ggml_is_kq_mask_meta(const struct ggml_tensor * tensor) {
++    const struct ggml_kq_mask_params * params = ggml_kq_mask_get_params(tensor);
++    return params != NULL && params->meta == 1;
 +}
 +
 +struct ggml_tensor * ggml_build_kq_mask_meta(
@@ -2670,7 +2304,7 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c1
 +    struct ggml_tensor * r = ggml_build_kq_mask(ctx, key_pos, key_seq, query, type);
 +    r->src[3] = seq_off;
 +    r->src[4] = seq_cells;
-+    ggml_set_op_params_i32(r, 1, 1);
++    ggml_kq_mask_get_params(r)->meta = 1;
 +    r->nb[1] = r->nb[2] = r->nb[3] = 0;
 +    return r;
 +}
@@ -2685,11 +2319,10 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c1
 +    GGML_ASSERT(states->ne[1] == offsets->ne[0]-1);
 +    GGML_ASSERT(offsets->type == GGML_TYPE_I32 && ggml_is_vector(offsets));
 +    GGML_ASSERT(K >= 1 && K <= INT32_MAX);
-+    struct ggml_tensor * r = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(x) + K*ggml_nelements(states));
-+    r->op = GGML_OP_SSM_CONV;
-+    r->src[0] = x; r->src[1] = c; r->src[2] = states; r->src[3] = offsets;
-+    ggml_set_op_params_i32(r, 0, (int32_t) K);
-+    return r;
++    struct ggml_tensor * args[4] = { x, c, states, offsets };
++    const struct ggml_ssm_conv_ragged_params params = { (int32_t) K, 0, GGML_SSM_CONV_RAGGED_PACKED };
++    return ggml_custom_op_ext(ctx, GGML_TYPE_F32, ggml_nelements(x) + K*ggml_nelements(states), 1, 1, 1, args, 4,
++            GGML_NEMO_OP_SSM_CONV_RAGGED, &params, sizeof(params));
 +}
 +
 +struct ggml_tensor * ggml_ssm_gate_norm(struct ggml_context * ctx, struct ggml_tensor * y,
@@ -2701,12 +2334,10 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c1
 +    GGML_ASSERT(y->nb[0] == sizeof(float) && x->nb[0] == sizeof(float) && z->nb[0] == sizeof(float));
 +    GGML_ASSERT(ggml_nelements(D) == y->ne[1] && ggml_nelements(w) == y->ne[0]*y->ne[1]);
 +    GGML_ASSERT(n_group > 0 && (y->ne[0]*y->ne[1]) % n_group == 0);
-+    struct ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, y->ne[0]*y->ne[1], y->ne[2]);
-+    r->op = GGML_OP_SSM_GATE_NORM;
-+    r->src[0] = y; r->src[1] = x; r->src[2] = D; r->src[3] = z; r->src[4] = w;
-+    ggml_set_op_params_i32(r, 0, n_group);
-+    ggml_set_op_params_f32(r, 1, eps);
-+    return r;
++    struct ggml_tensor * args[5] = { y, x, D, z, w };
++    const struct ggml_ssm_gate_norm_params params = { n_group, eps };
++    return ggml_custom_op_ext(ctx, GGML_TYPE_F32, y->ne[0]*y->ne[1], y->ne[2], 1, 1, args, 5,
++            GGML_NEMO_OP_SSM_GATE_NORM, &params, sizeof(params));
 +}
 +
 +struct ggml_tensor * ggml_ssm_conv_ragged_inplace(
@@ -2717,12 +2348,10 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c1
 +    GGML_ASSERT(rows->ne[0] == (c->ne[0]-1)*c->ne[1] && rows->nb[0] == sizeof(float));
 +    GGML_ASSERT(offsets->type == GGML_TYPE_I32 && ggml_is_vector(offsets) && x->ne[1] == offsets->ne[0]-1);
 +    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == 2*(offsets->ne[0]-1));
-+    struct ggml_tensor * r = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(x));
-+    r->op = GGML_OP_SSM_CONV;
-+    r->src[0] = x; r->src[1] = c; r->src[2] = rows; r->src[3] = offsets; r->src[5] = ids;
-+    ggml_set_op_params_i32(r, 0, 1);
-+    ggml_set_op_params_i32(r, 2, 2);  // in place
-+    return r;
++    struct ggml_tensor * args[6] = { x, c, rows, offsets, NULL, ids };
++    const struct ggml_ssm_conv_ragged_params params = { 1, 0, GGML_SSM_CONV_RAGGED_INPLACE };
++    return ggml_custom_op_ext(ctx, GGML_TYPE_F32, ggml_nelements(x), 1, 1, 1, args, 6,
++            GGML_NEMO_OP_SSM_CONV_RAGGED, &params, sizeof(params));
 +}
 +
 +// MTP verify conv (serving mtp_replay): rows = conv cache [(d_conv-1)*channels, cells], hist = [MAXT*channels, cells]
@@ -2735,19 +2364,17 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c1
 +    GGML_ASSERT(rows->ne[0] == (c->ne[0]-1)*c->ne[1] && rows->nb[0] == sizeof(float) && hist->ne[0] % c->ne[1] == 0);
 +    GGML_ASSERT(offsets->type == GGML_TYPE_I32 && ggml_is_vector(offsets));
 +    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == 3*(offsets->ne[0]-1));
-+    struct ggml_tensor * r = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ggml_nelements(x));
-+    r->op = GGML_OP_SSM_CONV;
-+    r->src[0] = x; r->src[1] = c; r->src[2] = rows; r->src[3] = offsets; r->src[5] = ids; r->src[6] = hist;
-+    ggml_set_op_params_i32(r, 0, 1);
-+    ggml_set_op_params_i32(r, 2, 3);  // MTP verify
-+    return r;
++    struct ggml_tensor * args[7] = { x, c, rows, offsets, NULL, ids, hist };
++    const struct ggml_ssm_conv_ragged_params params = { 1, 0, GGML_SSM_CONV_RAGGED_VERIFY };
++    return ggml_custom_op_ext(ctx, GGML_TYPE_F32, ggml_nelements(x), 1, 1, 1, args, 7,
++            GGML_NEMO_OP_SSM_CONV_RAGGED, &params, sizeof(params));
 +}
 +
 +void ggml_ssm_conv_ragged_set_bias_silu(struct ggml_tensor * conv, struct ggml_tensor * bias) {
-+    GGML_ASSERT(conv->op == GGML_OP_SSM_CONV && conv->src[3] != NULL);
++    GGML_ASSERT(ggml_custom_op_ext_id(conv) == GGML_NEMO_OP_SSM_CONV_RAGGED);
 +    GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_nelements(bias) == conv->src[0]->ne[0] && ggml_is_contiguous(bias));
 +    conv->src[4] = bias;
-+    ggml_set_op_params_i32(conv, 1, 1);
++    ((struct ggml_ssm_conv_ragged_params *) ggml_custom_op_ext_params(conv))->bias_silu = 1;
 +}
 +
 +struct ggml_tensor * ggml_ssm_scan_ragged(
@@ -2817,7 +2444,7 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..5eac3a7382e2c61121afc20d695209c1
  // ggml_ssm_scan
  
  struct ggml_tensor * ggml_ssm_scan(
-@@ -5686,7 +5858,8 @@ struct ggml_tensor * ggml_ssm_scan(
+@@ -5686,7 +5855,8 @@ struct ggml_tensor * ggml_ssm_scan(
          int64_t               K) {
      GGML_ASSERT(K >= 1);
      GGML_ASSERT(K <= INT32_MAX);

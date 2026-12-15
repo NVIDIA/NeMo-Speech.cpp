@@ -11,7 +11,7 @@ cells.
 Upstream: candidate.
 
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index e4f2a912535560a2517b946dccc08a8dccd647a2..07f6b05df410c620f6bb1ba35591abee064b3057 100644
+index 80ad20425cfb81790656b1217cd94af98b319a3d..291d09f28416dfedb12b94293298a48468148535 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1048,7 +1048,9 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,

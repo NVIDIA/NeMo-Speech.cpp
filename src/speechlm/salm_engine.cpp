@@ -31,6 +31,7 @@
 #include "features/fe.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "kernels/cuda/custom_ops.h"
 #include "llama.h"
 #include "nvtx_utils.h"
 #include "pee/pee_model.h"
@@ -421,6 +422,8 @@ struct SalmEngine::Impl {
         static std::once_flag abort_once;
         std::call_once(abort_once, [] { g_previous_abort = ggml_set_abort_callback(abort_cb); });
         llama_backend_init();
+        // The batched decoder's graphs hold custom ops whose CUDA kernels live in kernels/cuda.
+        nemo_speech::kernels::register_cuda_ops();
         // The batched serving path, and with it drafting, is Nemotron-H MoE only. The decoder's
         // header tells, so every check that drops drafting has run here, before the decoder loads:
         // a draft model is resolved (an indexed one downloaded), or found missing, only for a run
