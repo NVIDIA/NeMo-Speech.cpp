@@ -39,6 +39,14 @@ enum class ConvContext { Symmetric, Causal };
 // Whether the encoder threads K/V/conv state across calls.
 enum class CacheMode { Disabled, Enabled };
 
+// Multitalker speaker kernel configuration (nvidia/multitalker-parakeet-streaming-*).
+struct SpeakerKernelConfig {
+    bool enabled = false;
+    std::vector<int> layers;      // 0 = before layer 0; l > 0 = after layer l - 1
+    bool add_bg_spk_kernel = false;
+    int num_speakers = 4;
+};
+
 struct EncoderConfig {
     int d_model = 1024;
     int n_layers = 42;
@@ -96,6 +104,9 @@ struct EncoderConfig {
     // -1 means unlimited; finite values preserve a model's trained attention window.
     int offline_left_ctx = -1;
     int offline_right_ctx = -1;
+
+    // Optional multitalker speaker kernel injection.
+    SpeakerKernelConfig speaker_kernel;
 
     // Output length after subsampling at feat_in==80, factor 8.
     int subsample_out_length() const {
@@ -196,6 +207,26 @@ class ConformerFF : public ggml_runtime::Module {
    public:
     ConformerFF(const std::string& name, int d_model, int d_ff, bool use_bias);
     ~ConformerFF();
+
+    void define_tensors(ggml_runtime::Session* session) override;
+    ggml_runtime::TensorBag build_graph(
+        ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+        ggml_runtime::TensorContainer* tc) override;
+    void set_data(ggml_runtime::Session* session) override;
+
+   private:
+    std::string name_;
+    ggml_runtime::Linear* linear1_;
+    ggml_runtime::Linear* linear2_;
+};
+
+// Multitalker speaker kernel FFN: Linear(d_model, d_model) -> ReLU -> Linear(d_model, d_model).
+// Weight/bias tensor names follow NeMo's nn.Sequential(Linear, ReLU, Dropout, Linear):
+// `{name}.0.{weight,bias}` and `{name}.3.{weight,bias}`.
+class SpeakerKernelModule : public ggml_runtime::Module {
+   public:
+    SpeakerKernelModule(const std::string& name, int d_model, bool use_bias = true);
+    ~SpeakerKernelModule();
 
     void define_tensors(ggml_runtime::Session* session) override;
     ggml_runtime::TensorBag build_graph(
@@ -399,6 +430,7 @@ class FastConformerEncoder : public ggml_runtime::Module {
     // triggered once by CacheAwareEncoder right after setup. Chunk graphs
     // then consume the tensors read-only via LayerCacheIO::pos_proj.
     static constexpr const char* kPrecomputeTrigger = "encoder.precompute.trigger";
+    static constexpr const char* kSpkTargetsInput = "encoder.spk_targets";
     std::string pos_proj_name(int layer) const;
     // Depthwise-conv weight repacked channel-inner for the cwhn direct
     // kernel; filled by the same precompute run as pos_proj.
@@ -407,6 +439,10 @@ class FastConformerEncoder : public ggml_runtime::Module {
         ggml_runtime::Session* session, ggml_runtime::TensorContainer* tc);
 
    private:
+    void apply_speaker_kernel(
+        int layer_idx, ggml_runtime::Session* session, ggml_runtime::TensorBag& x_bag,
+        ggml_runtime::TensorContainer* tc, ggml_tensor* m_spk, ggml_tensor* m_bg);
+
     std::string name_;
     EncoderConfig cfg_;
     SubSampling* pre_encode_;
@@ -416,6 +452,9 @@ class FastConformerEncoder : public ggml_runtime::Module {
     // each one.
     ggml_runtime::SequenceModule* layers_;     // used when cache disabled
     std::vector<ConformerLayer*> layer_ptrs_;  // used when cache enabled
+    // Optional multitalker speaker kernels indexed by layer hook [0..n_layers].
+    std::vector<SpeakerKernelModule*> spk_kernels_;
+    std::vector<SpeakerKernelModule*> bg_spk_kernels_;
 };
 
 }  // namespace nemo_speech::asr

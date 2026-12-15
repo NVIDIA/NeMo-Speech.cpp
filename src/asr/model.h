@@ -95,6 +95,9 @@ class AsrModel {
     virtual int prompt_index_for_lang(const std::string& /*lang*/) const { return -1; }
     virtual std::vector<std::string> prompt_languages() const { return {}; }
 
+    // Multitalker speaker-kernel support.
+    bool is_multitalker() const { return enc_cfg_.speaker_kernel.enabled; }
+
     // Embedded SentencePiece tokenizer, shared by both word-boosting paths
     // (flashlight OOV phrases, RNNT context biasing). Null if not embedded.
     const sentencepiece::SentencePieceProcessor* embedded_tokenizer() const { return spm_.get(); }
@@ -252,10 +255,17 @@ class RnntModel final : public AsrModel, public RnntEngine {
 
     // Runs one encoder step and updates state in place. Mel input is frame-major;
     // the mask spans cache_left_ctx + 1 + R, and prompt_index=-1 disables fusion.
+    // Optional spk_targets carries [2, T_enc] speaker masks for multitalker models.
     void encode_cache_aware(
         CacheAwareEncoder::State& state, const float* mel, int n_mel_frames, const float* attn_mask,
         int attn_mask_len, std::vector<float>& enc_out, int& T_enc, int prompt_index = -1,
-        ggml_runtime::DeviceTensor* device_output = nullptr);
+        ggml_runtime::DeviceTensor* device_output = nullptr, const float* spk_targets = nullptr);
+
+    // Synchronous multi-speaker encoder step (1..num_speakers active slots in
+    // one Session::run). Used by MultiTalkerStreamRunner.
+    void encode_cache_aware_batch(
+        const std::vector<CacheAwareEncoder::BatchItem>& items, int n_mel_frames, int attn_mask_len,
+        std::vector<std::vector<float>>& enc_outs, int& T_enc, int prompt_index = -1);
 
     std::vector<DiagSession> diagnostic_sessions() const override;
     BatchMetrics encoder_batch_metrics() const;

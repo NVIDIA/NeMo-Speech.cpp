@@ -70,10 +70,28 @@ class CacheAwareEncoder {
     // The stream's K/V/conv cache lives in `state` (device-resident,
     // updated in-graph). `enc_out` receives (output_dim x T_enc) flat-packed
     // (d_model without a tail); T_enc = 1 + R. Thread-safe.
+    // Optional `spk_targets` carries [2, T_enc] foreground/background speaker
+    // masks for multitalker models (2 floats per encoder frame: [m_spk, m_bg]).
     void encode(
         State& state, const float* mel, int n_mel_frames, const float* attn_mask, int attn_mask_len,
         std::vector<float>& enc_out, int& T_enc, const float* tail_input = nullptr,
-        int tail_input_dim = 0, ggml_runtime::DeviceTensor* device_output = nullptr);
+        int tail_input_dim = 0, ggml_runtime::DeviceTensor* device_output = nullptr,
+        const float* spk_targets = nullptr);
+
+    // Synchronous multi-item encoder step (used by MultiTalkerStreamRunner to
+    // run 1..4 active speakers in a single Session::run without microbatcher
+    // queue delay). All items share `n_mel_frames`, `attn_mask_len`, and
+    // `tail_input_dim`.
+    struct BatchItem {
+        State* state = nullptr;
+        const float* mel = nullptr;         // [n_mels, n_mel_frames]
+        const float* attn_mask = nullptr;   // [attn_mask_len]
+        const float* spk_targets = nullptr; // optional [2, T_enc]
+        const float* tail_input = nullptr;  // optional [tail_input_dim, T_enc]
+    };
+    void encode_batch(
+        const std::vector<BatchItem>& items, int n_mel_frames, int attn_mask_len,
+        int tail_input_dim, std::vector<std::vector<float>>& enc_outs, int& T_enc);
 
     // Null before the first use builds the session.
     ggml_runtime::Session* session() const { return session_.get(); }

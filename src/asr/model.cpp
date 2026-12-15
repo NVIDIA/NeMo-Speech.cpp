@@ -1235,6 +1235,60 @@ load_encoder_cfg(const ggml_runtime::GGUFLoader& loader, const std::string& A) {
     // and also supports GGUFs that predate these fields.
     cfg.offline_left_ctx = loader.get_i32(A + ".encoder.offline_left_ctx", cfg.offline_left_ctx);
     cfg.offline_right_ctx = loader.get_i32(A + ".encoder.offline_right_ctx", cfg.offline_right_ctx);
+
+    // Multitalker speaker kernel metadata: strictly validate when enabled.
+    const bool mt_enabled = loader.get_bool(A + ".multitalker.enabled", false);
+    if (mt_enabled) {
+        const std::string ktype = loader.get_str(A + ".multitalker.spk_kernel_type", "");
+        if (ktype != "ff") {
+            throw std::runtime_error(
+                "Unsupported " + A + ".multitalker.spk_kernel_type='" + ktype +
+                "' (only 'ff' is supported)");
+        }
+        const auto raw_layers = loader.get_u32_array(A + ".multitalker.spk_kernel_layers");
+        if (raw_layers.empty()) {
+            throw std::runtime_error(
+                A + ".multitalker.enabled is true but " + A +
+                ".multitalker.spk_kernel_layers is missing or empty");
+        }
+        cfg.speaker_kernel.enabled = true;
+        cfg.speaker_kernel.add_bg_spk_kernel =
+            loader.get_bool(A + ".multitalker.add_bg_spk_kernel", false);
+        cfg.speaker_kernel.num_speakers =
+            static_cast<int>(loader.get_u32(A + ".multitalker.num_speakers", 4));
+        if (cfg.speaker_kernel.num_speakers <= 0) {
+            throw std::runtime_error(
+                "Invalid " + A + ".multitalker.num_speakers=" +
+                std::to_string(cfg.speaker_kernel.num_speakers));
+        }
+        for (uint32_t layer_u32 : raw_layers) {
+            const int layer = static_cast<int>(layer_u32);
+            if (layer < 0 || layer > cfg.n_layers) {
+                throw std::runtime_error(
+                    A + ".multitalker.spk_kernel_layers index " + std::to_string(layer) +
+                    " out of range [0, " + std::to_string(cfg.n_layers) + "]");
+            }
+            cfg.speaker_kernel.layers.push_back(layer);
+            for (const char* suffix : {".0.weight", ".0.bias", ".3.weight", ".3.bias"}) {
+                const std::string fg_name = "spk_kernels." + std::to_string(layer) + suffix;
+                if (!loader.has_tensor(fg_name)) {
+                    throw std::runtime_error(
+                        "Multitalker GGUF missing required tensor: " + fg_name);
+                }
+                if (cfg.speaker_kernel.add_bg_spk_kernel) {
+                    const std::string bg_name = "bg_spk_kernels." + std::to_string(layer) + suffix;
+                    if (!loader.has_tensor(bg_name)) {
+                        throw std::runtime_error(
+                            "Multitalker GGUF missing required tensor: " + bg_name);
+                    }
+                }
+            }
+        }
+        std::sort(cfg.speaker_kernel.layers.begin(), cfg.speaker_kernel.layers.end());
+        cfg.speaker_kernel.layers.erase(
+            std::unique(cfg.speaker_kernel.layers.begin(), cfg.speaker_kernel.layers.end()),
+            cfg.speaker_kernel.layers.end());
+    }
     return cfg;
 }
 
@@ -1668,9 +1722,22 @@ RnntModel::RnntModel(ggml_runtime::BackendManager& bm, Common&& c, const Batchin
     // per-stream predictor state. joint.enc and optional prompt fusion are
     // owned by the cache-aware encoder Session below so raw encoder activations
     // never cross the host boundary.
+    // Multitalker models hold up to `num_speakers` isolated encoder/decoder
+    // slots per concurrent stream, so auto-scale the state arenas accordingly.
+    BatchingConfig effective_batching = batching;
+    if (enc_cfg_.speaker_kernel.enabled) {
+        const int spk_mult = std::max(1, enc_cfg_.speaker_kernel.num_speakers);
+        effective_batching.state_arena_slots =
+            std::max(1, batching.state_arena_slots) * spk_mult;
+        GGMLF_LOG_INFO(
+            "[asr_model] multitalker enabled: speakers=%d layers=%zu bg=%d arena_slots=%d\n",
+            enc_cfg_.speaker_kernel.num_speakers, enc_cfg_.speaker_kernel.layers.size(),
+            enc_cfg_.speaker_kernel.add_bg_spk_kernel ? 1 : 0,
+            effective_batching.state_arena_slots);
+    }
     rnnt_predictor_ = std::make_unique<RnntPredictorModule>("rnnt_predictor", rnnt_cfg_);
     rnnt_joint_ = std::make_unique<RnntJointModule>("rnnt_joint", rnnt_cfg_);
-    decoder_arena_slots_ = std::max(1, batching.state_arena_slots);
+    decoder_arena_slots_ = std::max(1, effective_batching.state_arena_slots);
     rnnt_encoder_tail_ = std::make_unique<RnntEncoderTail>(rnnt_joint_.get(), prompt_fusion_.get());
     if (loader()->has_tensor("proj.weight") || loader()->has_tensor("proj.bias")) {
         if (!loader()->has_tensor("proj.weight") || !loader()->has_tensor("proj.bias"))
@@ -1707,7 +1774,7 @@ RnntModel::RnntModel(ggml_runtime::BackendManager& bm, Common&& c, const Batchin
     if (enc_cfg_.cache_supported) {
         cache_encoder_ = std::make_unique<CacheAwareEncoder>(
             backend_manager(), loader(), enc_cfg_, fe_cfg_.n_mels, rnnt_encoder_tail_.get(),
-            rnnt_cfg_.joint_dim, batching);
+            rnnt_cfg_.joint_dim, effective_batching);
     }
 }
 
@@ -2138,7 +2205,7 @@ void
 RnntModel::encode_cache_aware(
     CacheAwareEncoder::State& state, const float* mel, int n_mel_frames, const float* attn_mask,
     int attn_mask_len, std::vector<float>& enc_out, int& T_enc, int prompt_index,
-    ggml_runtime::DeviceTensor* device_output) {
+    ggml_runtime::DeviceTensor* device_output, const float* spk_targets) {
     if (!cache_encoder_)
         throw std::runtime_error("model encoder does not support cache-aware streaming");
     std::vector<float> onehot;
@@ -2152,7 +2219,28 @@ RnntModel::encode_cache_aware(
     }
     cache_encoder_->encode(
         state, mel, n_mel_frames, attn_mask, attn_mask_len, enc_out, T_enc, tail_input,
-        tail_input ? num_prompts_ : 0, device_output);
+        tail_input ? num_prompts_ : 0, device_output, spk_targets);
+}
+
+void
+RnntModel::encode_cache_aware_batch(
+    const std::vector<CacheAwareEncoder::BatchItem>& items, int n_mel_frames, int attn_mask_len,
+    std::vector<std::vector<float>>& enc_outs, int& T_enc, int prompt_index) {
+    if (!cache_encoder_)
+        throw std::runtime_error("model encoder does not support cache-aware streaming");
+    std::vector<float> onehot;
+    int tail_dim = 0;
+    std::vector<CacheAwareEncoder::BatchItem> resolved = items;
+    if (prompt_fusion_ && prompt_index >= 0 && prompt_index < num_prompts_) {
+        const int T = cache_encoder_->chunk_frames();
+        onehot.assign(static_cast<size_t>(num_prompts_) * T, 0.0f);
+        for (int t = 0; t < T; ++t)
+            onehot[static_cast<size_t>(t) * num_prompts_ + prompt_index] = 1.0f;
+        tail_dim = num_prompts_;
+        for (auto& item : resolved) item.tail_input = onehot.data();
+    }
+    cache_encoder_->encode_batch(
+        resolved, n_mel_frames, attn_mask_len, tail_dim, enc_outs, T_enc);
 }
 
 }  // namespace nemo_speech::asr
