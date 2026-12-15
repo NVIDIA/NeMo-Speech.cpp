@@ -167,21 +167,40 @@ main(int argc, char** argv) {
             return 1;
         }
         opt.language_code = "en";
-        /* 20 ms through just under 80 ms exercise single-frame encoder attention. */
-        const size_t short_clips[] = {320, 640, 1279};
-        for (size_t i = 0; i < sizeof(short_clips) / sizeof(short_clips[0]); ++i) {
-            const size_t count = short_clips[i];
-            if (count > n)
+        /* Include a 48 kHz clip that rounds up to 160 ms after resampling. */
+        const struct {
+            size_t count;
+            int rate;
+        } clips[] = {{160, 16000},  {1280, 16000}, {2559, 16000},
+                     {7679, 48000}, {2560, 16000}, {7680, 48000}};
+        for (size_t i = 0; i < sizeof(clips) / sizeof(clips[0]); ++i) {
+            if (clips[i].count > n)
                 continue;
             nemo_speech_asr_result* short_result = NULL;
-            if (nemo_speech_asr_recognize_f32(rec, &opt, audio, count, 16000, &short_result) !=
-                NEMO_SPEECH_ASR_OK) {
+            if (nemo_speech_asr_recognize_f32(
+                    rec, &opt, audio, clips[i].count, clips[i].rate, &short_result) !=
+                    NEMO_SPEECH_ASR_OK ||
+                !short_result) {
                 fprintf(stderr, "Canary short clip failed: %s\n", nemo_speech_asr_last_error());
                 free(audio);
                 nemo_speech_asr_destroy(rec);
                 return 1;
             }
+            const bool skipped = nemo_speech_asr_result_language_count(short_result, 0) == 0;
+            const bool should_skip = clips[i].count * 1000 < (size_t)clips[i].rate * 160;
+            const bool empty = nemo_speech_asr_result_is_final(short_result) &&
+                               nemo_speech_asr_result_alternative_count(short_result) == 1 &&
+                               nemo_speech_asr_result_transcript(short_result, 0)[0] == '\0' &&
+                               nemo_speech_asr_result_word_count(short_result, 0) == 0;
             nemo_speech_asr_result_destroy(short_result);
+            if (skipped != should_skip || (should_skip && !empty)) {
+                fprintf(
+                    stderr, "Canary short-utterance cutoff failed for %zu samples at %d Hz\n",
+                    clips[i].count, clips[i].rate);
+                free(audio);
+                nemo_speech_asr_destroy(rec);
+                return 1;
+            }
         }
     }
 

@@ -704,6 +704,19 @@ RecognitionStream::finish() {
     const ScopedBatchCohort cohort_scope(
         pending_cohort_target_ > 0 ? pending_cohort_target_ : current_batch_cohort_target());
     pending_cohort_target_ = 0;
+
+    // Canary emits garbage on utterances shorter than 160 ms. Check the original input
+    // duration before finalizing so resampling cannot round a short clip up to the cutoff.
+    if (input_sample_rate_ > 0 && input_ms_() < 160 &&
+        recognizer_->model_->head_kind() == HeadKind::Aed) {
+        Result result;
+        result.stability = 1.0f;
+        result.audio_processed =
+            static_cast<float>(static_cast<double>(input_samples_) / input_sample_rate_);
+        result.alternatives.emplace_back();
+        return result;
+    }
+
     if (resampler_ && !resampler_flushed_) {
         resampled_audio_.clear();
         resampler_->finish(&resampled_audio_);
