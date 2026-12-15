@@ -232,6 +232,15 @@ class ConverterContractTest(unittest.TestCase):
     def test_asr_unmapped_tensor_raises(self) -> None:
         self.assertIsNone(remap_for_rnnt("preprocessor.featurizer.fb"))
         self.assertIsNone(remap_for_rnnt("encoder.pos_enc.pe"))
+        self.assertIsNone(remap_for_rnnt("aux_ctc.decoder.decoder_layers.0.weight"))
+        self.assertIsNone(remap_for_rnnt("aux_ctc.decoder.decoder_layers.0.bias"))
+        self.assertIsNone(remap_for_rnnt("decoder.decoder_layers.0.weight"))
+        self.assertIsNone(remap_for_rnnt("decoder.decoder_layers.0.bias"))
+        self.assertIsNone(remap_for_ctc("aux_ctc.decoder.decoder_layers.0.weight"))
+        self.assertEqual(
+            remap_for_ctc("decoder.decoder_layers.0.weight"),
+            "decoder.decoder_layers.0.weight",
+        )
         self.assertEqual(
             remap_for_rnnt("spk_kernels.0.0.weight"),
             "spk_kernels.0.0.weight",
@@ -248,6 +257,53 @@ class ConverterContractTest(unittest.TestCase):
             remap_for_rnnt("mystery_module.0.weight")
         with self.assertRaisesRegex(RuntimeError, "Unmapped CTC checkpoint tensor"):
             remap_for_ctc("mystery_module.0.weight")
+
+    def test_hybrid_rnnt_ctc_checkpoint_converts_cleanly(self) -> None:
+        w = torch.randn(32, 32, dtype=torch.float32)
+        b = torch.randn(32, dtype=torch.float32)
+        config = {
+            "encoder": {
+                "d_model": 32,
+                "n_layers": 1,
+                "n_heads": 4,
+                "conv_kernel_size": 3,
+                "feat_in": 128,
+                "pos_emb_max_len": 32,
+                "att_context_size": [[70, 3]],
+                "att_context_style": "chunked_limited",
+            },
+            "decoder": {"vocab_size": 32},
+            "joint": {"num_classes": 32},
+        }
+        state_dict = {
+            "encoder.layers.0.feed_forward1.linear1.weight": w,
+            "joint.enc.weight": w,
+            "joint.enc.bias": b,
+            "aux_ctc.decoder.decoder_layers.0.weight": torch.randn(33, 32, 1),
+            "aux_ctc.decoder.decoder_layers.0.bias": torch.randn(33),
+            "decoder.decoder_layers.0.weight": torch.randn(33, 32, 1),
+            "decoder.decoder_layers.0.bias": torch.randn(33),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            torch.save(state_dict, root / "model_weights.ckpt")
+            (root / "model_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+            output = root / "hybrid.gguf"
+            with redirect_stdout(io.StringIO()):
+                convert_asr(root, output, "rnnt", "fp16")
+            tensor_names = {t.name for t in GGUFReader(output).tensors}
+            self.assertIn("encoder.layers.0.feed_forward1.linear1.weight", tensor_names)
+            self.assertIn("joint.enc.weight", tensor_names)
+            self.assertNotIn("aux_ctc.decoder.decoder_layers.0.weight", tensor_names)
+            self.assertNotIn("decoder.decoder_layers.0.weight", tensor_names)
+
+            # Truly unknown tensors must still fail fast.
+            bad_sd = dict(state_dict)
+            bad_sd["unexpected_head.0.weight"] = w
+            torch.save(bad_sd, root / "model_weights.ckpt")
+            with self.assertRaisesRegex(RuntimeError, "Unmapped RNNT checkpoint tensor"):
+                with redirect_stdout(io.StringIO()):
+                    convert_asr(root, root / "hybrid-bad.gguf", "rnnt", "fp16")
 
     def _checkpoint(self, root: Path, name: str, config: dict) -> Path:
         checkpoint = root / f"{name}.nemo"

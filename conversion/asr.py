@@ -308,6 +308,7 @@ SKIP_PREFIXES = (
     "preprocessor.",  # We rebuild mel filterbank C++-side from metadata.
     "spec_augmentation.",
     "ctc_loss.",
+    "aux_ctc.",  # Auxiliary CTC head in hybrid RNNT+CTC checkpoints.
     "wer.",
     "loss.",
     "_target_",
@@ -375,7 +376,7 @@ _LSTM_RE = re.compile(r"(.*\.lstm)\.(weight|bias)_(ih|hh)_l(\d+)$")
 
 
 def remap_for_rnnt(name: str) -> Optional[str]:
-    if _is_skipped_common(name):
+    if _is_skipped_common(name) or name.startswith("decoder.decoder_layers."):
         return None
     m = _LSTM_RE.match(name)
     if m:
