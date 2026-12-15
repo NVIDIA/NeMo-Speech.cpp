@@ -99,7 +99,13 @@ try {
 
     # Every imported DLL must be bundled or provided by Windows or the GPU driver.
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    $dumpbin = & $vswhere -latest -products * -find '**\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+    # A native ARM64 Visual Studio installs Hostarm64 tools, not the x64-hosted ones.
+    # dumpbin reads the PE headers of any target architecture, so either host toolset works.
+    $dumpbin = $null
+    foreach ($pattern in '**\Hostx64\x64\dumpbin.exe', '**\Hostarm64\arm64\dumpbin.exe', '**\dumpbin.exe') {
+        $dumpbin = & $vswhere -latest -products * -find $pattern | Select-Object -First 1
+        if ($dumpbin) { break }
+    }
     if (-not $dumpbin) { throw 'dumpbin.exe was not found (Visual Studio C++ tools are required)' }
     # A failed inspection would otherwise read as "no dependencies".
     function Invoke-Dumpbin([string]$Option, [string]$Path) {

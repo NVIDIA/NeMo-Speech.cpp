@@ -390,6 +390,10 @@ jobs:
             backend: cuda
             runner: ${{ vars.RELEASE_WINDOWS_CUDA_RUNNER || 'windows-2022' }}
             cuda_arch: "75-real;80-virtual;86-real;89-real;120a-real"
+          # Arm64 Windows without an NVIDIA GPU, built natively on the hosted arm64 runner so
+          # the smoke test runs on Arm64. No GGML_CPU_ARM_ARCH: ggml checks Arm features at
+          # compile time, so the baseline stays plain ARMv8.0, which every Arm64 device has.
+          - { arch: arm64, artifact_arch: aarch64, backend: cpu, runner: windows-11-arm }
           # RTX Spark (Windows on Arm), cross-compiled on an x64 runner. Its Cortex-X925/A725
           # cores have dotprod, i8mm, bf16 and fp16; the CPU backend does not use SVE.
           - arch: arm64
@@ -555,13 +559,14 @@ jobs:
                       macos-aarch64-cpu macos-aarch64-metal macos-x86_64-cpu; do
             expected="$expected nemo-speech-$VERSION-$name.tar.gz"
           done
-          for name in windows-x86_64-cpu windows-x86_64-vulkan windows-x86_64-cuda windows-aarch64-cuda; do
+          for name in windows-x86_64-cpu windows-x86_64-vulkan windows-x86_64-cuda \
+                      windows-aarch64-cpu windows-aarch64-cuda; do
             expected="$expected nemo-speech-$VERSION-$name.zip"
           done
           actual="$(cd dist && ls -- *.tar.gz *.zip | sort | tr '\n' ' ')"
           wanted="$(printf '%s\n' $expected | sort | tr '\n' ' ')"
           if [ "$actual" != "$wanted" ]; then
-            echo "::error::archive set differs from the expected 14"
+            echo "::error::archive set differs from the expected 15"
             diff <(printf '%s\n' $wanted) <(printf '%s\n' $actual) || true
             exit 1
           fi

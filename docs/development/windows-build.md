@@ -131,6 +131,24 @@ Spark, and without it the CPU backend targets plain ARMv8.0. ARM64 CUDA binaries
 cannot run on the x64 build host; test them on the target. CUDA
 cross-compilation is supported only from x64 to ARM64.
 
+### Building the ARM64 CPU binaries
+
+The CPU backend needs no toolkit, so build it on the Arm64 machine and get a
+native binary and a smoke test that runs on Arm64:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows\build.ps1 -Backend cpu -Profile server `
+    -Architecture arm64 -CMakeArgs '-DGGML_NATIVE=OFF'
+powershell -ExecutionPolicy Bypass -File scripts\windows\package-release.ps1 `
+    -BuildDir build-cpu-server-arm64 -Backend cpu -Architecture arm64
+```
+
+`auto` compiler selection picks clang-cl here (ggml's ARM CPU backend rejects
+MSVC) and `vcvarsarm64.bat`. No `GGML_CPU_ARM_ARCH` is passed: ggml decides
+dotprod, i8mm, and SVE at compile time from `-march`, so leaving it unset keeps
+the ARMv8.0 baseline every Arm64 Windows device has. Set it only when the
+archive may target one known CPU class, as the RTX Spark CUDA archive does.
+
 ## Build with raw CMake
 
 If you prefer to drive CMake yourself, run from an **x64 Native Tools** prompt
