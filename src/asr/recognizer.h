@@ -266,6 +266,7 @@ class Recognizer {
     bool supports_word_timestamps() const;
     bool supports_speaker_diarization() const;
     bool supports_translation() const;
+    bool supports_native_translation() const;
     // A complete-audio backend that takes client instructions and sampled decoding (a speech-LLM).
     bool supports_instructions() const;
     // A complete-audio backend that diarizes without transcribing (the speech-LLM's encoder);
@@ -280,16 +281,12 @@ class Recognizer {
     bool translates_natively(const std::string& source, const std::string& target) const;
     // Throws if Canary receives an empty or automatic source language.
     void validate_source_language(const std::string& language_code) const;
+    void validate_request_languages(
+        const std::string& language_code, const std::string& target_language) const;
     // Decoder steps and rows of the model's in-flight batching engine (Canary); false when the
     // model has none (mean batch = rows / steps).
     bool decoder_batch_stats(uint64_t& steps, uint64_t& rows) const;
 
-   private:
-    // Checks the required source language and whether the model can produce the target.
-    void check_request_languages(
-        const AsrRequestOptions& opts, const std::string& language_code) const;
-
-   public:
     double ms_per_enc_frame() const;
     // Receptive-field centre of encoder frame f relative to f *
     // ms_per_enc_frame() (see AsrModel::enc_frame_center_offset_ms).

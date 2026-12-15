@@ -19,6 +19,11 @@ aed_base_language(const std::string& code) {
     return out;
 }
 
+bool
+aed_supports_pair(const std::string& source, const std::string& target) {
+    return source == target || source == "en" || target == "en";
+}
+
 std::vector<int32_t>
 aed_build_prompt(
     const std::string& prompt_format, const AedTokenizer& tokenizer,
@@ -35,6 +40,10 @@ aed_build_prompt(
     if (!supported(tgt)) {
         throw std::invalid_argument(
             "Canary does not support target language '" + task.target_lang + "'");
+    }
+    if (!aed_supports_pair(src, tgt)) {
+        throw std::invalid_argument(
+            "Canary only translates between English and another supported language");
     }
     auto id = [&](const std::string& piece) {
         const int v = tokenizer.special(piece);

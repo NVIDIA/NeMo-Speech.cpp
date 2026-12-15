@@ -42,6 +42,7 @@ class AedModel final : public AsrModel {
 
     const AedConfig& aed_config() const { return cfg_; }
     const AedTokenizer& tokenizer() const { return tokenizer_; }
+    BatchMetrics offline_frontend_batch_metrics() const { return offline_fe_->batch_metrics(); }
     bool supports_timestamps() const { return cfg_.prompt_format == "canary2"; }
     // Prompt languages double as the supported source and target languages.
     bool has_prompt() const override { return true; }

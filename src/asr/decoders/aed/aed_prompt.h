@@ -27,6 +27,9 @@ struct AedTask {
 // Base language code: "en-US" -> "en", "EN" -> "en".
 std::string aed_base_language(const std::string& code);
 
+// Base-language pair accepted by Canary, assuming both languages are in the model's vocabulary.
+bool aed_supports_pair(const std::string& source, const std::string& target);
+
 // Prompt ids for `task`; throws std::invalid_argument for unsupported languages, formats or a
 // timestamp request on a format without timestamps.
 std::vector<int32_t> aed_build_prompt(

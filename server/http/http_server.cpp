@@ -871,6 +871,8 @@ struct Server::Impl {
                         native.target_language = target;
                         native.enable_automatic_punctuation =
                             form_bool(request, "automatic_punctuation", true);
+                        native.verbatim_transcripts = form_bool(request, "verbatim");
+                        native.profanity_filter = form_bool(request, "profanity_filter");
                         native.cancelled = [&request] { return request.is_connection_closed(); };
                         const auto result = recognizer->recognize(
                             source_audio.samples.data(), source_audio.samples.size(), native,
@@ -955,8 +957,12 @@ struct Server::Impl {
                 }
                 catch (const std::exception&) {
                 }
-                if (recognizer)
-                    recognizer->validate_source_language(requested_source);
+                if (recognizer && recognizer->supports_native_translation()) {
+                    const std::string target = form_value(request, "target_language", "en-US");
+                    if (target.empty())
+                        throw std::invalid_argument("target_language is required");
+                    recognizer->validate_request_languages(requested_source, target);
+                }
                 if (!recognizer || !recognizer->supports_translation()) {
                     fail(
                         response, 501,

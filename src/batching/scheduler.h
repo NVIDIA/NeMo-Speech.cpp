@@ -70,6 +70,8 @@ struct SchedulerConfig {
     size_t max_queue_depth = 256;
 };
 
+enum class SubmitRejection { InvalidRequest, QueueFull, Stopped };
+
 template <class Traits>
 class Scheduler {
    public:
@@ -142,15 +144,19 @@ class Scheduler {
     }
 
     // Queue a request; returns its id, or -1 when the queue is full or the scheduler stopped
-    // (done is not called then).
-    int64_t submit(RequestPtr request, Done done) {
+    // (done is not called then). If supplied, rejection is set only on failure.
+    int64_t submit(RequestPtr request, Done done, SubmitRejection* rejection = nullptr) {
         if (!request) {
+            if (rejection)
+                *rejection = SubmitRejection::InvalidRequest;
             return -1;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopping_ ||
-            static_cast<size_t>(std::max(0, stats_.queued)) >= config_.max_queue_depth) {
+        const bool stopped = stopping_;
+        if (stopped || static_cast<size_t>(std::max(0, stats_.queued)) >= config_.max_queue_depth) {
             ++stats_.rejected;
+            if (rejection)
+                *rejection = stopped ? SubmitRejection::Stopped : SubmitRejection::QueueFull;
             return -1;
         }
         auto e = std::make_shared<Entry>();

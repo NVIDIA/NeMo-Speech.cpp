@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "aed_prompt.h"
+#include "aed_model.h"
 #include "gguf.h"
 #include "model.h"
 #include "silero_vad.h"
@@ -277,6 +277,10 @@ std::vector<std::pair<std::string, BatchMetrics>>
 Recognizer::batch_metrics() const {
     if (offline_backend_)
         return {{"salm", offline_backend_->batch_metrics()}};
+    if (model_->head_kind() == HeadKind::Aed) {
+        const auto& canary = static_cast<const AedModel&>(*model_);
+        return {{"frontend", canary.offline_frontend_batch_metrics()}};
+    }
     std::vector<std::pair<std::string, BatchMetrics>> out{
         {"frontend", model_->fe().batch_metrics()}};
     if (model_->head_kind() == HeadKind::Ctc) {
@@ -764,7 +768,7 @@ std::unique_ptr<RecognitionStream>
 Recognizer::streaming_recognize(
     AsrRequestOptions opts, const std::string& language_code, bool coordinate_ingress) {
     auto runner = make_runner();  // rejects offline-only (SALM) backends, which have no model_
-    check_request_languages(opts, language_code);
+    validate_request_languages(language_code, opts.target_language);
     opts.language_code = language_code;
     opts.preserve_model_formatting = model_->decodes_whole_requests();
     log_execution_status(/*streaming=*/true);
@@ -780,22 +784,23 @@ Recognizer::validate_source_language(const std::string& language_code) const {
         const std::string source = aed_base_language(language_code);
         if (source.empty() || source == "auto")
             throw std::invalid_argument("Canary requires an explicit source language");
+        if (!static_cast<const AedModel&>(*model_).supports_language(source))
+            throw std::invalid_argument(
+                "Canary does not support source language '" + language_code + "'");
     }
 }
 
 void
-Recognizer::check_request_languages(
-    const AsrRequestOptions& opts, const std::string& language_code) const {
+Recognizer::validate_request_languages(
+    const std::string& language_code, const std::string& target_language) const {
     validate_source_language(language_code);
-    if (opts.target_language.empty())
+    if (target_language.empty() ||
+        aed_base_language(target_language) == aed_base_language(language_code))
         return;
-    const std::string src = aed_base_language(language_code);
-    if (aed_base_language(opts.target_language) == src)
-        return;
-    if (!translates_natively(language_code, opts.target_language))
+    if (!translates_natively(language_code, target_language))
         throw std::invalid_argument(
-            "this ASR model cannot translate speech into '" + opts.target_language +
-            "'; load a translation model instead");
+            "this ASR model cannot translate speech from '" + language_code + "' into '" +
+            target_language + "'; load a translation model instead");
 }
 
 Result
@@ -808,7 +813,7 @@ Recognizer::recognize(
         opts.enable_automatic_punctuation = true;
         return offline_backend_->recognize(samples, n, std::move(opts), language_code, sample_rate);
     }
-    check_request_languages(opts, language_code);
+    validate_request_languages(language_code, opts.target_language);
     // A lone in-flight request skips the ingress gather wait entirely.
     const ScopedActiveCount active(active_offline_requests_);
     const ScopedBatchCohort cohort_scope(offline_ingress_batches_.arrive(active.count()));
@@ -851,8 +856,9 @@ Recognizer::recognize(
 
 bool
 Recognizer::supports_streaming() const {
-    return !offline_backend_ && (model_->head_kind() == HeadKind::Ctc ||
-                                 static_cast<RnntModel*>(model_.get())->supports_cache_streaming());
+    return !offline_backend_ &&
+           (model_->head_kind() == HeadKind::Ctc || model_->decodes_whole_requests() ||
+            static_cast<RnntModel*>(model_.get())->supports_cache_streaming());
 }
 
 bool
@@ -863,6 +869,11 @@ Recognizer::supports_word_timestamps() const {
 bool
 Recognizer::supports_translation() const {
     return offline_backend_ && offline_backend_->supports_translation();
+}
+
+bool
+Recognizer::supports_native_translation() const {
+    return model_ && model_->head_kind() == HeadKind::Aed;
 }
 
 bool

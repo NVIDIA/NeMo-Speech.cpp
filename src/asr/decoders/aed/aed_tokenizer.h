@@ -35,7 +35,7 @@ class AedTokenizer {
     // Id of a special-token piece such as "<|en|>" (-1 when absent).
     int special(const std::string& piece) const;
 
-    // NeMo's ids_to_text + strip: each id's piece, '▁' as a space, outer whitespace removed.
+    // Decode text pieces with '▁' as a space, skipping control and timestamp tokens.
     std::string text(const std::vector<int32_t>& ids) const;
     // NeMo's AED timestamp post-processing: words between frame-offset tokens "<|s|>w<|e|>" get
     // [s, e] * frame_sec; the text becomes the words joined by spaces. Without timestamp tokens
@@ -45,7 +45,7 @@ class AedTokenizer {
         std::vector<AedWord>& words) const;
 
    private:
-    std::string raw(const std::vector<int32_t>& ids) const;
+    std::string raw(const std::vector<int32_t>& ids, bool keep_timestamps) const;
 
     std::vector<std::string> pieces_;
     std::vector<std::string> langs_;

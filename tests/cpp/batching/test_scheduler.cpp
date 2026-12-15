@@ -455,7 +455,11 @@ main() {
         const int64_t ia = sched.submit(a, done_into(ra));
         const int64_t ib = sched.submit(b, done_into(rb));
         sched.submit(c, done_into(rc));
-        expect(sched.submit(d, done_into(rd)) == -1, "queue depth rejects the fourth request");
+        batching::SubmitRejection rejection = batching::SubmitRejection::InvalidRequest;
+        expect(
+            sched.submit(d, done_into(rd), &rejection) == -1 &&
+                rejection == batching::SubmitRejection::QueueFull,
+            "queue depth rejects the fourth request");
         expect(sched.stats().rejected == 1, "rejection counted");
         sched.runOnce();
         sched.runOnce();
@@ -468,6 +472,11 @@ main() {
         expect(rc.calls == 1 && rc.ok, "c ran after the cancellations");
         expect(sched.stats().cancelled == 2, "two cancellations counted");
         expect(!sched.cancel(999), "unknown id");
+        sched.stop();
+        expect(
+            sched.submit(d, done_into(rd), &rejection) == -1 &&
+                rejection == batching::SubmitRejection::Stopped && rd.calls == 0,
+            "stopped scheduler rejects without invoking the callback");
     }
     {
         Log log;

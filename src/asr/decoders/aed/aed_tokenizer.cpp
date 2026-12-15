@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "aed_tokenizer.h"
 
+#include <algorithm>
 #include <cctype>
 #include <regex>
 #include <stdexcept>
@@ -41,13 +42,21 @@ AedTokenizer::special(const std::string& piece) const {
 }
 
 std::string
-AedTokenizer::raw(const std::vector<int32_t>& ids) const {
+AedTokenizer::raw(const std::vector<int32_t>& ids, bool keep_timestamps) const {
     std::string out;
     for (int32_t id : ids) {
         if (id < 0 || id >= size()) {
             continue;
         }
         const std::string& p = pieces_[static_cast<size_t>(id)];
+        // Prompt/control tags are never text. Keep numeric tags only for word alignment.
+        if (p.size() > 4 && p.compare(0, 2, "<|") == 0 && p.compare(p.size() - 2, 2, "|>") == 0) {
+            if (!keep_timestamps || !std::all_of(p.begin() + 2, p.end() - 2, [](char c) {
+                    return c >= '0' && c <= '9';
+                })) {
+                continue;
+            }
+        }
         for (size_t i = 0; i < p.size();) {
             if (p.compare(i, 3, kWordBoundary) == 0) {
                 out += ' ';
@@ -62,7 +71,7 @@ AedTokenizer::raw(const std::vector<int32_t>& ids) const {
 
 std::string
 AedTokenizer::text(const std::vector<int32_t>& ids) const {
-    return strip(raw(ids));
+    return strip(raw(ids, false));
 }
 
 std::string
@@ -70,15 +79,15 @@ AedTokenizer::text_with_timestamps(
     const std::vector<int32_t>& ids, double frame_sec, double offset_sec,
     std::vector<AedWord>& words) const {
     words.clear();
-    const std::string text = strip(raw(ids));
-    static const std::regex any_pair(R"(<\|\d+\|>.*?<\|\d+\|>)");
-    if (!std::regex_search(text, any_pair)) {
-        return text;
-    }
+    const std::string decoded = strip(raw(ids, true));
     static const std::regex pair(R"(<\|(\d+)\|>(.*?)<\|(\d+)\|>)");
+    auto it = std::sregex_iterator(decoded.begin(), decoded.end(), pair);
+    const auto end = std::sregex_iterator();
+    if (it == end) {
+        return text(ids);
+    }
     std::string joined;
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), pair);
-         it != std::sregex_iterator(); ++it) {
+    for (; it != end; ++it) {
         const std::string content = strip((*it)[2].str());
         if (content.empty()) {
             continue;

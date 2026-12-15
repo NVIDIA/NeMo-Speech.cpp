@@ -10,6 +10,7 @@
 #include "aed_runner.h"
 #include "batching/blocking.h"
 #include "batching/static_runner.h"
+#include "errors.h"
 
 namespace nemo_speech::asr {
 
@@ -279,7 +280,8 @@ AedModel::translates(const std::string& source, const std::string& target) const
     if (target.empty())
         return false;
     const std::string src = aed_base_language(source);
-    return supports_language(src) && supports_language(target);
+    const std::string dst = aed_base_language(target);
+    return aed_supports_pair(src, dst) && supports_language(src) && supports_language(dst);
 }
 
 bool
@@ -306,11 +308,19 @@ AedModel::recognize(const float* audio, size_t n_samples, const AedTask& task) {
         return failed;
     }
     AedScheduler& sched = engine();
-    const bool ok = batching::submit_and_wait(
-        [&](std::function<void(bool)> done) { return sched.submit(request, std::move(done)); });
-    if (!ok && request->result().error.empty()) {
-        request->result().error = "the Canary batching engine rejected or failed the request";
-    }
+    const bool ok = batching::submit_and_wait([&](std::function<void(bool)> done) {
+        batching::SubmitRejection rejection = batching::SubmitRejection::InvalidRequest;
+        const int64_t id = sched.submit(request, std::move(done), &rejection);
+        if (id < 0) {
+            if (rejection == batching::SubmitRejection::QueueFull)
+                throw ResourceExhausted("Canary batching queue is full");
+            if (rejection == batching::SubmitRejection::Stopped)
+                throw Unavailable("Canary batching engine is shutting down");
+        }
+        return id;
+    });
+    if (!ok)
+        throw std::runtime_error("Canary batching engine failed the request");
     return request->result();
 }
 

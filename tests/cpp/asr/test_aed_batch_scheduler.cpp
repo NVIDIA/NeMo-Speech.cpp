@@ -10,10 +10,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "aed_batch.h"
+#include "aed_prompt.h"
 #include "batching/static_runner.h"
 
 namespace asr = nemo_speech::asr;
@@ -118,6 +120,41 @@ main() {
     const asr::AedTokenizer tok(kPieces, {"spl_tokens", "en"}, {0, 4});
     const std::vector<int32_t> prompt = {2, 3, 3};
     std::vector<float> audio(100, 0.0f);
+
+    {
+        const asr::AedTokenizer tokenizer(
+            {"<|nodiarize|>", "<|en|>", "<|1|>", "<|3|>", "\xE2\x96\x81hello"},
+            {"spl_tokens", "en"}, {0, 4});
+        const std::vector<int32_t> ids = {0, 1, 2, 4, 0, 3};
+        expect(tokenizer.text(ids) == "hello", "plain text omits control and timestamp tokens");
+        std::vector<asr::AedWord> words;
+        expect(
+            tokenizer.text_with_timestamps(ids, 0.08, 1.0, words) == "hello" && words.size() == 1 &&
+                words[0].word == "hello" && std::abs(words[0].start - 1.08) < 1e-6 &&
+                std::abs(words[0].end - 1.24) < 1e-6,
+            "timestamp decoding omits control tags and preserves word times");
+        expect(
+            tokenizer.text_with_timestamps({1, 2, 4}, 0.08, 0.0, words) == "hello" && words.empty(),
+            "unpaired timestamps stay out of the text");
+    }
+    {
+        expect(asr::aed_supports_pair("en", "de"), "English to German is supported");
+        expect(asr::aed_supports_pair("de", "en"), "German to English is supported");
+        expect(asr::aed_supports_pair("de", "de"), "German transcription is supported");
+        expect(!asr::aed_supports_pair("de", "fr"), "German to French is unsupported");
+        asr::AedTask task;
+        task.source_lang = "DE-de";
+        task.target_lang = "fr-FR";
+        bool rejected = false;
+        try {
+            asr::aed_build_prompt("canary2", tok, {"en", "de", "fr"}, task);
+        }
+        catch (const std::invalid_argument& error) {
+            rejected = std::string(error.what()).find("only translates between English") !=
+                       std::string::npos;
+        }
+        expect(rejected, "the prompt builder rejects unsupported language pairs");
+    }
 
     // 1. One segment, ended by EOS; the prompt is fed token by token.
     {
