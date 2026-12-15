@@ -116,6 +116,10 @@ MagpieBatchModelBackend::init(std::string* error) {
         }
         lt_model = &lt_mirror_;
     }
+    if (config_.sampling_backend == MAGPIETTS_BACKEND_CUDA &&
+        !magpietts_backend_is_cuda(lt_model->backend) && !ggml_backend_is_cpu(lt_model->backend)) {
+        return fail("--tts.sampling-backend=cuda requires a CUDA or CPU local transformer");
+    }
     lt_ =
         std::make_unique<MagpieBatchLocalTransformer>(*lt_model, config_.use_cfg, config_.threads);
     const bool cuda_sampling = usesCudaSampling();

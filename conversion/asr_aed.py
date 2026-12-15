@@ -80,13 +80,23 @@ def _tokenizer(root: Path, cfg: dict):
         raise RuntimeError(
             f"Canary conversion expects an aggregate tokenizer, got {tok_cfg.get('type')!r}"
         )
-    by_name = {p.name: p for p in root.rglob("*.model")}
+    root = root.resolve()
+    by_name: dict[str, list[Path]] = {}
+    for candidate in root.rglob("*.model"):
+        if candidate.resolve().is_relative_to(root):
+            by_name.setdefault(candidate.name, []).append(candidate)
     langs, offsets, pieces = [], [], []
     for lang, sub in tok_cfg["langs"].items():
         model = str(sub["model_path"]).split("nemo:", 1)[-1]
-        path = by_name.get(Path(model).name)
-        if path is None:
-            raise RuntimeError(f"tokenizer model {model} for {lang!r} not found in the checkpoint")
+        path = (root / model).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            matches = by_name.get(Path(model).name, [])
+            if len(matches) != 1:
+                reason = "not found" if not matches else "ambiguous"
+                raise RuntimeError(
+                    f"tokenizer model {model} for {lang!r} is {reason} in the checkpoint"
+                )
+            path = matches[0]
         sp = spm.SentencePieceProcessor()
         sp.Load(str(path))
         langs.append(lang)
@@ -111,6 +121,16 @@ def convert_aed(
     head_cfg = cfg.get("head", {}) or {}
     decoding = (cfg.get("decoding", {}) or {}).get("beam", {}) or {}
     prompt_format = str(cfg.get("prompt_format", "canary"))
+
+    tensor_names = {remap(name) for name in sd}
+    for required in (
+        _DEC_EMBED,
+        "transf_decoder.embedding.position_embedding.pos_enc",
+        "transf_decoder.final_layer_norm.weight",
+        "log_softmax.mlp.layer0.weight",
+    ):
+        if required not in tensor_names:
+            raise RuntimeError(f"missing {required}")
 
     langs, offsets, pieces = _tokenizer(root, cfg)
     spl = pieces[offsets[0] : offsets[1]] if len(offsets) > 1 else pieces
@@ -178,14 +198,6 @@ def convert_aed(
         arr = asr.reshape_for_emission(dst, arr)
         asr.emit_tensor(gw, dst, arr, linear_qtype, default_qtype, q8_layout, counts, pick=_pick)
         emitted += 1
-    for required in (
-        _DEC_EMBED,
-        "transf_decoder.embedding.position_embedding.pos_enc",
-        "transf_decoder.final_layer_norm.weight",
-        "log_softmax.mlp.layer0.weight",
-    ):
-        if required not in {remap(k) for k in sd}:
-            raise RuntimeError(f"missing {required}")
     print(f"[convert] emitted {emitted} tensors, skipped {len(skipped)}")
     print("[convert] dtype tally: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     if skipped:

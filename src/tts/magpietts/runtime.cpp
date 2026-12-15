@@ -105,6 +105,14 @@ validate_config(const MagpieRuntimeConfig& config) {
         throw std::invalid_argument(
             "in-flight batching (max_batch_size > 1) needs the local transformer");
     }
+    if (config.max_batch_size > 1 && !config.use_kv_cache) {
+        throw std::invalid_argument("in-flight batching requires the decoder KV cache");
+    }
+#if !defined(NEMO_SPEECH_GGML_PATCHED)
+    if (config.max_batch_size > 1) {
+        throw std::invalid_argument("in-flight batching requires NEMO_SPEECH_GGML_PATCHED=ON");
+    }
+#endif
 }
 
 }  // namespace

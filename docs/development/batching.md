@@ -53,7 +53,11 @@ and then decodes step by step.
 - `abort()`
 
 `IBackend<Traits>` has these methods:
-- `prefill(slot, row, out)`: runs a segment's prefill and its first step.
+- `prefill(slot, row, out)` seeds the segment. By default it also runs
+  the first decoder step. A backend such as Canary can return false from
+  `prefillSteps()` to defer the first step to the decoder. In that case the
+  runner calls `prepareStep()` again, so preparation must leave the request
+  at the same position.
 - `prefillBatch(slots, rows, outs, ok)` with `batchesPrefill()`: a backend overrides
   one of `prefill` and `prefillBatch` (the default of each calls the other). By default,
   `batchesPrefill()` is false and the runners prepare and `prefill` one request
@@ -85,9 +89,12 @@ One thread owns the model. Each iteration:
 2. Prefills up to `max_prefills_per_iter` requests whose segment starts, as one
    `prefillBatch` call when the backend batches prefill. While other requests decode, this waits until
    `max_decode_steps_before_prefill` decode steps have run since the last
-   prefill, or until `prefill_batch_min` requests wait (when set). Canary sets a
-   budget of every slot, 8 steps and a quarter of the slots, so freed slots
-   gather into one encoder pass.
+   prefill, or until `prefill_batch_min` requests wait (when set). Canary's prefill
+   budget is the number of decode rows. Without encode-ahead, it gathers at least
+   one quarter of the decode rows or waits up to eight steps. With encode-ahead,
+   it gathers half the encode-ahead slots (at least one) and uses a 32-step limit
+   for synchronous prefill. Asynchronous prefill uses the gather threshold or
+   the need to fill an idle decode row.
 3. Runs one `decode` step for every request in the decode phase, at most
    `max_decode_rows` of them: rows already decoding first, then the others in
    admission order. With fewer decode rows than slots, admitted requests are

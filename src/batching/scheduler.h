@@ -26,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "finisher_pool.h"
@@ -70,6 +71,8 @@ struct SchedulerConfig {
     size_t max_queue_depth = 256;
 };
 
+enum class CompletionStatus { Succeeded, Failed, Cancelled };
+
 enum class SubmitRejection { InvalidRequest, QueueFull, Stopped };
 
 template <class Traits>
@@ -82,6 +85,7 @@ class Scheduler {
     using RequestPtr = std::shared_ptr<Request>;
     // Called once per request, from a finishing thread or the scheduler thread.
     using Done = std::function<void(bool ok)>;
+    using DoneWithStatus = std::function<void(CompletionStatus)>;
 
     Scheduler(Backend& backend, const SchedulerConfig& config)
         : backend_(backend), config_(config), pool_(config.max_slots),
@@ -123,6 +127,16 @@ class Scheduler {
     // Queue a request; returns its id, or -1 when the queue is full or the scheduler stopped
     // (done is not called then). If supplied, rejection is set only on failure.
     int64_t submit(RequestPtr request, Done done, SubmitRejection* rejection = nullptr) {
+        return submitWithStatus(
+            std::move(request),
+            [done = std::move(done)](CompletionStatus s) {
+                done(s == CompletionStatus::Succeeded);
+            },
+            rejection);
+    }
+
+    int64_t submitWithStatus(
+        RequestPtr request, DoneWithStatus done, SubmitRejection* rejection = nullptr) {
         if (!request) {
             if (rejection)
                 *rejection = SubmitRejection::InvalidRequest;
@@ -140,7 +154,14 @@ class Scheduler {
         e->id = next_id_++;
         e->request = std::move(request);
         e->done = std::move(done);
-        incoming_.push_back(e);
+        cancellable_.emplace(e->id, e);
+        try {
+            incoming_.push_back(e);
+        }
+        catch (...) {
+            cancellable_.erase(e->id);
+            throw;
+        }
         ++stats_.submitted;
         ++stats_.queued;
         wake_.notify_all();
@@ -150,10 +171,12 @@ class Scheduler {
     // Cancel a queued or active request (its done(false) follows). False for unknown ids.
     bool cancel(int64_t id) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stopping_ || failed_ || id <= 0 || id >= next_id_) {
+        const auto it = cancellable_.find(id);
+        if (stopping_ || failed_ || it == cancellable_.end()) {
             return false;
         }
-        cancel_ids_.push_back(id);
+        it->second->cancel = true;
+        cancellation_pending_ = true;
         wake_.notify_all();
         return true;
     }
@@ -185,21 +208,20 @@ class Scheduler {
             }
             const bool did = runOnce();
             if (!did && waiting_.empty() && active_.empty()) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    if (!incoming_.empty() || !cancel_ids_.empty())
-                        continue;
-                }
-                if (finishers_.pending() == 0)
+                finishers_.drain();  // a completion may submit more work
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (incoming_.empty() && !cancellation_pending_)
                     break;
-                finishers_.drain();  // a completion may submit more work: look again
             }
         }
     }
 
-    Stats stats() const {
+    Stats stats(bool reset_decode_peak = false) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return stats_;
+        const Stats snapshot = stats_;
+        if (reset_decode_peak)
+            stats_.max_decode_rows = 0;
+        return snapshot;
     }
 
     // Slot of an active request (-1 otherwise); for tests.
@@ -227,10 +249,10 @@ class Scheduler {
     struct Entry {
         int64_t id = 0;
         RequestPtr request;
-        Done done;
+        DoneWithStatus done;
         Phase phase = Phase::Queued;
         int slot = -1;
-        bool cancel = false;
+        std::atomic<bool> cancel{false};
         bool stepping = false;  // decoded a step of its current segment: keeps its decode row
         RowInput row;
         // Pipelined decode: steps queued and not yet collected, and what the request needs once
@@ -288,7 +310,7 @@ class Scheduler {
                                             window_open_ || waiting_for_output_;
                     std::unique_lock<std::mutex> lock(mutex_);
                     wake_.wait_for(lock, std::chrono::milliseconds(check_soon ? 2 : 50), [&] {
-                        return stopping_ || failed_ || !incoming_.empty() || !cancel_ids_.empty();
+                        return stopping_ || failed_ || !incoming_.empty() || cancellation_pending_;
                     });
                 }
             })) {
@@ -302,7 +324,7 @@ class Scheduler {
         // asynchronous work has returned, including during shutdown after an exception.
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            cancel_ids_.clear();
+            cancellation_pending_ = false;
         }
         for (;;) {
             EntryPtr e;
@@ -315,7 +337,11 @@ class Scheduler {
                 e = std::move(queue.front());
                 queue.pop_front();
                 --stats_.queued;
-                ++stats_.failed;
+                cancellable_.erase(e->id);
+                if (e->cancel)
+                    ++stats_.cancelled;
+                else
+                    ++stats_.failed;
                 ++finishing_;
             }
             reportDone(e, false);
@@ -388,24 +414,13 @@ class Scheduler {
     }
 
     void ingest() {
-        std::vector<int64_t> cancels;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            while (!incoming_.empty()) {
-                waiting_.push_back(incoming_.front());
-                incoming_.pop_front();
-            }
-            cancels.swap(cancel_ids_);
-            recycleFinishedSlots();
+        std::lock_guard<std::mutex> lock(mutex_);
+        while (!incoming_.empty()) {
+            waiting_.push_back(incoming_.front());
+            incoming_.pop_front();
         }
-        for (int64_t id : cancels) {
-            for (EntryPtr& e : waiting_)
-                if (e->id == id)
-                    e->cancel = true;
-            for (EntryPtr& e : active_)
-                if (e->id == id)
-                    e->cancel = true;
-        }
+        cancellation_pending_ = false;
+        recycleFinishedSlots();
     }
 
     // The mutex is held. Reserved slots become available once their completion finished.
@@ -425,6 +440,7 @@ class Scheduler {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     --stats_.queued;
+                    cancellable_.erase(e->id);
                     ++stats_.cancelled;
                     ++finishing_;
                 }
@@ -493,7 +509,10 @@ class Scheduler {
 
     // Calls done() for a request counted in finishing_, then releases that count.
     void reportDone(const EntryPtr& e, bool ok) {
-        call("done callback", [&] { e->done(ok); });
+        const auto status = e->cancel ? CompletionStatus::Cancelled
+                            : ok      ? CompletionStatus::Succeeded
+                                      : CompletionStatus::Failed;
+        call("done callback", [&] { e->done(status); });
         {
             std::lock_guard<std::mutex> lock(mutex_);
             --finishing_;
@@ -507,11 +526,14 @@ class Scheduler {
         const bool ok_path = ended_ok && !e->cancel && !failed_;
         auto finish = [this, e, ok_path, held]() {
             bool ok = false;
-            if (!ok_path || !call("finish request", [&] { ok = e->request->finish(); })) {
+            if (!ok_path || e->cancel ||
+                !call("finish request", [&] { ok = e->request->finish(); })) {
                 call("abort request", [&] { e->request->abort(); });
             }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                cancellable_.erase(e->id);
+                ok = ok && !e->cancel;
                 if (ok)
                     ++stats_.completed;
                 else if (e->cancel)
@@ -811,8 +833,7 @@ class Scheduler {
         ++decode_steps_since_prefill_;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            ++stats_.decode_steps;
-            stats_.decode_rows += batch.size();
+            recordDecode(batch.size());
         }
         for (size_t i = 0; i < batch.size(); ++i) {
             const EntryPtr& e = batch[i];
@@ -900,8 +921,7 @@ class Scheduler {
             }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                ++stats_.decode_steps;
-                stats_.decode_rows += step.size();
+                recordDecode(step.size());
             }
             for (size_t i = 0; i < step.size(); ++i) {
                 const EntryPtr& e = step[i];
@@ -932,6 +952,14 @@ class Scheduler {
         return did;
     }
 
+    // mutex_ is held.
+    void recordDecode(size_t rows) {
+        ++stats_.decode_steps;
+        stats_.decode_rows += rows;
+        stats_.singleton_steps += rows == 1;
+        stats_.max_decode_rows = std::max(stats_.max_decode_rows, static_cast<int>(rows));
+    }
+
     int decodeRows() const {
         return config_.max_decode_rows > 0 ? std::min(config_.max_decode_rows, config_.max_slots)
                                            : config_.max_slots;
@@ -941,16 +969,17 @@ class Scheduler {
     SchedulerConfig config_;
     SlotPool pool_;
 
-    mutable std::mutex mutex_;  // guards incoming_, cancel_ids_, stats_, slot_owner_
+    mutable std::mutex mutex_;  // guards incoming_, cancellable_, stats_, slot_owner_
     std::condition_variable wake_;
     std::condition_variable idle_;
     std::deque<EntryPtr> incoming_;
-    std::vector<int64_t> cancel_ids_;
+    std::unordered_map<int64_t, EntryPtr> cancellable_;
+    bool cancellation_pending_ = false;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> failed_{false};  // an exception left scheduler or backend state uncertain
     std::thread thread_;
     int64_t next_id_ = 1;
-    Stats stats_;
+    mutable Stats stats_;
     // Requests that left stats_.queued / stats_.active whose done() has not returned yet. Raised
     // in the same critical section that lowers those counts, so waitIdle never sees a gap.
     int finishing_ = 0;

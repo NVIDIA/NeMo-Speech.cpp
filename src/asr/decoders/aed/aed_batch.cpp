@@ -56,8 +56,9 @@ AedBatchBackend::encode(const Job& job) {
         // With FP32 math (or without exact batching), several segments are encoded as one padded,
         // masked batch (the masks keep each row equal to its unpadded run up to rounding);
         // otherwise each runs unpadded.
-        net_.encodeSlots(slots, ptrs, frames, enc);
-        for (size_t k = 0; k < index.size(); ++k) out[index[k]].second = enc[k];
+        batching::detail::guarded_call(
+            "Canary", "encode prefill slots", [&] { net_.encodeSlots(slots, ptrs, frames, enc); });
+        for (size_t k = 0; k < enc.size(); ++k) out[index[k]].second = enc[k];
     });
     return out;
 }
@@ -143,7 +144,17 @@ AedRequest::AedRequest(
 }
 
 bool
+AedRequest::check_cancelled() {
+    if (cancelled_ && cancelled_()) {
+        result_.cancelled = true;
+    }
+    return result_.cancelled;
+}
+
+bool
 AedRequest::beginSegment() {
+    if (check_cancelled())
+        return false;
     ++segment_;
     if (segment_ >= static_cast<int>(segments_.size()) || prompt_.empty()) {
         return false;
@@ -157,6 +168,8 @@ AedRequest::beginSegment() {
 
 AedRequest::Status
 AedRequest::prepareStep(AedRowInput& row) {
+    if (check_cancelled() || position_ >= limits_.max_seq || (forcing_ && forced_.empty()))
+        return Status::Failed;
     const int P = static_cast<int>(prompt_.size());
     if (position_ == 0) {
         const AedSegment& s = segments_[static_cast<size_t>(segment_)];
@@ -234,6 +247,8 @@ AedRequest::endSegment(bool& more) {
 
 bool
 AedRequest::finish() {
+    if (check_cancelled())
+        return false;
     result_.text.clear();
     for (const std::string& t : texts_) {
         if (!result_.text.empty())

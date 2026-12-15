@@ -272,15 +272,16 @@ batching_config(const Options& o) {
 // A whole-request decoder's batching engine (Canary): its decoder steps (batches = steps,
 // items = rows).
 BatchMetrics
-decoder_metrics(AsrModel* model) {
+decoder_metrics(AsrModel* model, bool reset_decode_peak = false) {
     BatchMetrics m;
     uint64_t steps = 0, rows = 0;
-    int max_active = 0;
-    if (model->decode_batch_stats(steps, rows, max_active)) {
+    int max_batch = 0;
+    if (model->decode_batch_stats(
+            steps, rows, max_batch, &m.singleton_batches, reset_decode_peak)) {
         m.batches = steps;
         m.items = rows;
         m.requested_items = rows;
-        m.max_observed_batch = static_cast<uint64_t>(max_active);
+        m.max_observed_batch = static_cast<uint64_t>(max_batch);
     }
     return m;
 }
@@ -556,7 +557,7 @@ bench_stream(const Options& o, const std::vector<float>& audio, int sr) {
             recognizer.diar_model() ? recognizer.diar_model()->batch_metrics() : BatchMetrics{};
         const auto pnb = recognizer.pnc_batch_metrics();
         if (model->decodes_whole_requests()) {
-            eb = decoder_metrics(model);
+            eb = decoder_metrics(model, true);
         } else if (model->head_kind() == HeadKind::Ctc) {
             eb = static_cast<CtcModel*>(model)->batch_metrics();
         } else {
@@ -734,7 +735,7 @@ bench_offline(const Options& o, const std::vector<float>& audio, int sr) {
             recognizer.diar_model() ? recognizer.diar_model()->batch_metrics() : BatchMetrics{};
         const auto pnc_before = recognizer.pnc_batch_metrics();
         if (model->decodes_whole_requests()) {
-            enc_before = decoder_metrics(model);
+            enc_before = decoder_metrics(model, true);
         } else if (model->head_kind() == HeadKind::Ctc) {
             auto* ctc = static_cast<CtcModel*>(model);
             fe_before = ctc->offline_frontend_batch_metrics();
@@ -853,7 +854,7 @@ bench_offline_manifest(
         BatchMetrics pred_before;
         BatchMetrics joint_before;
         if (model->decodes_whole_requests()) {
-            enc_before = decoder_metrics(model);
+            enc_before = decoder_metrics(model, true);
         } else if (model->head_kind() == HeadKind::Ctc) {
             auto* ctc = static_cast<CtcModel*>(model);
             fe_before = ctc->offline_frontend_batch_metrics();

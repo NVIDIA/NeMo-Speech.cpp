@@ -136,13 +136,21 @@ def main() -> None:
     parser.add_argument("--audio", required=True)
     parser.add_argument("--skip-tts", action="store_true")
     parser.add_argument("--asr-model", help="ASR GGUF path or indexed repo for the ASR checks")
+    parser.add_argument(
+        "--asr-model-type",
+        choices=("generic", "canary"),
+        default="generic",
+        help="Select the Canary-specific translation check and skip unsupported diarized transcription",
+    )
     parser.add_argument("--itn-model-dir", help="ITN grammar directory")
     parser.add_argument("--tn-model-dir", help="TN grammar directory")
     args = parser.parse_args()
     asr_model = ["--model", args.asr_model] if args.asr_model else []
 
-    is_canary = args.asr_model and "canary" in pathlib.Path(args.asr_model).name.lower()
-    if is_canary:
+    is_canary = args.asr_model_type == "canary"
+    if is_canary and not args.asr_model:
+        parser.error("--asr-model-type canary requires --asr-model")
+    if args.asr_model:
         asr_model += ["--language", "en"]
 
     with tempfile.TemporaryDirectory(prefix="nemo-speech-smoke-") as temporary:
@@ -150,7 +158,10 @@ def main() -> None:
 
         features = json.loads(run(args.binary, "doctor", "--json"))["features"]
         if args.itn_model_dir or args.tn_model_dir:
-            check(features.get("text_normalization") is True, "build includes text normalization")
+            check(
+                features.get("text_normalization") is True,
+                "build includes text normalization",
+            )
 
         text = run(args.binary, "transcribe", args.audio, "--backend", args.backend, *asr_model)
         ratio = similarity(text, JFK_TEXT)
@@ -181,6 +192,7 @@ def main() -> None:
                 args.audio,
                 "--backend",
                 args.backend,
+                *asr_model,
                 "--itn-model-dir",
                 args.itn_model_dir,
             )
@@ -200,10 +212,21 @@ def main() -> None:
         )
         ratio = similarity(streamed, JFK_TEXT)
         print(f"asr streaming transcript: {streamed.strip()!r} (similarity {ratio:.2f})")
-        check(ratio >= 0.8, "ASR streaming transcript with endpointing matches the reference")
+        check(
+            ratio >= 0.8,
+            "ASR streaming transcript with endpointing matches the reference",
+        )
 
         diar = json.loads(
-            run(args.binary, "diarize", args.audio, "--backend", args.backend, "--format", "json")
+            run(
+                args.binary,
+                "diarize",
+                args.audio,
+                "--backend",
+                args.backend,
+                "--format",
+                "json",
+            )
         )
         segments = diar.get("segments", [])
         speech = sum(s["end"] - s["start"] for s in segments)
@@ -214,7 +237,15 @@ def main() -> None:
 
         meeting = FIXTURES / "ami_en2002d_2132.wav"
         diar = json.loads(
-            run(args.binary, "diarize", str(meeting), "--backend", args.backend, "--format", "json")
+            run(
+                args.binary,
+                "diarize",
+                str(meeting),
+                "--backend",
+                args.backend,
+                "--format",
+                "json",
+            )
         )
         hypothesis = [(s["speaker"], s["start"], s["end"]) for s in diar.get("segments", [])]
         reference = []
@@ -230,44 +261,56 @@ def main() -> None:
         check(len(speakers) == 3, "meeting yields its three main speakers")
         check(confusion < 0.06 and der < 0.32, "meeting diarization matches the reference")
 
-        transcript = json.loads(
-            run(
-                args.binary,
-                "transcribe",
-                str(meeting),
-                "--diarize",
-                "--backend",
-                args.backend,
-                "--format",
-                "json",
+        if is_canary:
+            print("Skipping diarized transcription for Canary")
+        else:
+            transcript = json.loads(
+                run(
+                    args.binary,
+                    "transcribe",
+                    str(meeting),
+                    "--diarize",
+                    "--backend",
+                    args.backend,
+                    *asr_model,
+                    "--format",
+                    "json",
+                )
             )
-        )
-        hypothesis_words = {}
-        for word in transcript.get("words", []):
-            hypothesis_words.setdefault(word.get("speaker", 0), []).extend(
-                meeting_words(word["word"])
-            )
-        reference_words = {}
-        for segment in json.loads(meeting.with_suffix(".json").read_text()):
-            reference_words.setdefault(segment["speaker"], []).extend(
-                meeting_words(segment["words"])
-            )
-        score = cp_wer(reference_words, hypothesis_words)
-        print(f"meeting transcription: {len(hypothesis_words)} speakers, cpWER {score:.1%}")
-        check(score < 0.30, "diarized meeting transcript matches the reference")
+            hypothesis_words = {}
+            for word in transcript.get("words", []):
+                hypothesis_words.setdefault(word.get("speaker", 0), []).extend(
+                    meeting_words(word["word"])
+                )
+            reference_words = {}
+            for segment in json.loads(meeting.with_suffix(".json").read_text()):
+                reference_words.setdefault(segment["speaker"], []).extend(
+                    meeting_words(segment["words"])
+                )
+            score = cp_wer(reference_words, hypothesis_words)
+            print(f"meeting transcription: {len(hypothesis_words)} speakers, cpWER {score:.1%}")
+            check(score < 0.30, "diarized meeting transcript matches the reference")
 
         if args.skip_tts:
             return
 
         wav = work / "tts.wav"
-        run(args.binary, "synthesize", TTS_TEXT, "--backend", args.backend, "--output", str(wav))
+        run(
+            args.binary,
+            "synthesize",
+            TTS_TEXT,
+            "--backend",
+            args.backend,
+            "--output",
+            str(wav),
+        )
         seconds, distinct, peak = read_wav_stats(wav)
         print(f"tts: {seconds:.2f}s, {distinct} distinct sample values, peak {peak}")
         check(0.5 <= seconds <= 6.0, "TTS output has a plausible duration")
         # An all-NaN decode clamps to a single constant value (see #19).
         check(distinct > 100 and peak < 32767, "TTS output is real audio, not a constant")
 
-        round_trip = run(args.binary, "transcribe", str(wav), "--backend", args.backend)
+        round_trip = run(args.binary, "transcribe", str(wav), "--backend", args.backend, *asr_model)
         ratio = similarity(round_trip, TTS_TEXT)
         print(f"tts round trip: {round_trip.strip()!r} (similarity {ratio:.2f})")
         check(ratio >= 0.8, "TTS output transcribes back to the input text")
@@ -280,7 +323,14 @@ def main() -> None:
                 "Each one streams its own audio.",
                 "Short one.",
             ]
-            bench_args = ["bench", "tts", "--backend", args.backend, "--concurrency", "4"]
+            bench_args = [
+                "bench",
+                "tts",
+                "--backend",
+                args.backend,
+                "--concurrency",
+                "4",
+            ]
             bench_args += ["--max-batch-size", "4", "--warmup", "0", "--json"]
             for text in texts:
                 bench_args += ["--text", text]
@@ -310,7 +360,14 @@ def main() -> None:
                 "--output",
                 str(wav),
             )
-            spoken = run(args.binary, "transcribe", str(wav), "--backend", args.backend)
+            spoken = run(
+                args.binary,
+                "transcribe",
+                str(wav),
+                "--backend",
+                args.backend,
+                *asr_model,
+            )
             ratio = similarity(spoken, NORM_SPOKEN)
             print(f"tn round trip: {spoken.strip()!r} (similarity {ratio:.2f})")
             check(ratio >= 0.8, "TN spells out numbers before synthesis")
@@ -321,6 +378,7 @@ def main() -> None:
                     str(wav),
                     "--backend",
                     args.backend,
+                    *asr_model,
                     "--itn-model-dir",
                     args.itn_model_dir,
                 )

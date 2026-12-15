@@ -551,15 +551,18 @@ ConformerConv::build_graph(
             tensor(".batch_norm.running_mean"), tensor(".batch_norm.running_var"),
             tensor(".batch_norm.weight"), tensor(".batch_norm.bias"), tensor(".batch_norm.eps"),
             f16_out ? GGML_TYPE_F16 : GGML_TYPE_F32);
-        if (w2->ne[0] == 1 && w2->ne[2] > 1) {
-            w2 = ggml_reshape_2d(bf_ctx.ctx, w2, w2->ne[1], w2->ne[2]);
+        ggml_backend_t gpu = session->gpu_backend_handle();
+        if (gpu && ggml_backend_supports_op(gpu, y_ct)) {
+            if (w2->ne[0] == 1 && w2->ne[2] > 1) {
+                w2 = ggml_reshape_2d(bf_ctx.ctx, w2, w2->ne[1], w2->ne[2]);
+            }
+            auto z = ggml_mul_mat(bf_ctx.ctx, w2, y_ct);
+            if (use_bias_) {
+                z = ggml_add(bf_ctx.ctx, z, tensor(".pointwise_conv2.bias"));
+            }
+            out_bag.add_tensor(ggml_runtime::ggml_bf_tensor(z, input_tensor.buft));
+            return out_bag;
         }
-        auto z = ggml_mul_mat(bf_ctx.ctx, w2, y_ct);
-        if (use_bias_) {
-            z = ggml_add(bf_ctx.ctx, z, tensor(".pointwise_conv2.bias"));
-        }
-        out_bag.add_tensor(ggml_runtime::ggml_bf_tensor(z, input_tensor.buft));
-        return out_bag;
     }
     if (session->params.use_gpu) {
         // Split contiguous (2*C,T,B) in the CUDA GLU kernel and materialize

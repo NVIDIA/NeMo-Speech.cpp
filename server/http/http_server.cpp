@@ -50,7 +50,7 @@ label{display:block;color:var(--muted);margin:12px 0 6px}input,textarea,select{w
 <section id="diar" class="panel"><label>Choose or drop WAV audio</label><input id="diar-file" type="file" accept="audio/wav,.wav"><div class="actions"><button class="primary" id="diarize">Identify speakers</button><button id="download-diar-json" disabled>Download JSON</button><button id="download-diar-rttm" disabled>Download RTTM</button><span class="status" id="diar-status"></span></div><div id="diar-timeline" class="timeline"></div><pre id="diar-output"></pre></section>
 <section id="tts" class="panel"><label>Text</label><textarea id="tts-text" placeholder="What would you like me to say?"></textarea><div class="row"><div><label>Language</label><select id="tts-lang"><option value="en-US">English (US)</option></select></div><div><label>Voice</label><select id="tts-voice"><option value="">Default</option></select></div></div><div class="actions"><button class="primary" id="speak">Synthesize</button><button id="download-tts" disabled>Download WAV</button><span class="status" id="tts-status"></span></div><audio id="tts-audio" controls></audio></section>
 <section id="nmt" class="panel"><label>Text</label><textarea id="nmt-text"></textarea><div class="row"><div><label>From</label><input id="nmt-from" value="en-US"></div><div><label>To</label><input id="nmt-to" value="es-US"></div></div><div class="actions"><button class="primary" id="translate">Translate</button><span class="status" id="nmt-status"></span></div><pre id="nmt-output"></pre></section>
-<section id="speech-translate" class="panel"><label>Source</label><div class="source-switch"><button class="speech-source active" data-source="file">Audio file</button><button class="speech-source" data-source="microphone">Microphone</button><button class="speech-source" data-source="text">Text</button></div><div data-speech-source="file"><label>Choose or drop WAV audio</label><input id="speech-translate-file" type="file" accept="audio/wav,.wav"></div><div data-speech-source="microphone" hidden><div class="actions"><button id="speech-translate-record">Start recording</button><button id="speech-translate-stop" disabled>Stop recording</button><span class="status" id="speech-translate-record-status">No recording yet.</span></div></div><div data-speech-source="text" hidden><label>Text to translate</label><textarea id="speech-translate-input" placeholder="Enter source text"></textarea></div><div class="row"><div><label>From <span id="speech-translate-from-hint">(optional)</span></label><input id="speech-translate-from" placeholder="auto"></div><div><label>To</label><input id="speech-translate-to" value="es-US"></div></div><div class="actions"><button class="primary" id="speech-translate-text">Translate</button><button id="speech-translate-audio" data-capability="speech-to-speech">Translate and speak</button><button id="download-speech-translate" disabled>Download</button><span class="status" id="speech-translate-status"></span></div><audio id="speech-translate-player" controls></audio><pre id="speech-translate-output"></pre></section>
+<section id="speech-translate" class="panel"><label>Source</label><div class="source-switch"><button class="speech-source active" data-source="file">Audio file</button><button class="speech-source" data-source="microphone">Microphone</button><button class="speech-source" data-source="text" data-capability="translation">Text</button></div><div data-speech-source="file"><label>Choose or drop WAV audio</label><input id="speech-translate-file" type="file" accept="audio/wav,.wav"></div><div data-speech-source="microphone" hidden><div class="actions"><button id="speech-translate-record">Start recording</button><button id="speech-translate-stop" disabled>Stop recording</button><span class="status" id="speech-translate-record-status">No recording yet.</span></div></div><div data-speech-source="text" hidden><label>Text to translate</label><textarea id="speech-translate-input" placeholder="Enter source text"></textarea></div><div class="row"><div><label>From <span id="speech-translate-from-hint">(optional)</span></label><input id="speech-translate-from" placeholder="auto"></div><div><label>To</label><input id="speech-translate-to" value="es-US"></div></div><div class="actions"><button class="primary" id="speech-translate-text">Translate</button><button id="speech-translate-audio" data-capability="speech-to-speech">Translate and speak</button><button id="download-speech-translate" disabled>Download</button><span class="status" id="speech-translate-status"></span></div><audio id="speech-translate-player" controls></audio><pre id="speech-translate-output"></pre></section>
 )HTML",
     R"HTML(<script>
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab,.panel').forEach(x=>x.classList.remove('active'));b.classList.add('active');document.getElementById(b.dataset.tab).classList.add('active')});
@@ -854,6 +854,11 @@ struct Server::Impl {
                 }
                 catch (const std::exception&) {
                 }
+                std::vector<asr::AsrRequestOptions::Boost> hints;
+                const std::string prompt = form_value(request, "prompt");
+                if (!prompt.empty())
+                    hints.push_back({{prompt}, 10.0f});
+                apply_speech_contexts(form_value(request, "speech_contexts"), hints);
                 // ASR models that translate natively (Canary) need no translation model.
                 {
                     const std::string target = form_value(request, "target_language", "en-US");
@@ -862,6 +867,11 @@ struct Server::Impl {
                         recognizer = this->models.asr();
                     }
                     catch (const std::exception&) {
+                    }
+                    if (recognizer && recognizer->supports_native_translation() && !hints.empty()) {
+                        // The ASR-to-NMT cascade uses the same recognizer for transcription.
+                        throw std::invalid_argument(
+                            "Canary translation does not support prompt or speech_contexts");
                     }
                     if (recognizer && recognizer->translates_natively(requested_source, target)) {
                         if (refuse_unknown_model(request, response, served))
@@ -908,12 +918,7 @@ struct Server::Impl {
                         form_bool(request, "automatic_punctuation", true);
                     options.recognition.verbatim_transcripts = form_bool(request, "verbatim");
                     options.recognition.profanity_filter = form_bool(request, "profanity_filter");
-                    const std::string prompt = form_value(request, "prompt");
-                    if (!prompt.empty())
-                        options.recognition.speech_contexts.push_back({{prompt}, 10.0f});
-                    apply_speech_contexts(
-                        form_value(request, "speech_contexts"),
-                        options.recognition.speech_contexts);
+                    options.recognition.speech_contexts = std::move(hints);
                     std::vector<speech::SpeechTranslationResult> translated;
                     speech::SpeechTranslationCallbacks callbacks;
                     callbacks.translation = [&](const auto& result) {
@@ -977,11 +982,7 @@ struct Server::Impl {
                 options.language_code = requested_source;
                 options.speechlm.task = "translate";
                 options.speechlm.target_language = target;
-                const std::string prompt = form_value(request, "prompt");
-                if (!prompt.empty())
-                    options.speech_contexts.push_back({{prompt}, 10.0f});
-                apply_speech_contexts(
-                    form_value(request, "speech_contexts"), options.speech_contexts);
+                options.speech_contexts = std::move(hints);
                 options.cancelled = [&request] { return request.is_connection_closed(); };
                 const auto result = recognizer->recognize(
                     source_audio.samples.data(), source_audio.samples.size(), options,

@@ -1948,6 +1948,13 @@ magpietts_resolve_lt_backend(
 }
 
 bool
+magpietts_uses_cpu_local_transformer(
+    const magpietts_model& model, magpietts_backend_preference requested, bool fp32) {
+    return requested == MAGPIETTS_BACKEND_CPU || ggml_backend_is_cpu(model.backend) ||
+           (fp32 && !magpietts_backend_is_cuda(model.backend));
+}
+
+bool
 magpietts_resolve_sampling_backend(
     const magpietts_model& model, magpietts_backend_preference requested,
     bool cpu_local_transformer, bool& use_cuda_sampling) {
@@ -1996,17 +2003,19 @@ MagpieCodeGenerator::generate(
         !magpietts_resolve_lt_backend(model, params.lt_backend, use_cuda_lt)) {
         return false;
     }
+    const bool cpu_local_transformer =
+        params.use_local_transformer &&
+        magpietts_uses_cpu_local_transformer(model, params.lt_backend, params.lt_fp32);
     bool use_cuda_sampling = false;
     if (!magpietts_resolve_sampling_backend(
-            model, params.sampling_backend, params.use_local_transformer && !use_cuda_lt,
-            use_cuda_sampling)) {
+            model, params.sampling_backend, cpu_local_transformer, use_cuda_sampling)) {
         return false;
     }
 
     magpietts_model local_transformer_owner;
     const bool use_fp32_local = params.use_local_transformer && params.lt_fp32;
     const bool force_local_transformer_cpu =
-        params.use_local_transformer && !use_cuda_lt && magpietts_backend_is_cuda(model.backend);
+        cpu_local_transformer && !ggml_backend_is_cpu(model.backend);
     const magpietts_model* local_transformer_override = local_transformer_cpu_model;
     if (use_fp32_local) {
         if (!magpietts_model_init_local_transformer_fp32(

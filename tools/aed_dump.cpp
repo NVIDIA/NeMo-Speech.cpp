@@ -322,6 +322,8 @@ cmd_run(int argc, char** argv) {
     }
     std::vector<Job> jobs = base;
     if (repeat > 0) {
+        if (base.empty())
+            throw std::invalid_argument("--repeat requires at least one job");
         std::mt19937 rng(1234);
         jobs.clear();
         for (int i = 0; i < repeat; ++i) {
@@ -401,12 +403,14 @@ cmd_run(int argc, char** argv) {
                 std::lock_guard<std::mutex> lock(mu);
                 ++pending;
             }
-            ids[i] = engine.submit(requests[i], [&, i](bool) {
-                std::lock_guard<std::mutex> lock(mu);
-                done[i] = 1;
-                --pending;
-                cv.notify_all();
-            });
+            ids[i] = engine.submitWithStatus(
+                requests[i], [&, i](nemo_speech::batching::CompletionStatus status) {
+                    std::lock_guard<std::mutex> lock(mu);
+                    cancelled[i] = status == nemo_speech::batching::CompletionStatus::Cancelled;
+                    done[i] = 1;
+                    --pending;
+                    cv.notify_all();
+                });
             if (ids[i] < 0) {
                 rejected[i] = 1;
                 std::lock_guard<std::mutex> lock(mu);
@@ -429,7 +433,6 @@ cmd_run(int argc, char** argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
                 });
-                cancelled[i] = 1;
             }
             if (stagger_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(rng() % (stagger_ms + 1)));
@@ -442,10 +445,13 @@ cmd_run(int argc, char** argv) {
         wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         for (auto& t : cancellers) t.join();
         for (size_t i = 0; i < jobs.size(); ++i) {
-            if (requests[i] && !rejected[i])
+            if (requests[i] && !rejected[i]) {
                 results[i] = requests[i]->result();
-            // only a cancellation that actually stopped the request counts
-            cancelled[i] = cancelled[i] && !results[i].ok;
+                if (cancelled[i]) {
+                    results[i].ok = false;
+                    results[i].cancelled = true;
+                }
+            }
         }
         const auto st = l.aed->engine_stats();
         stats["decode_steps"] = static_cast<double>(st.decode_steps);

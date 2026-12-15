@@ -109,7 +109,8 @@ class AsrModel {
     }
     // Decoder batching statistics of the model's batching engine; false when none runs.
     virtual bool decode_batch_stats(
-        uint64_t& /*steps*/, uint64_t& /*rows*/, int& /*max_active*/) const {
+        uint64_t& /*steps*/, uint64_t& /*rows*/, int& /*max_batch*/,
+        uint64_t* /*singletons*/ = nullptr, bool /*reset_decode_peak*/ = false) const {
         return false;
     }
 

@@ -33,9 +33,9 @@ AedRunner::finalize() {
     task.pnc = opts_.enable_automatic_punctuation;
     task.timestamps = opts_.needs_word_timings() && model_->supports_timestamps();
     language_ = aed_base_language(task.target_lang);
-    const AedResult r = model_->recognize(audio_.data(), audio_.size(), task);
+    const AedResult r = model_->recognize(audio_.data(), audio_.size(), task, opts_.cancelled);
     if (!r.ok) {
-        throw std::invalid_argument(r.error.empty() ? "Canary decoding failed" : r.error);
+        throw std::runtime_error(r.error.empty() ? "Canary decoding failed" : r.error);
     }
     u.transcript_so_far = r.text;
     u.new_token_ids.assign(r.ids.begin(), r.ids.end());

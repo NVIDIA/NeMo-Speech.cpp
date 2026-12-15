@@ -117,14 +117,14 @@ take turns.
 - **Kernel step:** 2.15 / 3.49 / 5.31 / 8.91 ms for 1 / 4 / 8 / 16 requests with
   CFG. That is 2.5x / 3.2x / 3.9x the rows per millisecond of a single request
   (no CFG: 4.5x at 8, 5.9x at 16).
-- **End to end** (`bench tts`, MiniMax English, 10 utterances):
+- **End to end** (`bench tts`, LJSpeech, 30 requests per concurrency level):
 
   | `--max-batch-size` | concurrency 1 / 4 / 8 | mean TTFA at 8 |
   |---|---|---|
-  | 1 | RTFx 34.3 / 34.3 / 34.4 | 861 ms |
-  | 8 | RTFx 34.9 / 62.2 / 73.4 | 70 ms |
+  | 1 | RTFx 34.3 / 34.2 / 34.0 | 1078.6 ms |
+  | 8 | RTFx 34.9 / 62.2 / 73.4 | 70.2 ms |
 
-  These are LJSpeech numbers (`BENCHMARK.md`).
+  See [BENCHMARK.md](../../BENCHMARK.md) for p99 latency and inter-chunk timings.
 
 - **What limits throughput today:**
   1. Prefill, about 13 ms per request and serialized.

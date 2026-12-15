@@ -64,6 +64,7 @@ write_wav(const std::string& path, int sample_rate, const std::vector<uint8_t>& 
     out.write("data", 4);
     u32(static_cast<uint32_t>(pcm.size()));
     out.write(reinterpret_cast<const char*>(pcm.data()), static_cast<std::streamsize>(pcm.size()));
+    out.close();
     return static_cast<bool>(out);
 }
 
@@ -143,6 +144,10 @@ main(int argc, char** argv) {
     std::vector<std::string> texts;
     if (!texts_path.empty()) {
         std::ifstream in(texts_path);
+        if (!in) {
+            std::fprintf(stderr, "FAIL: cannot read %s\n", texts_path.c_str());
+            return 1;
+        }
         for (std::string line; std::getline(in, line);)
             if (!line.empty())
                 texts.push_back(line);
@@ -160,6 +165,10 @@ main(int argc, char** argv) {
             "Cancel me if you can.",
             "The last request of the batch.",
         };
+    }
+    if (texts.empty()) {
+        std::fprintf(stderr, "FAIL: no text requests in %s\n", texts_path.c_str());
+        return 1;
     }
     if (n > 0 && n < static_cast<int>(texts.size()))
         texts.resize(static_cast<size_t>(n));
@@ -267,6 +276,7 @@ main(int argc, char** argv) {
             &error);
         if (job->id < 0) {
             std::fprintf(stderr, "FAIL: submit %zu: %s\n", i, error.c_str());
+            engine.stop();
             return 1;
         }
     }
@@ -292,13 +302,25 @@ main(int argc, char** argv) {
         if (!out_dir.empty()) {
             char name[64];
             std::snprintf(name, sizeof(name), "/%02zu", i + 1);
-            write_wav(out_dir + name + ".wav", sample_rate, job.pcm);
-            std::ofstream(out_dir + name + ".txt") << job.text << "\n";
-            std::ofstream(out_dir + name + ".log")
-                << "generated " << job.metrics.generated_frames << " frames e2e_audio_s=" << a
+            const std::string stem = out_dir + name;
+            const auto output_ok = [&](bool ok, const char* extension) {
+                if (!ok) {
+                    std::fprintf(stderr, "FAIL: cannot write %s%s\n", stem.c_str(), extension);
+                    ++failures;
+                }
+            };
+            output_ok(write_wav(stem + ".wav", sample_rate, job.pcm), ".wav");
+            std::ofstream text(stem + ".txt");
+            text << job.text << "\n";
+            text.close();
+            output_ok(static_cast<bool>(text), ".txt");
+            std::ofstream log(stem + ".log");
+            log << "generated " << job.metrics.generated_frames << " frames e2e_audio_s=" << a
                 << " e2e_elapsed_s=" << (job.finish_s - job.submit_s)
                 << " e2e_rtfx=" << (a / std::max(1e-9, job.finish_s - job.submit_s))
                 << " e2e_ttfa_ms=" << job.metrics.ttfa_ms << "\n";
+            log.close();
+            output_ok(static_cast<bool>(log), ".log");
         }
     }
     const tts::MagpieBatchStats st = engine.stats();
@@ -329,20 +351,36 @@ main(int argc, char** argv) {
         // Cancellation: with every slot busy, cancel one active and one queued request.
         std::vector<std::unique_ptr<Job>> extra;
         int extra_remaining = 0;
-        // the request cancelled while active is the longest text, so it is still decoding
+        int blocked = 0;
+        bool release_audio = false;
+        // Block PCM from the first group to keep their slots occupied.
         size_t longest = 0;
         for (size_t j = 1; j < jobs.size(); ++j)
             if (jobs[j]->metrics.generated_frames > jobs[longest]->metrics.generated_frames)
                 longest = j;
         for (int i = 0; i < slots + 2; ++i) {
             auto job = std::make_unique<Job>();
-            job->chunks = jobs[i == 0 ? longest : static_cast<size_t>(i) % jobs.size()]->chunks;
+            job->chunks = jobs[i < slots ? longest : static_cast<size_t>(i) % jobs.size()]->chunks;
             job->params.seed = 99 + i;
             job->params.use_cfg = use_cfg;
             job->params.use_stateful_codec = use_stateful_codec;
+            job->params.codec_queue_depth = 1;
+            job->params.chunk_frames = 1;
             Job* jp = job.get();
+            std::unique_lock<std::mutex> lock(mutex);
             jp->id = engine.submit(
-                jp->params, jp->chunks, [](const std::vector<uint8_t>&) { return true; },
+                jp->params, jp->chunks,
+                [&, i](const std::vector<uint8_t>&) {
+                    if (i < slots) {
+                        std::unique_lock<std::mutex> pcm_lock(mutex);
+                        if (!release_audio) {
+                            ++blocked;
+                            cv.notify_all();
+                            cv.wait(pcm_lock, [&] { return release_audio; });
+                        }
+                    }
+                    return true;
+                },
                 &jp->metrics, "cancel" + std::to_string(i),
                 [&, jp](bool ok) {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -352,17 +390,35 @@ main(int argc, char** argv) {
                     cv.notify_all();
                 },
                 &error);
-            if (jp->id >= 0)
-                ++extra_remaining;
+            if (jp->id < 0) {
+                release_audio = true;
+                lock.unlock();
+                cv.notify_all();
+                engine.stop();
+                std::fprintf(stderr, "FAIL: cancellation test submit: %s\n", error.c_str());
+                return 1;
+            }
+            ++extra_remaining;
             extra.push_back(std::move(job));
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-        const int64_t active_id = extra[0]->id;
+        const int64_t active_id = extra.front()->id;
         const int64_t queued_id = extra.back()->id;
-        engine.cancel(active_id);
-        engine.cancel(queued_id);
         {
             std::unique_lock<std::mutex> lock(mutex);
+            const bool reached =
+                cv.wait_for(lock, std::chrono::seconds(30), [&] { return blocked == slots; });
+            const bool expected = reached && engine.slotOf(active_id) >= 0 &&
+                                  engine.slotOf(queued_id) < 0 && engine.stats().queued >= 2;
+            const bool cancelled = expected && engine.cancel(queued_id) && engine.cancel(active_id);
+            release_audio = true;
+            cv.notify_all();
+            if (!cancelled) {
+                lock.unlock();
+                engine.stop();
+                std::fprintf(
+                    stderr, "FAIL: cancellation test did not reach active and queued states\n");
+                return 1;
+            }
             cv.wait(lock, [&] { return extra_remaining == 0; });
         }
         for (size_t i = 0; i < extra.size(); ++i) {
@@ -395,7 +451,7 @@ main(int argc, char** argv) {
             bool cancel_target = false;
         };
         std::vector<std::unique_ptr<StressJob>> sj;
-        std::atomic<int> outstanding{0};
+        int outstanding = 0;
         const tts::MagpieBatchStats before = engine.stats();
         for (int i = 0; i < stress; ++i) {
             auto s = std::make_unique<StressJob>();
@@ -407,23 +463,26 @@ main(int argc, char** argv) {
                 s->job.params.steps = max_steps;
             s->cancel_target = coin(rng) == 0;
             StressJob* sp = s.get();
+            std::unique_lock<std::mutex> lock(mutex);
             sp->job.id = engine.submit(
                 sp->job.params, sp->job.chunks, [](const std::vector<uint8_t>&) { return true; },
                 &sp->job.metrics, "stress" + std::to_string(i),
                 [&, sp](bool ok) {
+                    std::lock_guard<std::mutex> lock(mutex);
                     sp->job.ok = ok;
                     ++sp->calls;
                     --outstanding;
-                    std::lock_guard<std::mutex> lock(mutex);
                     cv.notify_all();
                 },
                 &error);
             if (sp->job.id < 0) {
                 std::fprintf(stderr, "FAIL: stress submit %d: %s\n", i, error.c_str());
-                ++failures;
-                break;
+                lock.unlock();
+                engine.stop();
+                return 1;
             }
             ++outstanding;
+            lock.unlock();
             sj.push_back(std::move(s));
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms(rng)));
             // cancel an earlier target at a random moment (queued, active or already done)
@@ -438,7 +497,12 @@ main(int argc, char** argv) {
                 engine.cancel(s->job.id);
         {
             std::unique_lock<std::mutex> lock(mutex);
-            cv.wait_for(lock, std::chrono::seconds(600), [&] { return outstanding == 0; });
+            if (!cv.wait_for(lock, std::chrono::seconds(600), [&] { return outstanding == 0; })) {
+                lock.unlock();
+                engine.stop();
+                std::fprintf(stderr, "FAIL: stress timed out\n");
+                return 1;
+            }
         }
         int ok = 0, bad = 0, targets = 0;
         for (auto& s : sj) {
@@ -452,8 +516,6 @@ main(int argc, char** argv) {
             else if (!s->cancel_target)
                 ++bad;
         }
-        // let the finishing threads update the counters
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         const tts::MagpieBatchStats after = engine.stats();
         std::printf(
             "stress: %zu requests, %d cancel targets, %d ok, %d unexpected failures; "

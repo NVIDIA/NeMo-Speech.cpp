@@ -103,6 +103,12 @@ main(int argc, char** argv) {
             model_path = a;
         }
     }
+    if (row_counts.empty() ||
+        std::any_of(row_counts.begin(), row_counts.end(), [](int n) { return n < 1; }) ||
+        steps < 2) {
+        std::fprintf(stderr, "FAIL: provide positive --rows and --steps of at least two\n");
+        return 1;
+    }
     if (model_path.empty()) {
         const char* env = std::getenv("NEMO_SPEECH_TEST_TTS_MODEL");
         if (!env || !env[0]) {
@@ -230,6 +236,7 @@ main(int argc, char** argv) {
     }
     std::vector<Request> alone(static_cast<size_t>(max_rows));
     double alone_ms = 0.0;
+    std::vector<double> solo_ms(static_cast<size_t>(max_rows));
     for (int i = 0; i < max_rows; ++i) {
         double ms = 0.0;
         if (!run(graphs && i == 0 ? *graphs : backend, {i}, &ms)) {
@@ -237,6 +244,7 @@ main(int argc, char** argv) {
             return 1;
         }
         alone_ms += ms;
+        solo_ms[static_cast<size_t>(i)] = ms;
         alone[static_cast<size_t>(i)].codes = reqs[static_cast<size_t>(i)].codes;
         alone[static_cast<size_t>(i)].argmax = reqs[static_cast<size_t>(i)].argmax;
         alone[static_cast<size_t>(i)].align = reqs[static_cast<size_t>(i)].align;
@@ -262,7 +270,9 @@ main(int argc, char** argv) {
             return 1;
         }
         int mismatched = 0;
+        double matched_solo_ms = 0.0;
         for (int id : ids) {
+            matched_solo_ms += solo_ms[static_cast<size_t>(id)];
             const Request& r = reqs[static_cast<size_t>(id)];
             const Request& ref = alone[static_cast<size_t>(id)];
             if (r.codes != ref.codes || r.argmax != ref.argmax || r.align != ref.align)
@@ -271,7 +281,7 @@ main(int argc, char** argv) {
         std::printf(
             "rows=%d: %.3f ms/step (%.2fx rows per ms vs alone), %d/%d requests bit-identical to "
             "their solo run\n",
-            B, ms, (B / ms) / (1.0 / (alone_ms / max_rows)), B - mismatched, B);
+            B, ms, matched_solo_ms / ms, B - mismatched, B);
         backend.kernelTimingReport();
         failures += mismatched;
     }

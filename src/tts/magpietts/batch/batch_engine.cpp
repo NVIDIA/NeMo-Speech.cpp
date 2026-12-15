@@ -67,6 +67,9 @@ MagpieBatchEngine::submit(
     if (!scheduler_) {
         return reject("the batching engine is not initialized");
     }
+    if (!params.use_kv_cache) {
+        return reject("in-flight batching requires the decoder KV cache");
+    }
     if (params.lt_fp32 && !config_.lt_fp32) {
         return reject("--tts.lt-fp32 must be enabled when configuring the batching engine");
     }
@@ -75,8 +78,7 @@ MagpieBatchEngine::submit(
         (params.lt_backend == MAGPIETTS_BACKEND_CUDA && !magpietts_backend_is_cuda(lt_backend))) {
         return reject("--tts.lt-backend does not match the batching engine's local transformer");
     }
-    if (magpietts_backend_is_cuda(lt_backend) &&
-        params.sampling_backend != MAGPIETTS_BACKEND_AUTO &&
+    if (!ggml_backend_is_cpu(lt_backend) && params.sampling_backend != MAGPIETTS_BACKEND_AUTO &&
         (params.sampling_backend == MAGPIETTS_BACKEND_CUDA) != backend_->usesCudaSampling()) {
         return reject("--tts.sampling-backend must match the batching engine's configuration");
     }
@@ -130,6 +132,11 @@ MagpieBatchEngine::synthesize(
 bool
 MagpieBatchEngine::fusedKernels() const {
     return backend_ && backend_->fused();
+}
+
+int
+MagpieBatchEngine::slotOf(int64_t id) const {
+    return scheduler_ ? scheduler_->slotOf(id) : -1;
 }
 
 MagpieBatchStats

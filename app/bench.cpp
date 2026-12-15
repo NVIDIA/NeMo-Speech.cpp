@@ -512,6 +512,7 @@ print_bench_help(const char* program) {
         "  --tts.KEY VALUE         Override any C++ TTS setting\n"
         "  --max-batch-size N      In-flight batching: up to N concurrent requests\n"
         "                          share batched decoder steps (default 1)\n"
+        "                          N > 1 requires patched ggml and the decoder KV cache\n"
         "  With --max-batch-size 1 the MagpieTTS runtime serializes requests:\n"
         "  concurrency > 1 then measures queueing, and client latency includes\n"
         "  queue wait.\n"

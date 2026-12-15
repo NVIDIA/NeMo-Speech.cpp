@@ -80,6 +80,7 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
                 bad_slot = true;
         decode_sizes.push_back(static_cast<int>(slots.size()));
         decode_slots.push_back(slots);
+        lifecycle.emplace_back('D', slots);
         if (fail_next_decode) {
             fail_next_decode = false;
             return false;
@@ -94,9 +95,13 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
         if (std::exchange(throw_release, false))
             throw std::runtime_error("slot release exception");
         released.push_back(slot);
+        lifecycle.emplace_back('R', std::vector<int>{slot});
     }
     bool prefillSteps() const override { return prefill_steps; }
-    void segmentEnded(int slot) override { segments_ended.push_back(slot); }
+    void segmentEnded(int slot) override {
+        segments_ended.push_back(slot);
+        lifecycle.emplace_back('S', std::vector<int>{slot});
+    }
     void afterIteration() override { ++iterations; }
     // Asynchronous prefill: prefillBatch only records the slots; collectPrefills completes them
     // (unless held, which a waiting collect overrides). batchesPrefill() stays false: the runners
@@ -144,6 +149,7 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
     int fail_prefill_slot = -2;
     std::vector<int> prefill_slots, released, decode_sizes, segments_ended;
     std::vector<std::vector<int>> decode_slots;
+    std::vector<std::pair<char, std::vector<int>>> lifecycle;
 };
 
 // A request with scripted segments of `frames[i]` steps each (the last step of a segment ends
@@ -419,6 +425,20 @@ check_failed_release() {
 
 int
 main() {
+    {
+        Log log;
+        FakeBackend backend(1);
+        batching::SchedulerConfig config;
+        config.max_slots = 1;
+        Result result;
+        Scheduler scheduler(backend, config);
+        const auto id = scheduler.submit(
+            std::make_shared<FakeRequest>("complete", std::vector<int>{1}, log), done_into(result));
+        scheduler.waitIdle();
+        expect(result.calls == 1 && result.ok, "request completed successfully");
+        expect(!scheduler.cancel(id), "completed request cannot be cancelled");
+    }
+
     // 1. Admission order, slot bound, eviction and reuse.
     {
         Log log;
@@ -626,7 +646,9 @@ main() {
         backend.fail_next_decode = true;
         sched.runOnce();  // the batched step fails: both rows fail
         sched.waitIdle();
-        expect(!r0.ok && !rx.ok && !ry.ok, "decode failure fails every row of the step");
+        expect(
+            r0.calls == 1 && rx.calls == 1 && ry.calls == 1 && !r0.ok && !rx.ok && !ry.ok,
+            "each accepted failed request reports failure exactly once");
         expect(x->aborted && y->aborted, "failed requests are aborted");
         expect(sched.stats().active == 0, "no request left active");
     }
@@ -750,17 +772,18 @@ main() {
         expect(
             backend.segments_ended.size() == 1,
             "one segment end reported (the two-segment request)");
-        // a row that decoded stays in every step until its segment ends
+        // Releases and segment ends only excuse a missing row after they happen.
+        std::set<int> decoding;
         bool kept = true;
-        for (size_t k = 1; k < backend.decode_slots.size(); ++k) {
-            for (int slot : backend.decode_slots[k - 1]) {
-                const auto& next = backend.decode_slots[k];
-                const bool in_next = std::find(next.begin(), next.end(), slot) != next.end();
-                const bool freed =
-                    std::count(backend.released.begin(), backend.released.end(), slot) > 0 ||
-                    std::count(backend.segments_ended.begin(), backend.segments_ended.end(), slot) >
-                        0;
-                kept = kept && (in_next || freed);
+        for (const auto& [event, slots] : backend.lifecycle) {
+            if (event == 'D') {
+                const std::set<int> current(slots.begin(), slots.end());
+                kept =
+                    kept &&
+                    std::includes(current.begin(), current.end(), decoding.begin(), decoding.end());
+                decoding = current;
+            } else {
+                decoding.erase(slots.front());
             }
         }
         expect(kept, "decoding rows keep their place");

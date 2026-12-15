@@ -436,6 +436,8 @@ bool generate_magpietts_codes(
 bool magpietts_resolve_lt_backend(
     const magpietts_model& model, magpietts_backend_preference requested, bool& use_cuda_lt);
 
+bool magpietts_uses_cpu_local_transformer(
+    const magpietts_model& model, magpietts_backend_preference requested, bool fp32);
 bool magpietts_resolve_sampling_backend(
     const magpietts_model& model, magpietts_backend_preference requested,
     bool cpu_local_transformer, bool& use_cuda_sampling);

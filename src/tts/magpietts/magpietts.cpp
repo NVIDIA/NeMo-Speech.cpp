@@ -163,7 +163,8 @@ class MagpieStreamingWorkspace {
         return true;
     }
 
-    LocalCodebookSampler* localSampler(bool use_cuda_lt, bool fp32, int threads) {
+    LocalCodebookSampler* localSampler(
+        bool use_cuda_lt, bool use_cpu_mirror, bool fp32, int threads) {
         if (fp32) {
             MagpieModel& fp32_model =
                 use_cuda_lt ? local_transformer_fp32_cuda_model : local_transformer_fp32_cpu_model;
@@ -180,7 +181,7 @@ class MagpieStreamingWorkspace {
             fp32_sampler->setThreads(threads);
             return fp32_sampler.get();
         }
-        if (use_cuda_lt || !magpietts_backend_is_cuda(magpie_.backend)) {
+        if (!use_cpu_mirror) {
             local_sampler.setThreads(threads);
             return &local_sampler;
         }
@@ -196,8 +197,8 @@ class MagpieStreamingWorkspace {
     }
 
     bool prewarmLocalTransformer(
-        LocalCodebookSampler& sampler, bool use_cuda_lt, bool fp32, bool use_cfg, bool verbose) {
-        const bool use_cpu_mirror = !use_cuda_lt && magpietts_backend_is_cuda(magpie_.backend);
+        LocalCodebookSampler& sampler, bool use_cuda_lt, bool use_cpu_mirror, bool fp32,
+        bool use_cfg, bool verbose) {
         bool& prewarmed =
             fp32 ? (use_cuda_lt ? (use_cfg ? local_transformer_fp32_cuda_pair_prewarmed
                                            : local_transformer_fp32_cuda_single_prewarmed)
@@ -1228,14 +1229,14 @@ class MagpieRequestRunner {
                 "requested decoder steps exceed the batching engine budget (" +
                 std::to_string(limits.max_decoder_positions * h.frame_stacking_factor) + ")");
         }
-        // Widest text window over the chunks (history of up to 20 tokens, as beginTextChunk).
+        // The attention prior can extend retained history beyond the default 20 tokens.
         int max_window = 0;
         size_t seen = 0;
         for (const auto& chunk : state_.token_chunks) {
             const int cur = (int)chunk.size();
             const int hist = std::min<int>(
-                {(int)std::min<size_t>(seen, (size_t)1 << 30), cur, 20,
-                 std::max(0, h.n_ctx - cur)});
+                static_cast<int>(std::min(seen, static_cast<size_t>(h.n_ctx))),
+                std::max(0, h.n_ctx - cur));
             max_window = std::max(max_window, hist + cur);
             seen += chunk.size();
         }
@@ -1432,7 +1433,8 @@ class MagpieRequestRunner {
             }
             if (!magpietts_resolve_sampling_backend(
                     magpie_, params.sampling_backend,
-                    params.use_local_transformer && !state_.use_cuda_lt,
+                    params.use_local_transformer && magpietts_uses_cpu_local_transformer(
+                                                        magpie_, params.lt_backend, params.lt_fp32),
                     state_.use_cuda_sampling)) {
                 return false;
             }
@@ -1492,14 +1494,16 @@ class MagpieRequestRunner {
             return false;
         }
         if (params.use_local_transformer) {
-            local_sampler_ =
-                workspace_.localSampler(state_.use_cuda_lt, params.lt_fp32, params.threads);
+            const bool use_cpu_mirror =
+                params.lt_backend == MAGPIETTS_BACKEND_CPU && !ggml_backend_is_cpu(magpie_.backend);
+            local_sampler_ = workspace_.localSampler(
+                state_.use_cuda_lt, use_cpu_mirror, params.lt_fp32, params.threads);
             if (!local_sampler_) {
                 return false;
             }
             if (!workspace_.prewarmLocalTransformer(
-                    *local_sampler_, state_.use_cuda_lt, params.lt_fp32, params.use_cfg,
-                    params.verbose)) {
+                    *local_sampler_, state_.use_cuda_lt, use_cpu_mirror, params.lt_fp32,
+                    params.use_cfg, params.verbose)) {
                 return false;
             }
         }

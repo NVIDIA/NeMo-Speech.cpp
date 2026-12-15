@@ -1065,10 +1065,9 @@ struct blt_attn_partial {
 
 // ltf_chain_attention_split for lane l (identical arithmetic).
 __device__ __forceinline__ void
-blt_attention_split(
-    const float* qkv, const float* kcache, const float* vcache, int8_t* ctx_q, float* ctx_d, int K,
-    int pos_rows, int pos, float scale, int h, int l, int chunk, int lane, blt_attn_partial& part,
-    int task_warp0) {
+blt_attention_partial(
+    const float* qkv, const float* kcache, const float* vcache, int K, int pos_rows, int pos,
+    float scale, int h, int l, int chunk, int lane, blt_attn_partial& part) {
     constexpr int CH = (LTF_MAX_POS + BLT_ATTN_SPLIT - 1) / BLT_ATTN_SPLIT;
     const int d0 = h * 64 + lane * 2;
     const float2 q2 = *reinterpret_cast<const float2*>(qkv + (size_t)l * 3 * K + d0);
@@ -1109,31 +1108,34 @@ blt_attention_split(
     }
     part.acc[chunk][lane * 2] = c0;
     part.acc[chunk][lane * 2 + 1] = c1;
-    __syncthreads();
-    if ((threadIdx.x >> 5) == task_warp0) {
-        float M = -INFINITY;
+}
+
+__device__ __forceinline__ void
+blt_attention_reduce(
+    int8_t* ctx_q, float* ctx_d, int K, int h, int l, int lane, const blt_attn_partial& part) {
+    const int d0 = h * 64 + lane * 2;
+    float M = -INFINITY;
 #pragma unroll
-        for (int c = 0; c < BLT_ATTN_SPLIT; ++c) M = fmaxf(M, part.m[c]);
-        float S = 0.f, a0 = 0.f, a1 = 0.f;
+    for (int c = 0; c < BLT_ATTN_SPLIT; ++c) M = fmaxf(M, part.m[c]);
+    float S = 0.f, a0 = 0.f, a1 = 0.f;
 #pragma unroll
-        for (int c = 0; c < BLT_ATTN_SPLIT; ++c) {
-            const float w = part.m[c] > -INFINITY ? __expf(part.m[c] - M) : 0.f;
-            S += w * part.sum[c];
-            a0 += w * part.acc[c][lane * 2];
-            a1 += w * part.acc[c][lane * 2 + 1];
-        }
-        const float inv = 1.0f / S;
-        const float o0 = a0 * inv, o1 = a1 * inv;
-        float amax = fmaxf(fabsf(o0), fabsf(o1));
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float qinv = amax > 0.f ? 127.f / amax : 0.f;
-        const int q0 = __float2int_rn(o0 * qinv) & 0xff;
-        const int q1 = __float2int_rn(o1 * qinv) & 0xff;
-        *reinterpret_cast<int16_t*>(ctx_q + (size_t)l * K + d0) = (int16_t)(q0 | (q1 << 8));
-        if ((lane & 15) == 0)
-            ctx_d[(size_t)l * (K / 32) + d0 / 32] = amax / 127.f;
+    for (int c = 0; c < BLT_ATTN_SPLIT; ++c) {
+        const float w = part.m[c] > -INFINITY ? __expf(part.m[c] - M) : 0.f;
+        S += w * part.sum[c];
+        a0 += w * part.acc[c][lane * 2];
+        a1 += w * part.acc[c][lane * 2 + 1];
     }
+    const float inv = 1.0f / S;
+    const float o0 = a0 * inv, o1 = a1 * inv;
+    float amax = fmaxf(fabsf(o0), fabsf(o1));
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float qinv = amax > 0.f ? 127.f / amax : 0.f;
+    const int q0 = __float2int_rn(o0 * qinv) & 0xff;
+    const int q1 = __float2int_rn(o1 * qinv) & 0xff;
+    *reinterpret_cast<int16_t*>(ctx_q + (size_t)l * K + d0) = (int16_t)(q0 | (q1 << 8));
+    if ((lane & 15) == 0)
+        ctx_d[(size_t)l * (K / 32) + d0 / 32] = amax / 127.f;
 }
 
 template <class Tier>
@@ -1208,13 +1210,17 @@ blt_kernel(const blt_args a) {
                     for (int base = slot * BLT_ATTN_TASKS_PER_BLOCK; base < n_tasks;
                          base += attn_blocks * BLT_ATTN_TASKS_PER_BLOCK) {
                         const int task = base + local_task;
+                        const int chunk = warp % BLT_ATTN_SPLIT;
                         if (task < n_tasks) {
-                            blt_attention_split(
-                                a.qkv, kc, vc, a.ctx_q, a.ctx_d, K, a.P, c, a.attn_scale,
-                                task / a.NL, task % a.NL, warp % BLT_ATTN_SPLIT, lane,
-                                parts[local_task], local_task * BLT_ATTN_SPLIT);
-                        } else {
-                            __syncthreads();  // matches the barrier inside the split attention
+                            blt_attention_partial(
+                                a.qkv, kc, vc, K, a.P, c, a.attn_scale, task / a.NL, task % a.NL,
+                                chunk, lane, parts[local_task]);
+                        }
+                        __syncthreads();
+                        if (task < n_tasks && chunk == 0) {
+                            blt_attention_reduce(
+                                a.ctx_q, a.ctx_d, K, task / a.NL, task % a.NL, lane,
+                                parts[local_task]);
                         }
                         __syncthreads();
                     }
@@ -1383,6 +1389,27 @@ blt_kernel(const blt_args a) {
     }
 }
 
+bool
+bf_cooperative_launch_supported() {
+    int device = 0;
+    int supported = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&supported, cudaDevAttrCooperativeLaunch, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return supported != 0;
+}
+
+template <class Tier, class Args>
+cudaError_t
+bf_launch(void (*kernel)(Args), Args& args, cudaStream_t stream) {
+    void* params[] = {&args};
+    return cudaLaunchCooperativeKernel(
+        reinterpret_cast<const void*>(kernel), Tier::grid, LTF_THREADS, params,
+        sizeof(bf_smem<Tier>), stream);
+}
+
 template <class Tier, class Fits>
 bool
 bf_tier_usable(const void* kernel, int sms, Fits&& fits) {
@@ -1493,6 +1520,10 @@ magpietts_batch_decoder_fused_create(
         (w.pos_type != LTF_TYPE_F16 && w.pos_type != LTF_TYPE_F32) ||
         BF_MAX_ROWS * w.cross_dim > BF_SX) {
         ltf_set_error(error, error_size, "batched fused decoder: unsupported shape");
+        return nullptr;
+    }
+    if (!bf_cooperative_launch_supported()) {
+        ltf_set_error(error, error_size, "batched fused decoder: needs cooperative CUDA launch");
         return nullptr;
     }
     auto* f = new magpietts_batch_decoder_fused;
@@ -1669,15 +1700,11 @@ magpietts_batch_decoder_fused_step(
         ltf_set_error(error, error_size, "batched fused decoder: barrier reset failed", err);
         return false;
     }
-    if (f->grid == ltf_chain_tier_large::grid) {
-        bdf_kernel<ltf_chain_tier_large>
-            <<<f->grid, LTF_THREADS, sizeof(bf_smem<ltf_chain_tier_large>), stream>>>(a);
-    } else {
-        bdf_kernel<ltf_chain_tier_small>
-            <<<f->grid, LTF_THREADS, sizeof(bf_smem<ltf_chain_tier_small>), stream>>>(a);
-    }
-    err = cudaGetLastError();
+    err = f->grid == ltf_chain_tier_large::grid
+              ? bf_launch<ltf_chain_tier_large>(bdf_kernel<ltf_chain_tier_large>, a, stream)
+              : bf_launch<ltf_chain_tier_small>(bdf_kernel<ltf_chain_tier_small>, a, stream);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         ltf_set_error(error, error_size, "batched fused decoder: launch failed", err);
         return false;
     }
@@ -1713,6 +1740,11 @@ magpietts_batch_lt_fused_create(
         (w.pos_type != LTF_TYPE_F16 && w.pos_type != LTF_TYPE_F32) || (w.n_embd >> 5) > 32 ||
         (w.n_ff >> 5) > 96) {
         ltf_set_error(error, error_size, "batched fused local transformer: unsupported shape");
+        return nullptr;
+    }
+    if (!bf_cooperative_launch_supported()) {
+        ltf_set_error(
+            error, error_size, "batched fused local transformer: needs cooperative CUDA launch");
         return nullptr;
     }
     auto* f = new magpietts_batch_lt_fused;
@@ -1873,15 +1905,11 @@ magpietts_batch_lt_fused_run(
             error, error_size, "batched fused local transformer: barrier reset failed", err);
         return false;
     }
-    if (f->grid == ltf_chain_tier_large::grid) {
-        blt_kernel<ltf_chain_tier_large>
-            <<<f->grid, LTF_THREADS, sizeof(bf_smem<ltf_chain_tier_large>), stream>>>(a);
-    } else {
-        blt_kernel<ltf_chain_tier_small>
-            <<<f->grid, LTF_THREADS, sizeof(bf_smem<ltf_chain_tier_small>), stream>>>(a);
-    }
-    err = cudaGetLastError();
+    err = f->grid == ltf_chain_tier_large::grid
+              ? bf_launch<ltf_chain_tier_large>(blt_kernel<ltf_chain_tier_large>, a, stream)
+              : bf_launch<ltf_chain_tier_small>(blt_kernel<ltf_chain_tier_small>, a, stream);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         ltf_set_error(error, error_size, "batched fused local transformer: launch failed", err);
         return false;
     }

@@ -103,6 +103,10 @@ main(int argc, char** argv) {
         else
             model_path = a;
     }
+    if (steps < 2) {
+        std::fprintf(stderr, "FAIL: --steps must be at least two\n");
+        return 1;
+    }
     if (model_path.empty()) {
         const char* env = std::getenv("NEMO_SPEECH_TEST_TTS_MODEL");
         if (!env || !env[0]) {
@@ -244,6 +248,12 @@ main(int argc, char** argv) {
                 if (std::getenv("BATCH_DECODER_TEST_VERBOSE"))
                     std::printf("  prefill prompt=%zu cond=%.3g uncond=%.3g\n", i, ec, eu);
                 worst_hidden = std::max(worst_hidden, e);
+                if (align.size() != p.ref_align[0].size()) {
+                    std::fprintf(stderr, "FAIL: prefill alignment shape for prompt %zu\n", i);
+                    return 1;
+                }
+                worst_align = std::max(
+                    worst_align, max_abs_diff(align.data(), p.ref_align[0].data(), align.size()));
                 local_step[i] = 1;
                 continue;
             }

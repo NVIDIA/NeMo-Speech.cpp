@@ -531,7 +531,8 @@ RecognitionStream::build_result_(const StreamingUpdate& u, bool is_final) const 
     const auto langs = runner_->detected_languages();
     const bool want_off = opts_.needs_word_timings();
     const std::string lang0 = langs.empty() ? std::string() : langs.front();
-    std::string postproc_language = opts_.language_code;
+    std::string postproc_language =
+        opts_.target_language.empty() ? opts_.language_code : opts_.target_language;
     std::string normalized_requested = postproc_language;
     std::transform(
         normalized_requested.begin(), normalized_requested.end(), normalized_requested.begin(),
@@ -863,7 +864,10 @@ Recognizer::supports_streaming() const {
 
 bool
 Recognizer::supports_word_timestamps() const {
-    return !offline_backend_ || offline_backend_->supports_word_timestamps();
+    if (offline_backend_)
+        return offline_backend_->supports_word_timestamps();
+    return model_->head_kind() != HeadKind::Aed ||
+           static_cast<const AedModel&>(*model_).supports_timestamps();
 }
 
 bool

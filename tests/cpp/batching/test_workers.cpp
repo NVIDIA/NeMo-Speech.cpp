@@ -46,7 +46,7 @@ finisher_pool() {
             ++done;
         });
         pool.post([&] { ++done; });
-        for (int i = 0; i < 200 && done.load() < 1; ++i)
+        for (int i = 0; i < 200 && pool.pending() != 1; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         expect(
             done.load() == 1 && pool.pending() == 1,

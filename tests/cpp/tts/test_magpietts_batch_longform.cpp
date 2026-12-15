@@ -137,6 +137,7 @@ main(int argc, char** argv) {
     // Keep the long request's audio consumer blocked until every short request can finish.
     // One slot cannot serve a second request while the first is still active.
     bool release_audio = slots < 2;
+    bool consumer_blocked = false;
     for (size_t i = 0; i < requests.size(); ++i) {
         tts::magpie_stream_params params;
         params.seed = 1234;
@@ -147,7 +148,11 @@ main(int argc, char** argv) {
             [&, i](const std::vector<uint8_t>& b) {
                 if (i == 0) {
                     std::unique_lock<std::mutex> lock(mutex);
-                    cv.wait(lock, [&] { return release_audio; });
+                    if (!release_audio) {
+                        consumer_blocked = true;
+                        cv.notify_all();
+                        cv.wait(lock, [&] { return release_audio; });
+                    }
                 }
                 std::lock_guard<std::mutex> lock(pcm_mutex[i]);
                 batched[i].insert(batched[i].end(), b.begin(), b.end());
@@ -171,12 +176,24 @@ main(int argc, char** argv) {
             engine.stop();
             return 1;
         }
+        if (i == 0 && !release_audio) {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!cv.wait_for(lock, std::chrono::seconds(30), [&] { return consumer_blocked; })) {
+                release_audio = true;
+                lock.unlock();
+                cv.notify_all();
+                engine.stop();
+                std::fprintf(stderr, "FAIL: long request did not enter the PCM gate\n");
+                return 1;
+            }
+        }
     }
     bool isolated = true;
     {
         std::unique_lock<std::mutex> lock(mutex);
         if (!release_audio) {
-            isolated = cv.wait_for(lock, std::chrono::seconds(30), [&] { return remaining <= 1; });
+            isolated = cv.wait_for(
+                lock, std::chrono::seconds(30), [&] { return consumer_blocked && remaining <= 1; });
             release_audio = true;
             cv.notify_all();
         }

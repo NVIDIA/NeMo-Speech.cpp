@@ -51,7 +51,9 @@ class AedModel final : public AsrModel {
     bool decodes_whole_requests() const override { return true; }
     std::unique_ptr<AsrRunner> make_request_runner() override;
     bool translates(const std::string& source, const std::string& target) const override;
-    bool decode_batch_stats(uint64_t& steps, uint64_t& rows, int& max_active) const override;
+    bool decode_batch_stats(
+        uint64_t& steps, uint64_t& rows, int& max_batch, uint64_t* singletons = nullptr,
+        bool reset_decode_peak = false) const override;
     // Decoding slots: requests a static batch or the engine may hold at once.
     int slots() const { return net_->slots(); }
 
@@ -84,12 +86,14 @@ class AedModel final : public AsrModel {
     // The in-flight batching engine (created and started on first use). Once it exists every
     // request must go through it.
     AedScheduler& engine();
-    bool engine_running() const { return static_cast<bool>(engine_); }
+    bool engine_running() const;
     void set_engine_config(const batching::SchedulerConfig& config);
-    const batching::SchedulerConfig& engine_config() const { return engine_cfg_; }
+    batching::SchedulerConfig engine_config() const;
     batching::Stats engine_stats() const;
     // Through the engine when batching is enabled, serially otherwise.
-    AedResult recognize(const float* audio, size_t n_samples, const AedTask& task);
+    AedResult recognize(
+        const float* audio, size_t n_samples, const AedTask& task,
+        const std::function<bool()>& cancelled = {});
 
     // Diagnostics: mel features [n_frames][n_mels] (frame-major) and the encoder output
     // [T][d_model] of the whole audio (no segmenting), and a padded batch through the encoder.
@@ -110,7 +114,7 @@ class AedModel final : public AsrModel {
     std::unique_ptr<AedNetwork> net_;
     std::unique_ptr<AedBatchBackend> backend_;
     std::mutex run_mu_;  // serial / static / diagnostic runs
-    std::mutex engine_mu_;
+    mutable std::mutex engine_mu_;
     batching::SchedulerConfig engine_cfg_;
     std::unique_ptr<AedScheduler> engine_;
 };

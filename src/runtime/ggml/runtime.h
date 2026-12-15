@@ -423,6 +423,8 @@ class Session {
     ~Session();
 
     int setup();
+    ggml_backend_t gpu_backend_handle() const { return backend_manager_->gpu_backend_handle(); }
+
 
     // Allows exact dtype copies and F32-to-F16 conversion.
     void load_weight(const std::string& gguf_key);

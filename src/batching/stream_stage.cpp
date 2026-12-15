@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "exception_guard.h"
 #include "nvtx_utils.h"
 
 namespace nemo_speech::batching {
@@ -49,7 +50,6 @@ StreamStage::~StreamStage() {
     if (thread_.joinable()) {
         thread_.join();
     }
-    failAll(std::make_exception_ptr(std::runtime_error("the stream stage stopped")));
 }
 
 std::shared_ptr<StreamStage::Stream>
@@ -119,62 +119,64 @@ StreamStage::failAll(std::exception_ptr e) {
         }
         streams.swap(streams_);
     }
-    for (const auto& s : streams) s->sink->ended(e);
+    for (const auto& s : streams) {
+        detail::guarded_call("stream stage", "notify stream end", [&] { s->sink->ended(e); });
+    }
 }
 
 void
 StreamStage::loop() {
-    const int dim = codec_.frameDim();
-    const size_t fs = static_cast<size_t>(codec_.frameSamples());
-    const size_t max_frames = static_cast<size_t>(codec_.maxFrames());
-    const size_t min_batch = static_cast<size_t>(config_.min_batch);
     std::vector<int> slots, take, resets;
     std::vector<float> in, out;
     std::vector<std::shared_ptr<Stream>> batch, ended;
-    // Frames at the front of a stream's queue (before any marker).
-    auto avail = [](const Stream& s) {
-        size_t n = 0;
-        while (n < s.q.size() && s.q[n].kind == kFrame) ++n;
-        return n;
-    };
-    // A stream can decode: its first output is pending, enough frames are queued, or a marker
-    // (segment end) follows them.
-    auto ready = [&](const Stream& s) {
-        const size_t n = avail(s);
-        if (n == 0)
-            return false;
-        if (s.cancelled.load())
-            return true;
-        if (!s.first_out)  // a short segment (marker behind) goes with what it has
-            return n >= static_cast<size_t>(config_.first_frames) || n < s.q.size();
-        const size_t need = s.decodes == 1 && config_.ramp_frames > 0
-                                ? static_cast<size_t>(config_.ramp_frames)
-                                : min_batch;
-        return n >= need || n < s.q.size();
-    };
-    // In the ramp: first output delivered, second decode pending, its ramp frames queued.
-    auto ramping = [&](const Stream& s) {
-        return config_.ramp_frames > 0 && s.first_out && s.decodes == 1 &&
-               avail(s) >= static_cast<size_t>(config_.ramp_frames);
-    };
-    // A residue: a segment's last frames (fewer than a full decode, a marker behind them).
-    auto residue = [&](const Stream& s) {
-        const size_t n = avail(s);
-        return n > 0 && n < s.q.size() && n < min_batch && s.first_out;
-    };
-    auto has_work = [&] {
-        for (const auto& s : streams_) {
-            if (!s->q.empty() && (s->q.front().kind != kFrame || ready(*s)))
-                return true;
-        }
-        return false;
-    };
     try {
+        const int dim = codec_.frameDim();
+        const size_t fs = static_cast<size_t>(codec_.frameSamples());
+        const size_t max_frames = static_cast<size_t>(codec_.maxFrames());
+        const size_t min_batch = static_cast<size_t>(config_.min_batch);
+        // Frames at the front of a stream's queue (before any marker).
+        auto avail = [](const Stream& s) {
+            size_t n = 0;
+            while (n < s.q.size() && s.q[n].kind == kFrame) ++n;
+            return n;
+        };
+        // A stream can decode: its first output is pending, enough frames are queued, or a marker
+        // (segment end) follows them.
+        auto ready = [&](const Stream& s) {
+            const size_t n = avail(s);
+            if (n == 0)
+                return false;
+            if (s.cancelled.load())
+                return true;
+            if (!s.first_out)  // a short segment (marker behind) goes with what it has
+                return n >= static_cast<size_t>(config_.first_frames) || n < s.q.size();
+            const size_t need = s.decodes == 1 && config_.ramp_frames > 0
+                                    ? static_cast<size_t>(config_.ramp_frames)
+                                    : min_batch;
+            return n >= need || n < s.q.size();
+        };
+        // In the ramp: first output delivered, second decode pending, its ramp frames queued.
+        auto ramping = [&](const Stream& s) {
+            return config_.ramp_frames > 0 && s.first_out && s.decodes == 1 &&
+                   avail(s) >= static_cast<size_t>(config_.ramp_frames);
+        };
+        // A residue: a segment's last frames (fewer than a full decode, a marker behind them).
+        auto residue = [&](const Stream& s) {
+            const size_t n = avail(s);
+            return n > 0 && n < s.q.size() && n < min_batch && s.first_out;
+        };
+        auto has_work = [&] {
+            for (const auto& s : streams_) {
+                if (!s->q.empty() && (s->q.front().kind != kFrame || ready(*s)))
+                    return true;
+            }
+            return false;
+        };
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
             cv_.wait(lock, [&] { return stop_ || has_work(); });
             if (stop_) {
-                break;
+                throw std::runtime_error("the stream stage stopped");
             }
             // Markers at the front of each queue.
             resets.clear();
@@ -265,7 +267,11 @@ StreamStage::loop() {
             }
             lock.unlock();
             for (int slot : resets) codec_.reset(slot);
-            for (const auto& s : ended) s->sink->ended(nullptr);
+            for (const auto& s : ended) {
+                detail::guarded_call(
+                    "stream stage", "notify stream end", [&] { s->sink->ended(nullptr); });
+            }
+            ended.clear();
             if (!batch.empty()) {
                 out.resize(batch.size() * frames * fs);
                 const auto t0 = std::chrono::steady_clock::now();
@@ -293,7 +299,12 @@ StreamStage::loop() {
         }
     }
     catch (...) {
-        failAll(std::current_exception());
+        const auto error = std::current_exception();
+        failAll(error);
+        for (const auto& s : ended) {
+            detail::guarded_call(
+                "stream stage", "notify stream end", [&] { s->sink->ended(error); });
+        }
     }
 }
 

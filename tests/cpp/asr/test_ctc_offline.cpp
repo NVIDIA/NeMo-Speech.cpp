@@ -214,14 +214,20 @@ main(int argc, char** argv) {
             return 5;
         }
         double feat_max = 0.0;
-        for (size_t i = 0; i < cpu_mel.size(); ++i)
+        for (size_t i = 0; i < cpu_mel.size(); ++i) {
+            if (!std::isfinite(cpu_mel[i]) || !std::isfinite(gpu_mel[i])) {
+                std::fprintf(stderr, "[offline-fe] non-finite feature at index %zu\n", i);
+                return 5;
+            }
             feat_max = std::max(feat_max, static_cast<double>(std::fabs(gpu_mel[i] - cpu_mel[i])));
+        }
+        const std::string resolved_fft = ctc->fe().gpu_fft_mode();
         const size_t edits = edit_distance(cpu_ids, gpu_ids);
         const size_t max_edits = std::max<size_t>(2, cpu_ids.size() / 100);
         std::fprintf(
             stderr, "[offline-fe] gpu_fft=%s: feature max diff %.3g, %zu of %zu tokens differ\n",
-            gpu_fft.c_str(), feat_max, edits, cpu_ids.size());
-        if ((gpu_fft != "dft" && feat_max > 5e-3) || edits > max_edits) {
+            resolved_fft.c_str(), feat_max, edits, cpu_ids.size());
+        if ((resolved_fft != "dft" && feat_max > 5e-3) || edits > max_edits) {
             std::fprintf(stderr, "[offline-fe] CPU/GPU frontend mismatch\n");
             return 5;
         }

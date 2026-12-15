@@ -54,6 +54,7 @@ class MagpieBatchEngine {
         const std::string& run_label = "batch", std::string* error = nullptr);
 
     MagpieBatchStats stats() const;
+    int slotOf(int64_t id) const;
     const MagpieBatchConfig& config() const { return config_; }
     // Whether decode steps run the fused CUDA kernels (else the ggml graphs).
     bool fusedKernels() const;

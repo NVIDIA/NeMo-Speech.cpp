@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "exception_guard.h"
 #include "interfaces.h"
 #include "request_driver.h"
 
@@ -38,31 +39,46 @@ class StaticBatchRunner {
     // Runs every request; ok[i] reports request i.
     std::vector<char> run(const std::vector<RequestPtr>& requests) {
         std::vector<char> ok(requests.size(), 0);
-        const bool pipeline = backend_.prefillsAsync() && slots_ >= 2 * batch_;
+        const bool async = backend_.prefillsAsync();
+        const bool pipeline = async && batch_ <= slots_ / 2;
         const size_t B = static_cast<size_t>(batch_);
         std::vector<Row> cur, next;
-        if (!requests.empty()) {
-            cur = startGroup(requests, 0, std::min(requests.size(), B), 0);
+        try {
+            int bank = 0;
+            for (size_t first = 0; first < requests.size(); first += B) {
+                if (cur.empty()) {
+                    startGroup(cur, requests, first, std::min(requests.size(), first + B), 0);
+                }
+                prefill(cur);
+                const size_t next_first = first + B;
+                if (pipeline && next_first < requests.size()) {
+                    bank = bank == 0 ? batch_ : 0;
+                    startGroup(
+                        next, requests, next_first, std::min(requests.size(), next_first + B),
+                        bank);
+                    prefill(next);  // runs while `cur` decodes
+                }
+                runGroup(cur);
+                for (const Row& r : cur) ok[r.index] = r.ok ? 1 : 0;
+                cur.clear();
+                cur.swap(next);
+            }
         }
-        int bank = 0;
-        for (size_t first = 0; first < requests.size(); first += B) {
-            prefill(cur);
-            const size_t next_first = first + B;
-            if (pipeline && next_first < requests.size()) {
-                bank = bank == 0 ? batch_ : 0;
-                next = startGroup(
-                    requests, next_first, std::min(requests.size(), next_first + B), bank);
-                prefill(next);  // runs while `cur` decodes
+        catch (...) {
+            if (async) {
+                detail::guarded_call(Traits::name(), "drain static prefills", [&] {
+                    std::vector<int> slots;
+                    std::vector<RowOutput> out;
+                    std::vector<char> pre_ok;
+                    do {
+                        backend_.collectPrefills(slots, out, pre_ok, true);
+                    } while (!slots.empty());
+                });
             }
-            runGroup(cur);
-            for (const Row& r : cur) ok[r.index] = r.ok ? 1 : 0;
-            if (pipeline) {
-                cur = std::move(next);
-                next.clear();
-            } else if (next_first < requests.size()) {
-                cur =
-                    startGroup(requests, next_first, std::min(requests.size(), next_first + B), 0);
-            }
+            collected_.clear();
+            abortGroup(cur);
+            abortGroup(next);
+            throw;
         }
         return ok;
     }
@@ -87,10 +103,30 @@ class StaticBatchRunner {
 
     void finish(Row& r, bool ok) {
         if (r.slot >= 0) {
-            backend_.release(r.slot);
+            backend_.release(std::exchange(r.slot, -1));
+        }
+        if (ok) {
+            r.ok = r.request->finish();
+        } else {
+            r.phase = Phase::Done;
+            r.request->abort();
         }
         r.phase = Phase::Done;
-        r.ok = ok ? r.request->finish() : (r.request->abort(), false);
+    }
+
+    void abortGroup(std::vector<Row>& rows) {
+        for (Row& row : rows) {
+            if (row.phase == Phase::Done)
+                continue;
+            if (row.slot >= 0) {
+                detail::guarded_call(Traits::name(), "release static slot", [&] {
+                    backend_.release(std::exchange(row.slot, -1));
+                });
+            }
+            detail::guarded_call(
+                Traits::name(), "abort static request", [&] { row.request->abort(); });
+            row.phase = Phase::Done;
+        }
     }
 
     // Acts on what the row's request needs next (anything but Ready).
@@ -115,25 +151,24 @@ class StaticBatchRunner {
     }
 
     // Rows of requests [first, end) on slots bank, bank + 1, ..., started.
-    std::vector<Row> startGroup(
-        const std::vector<RequestPtr>& requests, size_t first, size_t end, int bank) {
-        std::vector<Row> rows;
+    void startGroup(
+        std::vector<Row>& rows, const std::vector<RequestPtr>& requests, size_t first, size_t end,
+        int bank) {
+        rows.reserve(end - first);
         for (size_t i = first; i < end; ++i) {
             Row r;
             r.request = requests[i];
             r.index = i;
             r.slot = bank + static_cast<int>(i - first);
             rows.push_back(std::move(r));
-        }
-        for (Row& r : rows) {
-            if (!r.request || !r.request->start(r.slot)) {
-                r.phase = Phase::Done;
-                if (r.request)
-                    r.request->abort();
-                r.slot = -1;
+            Row& row = rows.back();
+            if (!row.request || !row.request->start(row.slot)) {
+                row.phase = Phase::Done;
+                row.slot = -1;
+                if (row.request)
+                    row.request->abort();
             }
         }
-        return rows;
     }
 
     // Prefills every row whose segment starts (together when the backend batches prefill; only

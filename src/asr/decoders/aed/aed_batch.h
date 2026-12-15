@@ -10,6 +10,7 @@
 // min(max_seq, encoder frames + max_generation_delta).
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -119,7 +120,8 @@ class AedRequest final : public batching::IRequest<AedTraits> {
         const AedDecodeLimits& limits, const AedTokenizer& tokenizer, bool timestamps,
         const std::vector<int32_t>* forced_targets = nullptr);
 
-    bool start(int) override { return true; }
+    bool start(int) override { return !check_cancelled(); }
+    void set_cancellation_check(std::function<bool()> check) { cancelled_ = std::move(check); }
     bool beginSegment() override;
     Status prepareStep(AedRowInput& row) override;
     Status applyStep(const AedRowOutput& out) override;
@@ -136,6 +138,8 @@ class AedRequest final : public batching::IRequest<AedTraits> {
     AedResult& result() { return result_; }
 
    private:
+    bool check_cancelled();
+    std::function<bool()> cancelled_;
     const float* audio_;
     std::vector<AedSegment> segments_;
     std::vector<int32_t> prompt_;

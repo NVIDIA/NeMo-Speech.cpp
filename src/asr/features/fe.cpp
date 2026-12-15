@@ -18,6 +18,10 @@
 #include "nvtx_utils.h"
 #include "runtime.h"
 
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+#include <ggml-cuda.h>
+#endif
+
 // NeMo's per_feature normalization matches this formula:
 //   mean_i = mean over time of mel_i
 //   var_i  = var  over time of mel_i
@@ -157,8 +161,11 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
         mode = GpuFft::Dft;
     else
         throw std::invalid_argument("gpu_fft must be radix2, bluestein or dft (got '" + fft + "')");
-#ifndef NEMO_SPEECH_CUDA_FAST_PATHS
-    if (mode != GpuFft::Dft) {
+    bool can_use_stft = false;
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+    can_use_stft = ggml_backend_is_cuda(bm->gpu_backend_handle());
+#endif
+    if (mode != GpuFft::Dft && !can_use_stft) {
         // The STFT op exists only in CUDA builds with the patched ggml.
         static std::once_flag once;
         std::call_once(once, [&] {
@@ -167,7 +174,6 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
         });
         mode = GpuFft::Dft;
     }
-#endif
     return mode;
 }
 
@@ -207,6 +213,20 @@ class FeModule : public ggml_runtime::Module {
         mel_basis_ = mel_basis;  // (n_mels, n_bins) row-major
     }
     ~FeModule() override = default;
+
+    const char* fft_mode() const {
+        switch (fft_) {
+            case GpuFft::Radix2:
+                return "radix2";
+            case GpuFft::Bluestein:
+                return "bluestein";
+            case GpuFft::Dft:
+                return "dft";
+            case GpuFft::None:
+                return "cpu";
+        }
+        return "cpu";
+    }
 
     void define_tensors(ggml_runtime::Session* session) override {
         auto* tc = session->model_tensor_container.get();
@@ -405,17 +425,25 @@ MelSpectrogramExtractor::MelSpectrogramExtractor(
     : cfg_(cfg), bm_(bm) {
     if (cfg_.fmax <= 0.0f)
         cfg_.fmax = 0.5f * cfg_.sample_rate;
+    if (cfg_.n_fft < 2) {
+        throw std::invalid_argument("n_fft must be at least two");
+    }
     int v = cfg_.n_fft;
     while (v > 1) {
         if (v & 1)
             throw std::runtime_error("n_fft must be power of 2 for this FE");
         v >>= 1;
     }
+    const GpuFft fft = resolve_gpu_fft(bm_);
+    if ((fft == GpuFft::Bluestein && cfg_.n_fft > 2048) ||
+        (fft == GpuFft::Radix2 && cfg_.n_fft > 4096)) {
+        throw std::invalid_argument(
+            "GPU FFT supports up to 2048 points for bluestein or 4096 for radix2. "
+            "Select gpu_fft=dft or fe_backend=cpu for larger sizes.");
+    }
     init_window();
     init_mel_basis();
     init_cpu_tables();
-
-    const GpuFft fft = resolve_gpu_fft(bm_);
     if (fft != GpuFft::None) {
         module_ = std::make_unique<FeModule>(cfg_, window_, mel_basis_, fft);
         session_ =
@@ -809,7 +837,7 @@ MelSpectrogramExtractor::compute_padded_batch(
     if (!session_ || items.empty())
         return false;
     const int n_audio_padded = static_cast<int>(n_pad) + 1;
-    const int n_frames = frames_for(n_pad);
+    const int n_frames = padded_frame_count(n_pad, true, true);
     const size_t input_item = static_cast<size_t>(n_audio_padded);
     const size_t B = items.size();
     const int n_mels = cfg_.n_mels;
@@ -916,6 +944,25 @@ MelSpectrogramExtractor::compute_gpu_via_session(
     n_frames = results.front().n_frames;
 }
 
+const char*
+MelSpectrogramExtractor::gpu_fft_mode() const {
+    return module_ ? module_->fft_mode() : "cpu";
+}
+
+int
+MelSpectrogramExtractor::padded_frame_count(
+    size_t samples, bool reflect_left, bool extra_zero) const {
+    const int64_t available = static_cast<int64_t>(samples) +
+                              (reflect_left ? 2 : 1) * (cfg_.n_fft / 2) + extra_zero - cfg_.n_fft;
+    return available < 0 ? 0 : static_cast<int>(available / hop_length() + 1);
+}
+
+int
+MelSpectrogramExtractor::frames_for(size_t samples) const {
+    const bool reflect = cfg_.stft_pad_reflect && samples > static_cast<size_t>(cfg_.n_fft / 2);
+    return padded_frame_count(samples, true, uses_gpu() && !reflect);
+}
+
 std::vector<MelSpectrogramExtractor::BatchResult>
 MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>&& requests) const {
     if (requests.empty())
@@ -932,8 +979,7 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
     const int n_audio_padded = reflect_pad    ? (int)n_samples + n_fft_
                                : reflect_left ? (int)n_samples + 1
                                               : (int)n_samples + n_fft_ / 2 + 1;
-    const int p0 = reflect_left && !reflect_pad ? n_fft_ / 2 : 0;
-    const int n_frames = (n_audio_padded + 2 * p0 - n_fft_) / hop + 1;
+    const int n_frames = padded_frame_count(n_samples, reflect_left, !reflect_pad);
     std::vector<BatchResult> results(requests.size());
     if (n_frames <= 0) {
         return results;

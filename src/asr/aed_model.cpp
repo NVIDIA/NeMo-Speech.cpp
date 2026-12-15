@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "aed_runner.h"
@@ -26,6 +27,9 @@ mel_frames(const MelSpecConfig& fe, size_t n_samples) {
 
 AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingConfig& batching)
     : AsrModel(bm, std::move(c), batching), batching_(batching) {
+#if !defined(NEMO_SPEECH_GGML_PATCHED)
+    throw std::runtime_error("Canary requires a build with NEMO_SPEECH_GGML_PATCHED=ON");
+#endif
     cfg_ = load_aed_config(*loader());
     tokenizer_ = AedTokenizer(vocab_, cfg_.tok_langs, cfg_.tok_offsets);
     if (tokenizer_.size() != cfg_.vocab_size) {
@@ -51,7 +55,11 @@ AedModel::AedModel(ggml_runtime::BackendManager& bm, Common&& c, const BatchingC
     const int ahead =
         rows > 1 ? (batching.aed.encode_ahead_slots < 0 ? rows : batching.aed.encode_ahead_slots)
                  : 0;
-    build_network(rows + ahead, rows, kMaxSegmentSeconds);
+    const int64_t slots = static_cast<int64_t>(rows) + ahead;
+    if (slots >= std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("Canary decode and encode-ahead slots exceed the slot limit");
+    }
+    build_network(static_cast<int>(slots), rows, kMaxSegmentSeconds);
 
     // Encoder passes are efficient only on many segments. Without encode-ahead, freed slots gather
     // (up to 8 decode steps, or until a quarter of the rows wait) into one prefill. With it, the
@@ -144,7 +152,7 @@ AedModel::make_request(
             audio, segment(audio, n_samples), std::move(prompt), limits_, tokenizer_,
             task.timestamps);
     }
-    catch (const std::exception& e) {
+    catch (const std::invalid_argument& e) {
         if (error)
             *error = e.what();
         return nullptr;
@@ -153,7 +161,7 @@ AedModel::make_request(
 
 void
 AedModel::ensure_no_engine(const char* what) const {
-    if (engine_) {
+    if (engine_running()) {
         throw std::logic_error(
             std::string(what) + " cannot run while the Canary batching engine runs");
     }
@@ -175,8 +183,8 @@ AedModel::transcribe(const float* audio, size_t n_samples, const AedTask& task) 
 std::vector<AedResult>
 AedModel::transcribe_static(
     const std::vector<std::shared_ptr<AedRequest>>& requests, int batch, double* decode_seconds) {
-    ensure_no_engine("static batching");
     std::lock_guard<std::mutex> lock(run_mu_);
+    ensure_no_engine("static batching");
     batch = std::max(1, std::min(batch, net_->decodeSeats()));
     // Longest first, so each batch holds segments of similar length: less encoder padding and
     // fewer steps spent waiting on one long row. Results keep the callers' order.
@@ -226,8 +234,8 @@ AedModel::build_network(int slots, int decode_seats, double memory_seconds) {
 
 void
 AedModel::set_memory_seconds(double seconds) {
-    ensure_no_engine("resizing the encoder memory");
     std::lock_guard<std::mutex> lock(run_mu_);
+    ensure_no_engine("resizing the encoder memory");
     build_network(net_->slots(), net_->decodeSeats(), std::max(seconds, kMaxSegmentSeconds));
 }
 
@@ -235,6 +243,9 @@ AedResult
 AedModel::teacher_forced(
     const float* audio, size_t n_samples, const std::vector<int32_t>& prompt,
     const std::vector<int32_t>& targets) {
+    if (targets.empty()) {
+        throw std::invalid_argument("Canary teacher forcing requires at least one target");
+    }
     auto request = std::make_shared<AedRequest>(
         audio, std::vector<AedSegment>{{0, n_samples}}, prompt, limits_, tokenizer_, false,
         &targets);
@@ -244,6 +255,7 @@ AedModel::teacher_forced(
 
 void
 AedModel::set_engine_config(const batching::SchedulerConfig& config) {
+    std::lock_guard<std::mutex> run_lock(run_mu_);
     std::lock_guard<std::mutex> lock(engine_mu_);
     if (engine_) {
         throw std::logic_error("the Canary batching engine already runs");
@@ -256,9 +268,9 @@ AedModel::set_engine_config(const batching::SchedulerConfig& config) {
 
 AedScheduler&
 AedModel::engine() {
+    std::lock_guard<std::mutex> run_lock(run_mu_);
     std::lock_guard<std::mutex> lock(engine_mu_);
     if (!engine_) {
-        std::lock_guard<std::mutex> run_lock(run_mu_);
         auto engine = std::make_unique<AedScheduler>(*backend_, engine_cfg_);
         engine->start();
         engine_ = std::move(engine);
@@ -266,8 +278,21 @@ AedModel::engine() {
     return *engine_;
 }
 
+bool
+AedModel::engine_running() const {
+    std::lock_guard<std::mutex> lock(engine_mu_);
+    return static_cast<bool>(engine_);
+}
+
+batching::SchedulerConfig
+AedModel::engine_config() const {
+    std::lock_guard<std::mutex> lock(engine_mu_);
+    return engine_cfg_;
+}
+
 batching::Stats
 AedModel::engine_stats() const {
+    std::lock_guard<std::mutex> lock(engine_mu_);
     return engine_ ? engine_->stats() : batching::Stats{};
 }
 
@@ -286,40 +311,80 @@ AedModel::translates(const std::string& source, const std::string& target) const
 }
 
 bool
-AedModel::decode_batch_stats(uint64_t& steps, uint64_t& rows, int& max_active) const {
+AedModel::decode_batch_stats(
+    uint64_t& steps, uint64_t& rows, int& max_batch, uint64_t* singletons,
+    bool reset_decode_peak) const {
+    std::lock_guard<std::mutex> lock(engine_mu_);
     if (!engine_)
         return false;
-    const batching::Stats st = engine_->stats();
+    const batching::Stats st = engine_->stats(reset_decode_peak);
     steps = st.decode_steps;
     rows = st.decode_rows;
-    max_active = st.max_active;
+    max_batch = st.max_decode_rows;
+    if (singletons)
+        *singletons = st.singleton_steps;
     return true;
 }
 
 AedResult
-AedModel::recognize(const float* audio, size_t n_samples, const AedTask& task) {
-    if (!(batching_.enabled && net_->decodeSeats() > 1)) {
-        return transcribe(audio, n_samples, task);
+AedModel::recognize(
+    const float* audio, size_t n_samples, const AedTask& task,
+    const std::function<bool()>& cancelled) {
+    if (cancelled && cancelled()) {
+        throw Cancelled("Canary request cancelled");
     }
     std::string error;
     auto request = make_request(audio, n_samples, task, &error);
-    AedResult failed;
     if (!request) {
-        failed.error = error;
-        return failed;
+        throw std::invalid_argument(error);
     }
-    AedScheduler& sched = engine();
-    const bool ok = batching::submit_and_wait([&](std::function<void(bool)> done) {
-        batching::SubmitRejection rejection = batching::SubmitRejection::InvalidRequest;
-        const int64_t id = sched.submit(request, std::move(done), &rejection);
-        if (id < 0) {
-            if (rejection == batching::SubmitRejection::QueueFull)
-                throw ResourceExhausted("Canary batching queue is full");
-            if (rejection == batching::SubmitRejection::Stopped)
-                throw Unavailable("Canary batching engine is shutting down");
+    bool batched;
+    {
+        std::lock_guard<std::mutex> lock(run_mu_);
+        batched = batching_.enabled && net_->decodeSeats() > 1;
+    }
+    if (!batched) {
+        request->set_cancellation_check(cancelled);
+        transcribe_static({request}, 1);
+        if (request->result().cancelled) {
+            throw Cancelled("Canary request cancelled");
         }
-        return id;
-    });
+        return request->result();
+    }
+
+    AedScheduler& sched = engine();
+    using batching::CompletionStatus;
+    CompletionStatus status = CompletionStatus::Failed;
+    std::function<void(int64_t)> poll;
+    if (cancelled) {
+        poll = [&](int64_t id) {
+            if (cancelled()) {
+                sched.cancel(id);
+            }
+        };
+    }
+    const bool ok = batching::submit_and_wait(
+        [&](std::function<void(bool)> done) {
+            batching::SubmitRejection rejection = batching::SubmitRejection::InvalidRequest;
+            const int64_t id = sched.submitWithStatus(
+                request,
+                [&, done = std::move(done)](CompletionStatus reason) {
+                    status = reason;
+                    done(reason == CompletionStatus::Succeeded);
+                },
+                &rejection);
+            if (id < 0) {
+                if (rejection == batching::SubmitRejection::QueueFull)
+                    throw ResourceExhausted("Canary batching queue is full");
+                if (rejection == batching::SubmitRejection::Stopped)
+                    throw Unavailable("Canary batching engine is shutting down");
+            }
+            return id;
+        },
+        {}, poll);
+    if (status == CompletionStatus::Cancelled) {
+        throw Cancelled("Canary request cancelled");
+    }
     if (!ok)
         throw std::runtime_error("Canary batching engine failed the request");
     return request->result();
@@ -332,8 +397,8 @@ AedModel::mel(const float* audio, size_t n_samples, std::vector<float>& features
 
 void
 AedModel::encode(const float* audio, size_t n_samples, std::vector<float>& enc, int& n_enc) {
-    ensure_no_engine("diagnostic encoding");
     std::lock_guard<std::mutex> lock(run_mu_);
+    ensure_no_engine("diagnostic encoding");
     std::vector<float> feats;
     int n_frames = 0;
     offline_fe_->compute(audio, n_samples, feats, n_frames);
@@ -343,8 +408,8 @@ AedModel::encode(const float* audio, size_t n_samples, std::vector<float>& enc, 
 void
 AedModel::encode_batch(
     const std::vector<std::vector<float>>& audios, std::vector<std::vector<float>>& enc) {
-    ensure_no_engine("diagnostic encoding");
     std::lock_guard<std::mutex> lock(run_mu_);
+    ensure_no_engine("diagnostic encoding");
     std::vector<std::vector<float>> feats(audios.size());
     std::vector<int> frames(audios.size());
     std::vector<const float*> ptrs;

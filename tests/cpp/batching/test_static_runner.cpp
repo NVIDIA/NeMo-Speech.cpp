@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -70,16 +71,20 @@ class Backend final : public batching::IBackend<Traits> {
         slots.clear();
         out.clear();
         ok.clear();
-        for (const auto& [slot, step] : in_flight) {
+        const size_t count = std::min(in_flight.size(), collect_limit);
+        for (size_t i = 0; i < count; ++i) {
+            const auto [slot, step] = in_flight[i];
             slots.push_back(slot);
             out.push_back(RowOut{step});
             ok.push_back(1);
         }
-        in_flight.clear();
+        in_flight.erase(in_flight.begin(), in_flight.begin() + static_cast<std::ptrdiff_t>(count));
     }
     bool decode(
         const std::vector<int>& slots, const std::vector<const RowIn*>& rows,
         std::vector<RowOut>& out) override {
+        if (throw_decode)
+            throw std::runtime_error("decode failed");
         decode_sizes.push_back(static_cast<int>(slots.size()));
         if (events.empty() || events.back()[0] != 'D' || events.back() != "D" + join(slots))
             events.push_back("D" + join(slots));
@@ -100,6 +105,8 @@ class Backend final : public batching::IBackend<Traits> {
 
     bool prefill_steps = true;
     bool async = false;
+    bool throw_decode = false;
+    size_t collect_limit = static_cast<size_t>(-1);
     bool fail_prefill_once = false, duplicate = false;
     std::vector<int> prefill_sizes, decode_sizes, prefill_slots, released;
     std::vector<std::pair<int, int>> in_flight;  // asynchronous prefills: (slot, step)
@@ -258,6 +265,28 @@ main() {
             for (const auto& e : backend.events) std::fprintf(stderr, "  %s\n", e.c_str());
         }
         expect(backend.in_flight.empty(), "every prefill collected");
+    }
+    {
+        Backend backend;
+        backend.async = true;
+        backend.throw_decode = true;
+        backend.collect_limit = 1;
+        batching::StaticBatchRunner<Traits> runner(backend, 1, 2);
+        auto first = std::make_shared<Request>(std::vector<int>{3});
+        auto second = std::make_shared<Request>(std::vector<int>{3});
+        bool threw = false;
+        try {
+            runner.run({first, second});
+        }
+        catch (const std::runtime_error&) {
+            threw = true;
+        }
+        expect(
+            threw && backend.prefill_sizes.size() == 2, "decode failed with two prefills started");
+        expect(backend.in_flight.empty(), "exception retires the next group's prefill");
+        expect(
+            backend.released.size() == 2 && first->aborted && second->aborted,
+            "exception releases and aborts both groups");
     }
     if (failures) {
         std::fprintf(stderr, "%d static runner check(s) failed\n", failures);

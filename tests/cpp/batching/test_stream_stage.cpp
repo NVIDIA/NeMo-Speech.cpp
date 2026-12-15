@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,6 +37,8 @@ class EchoCodec final : public batching::ICodecBackend {
     int frameSamples() const override { return 1; }
     int maxFrames() const override { return 4; }
     void reset(int slot) override {
+        if (throw_reset)
+            throw std::runtime_error("reset failed");
         std::lock_guard<std::mutex> lock(mu);
         log[slot].push_back(-1);  // marker
     }
@@ -49,6 +52,7 @@ class EchoCodec final : public batching::ICodecBackend {
             }
         }
     }
+    bool throw_reset = false;
     std::mutex mu;
     std::map<int, std::vector<int>> log, calls;
 };
@@ -66,16 +70,21 @@ class Sink final : public batching::StreamSink {
         std::lock_guard<std::mutex> lock(mu);
         done = true;
         error = e != nullptr;
+        end_thread = std::this_thread::get_id();
         cv.notify_all();
+        if (throw_ended)
+            throw std::runtime_error("sink failed");
     }
-    void wait() {
+    bool wait() {
         std::unique_lock<std::mutex> lock(mu);
-        cv.wait_for(lock, std::chrono::seconds(10), [&] { return done; });
+        return cv.wait_for(lock, std::chrono::seconds(10), [&] { return done; });
     }
     std::mutex mu;
     std::condition_variable cv;
     std::vector<int> got;
     bool done = false, late = false, error = false;
+    bool throw_ended = false;
+    std::thread::id end_thread;
 };
 
 }  // namespace
@@ -89,8 +98,8 @@ main() {
     cfg.ramp_frames = 2;
     cfg.pad_residues = true;
     {
-        batching::StreamStage stage(codec, cfg);
         Sink a, b, c;
+        batching::StreamStage stage(codec, cfg);
         auto sa = stage.open(0, &a);
         auto sb = stage.open(1, &b);
         auto sc = stage.open(2, &c);
@@ -118,9 +127,10 @@ main() {
         stage.close(*sa);
         stage.close(*sb);
         stage.close(*sc, true);
-        a.wait();
-        b.wait();
-        c.wait();
+        if (!a.wait() || !b.wait() || !c.wait()) {
+            std::fprintf(stderr, "FAIL: timed out waiting for a stream to finish\n");
+            return 1;
+        }
         std::vector<int> want_a = {0, 1, 2, 3, 4, 5, 6, 100, 101, 102}, want_b;
         for (int i = 0; i < 10; ++i) want_b.push_back(i);
         expect(a.done && b.done && c.done && !a.error, "every stream ends");
@@ -131,12 +141,40 @@ main() {
         expect(
             !codec.calls[0].empty() && codec.calls[0][0] == 1, "first decode: first_frames frames");
         const std::vector<int>& la = codec.log[0];
-        const auto second = std::find(la.begin() + 1, la.end(), -1);
+        const auto second = la.empty() ? la.end() : std::find(la.begin() + 1, la.end(), -1);
         expect(
-            !la.empty() && la[0] == -1 && second != la.end() && *(second + 1) == 100,
+            !la.empty() && la[0] == -1 && second != la.end() && second + 1 != la.end() &&
+                *(second + 1) == 100,
             "codec state reset before each segment's frames");
         for (const auto& [slot, sizes] : codec.calls)
             for (int f : sizes) expect(f == 1 || f == 2 || f == 4, "power-of-two decodes");
+    }
+    {
+        EchoCodec broken;
+        broken.throw_reset = true;
+        Sink a, b, closed;
+        a.throw_ended = true;
+        batching::StreamStage stage(broken, cfg);
+        auto sa = stage.open(0, &a);
+        auto sb = stage.open(1, &b);
+        auto sc = stage.open(2, &closed);
+        stage.beginSegment(*sc);
+        stage.close(*sc);
+        if (!a.wait() || !b.wait() || !closed.wait()) {
+            std::fprintf(stderr, "FAIL: reset failure did not notify every sink\n");
+            return 1;
+        }
+        expect(a.error && b.error && closed.error, "even detached streams get the reset error");
+    }
+    {
+        Sink sink;
+        {
+            batching::StreamStage stage(codec, cfg);
+            auto stream = stage.open(0, &sink);
+        }
+        expect(
+            sink.done && sink.error && sink.end_thread != std::this_thread::get_id(),
+            "shutdown reports terminal failure on the stage thread");
     }
     if (failures) {
         std::fprintf(stderr, "%d stream stage check(s) failed\n", failures);

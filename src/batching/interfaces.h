@@ -160,6 +160,8 @@ struct Stats {
     uint64_t cancelled = 0;
     uint64_t rejected = 0;
     uint64_t decode_steps = 0;
+    uint64_t singleton_steps = 0;
+    int max_decode_rows = 0;   // since the last reset of the decode peak
     uint64_t decode_rows = 0;  // sum of rows over decode steps (mean batch = rows / steps)
     uint64_t prefills = 0;
     double prefill_ms = 0.0;  // runner time spent prefilling (starting async prefills included)

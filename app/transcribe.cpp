@@ -835,7 +835,7 @@ command_transcribe(int argc, char** argv) {
         if (!options.translate_to.empty() && !options.speech_llm_translates &&
             recognizer->translates_natively(options.language, options.translate_to)) {
 #if defined(NEMO_SPEECH_CLI_NMT)
-            asr_translates = options.nmt_model.empty();
+            asr_translates = options.nmt_model.empty() && options.nmt.model.path.empty();
 #else
             asr_translates = true;
 #endif

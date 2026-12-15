@@ -76,6 +76,9 @@ nemo-speech pull parakeet-ctc
 
 ## Canary (1B and 1B-flash, attention encoder-decoder, ASR + translation)
 
+Canary requires a build with `NEMO_SPEECH_GGML_PATCHED=ON`. The unpatched
+Metal and Vulkan presets do not include the operators used by its decoder.
+
 A FastConformer encoder with a Transformer decoder that generates text token by
 token from a task prompt: speech recognition in English, German, Spanish and
 French with or without punctuation and capitalization, and speech translation

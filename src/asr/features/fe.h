@@ -125,11 +125,8 @@ class MelSpectrogramExtractor {
         float* mean, float* var) const;
 
     // Frames compute() returns for n_samples (reflect_left = true).
-    int frames_for(size_t n_samples) const {
-        return (static_cast<int>(n_samples) + 1 + 2 * (cfg_.n_fft / 2) - cfg_.n_fft) /
-                   hop_length() +
-               1;
-    }
+    int frames_for(size_t n_samples) const;
+    const char* gpu_fft_mode() const;
 
     // Override the generated filterbank with the model's training-time basis.
     // `fb` is row-major (n_mels, n_fft / 2 + 1).
@@ -171,6 +168,7 @@ class MelSpectrogramExtractor {
     std::vector<double> fft_tw_re_d_, fft_tw_im_d_;  // exact twiddles (fft_double)
     std::vector<int> mel_kbeg_, mel_kend_;           // nonzero span of each mel row
 
+    int padded_frame_count(size_t samples, bool reflect_left, bool extra_zero) const;
     void init_window();
     void init_mel_basis();
     void init_cpu_tables();
