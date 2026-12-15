@@ -216,31 +216,37 @@ check_gpu_batch_parity(const MelSpecConfig& cfg) {
         int frames = 0;
     };
     constexpr int B = 4;
-    std::atomic<int> ready{0};
-    std::atomic<bool> go{false};
-    std::vector<std::future<BatchOut>> calls;
-    calls.reserve(B);
-    for (int i = 0; i < B; ++i) {
-        calls.push_back(std::async(std::launch::async, [&] {
-            ready.fetch_add(1);
-            while (!go.load()) std::this_thread::yield();
-            BatchOut out;
-            fe.compute(
-                audio.data(), audio.size(), out.features, out.frames,
-                /*reflect_left=*/true, /*normalize=*/false);
-            return out;
-        }));
-    }
-    while (ready.load() != B) std::this_thread::yield();
-    go.store(true);
-
+    constexpr int kMaxAttempts = 5;
     float max_batch_diff = 0.0f;
-    for (auto& call : calls) {
-        const auto got = call.get();
-        if (got.frames != ref_frames || got.features.size() != ref_b1.size()) {
-            throw std::runtime_error("mel features: GPU batch shape mismatch");
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::future<BatchOut>> calls;
+        calls.reserve(B);
+        for (int i = 0; i < B; ++i) {
+            calls.push_back(std::async(std::launch::async, [&] {
+                ready.fetch_add(1);
+                while (!go.load()) std::this_thread::yield();
+                BatchOut out;
+                fe.compute(
+                    audio.data(), audio.size(), out.features, out.frames,
+                    /*reflect_left=*/true, /*normalize=*/false);
+                return out;
+            }));
         }
-        max_batch_diff = std::max(max_batch_diff, finite_max_abs_diff(got.features, ref_b1));
+        while (ready.load() != B) std::this_thread::yield();
+        go.store(true);
+
+        for (auto& call : calls) {
+            const auto got = call.get();
+            if (got.frames != ref_frames || got.features.size() != ref_b1.size()) {
+                throw std::runtime_error("mel features: GPU batch shape mismatch");
+            }
+            max_batch_diff = std::max(max_batch_diff, finite_max_abs_diff(got.features, ref_b1));
+        }
+        if (fe.batch_metrics().max_observed_batch >= B) {
+            break;
+        }
     }
     const auto metrics = fe.batch_metrics();
     const float ref_diff =
