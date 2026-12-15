@@ -1039,6 +1039,30 @@ linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b) {
     return y;
 }
 
+ggml_tensor*
+batch_mul_mat(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x) {
+    ggml_tensor* y = ggml_mul_mat(ctx, w, x);
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+    ggml_mul_mat_set_hint(y, GGML_HINT_KEEP_BATCH_DIMENSIONS);
+#endif
+    return y;
+}
+
+ggml_tensor*
+batch_linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b) {
+    // Use fixed-width products in the outer batch dimension. Both columns
+    // share the weight load, and extra lanes leave the matrix shape unchanged.
+    constexpr int64_t columns = 2;
+    const int64_t lanes = x->ne[1];
+    const int padding = (columns - lanes % columns) % columns;
+    ggml_tensor* input = padding ? ggml_pad(ctx, x, 0, padding, 0, 0) : x;
+    ggml_tensor* batched =
+        ggml_reshape_3d(ctx, input, x->ne[0], columns, (lanes + padding) / columns);
+    ggml_tensor* y = batch_mul_mat(ctx, w, batched);
+    y = ggml_view_2d(ctx, y, y->ne[0], lanes, y->nb[1], 0);
+    return b ? ggml_add(ctx, y, b) : y;
+}
+
 static ggml_tensor*
 causal_shift(ggml_context* ctx, ggml_tensor* x, int shift) {
     if (shift == 0) {

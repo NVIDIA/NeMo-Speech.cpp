@@ -125,7 +125,7 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
             const magpietts_layer& layer = tr.layers[il];
             ggml_tensor* residual = x;
             ggml_tensor* cur = layer_norm(ctx, x, layer.norm_self);
-            ggml_tensor* qkv = linear(ctx, layer.self_qkv, cur);  // [3E, L]
+            ggml_tensor* qkv = batch_linear(ctx, layer.self_qkv, cur);  // [3E, L]
             const size_t element = ggml_element_size(qkv);
             auto split_heads = [&](size_t offset) {
                 return ggml_view_4d(
@@ -149,7 +149,7 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
             throw std::runtime_error("the batched Magpie decoder requires patched ggml");
 #endif
             ggml_tensor* merged = ggml_reshape_2d(ctx, ggml_permute(ctx, heads, 0, 2, 1, 3), E, L);
-            x = ggml_add(ctx, residual, linear(ctx, layer.self_o, merged));
+            x = ggml_add(ctx, residual, batch_linear(ctx, layer.self_o, merged));
 
             if (tr.has_cross && layer.has_cross) {
                 // Text cross-attention for the conditional half only.
@@ -158,7 +158,7 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
                     cfg ? ggml_view_2d(ctx, x, E, B, x->nb[1], static_cast<size_t>(B) * x->nb[1])
                         : nullptr;
                 ggml_tensor* query =
-                    linear(ctx, layer.cross_q, layer_norm(ctx, cond, layer.norm_xattn_query));
+                    batch_linear(ctx, layer.cross_q, layer_norm(ctx, cond, layer.norm_xattn_query));
                 ggml_tensor* qh = ggml_permute(
                     ctx, ggml_reshape_4d(ctx, query, cd_head, c_heads, 1, B), 0, 2, 1, 3);
                 auto gather = [&](ggml_tensor* arena_plane) {  // [CD*TC, B]
@@ -168,8 +168,8 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
                 };
                 ggml_tensor* kh = ggml_permute(
                     ctx, ggml_reshape_4d(ctx, gather(cross_k), cd_head, c_heads, TC, B), 0, 2, 1,
-                    3);                                           // [d, TC, H, B]
-                ggml_tensor* scores = ggml_mul_mat(ctx, kh, qh);  // [TC, 1, H, B]
+                    3);                                            // [d, TC, H, B]
+                ggml_tensor* scores = batch_mul_mat(ctx, kh, qh);  // [TC, 1, H, B]
                 const bool apply_prior =
                     tr.apply_attention_prior && layer_selected(tr.apply_prior_to_layers, il);
                 ggml_tensor* probs = ggml_soft_max_ext(
@@ -190,19 +190,19 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
                 ggml_tensor* vt = ggml_cont(
                     ctx, ggml_permute(
                              ctx, ggml_reshape_4d(ctx, gather(cross_v), cd_head, c_heads, TC, B), 1,
-                             2, 0, 3));                                 // [TC, d, H, B]
-                ggml_tensor* ctx_heads = ggml_mul_mat(ctx, vt, probs);  // [d, 1, H, B]
+                             2, 0, 3));                                  // [TC, d, H, B]
+                ggml_tensor* ctx_heads = batch_mul_mat(ctx, vt, probs);  // [d, 1, H, B]
                 ggml_tensor* attended =
                     ggml_cont_2d(ctx, ggml_permute(ctx, ctx_heads, 0, 2, 1, 3), cross_dim, B);
-                cond = ggml_add(ctx, cond, linear(ctx, layer.cross_o, attended));
+                cond = ggml_add(ctx, cond, batch_linear(ctx, layer.cross_o, attended));
                 x = uncond ? ggml_concat(ctx, cond, uncond, 1) : cond;
             }
 
             residual = x;
             cur = layer_norm(ctx, x, layer.norm_ff);
-            cur = causal_conv1d(ctx, cur, layer.ff_proj);
+            cur = batch_linear(ctx, layer.ff_proj.front(), cur);
             cur = ggml_gelu(ctx, cur);
-            cur = causal_conv1d(ctx, cur, layer.ff_out);
+            cur = batch_linear(ctx, layer.ff_out.front(), cur);
             x = ggml_add(ctx, residual, cur);
         }
         if (tr.norm_out) {

@@ -174,7 +174,7 @@ MagpieBatchLocalTransformer::buildBucket(int bucket, Bucket& b) {
             x = use_cfg_ ? ggml_concat(ctx, emb, emb, 1) : emb;
         }
         if (model_.lt_in_w) {
-            x = linear(ctx, model_.lt_in_w, x, model_.lt_in_b);
+            x = batch_linear(ctx, model_.lt_in_w, x, model_.lt_in_b);
         }
         ggml_tensor* pos = ggml_view_2d(
             ctx, tr.pos_emb, n, 1, tr.pos_emb->nb[1], static_cast<size_t>(c) * tr.pos_emb->nb[1]);
@@ -183,7 +183,8 @@ MagpieBatchLocalTransformer::buildBucket(int bucket, Bucket& b) {
             const magpietts_layer& layer = tr.layers[il];
             ggml_tensor* residual = x;
             ggml_tensor* cur = layer_norm(ctx, x, layer.norm_self);
-            ggml_tensor* qkv = ggml_reshape_3d(ctx, linear(ctx, layer.self_qkv, cur), 3 * n, 1, L);
+            ggml_tensor* qkv =
+                ggml_reshape_3d(ctx, batch_linear(ctx, layer.self_qkv, cur), 3 * n, 1, L);
             const size_t element = ggml_element_size(qkv);
             auto split_heads = [&](size_t offset) {
                 return ggml_view_4d(
@@ -202,18 +203,18 @@ MagpieBatchLocalTransformer::buildBucket(int bucket, Bucket& b) {
             throw std::runtime_error("the batched local transformer requires patched ggml");
 #endif
             ggml_tensor* merged = ggml_reshape_2d(ctx, ggml_permute(ctx, heads, 0, 2, 1, 3), n, L);
-            x = ggml_add(ctx, residual, linear(ctx, layer.self_o, merged));
+            x = ggml_add(ctx, residual, batch_linear(ctx, layer.self_o, merged));
             residual = x;
             cur = layer_norm(ctx, x, layer.norm_ff);
-            cur = causal_conv1d(ctx, cur, layer.ff_proj);
+            cur = batch_linear(ctx, layer.ff_proj.front(), cur);
             cur = ggml_gelu(ctx, cur);
-            cur = causal_conv1d(ctx, cur, layer.ff_out);
+            cur = batch_linear(ctx, layer.ff_out.front(), cur);
             x = ggml_add(ctx, residual, cur);
         }
         if (tr.norm_out) {
             x = layer_norm(ctx, x, tr.norm_out);
         }
-        ggml_tensor* logits = linear(
+        ggml_tensor* logits = batch_linear(
             ctx, model_.lt_out_w[static_cast<size_t>(c)], x,
             c < static_cast<int>(model_.lt_out_b.size()) ? model_.lt_out_b[static_cast<size_t>(c)]
                                                          : nullptr);

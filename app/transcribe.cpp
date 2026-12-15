@@ -842,10 +842,14 @@ command_transcribe(int argc, char** argv) {
         }
         if (asr_translates)
             options.request.target_language = options.translate_to;
-        if (!asr_translates && recognizer->supports_native_translation() &&
-            options.nmt_model.empty() && options.nmt.model.path.empty()) {
+        // Without an NMT model to fall back to, the ASR model must support the language pair.
+        bool check_native_pair = !asr_translates && recognizer->supports_native_translation();
+#if defined(NEMO_SPEECH_CLI_NMT)
+        check_native_pair =
+            check_native_pair && options.nmt_model.empty() && options.nmt.model.path.empty();
+#endif
+        if (check_native_pair)
             recognizer->validate_request_languages(options.language, options.translate_to);
-        }
 #if !defined(NEMO_SPEECH_CLI_NMT)
         if (!options.translate_to.empty() && !options.speech_llm_translates && !asr_translates)
             throw std::invalid_argument(

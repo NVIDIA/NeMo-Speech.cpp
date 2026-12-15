@@ -1,0 +1,79 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cuda: keep mul-mat batch dimensions
+
+Keep MagpieTTS's fixed-width products independent in cuBLAS, even with one matrix in the batch. Skip the thin GEMV specialization for these products because it only accepts a single matrix.
+
+Upstream: candidate (add a backend test that compares tagged products across batch sizes).
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 6547cb6295159d4be841bf78a3d5508a889acbe9..8569e5a12af177d33d393813347bb83bd87e5aec 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -452,8 +452,9 @@ extern "C" {
+ 
+     // op hint
+     enum ggml_op_hint {
+-        GGML_HINT_NONE             = 0,
+-        GGML_HINT_SRC0_IS_HADAMARD = 1,
++        GGML_HINT_NONE                  = 0,
++        GGML_HINT_SRC0_IS_HADAMARD      = 1,
++        GGML_HINT_KEEP_BATCH_DIMENSIONS = 2,
+     };
+ 
+     // model file types
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 829f0125528c058026ae87204fc5ea2b44f45e01..e8a64fe622048f86f22e5f916e46df96e5629627 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1611,20 +1611,21 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     const int64_t r2 = ne12/ne02;
+     const int64_t r3 = ne13/ne03;
+ 
++    const bool keep_batch = ggml_get_op_params_i32(dst, 1) == GGML_HINT_KEEP_BATCH_DIMENSIONS;
+     const bool flatten_shared_weight =
+         ne02 == 1 && ne03 == 1 && ne12*ne13 > 1 && s12 == ne11*s11 && s13 == ne12*s12;
+ 
+     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+     //     probably because the internal kernel selection logic is suboptimal.
+-    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
++    if (!keep_batch && compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+         CUBLAS_CHECK(
+             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ne01, ne11, ne10,
+                     (const float *) alpha, (const float *) src0_ptr, s01,
+                                            (const float *) src1_ptr, s11,
+                     (const float *) beta,  (float       *)  dst_ptr, ne0));
+-    } else if (ne12 == 1 && ne13 == 1) {
++    } else if (!keep_batch && ne12 == 1 && ne13 == 1) {
+         CUBLAS_CHECK(
+             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ne01, ne11, ne10,
+@@ -1633,7 +1634,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                     beta,   dst_ptr, cu_data_type,   ne0,
+                     cu_compute_type,
+                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+-    } else if (flatten_shared_weight) {
++    } else if (!keep_batch && flatten_shared_weight) {
+         // A single shared weight matrix broadcast over contiguous outer activation
+         // dimensions is one large GEMM, not a collection of independent skinny
+         // GEMMs. [K,T,B,D] and [K,T*B*D] have identical storage order; likewise
+@@ -1648,7 +1649,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                     beta,   dst_ptr, cu_data_type,   ne0,
+                     cu_compute_type,
+                     CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+-    } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
++    } else if (!keep_batch && r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
+         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
+         const int64_t sma = ne02 == 1 ? s03 : s02;
+         const int64_t smb = ne12 == 1 ? s13 : s12;
+@@ -1962,7 +1963,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return;
+     }
+     // Small batches of thin F32 weights (the MoE router): split-K GEMV instead of mul_mat_f's few blocks.
+-    if (!bad_padding_clear && ggml_cuda_thin_f32_gemv_supported(ctx, src0, src1, dst)) {
++    if (hint != GGML_HINT_KEEP_BATCH_DIMENSIONS && !bad_padding_clear &&
++        ggml_cuda_thin_f32_gemv_supported(ctx, src0, src1, dst)) {
+         ggml_cuda_thin_f32_gemv(ctx, src0, src1, dst);
+         return;
+     }

@@ -11,6 +11,9 @@ class DecoderCrossKvCache;
 
 ggml_tensor* layer_norm(ggml_context* ctx, ggml_tensor* x, ggml_tensor* weight);
 ggml_tensor* linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b = nullptr);
+ggml_tensor* batch_mul_mat(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x);
+ggml_tensor* batch_linear(
+    ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b = nullptr);
 ggml_tensor* causal_conv1d(
     ggml_context* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& kernels);
 ggml_tensor* self_attention(

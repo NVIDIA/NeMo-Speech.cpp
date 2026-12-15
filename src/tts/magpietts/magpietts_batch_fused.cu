@@ -1577,6 +1577,7 @@ magpietts_batch_decoder_fused_create(
         cudaMalloc(&f->barrier, (3 + BF_MAX_ROWS) * sizeof(unsigned int)) != cudaSuccess) {
         ltf_set_error(error, error_size, "batched fused decoder: allocation failed");
         magpietts_batch_decoder_fused_free(f);
+        (void)cudaGetLastError();  // Clear the error before falling back to the ggml graphs.
         return nullptr;
     }
     char* base = reinterpret_cast<char*>(f->arena);
@@ -1793,6 +1794,7 @@ magpietts_batch_lt_fused_create(
         cudaMalloc(&f->barrier, 2 * sizeof(unsigned int)) != cudaSuccess) {
         ltf_set_error(error, error_size, "batched fused local transformer: allocation failed");
         magpietts_batch_lt_fused_free(f);
+        (void)cudaGetLastError();
         return nullptr;
     }
     char* base = reinterpret_cast<char*>(f->arena);

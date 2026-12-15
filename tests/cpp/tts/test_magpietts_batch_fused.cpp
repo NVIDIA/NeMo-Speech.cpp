@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Batch invariance of the fused CUDA batched MagpieTTS step (decoder + local transformer with
-// in-kernel sampling): B requests prefilled into slots and decoded together for K steps must get
+// Batch invariance of the CUDA batched MagpieTTS step (decoder + local transformer):
+// B requests prefilled into slots and decoded together for K steps must get
 // exactly the codes, greedy codes and alignments they get when each one is decoded alone. Also
 // reports the cost of a step at each batch size.
 //
 // Usage: test_magpietts_batch_fused <magpie.q8_0.gguf> [--rows 1,2,4,8,16] [--steps K]
-//            [--no-cfg] [--large-top-k]
+//            [--no-cfg] [--large-top-k] [--graphs]
 // The model may also come from NEMO_SPEECH_TEST_TTS_MODEL (a Q8_0 model is needed for the fused
 // kernels); the test is skipped without a model, a GPU or fused-kernel support.
 #include <algorithm>
@@ -83,6 +83,7 @@ main(int argc, char** argv) {
     int steps = 24;
     bool use_cfg = true;
     bool large_top_k = false;
+    bool graphs_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--rows" && i + 1 < argc) {
@@ -96,6 +97,8 @@ main(int argc, char** argv) {
             use_cfg = false;
         } else if (a == "--large-top-k") {
             large_top_k = true;
+        } else if (a == "--graphs") {
+            graphs_only = true;
         } else {
             model_path = a;
         }
@@ -114,7 +117,7 @@ main(int argc, char** argv) {
         return 1;
     }
     if (!tts::magpietts_backend_is_cuda(model.backend)) {
-        std::printf("SKIP: the fused kernels need a CUDA backend\n");
+        std::printf("SKIP: this test needs a CUDA backend\n");
         return 77;
     }
     const tts::magpietts_hparams& h = model.hparams;
@@ -126,13 +129,14 @@ main(int argc, char** argv) {
     tts::MagpieBatchConfig config;
     config.max_slots = max_rows;
     config.use_cfg = use_cfg;
+    config.use_fused_kernels = !graphs_only;
     tts::MagpieBatchModelBackend backend(model, config);
     std::string error;
     if (!backend.init(&error)) {
         std::fprintf(stderr, "FAIL: backend init: %s\n", error.c_str());
         return 1;
     }
-    if (!backend.fused()) {
+    if (!graphs_only && !backend.fused()) {
         std::printf("SKIP: fused kernels unavailable for this model/GPU (use a Q8_0 model)\n");
         return 77;
     }
@@ -283,6 +287,6 @@ main(int argc, char** argv) {
             stderr, "FAIL: %d request(s) differ between batched and solo decoding\n", failures);
         return 1;
     }
-    std::printf("batched fused step is batch-invariant\n");
+    std::printf("batched %s step is batch-invariant\n", graphs_only ? "graph" : "fused");
     return 0;
 }

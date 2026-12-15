@@ -69,6 +69,10 @@ sampling. A CPU local transformer always uses CPU sampling, even when
 `--tts.sampling-backend=cuda` is set. The graph decoder's cached attention uses
 `ggml_fused_attn_cached`, which also has a CPU implementation.
 
+Graph steps keep the projection matrix width fixed as requests join and finish.
+The request count changes the number of matrix products in the batch, so seeded
+sampling sees consistent logits across batch sizes.
+
 ## Architecture
 
 The scheduler, the slot pool and the K/V arena layout are the shared batching

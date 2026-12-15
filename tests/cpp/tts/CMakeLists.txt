@@ -59,7 +59,7 @@ if(NEMO_SPEECH_GGML_PATCHED)
     set_tests_properties(magpietts_batch_engine magpietts_batch_stateless_codec
                          magpietts_batch_cpu_fp32_lt magpietts_batch_cuda_graph_sampling
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
-    # Batch invariance of the fused CUDA step (Q8_0 model; skipped otherwise).
+    # Batch invariance of the CUDA step, including the graph fallback.
     add_executable(test_magpietts_batch_fused test_magpietts_batch_fused.cpp)
     target_link_libraries(test_magpietts_batch_fused PRIVATE nemo_speech_tts_magpietts)
     add_test(NAME magpietts_batch_fused COMMAND test_magpietts_batch_fused --rows 1,3,8 --steps 16)
@@ -67,7 +67,12 @@ if(NEMO_SPEECH_GGML_PATCHED)
              COMMAND test_magpietts_batch_fused --no-cfg --rows 17,32 --steps 4)
     add_test(NAME magpietts_batch_top_k
              COMMAND test_magpietts_batch_fused --large-top-k --rows 8 --steps 16)
+    add_test(NAME magpietts_batch_graph_invariance
+             COMMAND test_magpietts_batch_fused --graphs --rows 1,4,17 --steps 16)
+    add_test(NAME magpietts_batch_graph_invariance_no_cfg
+             COMMAND test_magpietts_batch_fused --graphs --no-cfg --rows 1,4,17 --steps 16)
     set_tests_properties(magpietts_batch_fused magpietts_batch_fused_no_cfg magpietts_batch_top_k
+                         magpietts_batch_graph_invariance magpietts_batch_graph_invariance_no_cfg
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     add_executable(test_magpietts_batch_longform test_magpietts_batch_longform.cpp)
     target_link_libraries(test_magpietts_batch_longform PRIVATE nemo_speech_tts_magpietts)
