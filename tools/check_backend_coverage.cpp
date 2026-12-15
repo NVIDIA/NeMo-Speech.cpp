@@ -143,26 +143,43 @@ main(int argc, char** argv) {
         std::fprintf(stderr, "[coverage] compact greedy CTC ran: T_out=%d\n", T_greedy);
     }
 
-    // CacheStreamRunner has its OWN encoder Session (cache-aware shape, fixed
-    // chunk). Only constructed for RNNT models. The model-handle ctor shares
-    // the loader and wires the RNNT head, so runner.step() exercises the
-    // cache-aware encoder Session plus staged RNNT decode on each chunk - on any
-    // backend, CPU included.
-    std::unique_ptr<CacheStreamRunner> runner;
+    // CacheStreamRunner / MultiTalkerStreamRunner owns the cache-aware encoder
+    // Session (fixed chunk). Only constructed for RNNT models.
+    std::unique_ptr<AsrRunner> runner;
     if (is_rnnt) {
         RecognizerConfig cfg;
-        cfg.streaming.rnnt_right_context = 1;  // Riva low-latency preset.
-        runner = std::make_unique<CacheStreamRunner>(rnnt, cfg);
-        if (rnnt->has_prompt()) {
-            const auto languages = rnnt->prompt_languages();
-            if (!languages.empty())
-                runner->set_prompt_index(rnnt->prompt_index_for_lang(languages.front()));
+        if (rnnt->is_multitalker()) {
+            cfg.streaming.rnnt_right_context = 13;  // Multitalker default (1.12 s).
+            auto mt_runner = std::make_unique<MultiTalkerStreamRunner>(rnnt, cfg);
+            // Exercise 2-speaker batched speaker-kernel path so both fg and bg
+            // masks run on the target backend.
+            std::vector<float> probs(40 * 4, 0.0f);
+            for (int f = 0; f < 40; ++f) {
+                probs[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+                probs[static_cast<size_t>(f) * 4 + 1] = 0.9f;
+            }
+            mt_runner->set_external_diar_probs(std::move(probs), 4);
+            mt_runner->feed_audio(audio.data(), audio.size());
+            (void)mt_runner->step();
+            std::fprintf(
+                stderr, "[coverage] MultiTalkerStreamRunner.session_ ran: chunks=%d\n",
+                mt_runner->chunks_processed());
+            runner = std::move(mt_runner);
+        } else {
+            cfg.streaming.rnnt_right_context = 1;  // Riva low-latency preset.
+            auto cache_runner = std::make_unique<CacheStreamRunner>(rnnt, cfg);
+            if (rnnt->has_prompt()) {
+                const auto languages = rnnt->prompt_languages();
+                if (!languages.empty())
+                    cache_runner->set_prompt_index(rnnt->prompt_index_for_lang(languages.front()));
+            }
+            cache_runner->feed_audio(audio.data(), audio.size());
+            (void)cache_runner->step();
+            std::fprintf(
+                stderr, "[coverage] CacheStreamRunner.session_ ran: chunks=%d\n",
+                cache_runner->chunks_processed());
+            runner = std::move(cache_runner);
         }
-        runner->feed_audio(audio.data(), audio.size());
-        (void)runner->step();
-        std::fprintf(
-            stderr, "[coverage] CacheStreamRunner.session_ ran: chunks=%d\n",
-            runner->chunks_processed());
     }
 
     std::fprintf(stderr, "\n");

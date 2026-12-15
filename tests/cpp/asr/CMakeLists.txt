@@ -76,6 +76,10 @@ add_test(NAME mel_features COMMAND test_mel_features)
 add_executable(test_diar_recognizer test_diar_recognizer.cpp)
 target_link_libraries(test_diar_recognizer PRIVATE nemo_speech_asr)
 
+add_executable(test_multitalker test_multitalker.cpp)
+target_link_libraries(test_multitalker PRIVATE nemo_speech_asr nemo_speech_asr_c)
+add_test(NAME multitalker COMMAND test_multitalker)
+
 # The presenter is CLI code; compile it in directly so tests need no CLI target.
 add_executable(test_live_transcript test_live_transcript.cpp
     ${CMAKE_SOURCE_DIR}/app/live_transcript.cpp)
