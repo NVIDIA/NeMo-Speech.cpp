@@ -1229,14 +1229,16 @@ class MagpieRequestRunner {
                 "requested decoder steps exceed the batching engine budget (" +
                 std::to_string(limits.max_decoder_positions * h.frame_stacking_factor) + ")");
         }
-        // The attention prior can extend retained history beyond the default 20 tokens.
+        // Each chunk's window needs its default history (up to 20 tokens, as beginTextChunk).
+        // History the attention prior asks for beyond that is cut to the capacity when the chunk
+        // starts, so it cannot make a request fail.
         int max_window = 0;
         size_t seen = 0;
         for (const auto& chunk : state_.token_chunks) {
             const int cur = (int)chunk.size();
             const int hist = std::min<int>(
-                static_cast<int>(std::min(seen, static_cast<size_t>(h.n_ctx))),
-                std::max(0, h.n_ctx - cur));
+                {static_cast<int>(std::min(seen, static_cast<size_t>(h.n_ctx))), cur, 20,
+                 std::max(0, h.n_ctx - cur)});
             max_window = std::max(max_window, hist + cur);
             seen += chunk.size();
         }
@@ -1686,7 +1688,13 @@ class MagpieRequestRunner {
         const std::vector<int32_t>& prior_text_tokens = state_.prior_text_tokens;
         MagpieLongformAttentionPriorState& attention_prior = state_.attention_prior;
 
-        const int max_history = std::max(0, h.n_ctx - (int)current_tokens.size());
+        int max_history = std::max(0, h.n_ctx - (int)current_tokens.size());
+        if (engine_mode_) {
+            // The batching engine holds text_capacity cross-attention rows per slot. History the
+            // attention prior asks for beyond that is dropped, as it is beyond the model context.
+            max_history = std::min(
+                max_history, std::max(0, limits_.text_capacity - (int)current_tokens.size()));
+        }
         const int default_history = std::min<int>(
             {(int)prior_text_tokens.size(), (int)current_tokens.size(), 20, max_history});
         int required_history = 0;

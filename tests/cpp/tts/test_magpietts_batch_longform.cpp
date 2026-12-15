@@ -6,7 +6,11 @@
 // kernels (Q8_0 model) the audio must be sample-identical; on the ggml graphs every request must
 // complete with about the same length. Also reports the longest audio gap the short requests saw.
 //
+// --repeat N repeats the longform text N times, so its total text can exceed the engine's text
+// capacity: only each chunk's window has to fit.
+//
 // Usage: test_magpietts_batch_longform [--magpie M] [--codec C] [--tokenizer DIR] [--slots S]
+//            [--repeat N]
 // (or NEMO_SPEECH_TEST_TTS_MODEL / _CODEC_MODEL / _TOKENIZER_DIR); skipped without them.
 #include <algorithm>
 #include <chrono>
@@ -56,6 +60,7 @@ main(int argc, char** argv) {
     std::string codec_path = env_or("NEMO_SPEECH_TEST_CODEC_MODEL");
     std::string tokenizer_dir = env_or("NEMO_SPEECH_TEST_TOKENIZER_DIR");
     int slots = 4;
+    int repeat = 1;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--magpie")
@@ -66,6 +71,8 @@ main(int argc, char** argv) {
             tokenizer_dir = argv[i + 1];
         else if (a == "--slots")
             slots = std::atoi(argv[i + 1]);
+        else if (a == "--repeat")
+            repeat = std::max(1, std::atoi(argv[i + 1]));
     }
     if (magpie_path.empty() || codec_path.empty() || tokenizer_dir.empty()) {
         std::printf("SKIP: needs the Magpie model, the codec and the tokenizer\n");
@@ -78,13 +85,18 @@ main(int argc, char** argv) {
         for (const auto& c : tokenizer.tokenize(text, "en-US").chunks) chunks.push_back(c.tokens);
         requests.push_back(chunks);
     };
-    add(kLong);
+    std::string long_text = kLong;
+    for (int r = 1; r < repeat; ++r) long_text += std::string(" ") + kLong;
+    add(long_text.c_str());
     for (const char* t : kShort) add(t);
     if (requests[0].size() < 3) {
         std::fprintf(
             stderr, "FAIL: the longform text tokenized into %zu chunk(s)\n", requests[0].size());
         return 1;
     }
+    size_t long_tokens = 0;
+    for (const auto& c : requests[0]) long_tokens += c.size();
+    std::printf("longform text: %zu chunks, %zu tokens\n", requests[0].size(), long_tokens);
 
     // serial reference
     std::vector<std::vector<uint8_t>> serial(requests.size());

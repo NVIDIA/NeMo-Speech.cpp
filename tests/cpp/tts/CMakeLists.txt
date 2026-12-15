@@ -77,7 +77,11 @@ if(NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_magpietts_batch_longform test_magpietts_batch_longform.cpp)
     target_link_libraries(test_magpietts_batch_longform PRIVATE nemo_speech_tts_magpietts)
     add_test(NAME magpietts_batch_longform COMMAND test_magpietts_batch_longform)
-    set_tests_properties(magpietts_batch_longform PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    # Over 512 text tokens in total: only each chunk's window has to fit the text capacity.
+    add_test(NAME magpietts_batch_longform_over_capacity
+             COMMAND test_magpietts_batch_longform --repeat 2)
+    set_tests_properties(magpietts_batch_longform magpietts_batch_longform_over_capacity
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
     add_test(NAME magpietts_batch_engine_stress
              COMMAND test_magpietts_batch_engine --slots 6 --stress 150 --max-steps 120)
     set_tests_properties(magpietts_batch_engine_stress PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)

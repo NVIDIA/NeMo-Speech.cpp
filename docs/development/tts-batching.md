@@ -34,10 +34,12 @@ Requirements and limits:
 - The local transformer must be enabled. All requests use the engine's
   `tts.use-cfg` setting: every request runs classifier-free guidance, or none
   does.
-- A request's widest text window (sentence chunk plus up to 20 tokens of
-  history) must fit the engine's text capacity of 512 tokens. Its decoder steps
-  must fit the per-slot cache, sized for the model's `max_decoder_steps`.
-  Requests outside these limits are rejected at submission.
+- Each text window (sentence chunk plus up to 20 tokens of history) must fit
+  the engine's text capacity of 512 tokens; the total length of the text is not
+  limited. If the attention prior lags further behind, the engine keeps only the
+  history that fits the capacity. Its decoder steps must fit the per-slot cache,
+  sized for the model's `max_decoder_steps`. Requests outside these limits are
+  rejected at submission.
 - Memory: each slot holds an F32 self-attention cache per lane (about 45 MB per
   lane for the 357M model, twice that with CFG) and its text's cross-attention
   rows.
