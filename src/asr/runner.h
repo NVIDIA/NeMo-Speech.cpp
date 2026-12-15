@@ -20,18 +20,27 @@
 namespace nemo_speech::asr {
 
 struct RecognizerConfig;
+class DiarModel;
+class DiarStream;
 
 // Defined in flashlight_decoder.h; non-flashlight builds hold it null.
 struct FlashlightResources;
 
 // Runtime latency/throughput policy, independent of model identity.
 struct StreamingConfig {
+    static constexpr int kAutoRightContext = -2;
     float chunk_size = 0.16f;         // seconds (CTC buffered window)
     float ctc_left_padding = 1.92f;   // seconds
     float ctc_right_padding = 1.92f;  // seconds
-    // A trained cache-aware right-context mode in encoder frames. -1 uses the
-    // value stored in the model.
-    int rnnt_right_context = 1;
+    // A trained cache-aware right-context mode in encoder frames.
+    // kAutoRightContext (-2) selects 13 for multitalker models and 1 otherwise;
+    // -1 uses the value stored in the model.
+    int rnnt_right_context = kAutoRightContext;
+    int resolved_rnnt_right_context(bool is_multitalker) const {
+        if (rnnt_right_context == kAutoRightContext)
+            return is_multitalker ? 13 : 1;
+        return rnnt_right_context;
+    }
     void Register(common::ParameterParser& p) {
         p.Register("chunk_size", &chunk_size, "CTC buffered chunk size (s)", {"--chunk-sec"});
         p.Register(
@@ -104,6 +113,11 @@ class AsrRunner {
     // Finalize the current utterance on the next step, then continue the stream.
     // This works even when endpointing is disabled. Default no-op.
     virtual void force_eou() {}
+
+    // True when this runner natively populates WordTiming::speaker_tag (e.g.
+    // MultiTalkerStreamRunner with diarization), so RecognitionStream skips
+    // post-hoc DiarStream word retagging.
+    virtual bool emits_speaker_tags() const { return false; }
 };
 
 // Buffered streaming over a non-cache-aware encoder.
@@ -381,6 +395,93 @@ class CacheStreamRunner final : public AsrRunner {
     std::vector<int> all_tokens_;
     std::string transcript_;
     // Tokens emitted during the most recent step()/finalize() call.
+    std::vector<int> last_step_new_tokens_;
+};
+
+// Multi-speaker cache-aware streaming runner for nvidia/multitalker-parakeet-*.
+// Shares one MelSpectrogramExtractor and drives an optional raw-prob Sortformer
+// DiarStream alongside up to `num_speakers` (4) lazily allocated speaker slots.
+// Each active speaker owns an isolated CacheAwareEncoder::State and RNNT
+// decoder; all active speakers in a chunk execute in one batched encoder run.
+class MultiTalkerStreamRunner final : public AsrRunner {
+   public:
+    MultiTalkerStreamRunner(
+        RnntModel* model, const RecognizerConfig& cfg, DiarModel* diar_model = nullptr);
+    ~MultiTalkerStreamRunner() override;
+
+    void feed_audio(const float* samples, size_t n_samples) override;
+    StreamingUpdate step() override;
+    StreamingUpdate finalize() override;
+    void reset() override;
+    void set_prompt_index(int prompt_index) override { prompt_index_ = prompt_index; }
+    std::vector<std::string> detected_languages() const override { return detected_languages_; }
+    void set_request_options(const AsrRequestOptions& opts) override;
+    void force_eou() override {}
+    bool emits_speaker_tags() const override;
+
+    // Diagnostic / test accessors.
+    int chunks_processed() const { return chunks_processed_; }
+    int chunks_skipped_silence() const { return chunks_skipped_silence_; }
+    int slot_cache_filled_frames(int slot) const;
+    bool slot_allocated(int slot) const;
+    // Inject precomputed per-frame speaker probabilities [n_frames * num_speakers]
+    // for deterministic unit tests without a Sortformer checkpoint.
+    void set_external_diar_probs(std::vector<float> probs, int num_speakers);
+
+   private:
+    struct SpeakerSlot {
+        bool allocated = false;
+        CacheAwareEncoder::State cache_state;
+        int cache_filled_frames = 0;
+        std::vector<float> attn_mask;
+        std::unique_ptr<Decoder> head;
+        std::vector<int> all_tokens;
+        std::string transcript;
+    };
+
+    int next_chunk_mel_frames() const;
+    int64_t real_frame_limit() const;
+    bool diar_ready_for_frame(int64_t end_frame) const;
+    float diar_prob(int64_t frame, int speaker) const;
+    void ensure_slot(int speaker);
+    void process_one_chunk();
+    void fill_merged_output(StreamingUpdate& update, bool is_final);
+    void compact_mel_buffer();
+    void trim_buffers();
+
+    RnntModel* model_ = nullptr;
+    DiarModel* diar_model_ = nullptr;
+    DecoderConfig decoder_cfg_;
+    AsrRequestOptions opts_;
+    EncoderConfig enc_cfg_;
+    int diar_right_context_ = 0;
+    int pre_encode_cache_size_ = 9;
+    int cache_drop_size_ = 0;
+    int prompt_index_ = -1;
+    int num_speakers_ = 4;
+
+    // Optional raw-prob Sortformer stream (created when diarization is requested).
+    std::unique_ptr<DiarStream> diar_;
+    // Optional externally injected diarization timeline for unit tests.
+    bool use_external_diar_ = false;
+    std::vector<float> external_diar_probs_;
+    int external_diar_speakers_ = 0;
+
+    std::vector<SpeakerSlot> slots_;
+    std::vector<std::string> detected_languages_;
+
+    std::vector<float> audio_buf_;
+    size_t audio_base_ = 0;
+    std::vector<float> mel_buf_;
+    size_t mel_offset_ = 0;
+    int64_t total_mel_frames_produced_ = 0;
+
+    int chunks_processed_ = 0;
+    int chunks_skipped_silence_ = 0;
+    int64_t total_frames_emitted_ = 0;
+    bool finalized_ = false;
+    bool finalizing_ = false;
+    bool first_chunk_ = true;
     std::vector<int> last_step_new_tokens_;
 };
 

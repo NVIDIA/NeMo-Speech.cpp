@@ -104,6 +104,8 @@ struct WordTiming {
     int64_t start_frame = 0;
     int64_t end_frame = 0;
     float confidence = 1.0f;
+    // 1-based speaker id when natively tagged by a multitalker runner (0 = untagged).
+    int32_t speaker_tag = 0;
 };
 
 // One N-best hypothesis. Times use the same encoder-frame clock as WordTiming.

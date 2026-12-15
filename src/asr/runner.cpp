@@ -14,6 +14,7 @@
 #include <regex>
 #include <stdexcept>
 
+#include "diar/diar_pipeline.h"
 #include "greedy_ctc_decoder.h"
 #include "recognizer.h"
 #ifdef NEMO_SPEECH_WITH_FLASHLIGHT
@@ -821,7 +822,7 @@ CacheStreamRunner::CacheStreamRunner(
         throw std::runtime_error("CacheStreamRunner: null model");
 
     // Set the requested right context before the cache-aware session is built.
-    const int right_ctx = cfg.streaming.rnnt_right_context;
+    const int right_ctx = cfg.streaming.resolved_rnnt_right_context(model->is_multitalker());
     if (right_ctx >= 0) {
         model->set_cache_right_ctx(right_ctx);
     }
@@ -1286,6 +1287,449 @@ CacheStreamRunner::take_encoder_frames(std::vector<float>& out, int& T_out, int&
     T_out = last_enc_T_;
     d_model = model_->rnnt_config().joint_dim;
     return last_enc_T_;
+}
+
+MultiTalkerStreamRunner::MultiTalkerStreamRunner(
+    RnntModel* model, const RecognizerConfig& cfg, DiarModel* diar_model)
+    : model_(model), diar_model_(diar_model), decoder_cfg_(cfg.decoder) {
+    if (!model)
+        throw std::runtime_error("MultiTalkerStreamRunner: null model");
+
+    const int right_ctx = cfg.streaming.resolved_rnnt_right_context(model->is_multitalker());
+    if (right_ctx >= 0) {
+        model->set_cache_right_ctx(right_ctx);
+    }
+    enc_cfg_ = make_cache_aware_config(model->encoder_config(), right_ctx);
+    num_speakers_ = std::max(1, enc_cfg_.speaker_kernel.num_speakers);
+    slots_.resize(static_cast<size_t>(num_speakers_));
+    if (diar_model_ != nullptr) {
+        const DiarGeometry resolved = diar_model_->resolved_geometry(cfg.diar.resolved_geometry());
+        diar_right_context_ = resolved.chunk_right_context;
+    }
+}
+
+MultiTalkerStreamRunner::~MultiTalkerStreamRunner() = default;
+
+bool
+MultiTalkerStreamRunner::emits_speaker_tags() const {
+    return opts_.enable_speaker_diarization || use_external_diar_;
+}
+
+int
+MultiTalkerStreamRunner::slot_cache_filled_frames(int slot) const {
+    if (slot < 0 || slot >= static_cast<int>(slots_.size()))
+        return 0;
+    return slots_[static_cast<size_t>(slot)].cache_filled_frames;
+}
+
+bool
+MultiTalkerStreamRunner::slot_allocated(int slot) const {
+    if (slot < 0 || slot >= static_cast<int>(slots_.size()))
+        return false;
+    return slots_[static_cast<size_t>(slot)].allocated;
+}
+
+void
+MultiTalkerStreamRunner::set_external_diar_probs(std::vector<float> probs, int num_speakers) {
+    use_external_diar_ = true;
+    external_diar_probs_ = std::move(probs);
+    external_diar_speakers_ = std::max(1, num_speakers);
+    diar_.reset();
+}
+
+void
+MultiTalkerStreamRunner::set_request_options(const AsrRequestOptions& opts) {
+    opts_ = opts;
+    if (opts_.enable_speaker_diarization && !use_external_diar_) {
+        if (diar_model_ == nullptr) {
+            throw std::invalid_argument(
+                "speaker diarization requested but no diarizer model is loaded "
+                "(start the server with --diar-model)");
+        }
+        DiarGeometry geo = diar_model_->resolved_geometry(DiarGeometry{});
+        geo.chunk_len = enc_cfg_.cache_chunk_frames;
+        geo.chunk_left_context = 0;
+        geo.chunk_right_context = diar_right_context_;
+        diar_ = std::make_unique<DiarStream>(*diar_model_, geo, /*bypass_birth_gate=*/true);
+    } else if (!opts_.enable_speaker_diarization) {
+        diar_.reset();
+    }
+    for (auto& slot : slots_) {
+        if (slot.head) {
+            slot.head->set_request_options(opts_);
+            slot.head->set_compute_timestamps(true);
+        }
+    }
+}
+
+void
+MultiTalkerStreamRunner::feed_audio(const float* samples, size_t n_samples) {
+    if (finalized_)
+        return;
+    audio_buf_.insert(audio_buf_.end(), samples, samples + n_samples);
+    if (diar_)
+        diar_->feed_audio(samples, n_samples);
+}
+
+int
+MultiTalkerStreamRunner::next_chunk_mel_frames() const {
+    return first_chunk_ ? enc_cfg_.cache_first_chunk_mel_frames()
+                        : pre_encode_cache_size_ +
+                              enc_cfg_.subsampling_factor * (1 + enc_cfg_.cache_right_ctx);
+}
+
+int64_t
+MultiTalkerStreamRunner::real_frame_limit() const {
+    return real_encoder_frames(total_mel_frames_produced_, enc_cfg_.subsampling_factor);
+}
+
+bool
+MultiTalkerStreamRunner::diar_ready_for_frame(int64_t end_frame) const {
+    if (use_external_diar_ || diar_ == nullptr || finalizing_)
+        return true;
+    return diar_->n_frames() >= end_frame;
+}
+
+float
+MultiTalkerStreamRunner::diar_prob(int64_t frame, int speaker) const {
+    if (frame < 0 || speaker < 0)
+        return 0.0f;
+    if (use_external_diar_) {
+        if (speaker >= external_diar_speakers_)
+            return 0.0f;
+        const int64_t n =
+            static_cast<int64_t>(external_diar_probs_.size()) / external_diar_speakers_;
+        if (frame >= n)
+            return 0.0f;
+        return external_diar_probs_[static_cast<size_t>(frame * external_diar_speakers_ + speaker)];
+    }
+    if (!diar_ || speaker >= diar_->num_speakers())
+        return 0.0f;
+    const int64_t base = diar_->frame_probs_base();
+    const int64_t total = diar_->n_frames();
+    if (frame < base || frame >= total)
+        return 0.0f;
+    const auto& probs = diar_->frame_probs();
+    return probs[static_cast<size_t>((frame - base) * diar_->num_speakers() + speaker)];
+}
+
+void
+MultiTalkerStreamRunner::ensure_slot(int speaker) {
+    auto& slot = slots_[static_cast<size_t>(speaker)];
+    if (slot.allocated)
+        return;
+    slot.cache_state = model_->make_cache_state();
+    slot.cache_filled_frames = 0;
+    slot.attn_mask.assign(
+        static_cast<size_t>(enc_cfg_.cache_left_ctx + enc_cfg_.cache_chunk_frames), 0.0f);
+    slot.head = model_->make_transducer_decoder(decoder_cfg_);
+    slot.head->set_request_options(opts_);
+    slot.head->set_compute_timestamps(true);
+    slot.allocated = true;
+}
+
+void
+MultiTalkerStreamRunner::process_one_chunk() {
+    const int sub = enc_cfg_.subsampling_factor;
+    const int R = enc_cfg_.cache_right_ctx;
+    const int T_enc = enc_cfg_.cache_chunk_frames;
+    const int chunk_size_mel = next_chunk_mel_frames();
+    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
+    const int n_mels = model_->fe_config().n_mels;
+    const int left_ctx = enc_cfg_.cache_left_ctx;
+    const int64_t frame_start = total_frames_emitted_;
+    const int64_t frame_end = frame_start + T_enc;
+
+    const bool use_diar = (diar_ != nullptr) || use_external_diar_;
+    std::vector<int> active_speakers;
+    if (!use_diar) {
+        // Explicit single-speaker mode: foreground=1.0, background=0.0, speaker_tag=0.
+        active_speakers.push_back(0);
+    } else {
+        // cache_gating = true, buffer_size = 2: active iff max_prob[s] > 0.5 over
+        // trailing 2 * T_enc frames.
+        const int64_t win_start = std::max<int64_t>(0, frame_end - static_cast<int64_t>(2) * T_enc);
+        const int max_spk = std::min(
+            num_speakers_, use_external_diar_ ? external_diar_speakers_ : diar_->num_speakers());
+        for (int s = 0; s < max_spk; ++s) {
+            float max_p = 0.0f;
+            for (int64_t f = win_start; f < frame_end; ++f) {
+                max_p = std::max(max_p, diar_prob(f, s));
+            }
+            if (max_p > 0.5f) {
+                active_speakers.push_back(s);
+            }
+        }
+    }
+
+    if (active_speakers.empty()) {
+        // 0 active speakers: skip encoder/decoder step and preserve per-speaker caches.
+        ++chunks_skipped_silence_;
+    } else {
+        const float* mel_ptr = mel_buf_.data() + mel_offset_;
+        std::vector<CacheAwareEncoder::BatchItem> batch_items;
+        batch_items.reserve(active_speakers.size());
+        std::vector<std::vector<float>> spk_target_bufs(active_speakers.size());
+
+        for (size_t i = 0; i < active_speakers.size(); ++i) {
+            const int s = active_speakers[i];
+            ensure_slot(s);
+            auto& slot = slots_[static_cast<size_t>(s)];
+            const int kv_len = static_cast<int>(slot.attn_mask.size());
+            const int offset = std::max(0, left_ctx - slot.cache_filled_frames);
+            for (int k = 0; k < kv_len; ++k) {
+                slot.attn_mask[static_cast<size_t>(k)] = (k < offset) ? -1e9f : 0.0f;
+            }
+
+            auto& targets = spk_target_bufs[i];
+            targets.resize(static_cast<size_t>(2) * T_enc, 0.0f);
+            if (!use_diar) {
+                for (int t = 0; t < T_enc; ++t) {
+                    targets[static_cast<size_t>(2 * t + 0)] = 1.0f;
+                    targets[static_cast<size_t>(2 * t + 1)] = 0.0f;
+                }
+            } else {
+                // binary_diar_preds = true: threshold probabilities at 0.5.
+                for (int t = 0; t < T_enc; ++t) {
+                    const int64_t f = frame_start + t;
+                    const float m_spk = (diar_prob(f, s) > 0.5f) ? 1.0f : 0.0f;
+                    float m_bg = 0.0f;
+                    for (int s2 : active_speakers) {
+                        if (s2 != s && diar_prob(f, s2) > 0.5f) {
+                            m_bg = 1.0f;
+                            break;
+                        }
+                    }
+                    targets[static_cast<size_t>(2 * t + 0)] = m_spk;
+                    targets[static_cast<size_t>(2 * t + 1)] = m_bg;
+                }
+            }
+
+            CacheAwareEncoder::BatchItem item;
+            item.state = &slot.cache_state;
+            item.mel = mel_ptr;
+            item.attn_mask = slot.attn_mask.data();
+            item.spk_targets = targets.data();
+            batch_items.push_back(item);
+        }
+
+        std::vector<std::vector<float>> enc_outs;
+        int out_T = 0;
+        const int attn_mask_len = left_ctx + T_enc;
+        model_->encode_cache_aware_batch(
+            batch_items, chunk_size_mel, attn_mask_len, enc_outs, out_T, prompt_index_);
+
+        for (size_t i = 0; i < active_speakers.size(); ++i) {
+            const int s = active_speakers[i];
+            auto& slot = slots_[static_cast<size_t>(s)];
+            slot.cache_filled_frames = std::min(slot.cache_filled_frames + out_T, left_ctx);
+            if (slot.head && out_T > 0) {
+                auto ids = slot.head->step(
+                    enc_outs[i].data(), model_->rnnt_config().joint_dim, out_T, frame_start);
+                for (int id : ids) {
+                    slot.all_tokens.push_back(id);
+                    last_step_new_tokens_.push_back(id);
+                }
+                if (!ids.empty()) {
+                    const size_t old_size = slot.transcript.size();
+                    append_sentencepiece_tokens(slot.transcript, ids, slot.head->vocab());
+                    extract_appended_lang_tags(slot.transcript, old_size, detected_languages_);
+                }
+            }
+        }
+    }
+
+    total_frames_emitted_ += T_enc;
+    chunks_processed_ += 1;
+
+    if (first_chunk_) {
+        first_chunk_ = false;
+        if (chunk_size_mel < pre_encode_cache_size_) {
+            compact_mel_buffer();
+            mel_buf_.insert(
+                mel_buf_.begin(),
+                static_cast<size_t>(pre_encode_cache_size_ - chunk_size_mel) * n_mels, 0.0f);
+        } else {
+            mel_offset_ += static_cast<size_t>(chunk_size_mel - pre_encode_cache_size_) * n_mels;
+        }
+    } else {
+        const size_t shift_floats = static_cast<size_t>(shift_size_mel) * n_mels;
+        mel_offset_ = std::min(mel_offset_ + shift_floats, mel_buf_.size());
+    }
+}
+
+void
+MultiTalkerStreamRunner::fill_merged_output(StreamingUpdate& update, bool is_final) {
+    const bool use_diar = (diar_ != nullptr) || use_external_diar_;
+    std::vector<WordTiming> merged_words;
+    for (int s = 0; s < num_speakers_; ++s) {
+        const auto& slot = slots_[static_cast<size_t>(s)];
+        if (!slot.allocated || !slot.head)
+            continue;
+        auto words = slot.head->word_timings();
+        for (auto& w : words) {
+            w.speaker_tag = use_diar ? (s + 1) : 0;
+            merged_words.push_back(std::move(w));
+        }
+    }
+    bound_word_frames(merged_words, real_frame_limit());
+    std::stable_sort(
+        merged_words.begin(), merged_words.end(), [](const WordTiming& a, const WordTiming& b) {
+            if (a.start_frame != b.start_frame)
+                return a.start_frame < b.start_frame;
+            return a.speaker_tag < b.speaker_tag;
+        });
+
+    if (!use_diar) {
+        update.transcript_so_far = slots_[0].allocated ? slots_[0].transcript : std::string();
+    } else {
+        std::string joined;
+        for (size_t i = 0; i < merged_words.size(); ++i) {
+            if (i > 0)
+                joined.push_back(' ');
+            joined += merged_words[i].word;
+        }
+        update.transcript_so_far = std::move(joined);
+    }
+
+    if (opts_.needs_word_timings() || use_diar) {
+        update.words = std::move(merged_words);
+    }
+    update.is_final = is_final;
+    update.confidence = 1.0f;
+}
+
+StreamingUpdate
+MultiTalkerStreamRunner::step() {
+    StreamingUpdate update;
+    if (finalized_)
+        return update;
+
+    const int n_mels = model_->fe_config().n_mels;
+    const size_t audio_end = audio_base_ + audio_buf_.size();
+    const int64_t i_start = total_mel_frames_produced_;
+    std::vector<float> new_mel;
+    const int n = produce_new_mel_frames(model_->fe(), audio_buf_, audio_base_, i_start, new_mel);
+    if (n > 0) {
+        mel_buf_.insert(mel_buf_.end(), new_mel.begin(), new_mel.end());
+        total_mel_frames_produced_ = i_start + n;
+    }
+
+    last_step_new_tokens_.clear();
+    const int T_enc = enc_cfg_.cache_chunk_frames;
+    while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >= next_chunk_mel_frames() &&
+           diar_ready_for_frame(total_frames_emitted_ + T_enc)) {
+        process_one_chunk();
+    }
+    update.new_token_ids = last_step_new_tokens_;
+    fill_merged_output(update, /*is_final=*/false);
+    const auto decoded_samples = std::min<int64_t>(
+        enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_) * model_->fe().hop_length(),
+        static_cast<int64_t>(audio_end));
+    update.audio_processed_sec =
+        static_cast<float>(decoded_samples) / static_cast<float>(model_->fe_config().sample_rate);
+    bound_update_words(update, real_frame_limit());
+    trim_buffers();
+    return update;
+}
+
+StreamingUpdate
+MultiTalkerStreamRunner::finalize() {
+    StreamingUpdate update;
+    if (finalized_) {
+        fill_merged_output(update, /*is_final=*/true);
+        update.audio_processed_sec = static_cast<float>(audio_base_ + audio_buf_.size()) /
+                                     static_cast<float>(model_->fe_config().sample_rate);
+        bound_update_words(update, real_frame_limit());
+        return update;
+    }
+    finalizing_ = true;
+    if (diar_)
+        diar_->finish();
+
+    auto drained = step();
+    update.new_token_ids = std::move(drained.new_token_ids);
+
+    const int n_mels = model_->fe_config().n_mels;
+    const int sub = enc_cfg_.subsampling_factor;
+    const int R = enc_cfg_.cache_right_ctx;
+    const int chunk_size_mel = pre_encode_cache_size_ + sub * (1 + R);
+    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
+    const size_t buffered = (mel_buf_.size() - mel_offset_) / n_mels;
+    if (buffered > 0) {
+        const size_t flush_pad_frames = static_cast<size_t>(chunk_size_mel + shift_size_mel);
+        mel_buf_.resize(mel_buf_.size() + flush_pad_frames * static_cast<size_t>(n_mels), 0.0f);
+        last_step_new_tokens_.clear();
+        while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >=
+               next_chunk_mel_frames()) {
+            process_one_chunk();
+        }
+        update.new_token_ids.insert(
+            update.new_token_ids.end(), last_step_new_tokens_.begin(), last_step_new_tokens_.end());
+    }
+
+    finalized_ = true;
+    for (auto& slot : slots_) {
+        if (slot.allocated && slot.head)
+            slot.head->finalize();
+    }
+    fill_merged_output(update, /*is_final=*/true);
+    update.audio_processed_sec = static_cast<float>(audio_base_ + audio_buf_.size()) /
+                                 static_cast<float>(model_->fe_config().sample_rate);
+    bound_update_words(update, real_frame_limit());
+    return update;
+}
+
+void
+MultiTalkerStreamRunner::reset() {
+    audio_buf_.clear();
+    audio_base_ = 0;
+    mel_buf_.clear();
+    mel_offset_ = 0;
+    total_mel_frames_produced_ = 0;
+    chunks_processed_ = 0;
+    chunks_skipped_silence_ = 0;
+    total_frames_emitted_ = 0;
+    finalized_ = false;
+    finalizing_ = false;
+    first_chunk_ = true;
+    last_step_new_tokens_.clear();
+    detected_languages_.clear();
+    if (diar_)
+        diar_->reset();
+    for (auto& slot : slots_) {
+        if (slot.allocated) {
+            if (slot.cache_state.valid())
+                model_->reset_cache_state(slot.cache_state);
+            slot.cache_filled_frames = 0;
+            std::fill(slot.attn_mask.begin(), slot.attn_mask.end(), 0.0f);
+            if (slot.head)
+                slot.head->reset();
+            slot.all_tokens.clear();
+            slot.transcript.clear();
+        }
+    }
+}
+
+void
+MultiTalkerStreamRunner::compact_mel_buffer() {
+    if (mel_offset_ == 0)
+        return;
+    mel_buf_.erase(mel_buf_.begin(), mel_buf_.begin() + mel_offset_);
+    mel_offset_ = 0;
+}
+
+void
+MultiTalkerStreamRunner::trim_buffers() {
+    compact_mel_buffer();
+    const int hop = model_->fe().hop_length();
+    const int n_fft = model_->fe_config().n_fft;
+    const int64_t fe_from = total_mel_frames_produced_ * hop - n_fft / 2;
+    const size_t keep_from = (fe_from > 0) ? static_cast<size_t>(fe_from) : 0;
+    if (keep_from > audio_base_) {
+        audio_buf_.erase(audio_buf_.begin(), audio_buf_.begin() + (keep_from - audio_base_));
+        audio_base_ = keep_from;
+    }
 }
 
 }  // namespace nemo_speech::asr

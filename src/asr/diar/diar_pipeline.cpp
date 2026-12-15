@@ -84,7 +84,7 @@ DiarModel::diarize_offline(const float* audio, size_t n_samples, int64_t* n_fram
     return std::move(out.preds);
 }
 
-DiarStream::DiarStream(DiarModel& model, const DiarGeometry& geometry)
+DiarStream::DiarStream(DiarModel& model, const DiarGeometry& geometry, bool bypass_birth_gate)
     : m_(model), geo_(model.resolved_geometry(geometry)), n_spk_(model.cfg().num_speakers),
       sub_(model.cfg().encoder.subsampling_factor),
       sec_per_frame_(model.cfg().seconds_per_output_frame()),
@@ -92,7 +92,7 @@ DiarStream::DiarStream(DiarModel& model, const DiarGeometry& geometry)
       state_(
           geo_, model.cfg().scoring, n_spk_, model.cfg().encoder.d_model,
           model.model().learnable_silence_embedding()),
-      birth_gate_(n_spk_) {
+      birth_gate_(n_spk_), bypass_birth_gate_(bypass_birth_gate) {
     n_mels_ = m_.fe().n_mels();
     compact_trigger_frames_ = static_cast<int64_t>(std::ceil(20.0 * 60.0 / sec_per_frame_));
     compact_retain_frames_ = static_cast<int64_t>(std::ceil(10.0 * 60.0 / sec_per_frame_));
@@ -246,7 +246,7 @@ DiarStream::run_one_chunk(bool force, bool final_flush) {
         throw std::runtime_error("DiarStream: inconsistent provisional probability tail");
     probs_.resize(probs_.size() - preview_values);
     provisional_frames_ = 0;
-    if (m_.cfg().is_v3()) {
+    if (m_.cfg().is_v3() || bypass_birth_gate_) {
         probs_.insert(probs_.end(), emitted.begin(), emitted.end());
     } else if (provisional) {
         ChannelBirthGate preview_gate = birth_gate_;
@@ -298,7 +298,7 @@ DiarStream::stable_frames() const {
     if (finished_)
         return n_frames();
     const int64_t committed = std::max<int64_t>(0, n_frames() - provisional_frames_);
-    if (m_.cfg().is_v3())
+    if (m_.cfg().is_v3() || bypass_birth_gate_)
         return committed;
     return std::clamp<int64_t>(birth_gate_.settled_frames(), 0, committed);
 }
