@@ -1037,8 +1037,15 @@ ConformerLayer::build_mha_cached(
 
         // Position attention (NeMo's matrix_bd, pre-shift): p @ (q + pos_bias_v)
         //   -> (pos_len, chunk_len, n_head, batch).
-        // p_p broadcasts its singleton batch dim over qv's.
-        auto matrix_bd_raw = ggml_mul_mat(bf_ctx.ctx, p_p, qv);
+        // Repeat p_p's singleton batch dim to match qv->ne[3] when batch > 1 so
+        // backends that require a->ne[3] == b->ne[3] in MUL_MAT (e.g. Vulkan)
+        // keep the op on-device instead of falling back to CPU.
+        ggml_tensor* p_mat = (p_p->ne[3] == qv->ne[3])
+                                 ? p_p
+                                 : ggml_repeat_4d(
+                                       bf_ctx.ctx, p_p, p_p->ne[0], p_p->ne[1], p_p->ne[2],
+                                       qv->ne[3]);
+        auto matrix_bd_raw = ggml_mul_mat(bf_ctx.ctx, p_mat, qv);
 
         // Transformer-XL relative shift, NeMo reference implementation:
         // RelPositionMultiHeadAttention.rel_shift (pad-left by one, fold, drop
