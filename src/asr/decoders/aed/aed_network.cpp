@@ -498,7 +498,7 @@ AedNetwork::commitEncoded(int slot, int frames) {
 void
 AedNetwork::encodeSlots(
     const std::vector<int>& slots, const std::vector<const float*>& mels,
-    const std::vector<int>& n_frames, std::vector<int>& n_enc) {
+    const std::vector<int>& n_frames, std::vector<int>& n_enc) try {
     n_enc.assign(slots.size(), 0);
     const size_t n = slots.size();
     const size_t pass = batchesEncoder() && options_.max_encode_batch > 0
@@ -521,6 +521,11 @@ AedNetwork::encodeSlots(
         }
     }
     syncEncoder();
+}
+catch (...) {
+    // Earlier passes may still be writing to slots that the scheduler will release.
+    syncEncoder();
+    throw;
 }
 
 int

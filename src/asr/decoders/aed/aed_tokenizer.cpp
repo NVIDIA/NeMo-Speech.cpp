@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <regex>
 #include <stdexcept>
 
@@ -19,6 +20,14 @@ strip(const std::string& s) {
     while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
     while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
     return s.substr(b, e - b);
+}
+
+bool
+parse_frame(const std::ssub_match& tag, int& frame) {
+    const char* first = &*tag.first;  // the timestamp regex guarantees at least one digit
+    const char* last = first + tag.length();
+    const auto result = std::from_chars(first, last, frame);
+    return result.ec == std::errc{} && result.ptr == last;
 }
 
 }  // namespace
@@ -92,10 +101,15 @@ AedTokenizer::text_with_timestamps(
         if (content.empty()) {
             continue;
         }
+        int start = 0, end_frame = 0;
+        if (!parse_frame((*it)[1], start) || !parse_frame((*it)[3], end_frame)) {
+            words.clear();
+            return text(ids);
+        }
         AedWord w;
         w.word = content;
-        w.start = offset_sec + std::stoi((*it)[1].str()) * frame_sec;
-        w.end = offset_sec + std::stoi((*it)[3].str()) * frame_sec;
+        w.start = offset_sec + start * frame_sec;
+        w.end = offset_sec + end_frame * frame_sec;
         words.push_back(w);
         if (!joined.empty())
             joined += ' ';

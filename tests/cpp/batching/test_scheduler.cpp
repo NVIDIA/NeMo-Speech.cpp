@@ -12,7 +12,9 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "batching/scheduler.h"
@@ -82,11 +84,17 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
             fail_next_decode = false;
             return false;
         }
+        if (std::exchange(throw_decode, false))
+            throw std::runtime_error("decode exception");
         out.resize(rows.size());
         for (size_t i = 0; i < rows.size(); ++i) out[i].codes.assign(1, rows[i]->frame_index);
         return true;
     }
-    void release(int slot) override { released.push_back(slot); }
+    void release(int slot) override {
+        if (std::exchange(throw_release, false))
+            throw std::runtime_error("slot release exception");
+        released.push_back(slot);
+    }
     bool prefillSteps() const override { return prefill_steps; }
     void segmentEnded(int slot) override { segments_ended.push_back(slot); }
     void afterIteration() override { ++iterations; }
@@ -117,6 +125,8 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
             return;
         }
         slots.swap(in_flight);
+        if (std::exchange(throw_collect, false))
+            throw std::runtime_error("prefill collect exception");
         out.assign(slots.size(), FakeRowOutput{});
         ok.assign(slots.size(), 1);
         if (wait)
@@ -130,6 +140,7 @@ class FakeBackend final : public batching::IBackend<FakeTraits> {
     int max_slots_;
     int prefills = 0, decodes = 0, max_rows = 0;
     bool duplicate_slots = false, bad_slot = false, fail_next_decode = false;
+    bool throw_decode = false, throw_collect = false, throw_release = false;
     int fail_prefill_slot = -2;
     std::vector<int> prefill_slots, released, decode_sizes, segments_ended;
     std::vector<std::vector<int>> decode_slots;
@@ -164,18 +175,24 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
                                                              : Status::Continue;
     }
     bool endSegment(bool& more) override {
+        if (throw_end)
+            throw std::out_of_range("end segment exception");
         ++chunk_;
         more = chunk_ < static_cast<int>(frames_.size());
         return true;
     }
     bool finish() override {
         log_.add("finish " + name_);
+        if (throw_finish)
+            throw std::runtime_error("finish exception");
         finished = true;
         return true;
     }
     void abort() override {
         log_.add("abort " + name_);
         aborted = true;
+        if (throw_abort)
+            throw 1;
     }
     void afterIteration() override { ++after_iterations; }
 
@@ -186,6 +203,7 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
     std::atomic<int> frames_done{0};
     int chunks_begun = 0, after_iterations = 0;
     bool started = false, fail_start = false;
+    bool throw_end = false, throw_finish = false, throw_abort = false;
     std::atomic<bool> finished{false}, aborted{false};
 };
 
@@ -211,6 +229,8 @@ class PipeBackend final : public batching::IBackend<FakeTraits> {
             return false;
         out = std::move(queued.front());
         queued.pop_front();
+        if (std::exchange(throw_collect, false))
+            throw std::runtime_error("decode collect exception");
         return true;
     }
     bool decode(
@@ -220,6 +240,7 @@ class PipeBackend final : public batching::IBackend<FakeTraits> {
     }
     void release(int slot) override { released.push_back(slot); }
     std::deque<std::vector<FakeRowOutput>> queued;
+    bool throw_collect = false;
     int max_queued = 0;
     std::vector<int> used_slots, released;
 
@@ -285,6 +306,113 @@ done_into(Result& r) {
         r.ok = ok;
         ++r.calls;
     };
+}
+
+void
+check_threaded_exceptions() {
+    Log log;
+    FakeBackend backend(2);
+    batching::SchedulerConfig cfg;
+    cfg.max_slots = 2;
+    cfg.hold_slot_until_finished = true;
+    Scheduler sched(backend, cfg);
+    auto ending = std::make_shared<FakeRequest>("end", std::vector<int>{2}, log);
+    ending->throw_end = true;
+    ending->throw_abort = true;
+    auto finishing = std::make_shared<FakeRequest>("finish", std::vector<int>{1}, log);
+    finishing->throw_finish = true;
+    auto callback = std::make_shared<FakeRequest>("callback", std::vector<int>{2}, log);
+    auto healthy = std::make_shared<FakeRequest>("healthy", std::vector<int>{2}, log);
+    Result ended, finished, called, good;
+    sched.submit(ending, done_into(ended));
+    sched.submit(finishing, done_into(finished));
+    sched.submit(callback, [done = done_into(called)](bool ok) {
+        done(ok);
+        throw std::runtime_error("done callback exception");
+    });
+    sched.submit(healthy, done_into(good));
+    sched.start();
+    sched.waitIdle();
+    const auto stats = sched.stats();
+    expect(ended.calls == 1 && !ended.ok && ending->aborted, "a thrown segment end fails once");
+    expect(
+        finished.calls == 1 && !finished.ok && finishing->aborted,
+        "a thrown finish aborts and reports failure once");
+    expect(called.calls == 1 && called.ok, "a throwing done callback is called once");
+    expect(good.calls == 1 && good.ok, "a request succeeds after the failed slots are recycled");
+    expect(
+        stats.failed == 2 && stats.completed == 2 && stats.queued == 0 && stats.active == 0,
+        "threaded exceptions leave the scheduler idle");
+    sched.stop();
+}
+
+void
+check_backend_exceptions() {
+    for (bool async : {false, true}) {
+        Log log;
+        FakeBackend backend(1);
+        backend.async = async;
+        backend.prefill_steps = !async;
+        backend.throw_collect = async;
+        backend.throw_decode = !async;
+        batching::SchedulerConfig cfg;
+        cfg.max_slots = 1;
+        Scheduler sched(backend, cfg);
+        auto bad = std::make_shared<FakeRequest>("bad", std::vector<int>{2}, log);
+        auto good = std::make_shared<FakeRequest>("good", std::vector<int>{2}, log);
+        Result failure, success;
+        sched.submit(bad, done_into(failure));
+        sched.submit(good, done_into(success));
+        sched.waitIdle();
+        expect(failure.calls == 1 && !failure.ok, "backend exception fails the affected request");
+        expect(success.calls == 1 && success.ok, "backend exception leaves the slot reusable");
+    }
+}
+
+void
+check_pipelined_exception() {
+    PipeBackend backend(3);
+    backend.throw_collect = true;
+    batching::SchedulerConfig cfg;
+    cfg.max_slots = 1;
+    Scheduler sched(backend, cfg);
+    auto first = std::make_shared<PipeRequest>(4, 4);
+    auto second = std::make_shared<PipeRequest>(4, 4);
+    Result failed, ok;
+    sched.submit(first, done_into(failed));
+    sched.submit(second, done_into(ok));
+    sched.waitIdle();
+    expect(failed.calls == 1 && !failed.ok, "a thrown decode collect fails its step's requests");
+    expect(ok.calls == 1 && ok.ok && second->order_ok, "later steps use the correct outputs");
+    expect(backend.queued.empty() && backend.released.size() == 2, "all pipelined slots retire");
+}
+
+void
+check_failed_release() {
+    Log log;
+    FakeBackend backend(1);
+    backend.throw_release = true;
+    batching::SchedulerConfig cfg;
+    cfg.max_slots = 1;
+    Scheduler sched(backend, cfg);
+    auto active = std::make_shared<FakeRequest>("active", std::vector<int>{1}, log);
+    auto queued = std::make_shared<FakeRequest>("queued", std::vector<int>{1}, log);
+    Result first, second;
+    sched.submit(active, done_into(first));
+    sched.submit(queued, done_into(second));
+    sched.start();
+    sched.waitIdle();
+    expect(
+        first.calls == 1 && !first.ok && active->aborted, "failed slot release aborts its request");
+    expect(
+        second.calls == 1 && !second.ok && !queued->started,
+        "failed slot release drains the queue");
+    auto rejection = batching::SubmitRejection::InvalidRequest;
+    expect(
+        sched.submit(queued, done_into(second), &rejection) < 0 &&
+            rejection == batching::SubmitRejection::Stopped,
+        "a scheduler whose backend could not release a slot rejects new work");
+    sched.stop();
 }
 
 }  // namespace
@@ -827,6 +955,11 @@ main() {
         expect(backend.max_rows <= 4 && !backend.duplicate_slots, "threaded: slot bound");
         sched.stop();
     }
+
+    check_threaded_exceptions();
+    check_backend_exceptions();
+    check_pipelined_exception();
+    check_failed_release();
 
     if (failures) {
         std::fprintf(stderr, "%d scheduler check(s) failed\n", failures);

@@ -259,8 +259,9 @@ AedModel::engine() {
     std::lock_guard<std::mutex> lock(engine_mu_);
     if (!engine_) {
         std::lock_guard<std::mutex> run_lock(run_mu_);
-        engine_ = std::make_unique<AedScheduler>(*backend_, engine_cfg_);
-        engine_->start();
+        auto engine = std::make_unique<AedScheduler>(*backend_, engine_cfg_);
+        engine->start();
+        engine_ = std::move(engine);
     }
     return *engine_;
 }

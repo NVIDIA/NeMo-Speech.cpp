@@ -4,9 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <thread>
+#include <future>
 
+#include "batching/exception_guard.h"
 #include "nvtx_utils.h"
 
 namespace nemo_speech::asr {
@@ -20,22 +20,27 @@ AedBatchBackend::encode(const Job& job) {
     const size_t n = job.slots.size();
     std::vector<Encoded> out(n);
     for (size_t i = 0; i < n; ++i) out[i] = {job.slots[i], 0};
-    try {
+    batching::detail::guarded_call("Canary encoder", "encode batch", [&] {
         std::vector<std::vector<float>> mels(n);
         std::vector<int> n_frames(n, 0);
         auto mel = [&](size_t i) {
             if (job.pcm[i] && job.n_samples[i] > 0) {
-                fe_.compute(job.pcm[i], job.n_samples[i], mels[i], n_frames[i]);
+                if (!batching::detail::guarded_call("Canary encoder", "compute mel features", [&] {
+                        fe_.compute(job.pcm[i], job.n_samples[i], mels[i], n_frames[i]);
+                    })) {
+                    n_frames[i] = 0;
+                }
             }
         };
         {
-            // the CPU mel (a few ms per segment) of each row on its own thread
-            std::vector<std::thread> workers;
-            for (size_t i = 1; i < n; ++i) workers.emplace_back(mel, i);
+            // Async futures join during unwinding if launching a later row fails.
+            std::vector<std::future<void>> workers;
+            for (size_t i = 1; i < n; ++i)
+                workers.push_back(std::async(std::launch::async, mel, i));
             if (n > 0) {
                 mel(0);
             }
-            for (auto& w : workers) w.join();
+            for (auto& w : workers) w.get();
         }
         std::vector<size_t> index;
         std::vector<int> slots, frames, enc;
@@ -53,11 +58,7 @@ AedBatchBackend::encode(const Job& job) {
         // otherwise each runs unpadded.
         net_.encodeSlots(slots, ptrs, frames, enc);
         for (size_t k = 0; k < index.size(); ++k) out[index[k]].second = enc[k];
-    }
-    catch (const std::exception& e) {
-        fprintf(stderr, "Canary encoder failed: %s\n", e.what());
-        for (Encoded& r : out) r.second = 0;
-    }
+    });
     return out;
 }
 
@@ -74,8 +75,8 @@ AedBatchBackend::prefillBatch(
     out.assign(rows.size(), AedRowOutput{});
     ok.assign(rows.size(), 0);
     if (prefillsAsync()) {
+        std::fill(ok.begin(), ok.end(), 1);  // collectPrefills reports each row
         worker_.submit(std::move(job));
-        ok.assign(rows.size(), 1);  // started; collectPrefills reports each row
         return;
     }
     const std::vector<Encoded> encoded = encode(job);

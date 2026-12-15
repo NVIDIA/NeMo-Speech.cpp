@@ -94,6 +94,7 @@ class IBackend {
     // row of an iteration must own its inputs until prefillBatch returns.
     virtual bool batchesPrefill() const { return false; }
     // Prefill several slots; ok[i] reports row i. The default prefills them one by one.
+    // An asynchronous submission that throws has accepted no work from this call.
     virtual void prefillBatch(
         const std::vector<int>& slots, const std::vector<const RowInput*>& rows,
         std::vector<RowOutput>& out, std::vector<char>& ok) {
@@ -109,7 +110,8 @@ class IBackend {
     // asynchronous backend as batching (batchesPrefill() is then not consulted).
     virtual bool prefillsAsync() const { return false; }
     // Finished asynchronous prefills: slots[i] with out[i] and ok[i]. With wait, blocks until one
-    // finishes (or none is outstanding).
+    // finishes (or none is outstanding). An exception means the outstanding prefills have
+    // stopped accessing their slots and inputs, so the caller can fail all of them.
     virtual void collectPrefills(
         std::vector<int>& slots, std::vector<RowOutput>& out, std::vector<char>& ok, bool wait) {
         (void)wait;
@@ -123,7 +125,9 @@ class IBackend {
         std::vector<RowOutput>& out) = 0;
     // Pipelined decode: with pipelineDepth() > 1 the runner keeps up to that many steps in flight
     // through submitDecode (queues a step; the rows are consumed before it returns) and
-    // collectDecode (the oldest step's outputs, in its row order) instead of decode. A request may
+    // collectDecode (the oldest step's outputs, in its row order) instead of decode. A failed
+    // submission queues no step. A failed collect (including an exception) retires the oldest
+    // step and no longer uses its slots. A request may
     // then be prepared again before its previous step's output was applied (its prepareStep must
     // not depend on it, or return Hold); once one of its outputs ends its segment, the outputs of
     // its later steps are dropped.

@@ -38,10 +38,12 @@ MagpieBatchEngine::init(std::string* error) {
     if (!backend->init(error)) {
         return false;
     }
+    auto factory = std::make_unique<MagpieBatchRequestFactory>(magpie_, codec_);
+    auto scheduler = std::make_unique<MagpieBatchScheduler>(*backend, config_);
+    scheduler->start();
     backend_ = std::move(backend);
-    factory_ = std::make_unique<MagpieBatchRequestFactory>(magpie_, codec_);
-    scheduler_ = std::make_unique<MagpieBatchScheduler>(*backend_, config_);
-    scheduler_->start();
+    factory_ = std::move(factory);
+    scheduler_ = std::move(scheduler);
     return true;
 }
 

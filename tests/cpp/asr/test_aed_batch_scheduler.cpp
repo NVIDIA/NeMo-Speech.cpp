@@ -138,6 +138,16 @@ main() {
             "unpaired timestamps stay out of the text");
     }
     {
+        const asr::AedTokenizer tokenizer(
+            {"<|1|>", "<|3|>", "<|2147483648|>", "\xE2\x96\x81hello", "\xE2\x96\x81world"},
+            {"spl_tokens", "en"}, {0, 3});
+        std::vector<asr::AedWord> words;
+        expect(
+            tokenizer.text_with_timestamps({0, 3, 1, 0, 4, 2}, 0.08, 0.0, words) == "hello world" &&
+                words.empty(),
+            "overflowing timestamp preserves the full text and drops incomplete alignment");
+    }
+    {
         expect(asr::aed_supports_pair("en", "de"), "English to German is supported");
         expect(asr::aed_supports_pair("de", "en"), "German to English is supported");
         expect(asr::aed_supports_pair("de", "de"), "German transcription is supported");

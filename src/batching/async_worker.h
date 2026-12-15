@@ -8,6 +8,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -19,7 +20,7 @@ namespace nemo_speech::batching {
 template <class Job, class Result>
 class AsyncWorker {
    public:
-    // Runs one job and returns its results (e.g. one per row). Must not throw.
+    // Runs one job and returns its results (e.g. one per row).
     using Run = std::function<std::vector<Result>(Job&)>;
 
     explicit AsyncWorker(Run run) : run_(std::move(run)) {}
@@ -39,6 +40,9 @@ class AsyncWorker {
     void submit(Job job) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (failure_) {
+                std::rethrow_exception(failure_);
+            }
             if (!thread_.joinable()) {
                 thread_ = std::thread(&AsyncWorker::loop, this);
             }
@@ -48,12 +52,18 @@ class AsyncWorker {
     }
 
     // The results of finished jobs. With wait, blocks until one is available or no job is queued
-    // or running.
+    // or running. A job that throws discards uncollected results and queued jobs, then collect
+    // rethrows after the worker has stopped using those jobs' inputs.
     std::vector<Result> collect(bool wait) {
         std::vector<Result> out;
         std::unique_lock<std::mutex> lock(mutex_);
         if (wait) {
-            cv_.wait(lock, [&] { return !done_.empty() || (jobs_.empty() && !busy_); });
+            cv_.wait(lock, [&] { return failure_ || !done_.empty() || (jobs_.empty() && !busy_); });
+        }
+        if (failure_) {
+            const auto failure = std::exchange(failure_, {});
+            lock.unlock();
+            std::rethrow_exception(failure);
         }
         out.swap(done_);
         return out;
@@ -62,23 +72,30 @@ class AsyncWorker {
    private:
     void loop() {
         for (;;) {
-            Job job;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
-                if (jobs_.empty()) {
-                    return;
-                }
-                job = std::move(jobs_.front());
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
+            if (jobs_.empty()) {
+                return;
+            }
+            try {
+                Job job = std::move(jobs_.front());
                 jobs_.pop_front();
                 busy_ = true;
-            }
-            std::vector<Result> results = run_(job);
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
+                lock.unlock();
+                std::vector<Result> results = run_(job);
+                lock.lock();
                 for (Result& r : results) done_.push_back(std::move(r));
-                busy_ = false;
             }
+            catch (...) {
+                if (!lock.owns_lock()) {
+                    lock.lock();
+                }
+                done_.clear();
+                jobs_.clear();
+                failure_ = std::current_exception();
+            }
+            busy_ = false;
+            lock.unlock();
             cv_.notify_all();
         }
     }
@@ -88,6 +105,7 @@ class AsyncWorker {
     std::condition_variable cv_;
     std::deque<Job> jobs_;
     std::vector<Result> done_;
+    std::exception_ptr failure_;
     bool busy_ = false;
     bool stopping_ = false;
     std::thread thread_;

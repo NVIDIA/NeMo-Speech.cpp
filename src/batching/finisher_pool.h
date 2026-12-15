@@ -13,6 +13,8 @@
 #include <thread>
 #include <vector>
 
+#include "exception_guard.h"
+
 namespace nemo_speech::batching {
 
 class FinisherPool {
@@ -32,12 +34,13 @@ class FinisherPool {
 
     void post(std::function<void()> task) {
         std::lock_guard<std::mutex> lock(mutex_);
-        tasks_.push_back(std::move(task));
-        ++pending_;
-        if (idle_ < static_cast<int>(tasks_.size())) {
+        // Start a worker before accepting the task, so a failed thread launch leaves it unqueued.
+        if (idle_ <= static_cast<int>(tasks_.size())) {
             workers_.emplace_back(&FinisherPool::worker, this);
             ++idle_;  // counted idle until it takes a task
         }
+        tasks_.push_back(std::move(task));
+        ++pending_;
         work_.notify_one();
     }
 
@@ -65,7 +68,7 @@ class FinisherPool {
             tasks_.pop_front();
             --idle_;
             lock.unlock();
-            task();
+            detail::guarded_call("batch finisher", "completion", task);
             lock.lock();
             ++idle_;
             if (--pending_ == 0) {

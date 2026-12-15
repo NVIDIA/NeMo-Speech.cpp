@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -85,6 +86,15 @@ finisher_pool() {
         }
         expect(done.load() == 16, "finisher: the destructor drains");
     }
+    {
+        batching::FinisherPool pool;
+        pool.post([] { throw std::runtime_error("finisher task exception"); });
+        pool.drain();
+        std::atomic<bool> ran{false};
+        pool.post([&] { ran = true; });
+        pool.drain();
+        expect(ran && pool.pending() == 0, "finisher: a throwing task leaves the worker usable");
+    }
 }
 
 void
@@ -121,6 +131,23 @@ async_worker() {
     expect(r == std::vector<int>{2, 102}, "async: then the second's");
     expect(order == std::vector<int>{1, 2}, "async: jobs run in submission order");
     expect(worker.collect(true).empty(), "async: idle again");
+
+    batching::AsyncWorker<int, int> throwing_worker([](int& job) {
+        if (job < 0)
+            throw std::runtime_error("async job exception");
+        return std::vector<int>{job};
+    });
+    throwing_worker.submit(-1);
+    bool caught = false;
+    try {
+        throwing_worker.collect(true);
+    }
+    catch (const std::runtime_error&) {
+        caught = true;
+    }
+    expect(caught, "async: a job exception is reported to the collector");
+    throwing_worker.submit(3);
+    expect(throwing_worker.collect(true) == std::vector<int>{3}, "async: worker recovers");
 }
 
 }  // namespace
