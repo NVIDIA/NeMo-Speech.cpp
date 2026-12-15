@@ -71,14 +71,20 @@ class ShortReadStream final : public httplib::Stream {
         if (offset_ >= bytes_.size())
             return 0;
         size_t give = bytes_.size() - offset_;
-        if (offset_ == short_at_)
-            give = 1;
         if (give > size)
             give = size;
+        if (offset_ < short_at_ && offset_ + give > short_at_) {
+            give = short_at_ - offset_;
+        } else if (offset_ == short_at_) {
+            give = 1;
+        }
+        if (give < size && offset_ + give < bytes_.size())
+            short_read_exercised_ = true;
         std::memcpy(ptr, bytes_.data() + offset_, give);
         offset_ += give;
         return static_cast<ssize_t>(give);
     }
+    bool short_read_exercised() const { return short_read_exercised_; }
     ssize_t write(const char*, size_t size) override { return static_cast<ssize_t>(size); }
     void get_remote_ip_and_port(std::string& ip, int& port) const override {
         ip = "127.0.0.1";
@@ -95,6 +101,7 @@ class ShortReadStream final : public httplib::Stream {
     std::string bytes_;
     size_t short_at_;
     size_t offset_ = 0;
+    bool short_read_exercised_ = false;
 };
 
 std::string
@@ -129,7 +136,7 @@ frame_reads_with_short_at(
     bool fin = false;
     const auto result = httplib::ws::impl::read_websocket_frame(
         stream, opcode, payload, fin, /*expect_masked=*/true, 1u << 20);
-    return frame_ok(result) && fin && payload == expected_payload;
+    return frame_ok(result) && fin && payload == expected_payload && stream.short_read_exercised();
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -187,8 +187,8 @@ def lead_for_shift(shift: int):
 
 
 def run_alignment(port: int, alignment: int, frames: int, timeout: float):
-    sent = set()
-    received = set()
+    sent: list[str] = []
+    received: list[str] = []
     client = Client(port, timeout)
     try:
         burst = b""
@@ -196,14 +196,14 @@ def run_alignment(port: int, alignment: int, frames: int, timeout: float):
         if lead:
             burst += lead
             if lead_prompt:
-                sent.add(lead_prompt)
+                sent.append(lead_prompt)
         for index in range(frames):
             burst += client_frame(0x1, event_payload(f"f{index}", FRAME_BYTES))
-            sent.add(f"f{index}")
+            sent.append(f"f{index}")
         client.send(burst)
 
         created = False
-        while received != sent:
+        while len(received) < len(sent):
             opcode, payload = client.read_frame()
             if opcode == 0x9:
                 client.send(client_frame(0xA, payload))
@@ -211,7 +211,7 @@ def run_alignment(port: int, alignment: int, frames: int, timeout: float):
             if opcode == 0x8:
                 return False, (
                     f"server closed after {len(received)} of {len(sent)} events "
-                    f"(missing {sorted(sent - received)[:5]})"
+                    f"(missing {sent[len(received):][:5]})"
                 )
             if opcode != 0x1:
                 continue
@@ -220,7 +220,14 @@ def run_alignment(port: int, alignment: int, frames: int, timeout: float):
             if kind == "session.created":
                 created = True
             elif kind == "session.updated":
-                received.add(parsed.get("session", {}).get("prompt", "").rstrip(PAD) or "EMPTY")
+                prompt = parsed.get("session", {}).get("prompt", "").rstrip(PAD) or "EMPTY"
+                expected = sent[len(received)]
+                if prompt != expected:
+                    return False, (
+                        f"out-of-order or duplicate event at index {len(received)}: "
+                        f"got {prompt!r}, expected {expected!r}"
+                    )
+                received.append(prompt)
             elif kind == "error":
                 return False, f"server error event: {json.dumps(parsed)[:160]}"
         if not created:

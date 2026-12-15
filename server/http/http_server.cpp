@@ -400,6 +400,47 @@ struct Server::Impl {
         return served;
     }
 
+    struct RealtimeSessionSlot {
+        std::atomic<int>* count = nullptr;
+        RealtimeSessionSlot() = default;
+        explicit RealtimeSessionSlot(std::atomic<int>& c) : count(&c) {}
+        RealtimeSessionSlot(const RealtimeSessionSlot&) = delete;
+        RealtimeSessionSlot& operator=(const RealtimeSessionSlot&) = delete;
+        RealtimeSessionSlot(RealtimeSessionSlot&& other) noexcept : count(other.count) {
+            other.count = nullptr;
+        }
+        RealtimeSessionSlot& operator=(RealtimeSessionSlot&&) = delete;
+        ~RealtimeSessionSlot() {
+            if (count)
+                count->fetch_sub(1, std::memory_order_acq_rel);
+        }
+        explicit operator bool() const { return count != nullptr; }
+    };
+
+    RealtimeSessionSlot try_acquire_realtime_slot(httplib::ws::WebSocket& socket) {
+        // Admission control: a realtime session occupies its worker for as long as the client
+        // stays connected. Refuse politely (and keep the rest of the API responsive) once the
+        // configured ceiling is reached, rather than growing the pool without bound.
+        const int max_realtime_sessions = std::max(0, this->config.max_realtime_sessions);
+        if (this->active_realtime_sessions.fetch_add(1, std::memory_order_acq_rel) >=
+            max_realtime_sessions) {
+            this->active_realtime_sessions.fetch_sub(1, std::memory_order_acq_rel);
+            Value response(Value::Object{});
+            response["type"] = "error";
+            response["event_id"] = "event_" + std::to_string(request_id.fetch_add(1));
+            Value details(Value::Object{});
+            details["message"] = "the server is at its realtime session limit (" +
+                                 std::to_string(max_realtime_sessions) + "); retry shortly";
+            details["type"] = "rate_limit_error";
+            details["code"] = "resource_exhausted";
+            response["error"] = std::move(details);
+            socket.send(response.dump());
+            socket.close(httplib::ws::CloseStatus::PolicyViolation, "realtime session limit");
+            return {};
+        }
+        return RealtimeSessionSlot{this->active_realtime_sessions};
+    }
+
     Impl(EngineRegistry& engines, ServerConfig config)
         : models(engines), config(std::move(config)) {
         if (this->config.preempt_tts && this->config.threads < 2) {
@@ -1175,24 +1216,9 @@ struct Server::Impl {
                 response["error"] = std::move(details);
                 return socket.send(response.dump());
             };
-            // Admission control: a realtime session occupies its worker for as long as the client
-            // stays connected. Refuse politely (and keep the rest of the API responsive) once the
-            // configured ceiling is reached, rather than growing the pool without bound.
-            const int max_realtime_sessions = std::max(0, this->config.max_realtime_sessions);
-            if (this->active_realtime_sessions.fetch_add(1, std::memory_order_acq_rel) >=
-                max_realtime_sessions) {
-                this->active_realtime_sessions.fetch_sub(1, std::memory_order_acq_rel);
-                send_error(
-                    {429, "rate_limit_error", "resource_exhausted",
-                     "the server is at its realtime session limit (" +
-                         std::to_string(max_realtime_sessions) + "); retry shortly"});
-                socket.close(httplib::ws::CloseStatus::PolicyViolation, "realtime session limit");
+            auto realtime_slot = this->try_acquire_realtime_slot(socket);
+            if (!realtime_slot)
                 return;
-            }
-            struct RealtimeSessionSlot {
-                std::atomic<int>& count;
-                ~RealtimeSessionSlot() { count.fetch_sub(1, std::memory_order_acq_rel); }
-            } realtime_slot{this->active_realtime_sessions};
             // Complete-audio backends (SALM) cannot stream: reject the session once, up front.
             if (!recognizer->supports_streaming()) {
                 send_error(
@@ -1432,6 +1458,9 @@ struct Server::Impl {
         if (voicechat) {
             auto realtime_s2s =
                 [this, voicechat](const httplib::Request& request, httplib::ws::WebSocket& socket) {
+                    auto realtime_slot = this->try_acquire_realtime_slot(socket);
+                    if (!realtime_slot)
+                        return;
                     handle_s2s_realtime(request, socket, voicechat, this->config, request_id);
                 };
             server->WebSocket("/v1/realtime", realtime_s2s, select_s2s_subprotocol);
