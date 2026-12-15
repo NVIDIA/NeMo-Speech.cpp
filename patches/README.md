@@ -62,6 +62,26 @@ Don't edit patch files by hand. Change the commits and run `export`: CI runs
 `scripts/llama-patches.sh check`, which fails when the files differ from what
 `export` writes.
 
+## Where a change goes
+
+A release of llama.cpp moves the lines around every edit that the series makes
+to an upstream file, and reuses the names and slots that the series borrows.
+Keep both small, in this order of preference:
+
+1. Code that needs only `llama.h`, `llama-serving.h` and ggml's public headers
+   belongs in this repository, not in a patch (the speech-LLM drafters in
+   `src/speechlm/salm_drafter.cpp`).
+2. An operation or a graph fusion that only this project uses is a custom op
+   (`ggml_custom_op_ext`) or a registered fusion pass with its kernels in
+   `kernels/cuda`. Do not add entries to upstream's op enum, and do not store
+   data in the source slots or parameters of an upstream op.
+3. A function or type that a patch adds goes in a file the series owns: the
+   `<name>.nemo.inc` file that the upstream file includes at its end, or a
+   new file. `include/llama-serving.h` declares the serving API.
+4. An edit inside an upstream function is the last resort. Call a helper from
+   one line, and do not put that line at the end of a `switch`, a list or a
+   chain of checks, where upstream adds its own lines.
+
 ## Working on the patches
 
 `scripts/llama-patches.sh edit` creates `.deps/llama.cpp-patches`, a worktree of

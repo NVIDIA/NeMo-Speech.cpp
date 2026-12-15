@@ -2256,7 +2256,7 @@ index eeabf416328d21b9b341fdfe01e35484fe9391a5..c7f126e9a990992cdb743bcf2bd4ce98
                          head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
                          f.write(SOURCE_FATTN_MMA_CASE.format(
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 89e92c521cf01917a6f4e43ce43169d4882648a9..eb797301068414fd61f3d9fc700423fa4292a108 100644
+index 8ad3c8fcd2c4c9791bd53c396a686ab0955747e4..6d3818d5f758eb00bc3eac7b1f39798ab2f986fd 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -5458,7 +5458,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
@@ -2268,9 +2268,42 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..eb797301068414fd61f3d9fc700423fa
          //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
  
          GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
-@@ -5672,6 +5672,175 @@ struct ggml_tensor * ggml_ssm_conv(
+@@ -5672,6 +5672,18 @@ struct ggml_tensor * ggml_ssm_conv(
      return result;
  }
+ 
++struct ggml_kq_mask_params * ggml_kq_mask_get_params(const struct ggml_tensor * tensor) {
++    if (ggml_custom_op_ext_id(tensor) != GGML_NEMO_OP_BUILD_KQ_MASK) {
++        return NULL;
++    }
++    return (struct ggml_kq_mask_params *) ggml_custom_op_ext_params(tensor);
++}
++
++bool ggml_is_kq_mask_meta(const struct ggml_tensor * tensor) {
++    const struct ggml_kq_mask_params * params = ggml_kq_mask_get_params(tensor);
++    return params != NULL && params->meta == 1;
++}
++
+ // ggml_ssm_scan
+ 
+ struct ggml_tensor * ggml_ssm_scan(
+@@ -5686,7 +5698,8 @@ struct ggml_tensor * ggml_ssm_scan(
+         int64_t               K) {
+     GGML_ASSERT(K >= 1);
+     GGML_ASSERT(K <= INT32_MAX);
+-    GGML_ASSERT(ggml_is_contiguous(s));
++    // state rows may be strided (ReplaySSM rows carry extra data after the state)
++    GGML_ASSERT(s->nb[0] == ggml_type_size(s->type) && s->nb[1] == s->ne[0]*s->nb[0] && s->nb[2] == s->ne[1]*s->nb[1]);
+     GGML_ASSERT(ggml_is_contiguous(dt));
+     GGML_ASSERT(ggml_is_contiguous(A));
+     GGML_ASSERT(x->nb[0] == ggml_type_size(x->type));
+diff --git a/ggml/src/ggml.nemo.inc b/ggml/src/ggml.nemo.inc
+index 8bee598bbdbbafc6bb92d735b1ab92c395554a8a..c8ffe5c42d2304b6edc286e61c3944da2c607886 100644
+--- a/ggml/src/ggml.nemo.inc
++++ b/ggml/src/ggml.nemo.inc
+@@ -1,6 +1,163 @@
+ // Functions that the NeMo-Speech.cpp patch series adds to ggml.c,
+ // included at the end of that file.
  
 +struct ggml_tensor * ggml_build_kq_mask(
 +        struct ggml_context * ctx, struct ggml_tensor * key_pos,
@@ -2283,18 +2316,6 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..eb797301068414fd61f3d9fc700423fa
 +    const struct ggml_kq_mask_params params = { 0, 0, 0 };
 +    return ggml_custom_op_ext(ctx, type, key_pos->ne[0], query->ne[1], 1, 1, args, 3,
 +            GGML_NEMO_OP_BUILD_KQ_MASK, &params, sizeof(params));
-+}
-+
-+struct ggml_kq_mask_params * ggml_kq_mask_get_params(const struct ggml_tensor * tensor) {
-+    if (ggml_custom_op_ext_id(tensor) != GGML_NEMO_OP_BUILD_KQ_MASK) {
-+        return NULL;
-+    }
-+    return (struct ggml_kq_mask_params *) ggml_custom_op_ext_params(tensor);
-+}
-+
-+bool ggml_is_kq_mask_meta(const struct ggml_tensor * tensor) {
-+    const struct ggml_kq_mask_params * params = ggml_kq_mask_get_params(tensor);
-+    return params != NULL && params->meta == 1;
 +}
 +
 +struct ggml_tensor * ggml_build_kq_mask_meta(
@@ -2441,16 +2462,6 @@ index 89e92c521cf01917a6f4e43ce43169d4882648a9..eb797301068414fd61f3d9fc700423fa
 +    return result;
 +}
 +
- // ggml_ssm_scan
- 
- struct ggml_tensor * ggml_ssm_scan(
-@@ -5686,7 +5855,8 @@ struct ggml_tensor * ggml_ssm_scan(
-         int64_t               K) {
-     GGML_ASSERT(K >= 1);
-     GGML_ASSERT(K <= INT32_MAX);
--    GGML_ASSERT(ggml_is_contiguous(s));
-+    // state rows may be strided (ReplaySSM rows carry extra data after the state)
-+    GGML_ASSERT(s->nb[0] == ggml_type_size(s->type) && s->nb[1] == s->ne[0]*s->nb[0] && s->nb[2] == s->ne[1]*s->nb[1]);
-     GGML_ASSERT(ggml_is_contiguous(dt));
-     GGML_ASSERT(ggml_is_contiguous(A));
-     GGML_ASSERT(x->nb[0] == ggml_type_size(x->type));
+ struct ggml_tensor * ggml_custom_op_ext(
+         struct ggml_context * ctx,
+         enum ggml_type        type,

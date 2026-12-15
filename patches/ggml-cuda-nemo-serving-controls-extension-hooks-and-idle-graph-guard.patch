@@ -784,13 +784,50 @@ index 0000000000000000000000000000000000000000..8ec763710524ea6831b76f4b36c768fb
 +bool ggml_cuda_hook_check_fusion_memory_ranges(
 +        const struct ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes, int out_count);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index f6e99e29d36ca17693d66c9adf7cd74156c5164d..89e92c521cf01917a6f4e43ce43169d4882648a9 100644
+index f6e99e29d36ca17693d66c9adf7cd74156c5164d..8ad3c8fcd2c4c9791bd53c396a686ab0955747e4 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -6201,6 +6201,58 @@ struct ggml_tensor * ggml_custom_4d(
+@@ -6201,6 +6201,25 @@ struct ggml_tensor * ggml_custom_4d(
      return result;
  }
  
++uint32_t ggml_custom_op_ext_id(const struct ggml_tensor * tensor) {
++    if (tensor == NULL || tensor->op != GGML_OP_CUSTOM) {
++        return 0;
++    }
++    ggml_custom_op_t fun = NULL;
++    memcpy(&fun, tensor->op_params, sizeof(fun));
++    if (fun != NULL) {
++        return 0;
++    }
++    uint32_t op_id = 0;
++    memcpy(&op_id, (const char *) tensor->op_params + 8, sizeof(op_id));
++    return op_id;
++}
++
++const void * ggml_custom_op_ext_params(const struct ggml_tensor * tensor) {
++    GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_CUSTOM);
++    return (const char *) tensor->op_params + 12;
++}
++
+ struct ggml_tensor * ggml_custom_inplace(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,
+@@ -8256,3 +8275,5 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
+     if (p0->strict_cpu != p1->strict_cpu ) return false;
+     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
+ }
++
++#include "ggml.nemo.inc"
+diff --git a/ggml/src/ggml.nemo.inc b/ggml/src/ggml.nemo.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bee598bbdbbafc6bb92d735b1ab92c395554a8a
+--- /dev/null
++++ b/ggml/src/ggml.nemo.inc
+@@ -0,0 +1,35 @@
++// Functions that the NeMo-Speech.cpp patch series adds to ggml.c,
++// included at the end of that file.
++
 +struct ggml_tensor * ggml_custom_op_ext(
 +        struct ggml_context * ctx,
 +        enum ggml_type        type,
@@ -823,26 +860,3 @@ index f6e99e29d36ca17693d66c9adf7cd74156c5164d..89e92c521cf01917a6f4e43ce43169d4
 +
 +    return result;
 +}
-+
-+uint32_t ggml_custom_op_ext_id(const struct ggml_tensor * tensor) {
-+    if (tensor == NULL || tensor->op != GGML_OP_CUSTOM) {
-+        return 0;
-+    }
-+    ggml_custom_op_t fun = NULL;
-+    memcpy(&fun, tensor->op_params, sizeof(fun));
-+    if (fun != NULL) {
-+        return 0;
-+    }
-+    uint32_t op_id = 0;
-+    memcpy(&op_id, (const char *) tensor->op_params + 8, sizeof(op_id));
-+    return op_id;
-+}
-+
-+const void * ggml_custom_op_ext_params(const struct ggml_tensor * tensor) {
-+    GGML_ASSERT(tensor != NULL && tensor->op == GGML_OP_CUSTOM);
-+    return (const char *) tensor->op_params + 12;
-+}
-+
- struct ggml_tensor * ggml_custom_inplace(
-         struct ggml_context * ctx,
-         struct ggml_tensor  * a,

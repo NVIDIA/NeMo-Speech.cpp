@@ -166,7 +166,7 @@ index 68ac5b7177d3e1cc448e5e58eaa961f162bbd215..8feb7268f85d226d40ae5425cee044dc
              // assumes d_inner % threads == 0
              return op->src[0]->ne[1] % 128 == 0;
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index eb797301068414fd61f3d9fc700423fa4292a108..01cf1b97938c294057411aa6ccabc3b703a8a521 100644
+index 6d3818d5f758eb00bc3eac7b1f39798ab2f986fd..5fad05c2a280e5debe19db55b309e50fd5059df8 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -195,8 +195,12 @@ index eb797301068414fd61f3d9fc700423fa4292a108..01cf1b97938c294057411aa6ccabc3b7
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5697,6 +5701,22 @@ bool ggml_is_kq_mask_meta(const struct ggml_tensor * tensor) {
-     return params != NULL && params->meta == 1;
+diff --git a/ggml/src/ggml.nemo.inc b/ggml/src/ggml.nemo.inc
+index c8ffe5c42d2304b6edc286e61c3944da2c607886..8fe7c7f3e6fc3f9701bcd2c8b6e7de55b595f3c0 100644
+--- a/ggml/src/ggml.nemo.inc
++++ b/ggml/src/ggml.nemo.inc
+@@ -14,6 +14,22 @@ struct ggml_tensor * ggml_build_kq_mask(
+             GGML_NEMO_OP_BUILD_KQ_MASK, &params, sizeof(params));
  }
  
 +struct ggml_tensor * ggml_dflash_conv(

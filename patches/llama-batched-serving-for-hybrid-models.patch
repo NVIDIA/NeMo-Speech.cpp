@@ -70,7 +70,7 @@ index 9cc17a82b529098c8849f3f023f22818bf3d64eb..a39fd7e375afa72814200ab63ca659d1
  
      struct llama_model_tensor_override {
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..c0aef8a14f926bce6d3e76640e61479b2032b049 100644
+index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..521c346d90e7c5a58aa551638af297259de27166 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -296,7 +296,8 @@ bool llama_batch_allocr::init(
@@ -140,10 +140,45 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..c0aef8a14f926bce6d3e76640e61479b
                      LLAMA_LOG_ERROR("%s: sequence %d belongs to incompatible sequence sets (not allowed)\n", __func__, seq_id);
                      return false;
                  }
-@@ -875,6 +884,41 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
-     return ubatch_add(idxs, 1, true);
+@@ -1627,3 +1636,5 @@ llama_batch_compat::llama_batch_compat(llama_context * ctx, const llama_batch &
+ llama_batch_compat::~llama_batch_compat() {
+     delete batch_ext;
  }
++
++#include "llama-batch.nemo.inc"
+diff --git a/src/llama-batch.h b/src/llama-batch.h
+index e6f4be6a28a02287f47367342a2457d67e11f5ed..72f89ee4a645c52babdc1b8058525cbfc28aa8ce 100644
+--- a/src/llama-batch.h
++++ b/src/llama-batch.h
+@@ -85,6 +85,11 @@ struct llama_ubatch {
  
+     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
+     std::shared_ptr<data_t> data;
++    // Packed sequence boundaries for hybrid recurrent batches of unequal lengths.
++    // Empty for the original equal-length representation.
++    std::vector<uint32_t> seq_offsets = {};
++    uint32_t seq_start(uint32_t s) const { return seq_offsets.empty() ? s*n_seq_tokens : seq_offsets[s]; }
++    uint32_t seq_length(uint32_t s) const { return seq_offsets.empty() ? n_seq_tokens : seq_offsets[s+1]-seq_offsets[s]; }
+ };
+ 
+ // crash if a mixed ubatch reaches code that expects only tokens or only embd
+@@ -199,6 +204,7 @@ public:
+     // sequence-set-wise split - each ubatch contains a single sequence-set
+     // TODO: extend to support multiple _full_ sequences in the ubatch
+     llama_ubatch split_seq(uint32_t n_ubatch);
++    llama_ubatch split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail);
+ 
+     // a helper method for creating a well-defined ubatch of tokens
+     // TODO: support embeddings if needed in the future
+diff --git a/src/llama-batch.nemo.inc b/src/llama-batch.nemo.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..be579d22478d4d4cb4b671682154c60fede46678
+--- /dev/null
++++ b/src/llama-batch.nemo.inc
+@@ -0,0 +1,37 @@
++// Functions that the NeMo-Speech.cpp patch series adds to llama-batch.cpp,
++// included at the end of that file.
++
 +llama_ubatch llama_batch_allocr::split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail) {
 +    GGML_ASSERT(!has_cpl);
 +    std::vector<int32_t> idxs;
@@ -178,36 +213,8 @@ index 3391cb49e858a98b42b2cf462e6ed85c81d18a1b..c0aef8a14f926bce6d3e76640e61479b
 +    result.seq_offsets = std::move(offsets);
 +    return result;
 +}
-+
- void llama_batch_allocr::clear() {
-     n_outputs = 0;
- 
-diff --git a/src/llama-batch.h b/src/llama-batch.h
-index e6f4be6a28a02287f47367342a2457d67e11f5ed..72f89ee4a645c52babdc1b8058525cbfc28aa8ce 100644
---- a/src/llama-batch.h
-+++ b/src/llama-batch.h
-@@ -85,6 +85,11 @@ struct llama_ubatch {
- 
-     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
-     std::shared_ptr<data_t> data;
-+    // Packed sequence boundaries for hybrid recurrent batches of unequal lengths.
-+    // Empty for the original equal-length representation.
-+    std::vector<uint32_t> seq_offsets = {};
-+    uint32_t seq_start(uint32_t s) const { return seq_offsets.empty() ? s*n_seq_tokens : seq_offsets[s]; }
-+    uint32_t seq_length(uint32_t s) const { return seq_offsets.empty() ? n_seq_tokens : seq_offsets[s+1]-seq_offsets[s]; }
- };
- 
- // crash if a mixed ubatch reaches code that expects only tokens or only embd
-@@ -199,6 +204,7 @@ public:
-     // sequence-set-wise split - each ubatch contains a single sequence-set
-     // TODO: extend to support multiple _full_ sequences in the ubatch
-     llama_ubatch split_seq(uint32_t n_ubatch);
-+    llama_ubatch split_ragged(uint32_t n_ubatch, uint32_t n_keep_tail);
- 
-     // a helper method for creating a well-defined ubatch of tokens
-     // TODO: support embeddings if needed in the future
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index aa0b93045b9167e6638ba754c08b33801799089c..29598c1e53e2b00fc2258965c7fe9816e987d2e6 100644
+index aa0b93045b9167e6638ba754c08b33801799089c..784464ffe75d21f9e25af6ef8caab691911b4265 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -12,6 +12,7 @@
@@ -270,17 +277,24 @@ index aa0b93045b9167e6638ba754c08b33801799089c..29598c1e53e2b00fc2258965c7fe9816
      };
  
      return result;
-@@ -4741,6 +4764,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
-     return ctx->supports_embd_row();
+@@ -5176,3 +5199,5 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
+     return ctx->get_cparams().ctx_other;
  }
- 
++
++#include "llama-context.nemo.inc"
+diff --git a/src/llama-context.nemo.inc b/src/llama-context.nemo.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a19216b1dc4ce1e6b60bc7051e3b06204ebb674
+--- /dev/null
++++ b/src/llama-context.nemo.inc
+@@ -0,0 +1,6 @@
++// Functions that the NeMo-Speech.cpp patch series adds to llama-context.cpp,
++// included at the end of that file.
++
 +llama_serving_params llama_get_serving_params(const llama_context * ctx) {
 +    return ctx->get_cparams().serving;
 +}
-+
- void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
-     ctx->set_embeddings_layer_inp(lid, value);
- }
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
 index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..a02e84096636875fe9d28b95a4e045944e6dd914 100644
 --- a/src/llama-cparams.h
@@ -693,7 +707,7 @@ index e87667a7dcbbaf44af237916e1594cad3e4ffc32..7c4bd5ff0a83240b21199930cca9a517
      uint32_t n_pos_per_embd() const;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index c7444319bcf5bea82b385fef0ca0209661f93d69..80ad20425cfb81790656b1217cd94af98b319a3d 100644
+index c7444319bcf5bea82b385fef0ca0209661f93d69..ae8f4d1546e0967f890f101928beece359da60bf 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -455,7 +455,13 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -752,41 +766,7 @@ index c7444319bcf5bea82b385fef0ca0209661f93d69..80ad20425cfb81790656b1217cd94af9
                      const llama_pos pos_cell = cells.pos_get(idx);
  
                      // (disabled) causal mask
-@@ -1294,17 +1304,49 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
-     return seq_to_stream[seq_id];
- }
- 
-+uint32_t llama_kv_cache::get_n_kv_seq_max() const {
-+    uint32_t n = 0;
-+    for (uint32_t seq = 0; seq < seq_to_stream.size(); ++seq) {
-+        n = std::max(n, (uint32_t) v_cells[seq_to_stream[seq]].seq_positions(seq).size());
-+    }
-+    return n;
-+}
-+
-+uint32_t llama_kv_cache_context::get_n_kv_seq_max() const {
-+    return kv->get_n_kv_seq_max();
-+}
-+
-+uint64_t llama_kv_cache::get_n_seq_cells() const {
-+    uint64_t n = 0;
-+    for (uint32_t seq = 0; seq < seq_to_stream.size(); ++seq) {
-+        n += v_cells[seq_to_stream[seq]].seq_positions(seq).size();
-+    }
-+    return n;
-+}
-+
-+uint64_t llama_kv_cache_context::get_n_seq_cells() const {
-+    return kv->get_n_seq_cells();
-+}
-+
-+void llama_kv_cache::set_n_kv_padding(uint32_t bucket, uint32_t reserve_cells) {
-+    n_kv_bucket        = bucket;
-+    n_kv_reserve_cells = reserve_cells;
-+}
-+
- uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
-     uint32_t result = 0;
+@@ -1299,12 +1309,15 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
  
      // pad the n_kv value so that the graph remains constant across batches and can be reused
      // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
@@ -804,7 +784,7 @@ index c7444319bcf5bea82b385fef0ca0209661f93d69..80ad20425cfb81790656b1217cd94af9
      }
  
      return result;
-@@ -1905,6 +1947,54 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+@@ -1905,6 +1918,54 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
  }
  
  void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
@@ -859,7 +839,7 @@ index c7444319bcf5bea82b385fef0ca0209661f93d69..80ad20425cfb81790656b1217cd94af9
      // fill the cell rows of each slice
      if (attn_mask.rows && attn_mask.rows->buffer) {
          GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
-@@ -3096,6 +3186,11 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
+@@ -3096,6 +3157,11 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
  llama_kv_cache_context::llama_kv_cache_context(
          llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
      n_kv = kv->get_size();
@@ -871,6 +851,12 @@ index c7444319bcf5bea82b385fef0ca0209661f93d69..80ad20425cfb81790656b1217cd94af9
  
      // worst case for graph reservation, only a unified cache splits into per-sequence lists
      n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+@@ -3256,3 +3322,5 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     kv->get_prev_tokens(ubatch, n, res);
+ }
++
++#include "llama-kv-cache.nemo.inc"
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
 index acff46e19c5931eeb47120b44ea2cefb01b12282..dc20d2d78635e5d07f45e66ee9f114811d581733 100644
 --- a/src/llama-kv-cache.h
@@ -927,6 +913,43 @@ index acff46e19c5931eeb47120b44ea2cefb01b12282..dc20d2d78635e5d07f45e66ee9f11481
  
      ggml_type type_k() const;
      ggml_type type_v() const;
+diff --git a/src/llama-kv-cache.nemo.inc b/src/llama-kv-cache.nemo.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d71d0ed12afd74e20b13ed11e7fef6dea462903
+--- /dev/null
++++ b/src/llama-kv-cache.nemo.inc
+@@ -0,0 +1,31 @@
++// Functions that the NeMo-Speech.cpp patch series adds to llama-kv-cache.cpp,
++// included at the end of that file.
++
++uint32_t llama_kv_cache::get_n_kv_seq_max() const {
++    uint32_t n = 0;
++    for (uint32_t seq = 0; seq < seq_to_stream.size(); ++seq) {
++        n = std::max(n, (uint32_t) v_cells[seq_to_stream[seq]].seq_positions(seq).size());
++    }
++    return n;
++}
++
++uint32_t llama_kv_cache_context::get_n_kv_seq_max() const {
++    return kv->get_n_kv_seq_max();
++}
++
++uint64_t llama_kv_cache::get_n_seq_cells() const {
++    uint64_t n = 0;
++    for (uint32_t seq = 0; seq < seq_to_stream.size(); ++seq) {
++        n += v_cells[seq_to_stream[seq]].seq_positions(seq).size();
++    }
++    return n;
++}
++
++uint64_t llama_kv_cache_context::get_n_seq_cells() const {
++    return kv->get_n_seq_cells();
++}
++
++void llama_kv_cache::set_n_kv_padding(uint32_t bucket, uint32_t reserve_cells) {
++    n_kv_bucket        = bucket;
++    n_kv_reserve_cells = reserve_cells;
++}
 diff --git a/src/llama-kv-cells.h b/src/llama-kv-cells.h
 index 1187cc736441afffeb78538d6af1c3664f231ecc..95d9d42061c7335e33dd6889b5fa7a8123c05b03 100644
 --- a/src/llama-kv-cells.h
@@ -1333,7 +1356,7 @@ index b4df21f1515508a37de76f254af14e0c59f5beea..f160270eb7e234b4771327cc924769b5
      const std::unique_ptr<llama_kv_cache> mem_attn;
      const std::unique_ptr<llama_memory_recurrent> mem_recr;
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 919a74282abdb9b8df9a6c05fe101402fcfe1853..a2b40bf3f0aa48e617c680bf9bdc44f13ee3fccc 100644
+index 919a74282abdb9b8df9a6c05fe101402fcfe1853..3c2ed520b43a42a606fea1c87b5af4e53d22ce64 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -27,10 +27,26 @@ llama_memory_recurrent::llama_memory_recurrent(
@@ -1627,48 +1650,12 @@ index 919a74282abdb9b8df9a6c05fe101402fcfe1853..a2b40bf3f0aa48e617c680bf9bdc44f1
  
              // Read type of value
              int32_t s_type_i_ref;
-@@ -1503,6 +1625,41 @@ uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
-     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+@@ -1522,3 +1644,5 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
+     }
+     return (int32_t)(idx * mem->size) + src0;
  }
- 
-+void llama_memory_recurrent_context::pinned_ids(const llama_ubatch & ub, int32_t * read, int32_t * write, int32_t * adv) const {
-+    for (uint32_t s = 0; s < ub.n_seqs; ++s) {
-+        if (is_full) {
-+            read[s] = write[s] = (int32_t) s;
-+            if (adv) adv[s] = 0;
-+            continue;
-+        }
-+        const int32_t c = mem->cells[ub.seq_id[ub.seq_start(s)][0]].tail;
-+        GGML_ASSERT(c >= 0);
-+        write[s] = c;
-+        read[s] = mem->cells[c].src0;
-+        if (adv) adv[s] = mem->cells[c].adv;
-+    }
-+}
 +
-+bool llama_memory_recurrent_context::is_pinned() const {
-+    return mem->pinned;
-+}
-+
-+int llama_memory_recurrent_context::get_mtp_maxt() const {
-+    return mem->mtp_maxt;
-+}
-+
-+uint32_t llama_memory_recurrent_context::get_ssm_replay() const {
-+    return mem->ssm_replay;
-+}
-+
-+uint32_t llama_memory_recurrent_context::get_n_embd_s() const {
-+    return mem->n_embd_s_row;
-+}
-+
-+ggml_tensor * llama_memory_recurrent_context::get_h_l(int32_t il) const {
-+    return mem->h_l[il];
-+}
-+
- int32_t llama_memory_recurrent_context::s_copy(int i) const {
-     const uint32_t cell_idx = i + mem->head;
-     const int32_t  src0     = mem->cells[cell_idx].src0;
++#include "llama-memory-recurrent.nemo.inc"
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
 index 5efe9c3b49cebc2a2c078dea5fee28d28529e58e..36e6a9274a3e78c91b757123c2b2f2e4fc8c8e69 100644
 --- a/src/llama-memory-recurrent.h
@@ -1753,6 +1740,49 @@ index 5efe9c3b49cebc2a2c078dea5fee28d28529e58e..36e6a9274a3e78c91b757123c2b2f2e4
  private:
      const llama_memory_status status;
  
+diff --git a/src/llama-memory-recurrent.nemo.inc b/src/llama-memory-recurrent.nemo.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1194fee048db437553be72d032c2bd39b6350e19
+--- /dev/null
++++ b/src/llama-memory-recurrent.nemo.inc
+@@ -0,0 +1,37 @@
++// Functions that the NeMo-Speech.cpp patch series adds to llama-memory-recurrent.cpp,
++// included at the end of that file.
++
++void llama_memory_recurrent_context::pinned_ids(const llama_ubatch & ub, int32_t * read, int32_t * write, int32_t * adv) const {
++    for (uint32_t s = 0; s < ub.n_seqs; ++s) {
++        if (is_full) {
++            read[s] = write[s] = (int32_t) s;
++            if (adv) adv[s] = 0;
++            continue;
++        }
++        const int32_t c = mem->cells[ub.seq_id[ub.seq_start(s)][0]].tail;
++        GGML_ASSERT(c >= 0);
++        write[s] = c;
++        read[s] = mem->cells[c].src0;
++        if (adv) adv[s] = mem->cells[c].adv;
++    }
++}
++
++bool llama_memory_recurrent_context::is_pinned() const {
++    return mem->pinned;
++}
++
++int llama_memory_recurrent_context::get_mtp_maxt() const {
++    return mem->mtp_maxt;
++}
++
++uint32_t llama_memory_recurrent_context::get_ssm_replay() const {
++    return mem->ssm_replay;
++}
++
++uint32_t llama_memory_recurrent_context::get_n_embd_s() const {
++    return mem->n_embd_s_row;
++}
++
++ggml_tensor * llama_memory_recurrent_context::get_h_l(int32_t il) const {
++    return mem->h_l[il];
++}
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 72ad1b0e371832f3c5cfaeeca989a61904cc98eb..70a9f0c0e5bb5d4ef46475dbd34bdcbb5eca178a 100644
 --- a/src/llama-model.cpp

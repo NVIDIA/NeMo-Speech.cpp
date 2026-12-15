@@ -26,7 +26,7 @@ index a39fd7e375afa72814200ab63ca659d1c4c81568..6b6c03b13615db8463369cb8af5f1a2e
      // The index matches llama_get_sampled_token_ith().
      // Returns NULL if no probabilities were generated.
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 29598c1e53e2b00fc2258965c7fe9816e987d2e6..8f9746cd7f664d2920ce2c02fa7f96e8ef41812b 100644
+index 784464ffe75d21f9e25af6ef8caab691911b4265..5460b980da1c8144a37c26c248aadbe2d726e8cb 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1456,12 +1456,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
@@ -77,10 +77,15 @@ index 29598c1e53e2b00fc2258965c7fe9816e987d2e6..8f9746cd7f664d2920ce2c02fa7f96e8
  
      const auto n_batch    = cparams.n_batch;
      const auto n_vocab    = vocab.n_tokens();
-@@ -4812,6 +4830,14 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
-     return ctx->get_sampled_token_ith(i);
+diff --git a/src/llama-context.nemo.inc b/src/llama-context.nemo.inc
+index 3a19216b1dc4ce1e6b60bc7051e3b06204ebb674..84118214b5322df0797b7948c99cee91028f473e 100644
+--- a/src/llama-context.nemo.inc
++++ b/src/llama-context.nemo.inc
+@@ -4,3 +4,11 @@
+ llama_serving_params llama_get_serving_params(const llama_context * ctx) {
+     return ctx->get_cparams().serving;
  }
- 
++
 +void llama_get_sampled_tokens_ith(llama_context * ctx, const int32_t * idx, int32_t n, llama_token * out) {
 +    ctx->synchronize();
 +
@@ -88,10 +93,6 @@ index 29598c1e53e2b00fc2258965c7fe9816e987d2e6..8f9746cd7f664d2920ce2c02fa7f96e8
 +        out[i] = ctx->get_sampled_token_ith(idx[i]);
 +    }
 +}
-+
- float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
-     ctx->synchronize();
- 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index d910c33db5e9151086223937b836743e8d16aad2..5f6492815360d1d26ccbcb5429e6d1f1b6667e74 100644
 --- a/src/llama-graph.cpp
