@@ -1258,8 +1258,8 @@ load_encoder_cfg(const ggml_runtime::GGUFLoader& loader, const std::string& A) {
             static_cast<int>(loader.get_u32(A + ".multitalker.num_speakers", 4));
         if (cfg.speaker_kernel.num_speakers <= 0) {
             throw std::runtime_error(
-                "Invalid " + A + ".multitalker.num_speakers=" +
-                std::to_string(cfg.speaker_kernel.num_speakers));
+                "Invalid " + A +
+                ".multitalker.num_speakers=" + std::to_string(cfg.speaker_kernel.num_speakers));
         }
         for (uint32_t layer_u32 : raw_layers) {
             const int layer = static_cast<int>(layer_u32);
@@ -1727,8 +1727,7 @@ RnntModel::RnntModel(ggml_runtime::BackendManager& bm, Common&& c, const Batchin
     BatchingConfig effective_batching = batching;
     if (enc_cfg_.speaker_kernel.enabled) {
         const int spk_mult = std::max(1, enc_cfg_.speaker_kernel.num_speakers);
-        effective_batching.state_arena_slots =
-            std::max(1, batching.state_arena_slots) * spk_mult;
+        effective_batching.state_arena_slots = std::max(1, batching.state_arena_slots) * spk_mult;
         GGMLF_LOG_INFO(
             "[asr_model] multitalker enabled: speakers=%d layers=%zu bg=%d arena_slots=%d\n",
             enc_cfg_.speaker_kernel.num_speakers, enc_cfg_.speaker_kernel.layers.size(),
@@ -2239,8 +2238,7 @@ RnntModel::encode_cache_aware_batch(
         tail_dim = num_prompts_;
         for (auto& item : resolved) item.tail_input = onehot.data();
     }
-    cache_encoder_->encode_batch(
-        resolved, n_mel_frames, attn_mask_len, tail_dim, enc_outs, T_enc);
+    cache_encoder_->encode_batch(resolved, n_mel_frames, attn_mask_len, tail_dim, enc_outs, T_enc);
 }
 
 }  // namespace nemo_speech::asr

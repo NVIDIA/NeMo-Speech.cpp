@@ -764,10 +764,9 @@ Recognizer::recognize(
     // Vulkan RNNT support was originally validated on the cache-aware graph.
     // Keep that compatibility route until the offline graph has Vulkan parity
     // coverage; CTC and offline-only TDT remain offline.
-    const bool use_streaming =
-        (model_->is_multitalker() || exceeds_offline_limit ||
-         (vulkan && model_->head_kind() != HeadKind::Ctc)) &&
-        supports_streaming;
+    const bool use_streaming = (model_->is_multitalker() || exceeds_offline_limit ||
+                                (vulkan && model_->head_kind() != HeadKind::Ctc)) &&
+                               supports_streaming;
     std::unique_ptr<AsrRunner> runner;
     if (use_streaming) {
         runner = make_runner();

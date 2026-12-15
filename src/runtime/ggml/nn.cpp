@@ -250,8 +250,8 @@ Conv2DDW::build_graph(
             bf_ctx.ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1], b->ne[2], b->ne[3]);
         new_a = ggml_reshape_4d(
             bf_ctx.ctx, new_a, new_a->ne[0] * new_a->ne[1], new_a->ne[2], new_a->ne[3], 1);
-        new_a = ggml_repeat_4d(
-            bf_ctx.ctx, new_a, new_a->ne[0], new_a->ne[1], new_a->ne[2], b->ne[3]);
+        new_a =
+            ggml_repeat_4d(bf_ctx.ctx, new_a, new_a->ne[0], new_a->ne[1], new_a->ne[2], b->ne[3]);
         ggml_tensor* result = ggml_mul_mat(bf_ctx.ctx, new_a, new_b);
         conv2d_ret =
             ggml_reshape_4d(bf_ctx.ctx, result, im2col->ne[1], im2col->ne[2], b->ne[2], b->ne[3]);

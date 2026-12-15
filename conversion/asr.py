@@ -315,14 +315,18 @@ SKIP_PREFIXES = (
     "transcriber.",  # Some older RNNT checkpoints have this — unused.
 )
 
-_SKIP_EXACT = frozenset({
-    "encoder.pos_enc.pe",  # rebuilt analytically
-})
+_SKIP_EXACT = frozenset(
+    {
+        "encoder.pos_enc.pe",  # rebuilt analytically
+    }
+)
 
 _ENCODER_ALLOWED_PATTERNS = (
     re.compile(r"^encoder\.pre_encode\.conv\.\d+\.(weight|bias)$"),
     re.compile(r"^encoder\.pre_encode\.out\.(weight|bias)$"),
-    re.compile(r"^encoder\.layers\.\d+\.norm_(feed_forward1|self_att|conv|feed_forward2|out)\.(weight|bias)$"),
+    re.compile(
+        r"^encoder\.layers\.\d+\.norm_(feed_forward1|self_att|conv|feed_forward2|out)\.(weight|bias)$"
+    ),
     re.compile(r"^encoder\.layers\.\d+\.feed_forward[12]\.linear[12]\.(weight|bias)$"),
     re.compile(r"^encoder\.layers\.\d+\.self_attn\.linear_(q|k|v|pos|out)\.(weight|bias)$"),
     re.compile(r"^encoder\.layers\.\d+\.self_attn\.pos_bias_(u|v)$"),
@@ -574,7 +578,9 @@ def convert(
         spk_kernel_type_raw = cfg.get("spk_kernel_type")
         spk_kernel_layers_raw = cfg.get("spk_kernel_layers") or []
         has_spk_tensors = any(k.startswith(("spk_kernels.", "bg_spk_kernels.")) for k in sd.keys())
-        multitalker_enabled = bool(spk_kernel_layers_raw) or bool(spk_kernel_type_raw) or has_spk_tensors
+        multitalker_enabled = (
+            bool(spk_kernel_layers_raw) or bool(spk_kernel_type_raw) or has_spk_tensors
+        )
         spk_kernel_type = ""
         spk_kernel_layers: list[int] = []
         add_bg_spk_kernel = False

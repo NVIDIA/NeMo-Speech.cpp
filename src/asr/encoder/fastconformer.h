@@ -42,7 +42,7 @@ enum class CacheMode { Disabled, Enabled };
 // Multitalker speaker kernel configuration (nvidia/multitalker-parakeet-streaming-*).
 struct SpeakerKernelConfig {
     bool enabled = false;
-    std::vector<int> layers;      // 0 = before layer 0; l > 0 = after layer l - 1
+    std::vector<int> layers;  // 0 = before layer 0; l > 0 = after layer l - 1
     bool add_bg_spk_kernel = false;
     int num_speakers = 4;
 };

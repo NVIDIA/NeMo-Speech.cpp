@@ -47,8 +47,8 @@ det_val(int seed, int idx, float scale = 0.1f) {
 
 ggml_tensor*
 add_f32_tensor(
-    ggml_context* ctx, gguf_context* gctx, const std::string& name,
-    const std::vector<int64_t>& ne, int seed, float scale = 0.1f) {
+    ggml_context* ctx, gguf_context* gctx, const std::string& name, const std::vector<int64_t>& ne,
+    int seed, float scale = 0.1f) {
     ggml_tensor* t = nullptr;
     if (ne.size() == 1)
         t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
@@ -68,8 +68,8 @@ add_f32_tensor(
 
 ggml_tensor*
 add_f16_tensor(
-    ggml_context* ctx, gguf_context* gctx, const std::string& name,
-    const std::vector<int64_t>& ne, int seed, float scale = 0.1f) {
+    ggml_context* ctx, gguf_context* gctx, const std::string& name, const std::vector<int64_t>& ne,
+    int seed, float scale = 0.1f) {
     ggml_tensor* t = nullptr;
     if (ne.size() == 1)
         t = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, ne[0]);
@@ -166,8 +166,9 @@ write_synthetic_multitalker_gguf(const std::string& path, const SyntheticMtOpts&
     gguf_set_val_u32(gctx.get(), "asr.rnnt.joint_dim", static_cast<uint32_t>(o.joint_dim));
     gguf_set_val_u32(gctx.get(), "asr.rnnt.max_symbols_per_step", 2);
 
-    const char* vocab[] = {"\xE2\x96\x81hello", "\xE2\x96\x81world", "\xE2\x96\x81yes",
-                           "\xE2\x96\x81no", "\xE2\x96\x81ok"};
+    const char* vocab[] = {
+        "\xE2\x96\x81hello", "\xE2\x96\x81world", "\xE2\x96\x81yes", "\xE2\x96\x81no",
+        "\xE2\x96\x81ok"};
     gguf_set_val_str(gctx.get(), "asr.tokenizer.type", "sentencepiece_bpe");
     gguf_set_arr_str(gctx.get(), "asr.tokenizer.vocab", vocab, 5);
 
@@ -180,25 +181,30 @@ write_synthetic_multitalker_gguf(const std::string& path, const SyntheticMtOpts&
     add_f16_tensor(
         ctx.get(), gctx.get(), "encoder.pre_encode.conv.0.weight", {3, 3, 1, o.sub_channels},
         seed++);
-    add_f32_tensor(ctx.get(), gctx.get(), "encoder.pre_encode.conv.0.bias", {o.sub_channels}, seed++);
+    add_f32_tensor(
+        ctx.get(), gctx.get(), "encoder.pre_encode.conv.0.bias", {o.sub_channels}, seed++);
     // stage 1: conv.2 (DW 3x3), conv.3 (1x1)
     add_f16_tensor(
         ctx.get(), gctx.get(), "encoder.pre_encode.conv.2.weight", {3, 3, 1, o.sub_channels},
         seed++);
-    add_f32_tensor(ctx.get(), gctx.get(), "encoder.pre_encode.conv.2.bias", {o.sub_channels}, seed++);
+    add_f32_tensor(
+        ctx.get(), gctx.get(), "encoder.pre_encode.conv.2.bias", {o.sub_channels}, seed++);
     add_f16_tensor(
         ctx.get(), gctx.get(), "encoder.pre_encode.conv.3.weight",
         {1, 1, o.sub_channels, o.sub_channels}, seed++);
-    add_f32_tensor(ctx.get(), gctx.get(), "encoder.pre_encode.conv.3.bias", {o.sub_channels}, seed++);
+    add_f32_tensor(
+        ctx.get(), gctx.get(), "encoder.pre_encode.conv.3.bias", {o.sub_channels}, seed++);
     // stage 2: conv.5 (DW 3x3), conv.6 (1x1)
     add_f16_tensor(
         ctx.get(), gctx.get(), "encoder.pre_encode.conv.5.weight", {3, 3, 1, o.sub_channels},
         seed++);
-    add_f32_tensor(ctx.get(), gctx.get(), "encoder.pre_encode.conv.5.bias", {o.sub_channels}, seed++);
+    add_f32_tensor(
+        ctx.get(), gctx.get(), "encoder.pre_encode.conv.5.bias", {o.sub_channels}, seed++);
     add_f16_tensor(
         ctx.get(), gctx.get(), "encoder.pre_encode.conv.6.weight",
         {1, 1, o.sub_channels, o.sub_channels}, seed++);
-    add_f32_tensor(ctx.get(), gctx.get(), "encoder.pre_encode.conv.6.bias", {o.sub_channels}, seed++);
+    add_f32_tensor(
+        ctx.get(), gctx.get(), "encoder.pre_encode.conv.6.bias", {o.sub_channels}, seed++);
     // Causal subsampling feature length for feat_in=16: 16 -> 9 -> 5 -> 3
     int sub_f = o.feat_in;
     for (int i = 0; i < 3; ++i) sub_f = sub_f / 2 + 1;
@@ -211,8 +217,9 @@ write_synthetic_multitalker_gguf(const std::string& path, const SyntheticMtOpts&
     const int d_k = o.d_model / o.n_heads;
     for (int l = 0; l < o.n_layers; ++l) {
         const std::string p = "encoder.layers." + std::to_string(l) + ".";
-        for (const char* n : {"norm_feed_forward1", "norm_self_att", "norm_conv",
-                              "norm_feed_forward2", "norm_out"}) {
+        for (const char* n :
+             {"norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2",
+              "norm_out"}) {
             add_f32_tensor(ctx.get(), gctx.get(), p + n + ".weight", {o.d_model}, seed++);
             add_f32_tensor(ctx.get(), gctx.get(), p + n + ".bias", {o.d_model}, seed++);
         }
@@ -259,9 +266,11 @@ write_synthetic_multitalker_gguf(const std::string& path, const SyntheticMtOpts&
         if (layer > static_cast<uint32_t>(o.n_layers))
             continue;
         const std::string fg = "spk_kernels." + std::to_string(layer);
-        add_f32_tensor(ctx.get(), gctx.get(), fg + ".0.weight", {o.d_model, o.d_model}, seed++, 0.3f);
+        add_f32_tensor(
+            ctx.get(), gctx.get(), fg + ".0.weight", {o.d_model, o.d_model}, seed++, 0.3f);
         add_f32_tensor(ctx.get(), gctx.get(), fg + ".0.bias", {o.d_model}, seed++, 0.3f);
-        add_f32_tensor(ctx.get(), gctx.get(), fg + ".3.weight", {o.d_model, o.d_model}, seed++, 0.3f);
+        add_f32_tensor(
+            ctx.get(), gctx.get(), fg + ".3.weight", {o.d_model, o.d_model}, seed++, 0.3f);
         add_f32_tensor(ctx.get(), gctx.get(), fg + ".3.bias", {o.d_model}, seed++, 0.3f);
         if (o.add_bg_spk_kernel) {
             const std::string bg = "bg_spk_kernels." + std::to_string(layer);
@@ -286,15 +295,18 @@ write_synthetic_multitalker_gguf(const std::string& path, const SyntheticMtOpts&
         add_f32_tensor(
             ctx.get(), gctx.get(), lp + "ih" + ls + ".weight", {o.pred_hidden, 4 * o.pred_hidden},
             seed++);
-        add_f32_tensor(ctx.get(), gctx.get(), lp + "ih" + ls + ".bias", {4 * o.pred_hidden}, seed++);
+        add_f32_tensor(
+            ctx.get(), gctx.get(), lp + "ih" + ls + ".bias", {4 * o.pred_hidden}, seed++);
         add_f32_tensor(
             ctx.get(), gctx.get(), lp + "hh" + ls + ".weight", {o.pred_hidden, 4 * o.pred_hidden},
             seed++);
-        add_f32_tensor(ctx.get(), gctx.get(), lp + "hh" + ls + ".bias", {4 * o.pred_hidden}, seed++);
+        add_f32_tensor(
+            ctx.get(), gctx.get(), lp + "hh" + ls + ".bias", {4 * o.pred_hidden}, seed++);
     }
     add_f32_tensor(ctx.get(), gctx.get(), "joint.enc.weight", {o.d_model, o.joint_dim}, seed++);
     add_f32_tensor(ctx.get(), gctx.get(), "joint.enc.bias", {o.joint_dim}, seed++);
-    add_f32_tensor(ctx.get(), gctx.get(), "joint.pred.weight", {o.pred_hidden, o.joint_dim}, seed++);
+    add_f32_tensor(
+        ctx.get(), gctx.get(), "joint.pred.weight", {o.pred_hidden, o.joint_dim}, seed++);
     add_f32_tensor(ctx.get(), gctx.get(), "joint.pred.bias", {o.joint_dim}, seed++);
     add_f32_tensor(
         ctx.get(), gctx.get(), "joint.joint_net.2.weight", {o.joint_dim, o.vocab_size}, seed++);
@@ -360,8 +372,7 @@ class SequentialSpeakerKernelHarness : public ggml_runtime::Module {
 };
 
 std::vector<double>
-ref_linear(
-    const std::vector<double>& x, const float* w, const float* b, int D) {
+ref_linear(const std::vector<double>& x, const float* w, const float* b, int D) {
     // ggml weight layout: ne[0]=in=D, ne[1]=out=D => W[out * D + in]
     std::vector<double> y(D, 0.0);
     for (int o = 0; o < D; ++o) {
@@ -373,7 +384,9 @@ ref_linear(
 }
 
 std::vector<double>
-ref_ff(const std::vector<double>& x, const float* w0, const float* b0, const float* w3, const float* b3, int D) {
+ref_ff(
+    const std::vector<double>& x, const float* w0, const float* b0, const float* w3,
+    const float* b3, int D) {
     auto h = ref_linear(x, w0, b0, D);
     for (double& v : h) v = v > 0.0 ? v : 0.0;
     return ref_linear(h, w3, b3, D);
@@ -393,7 +406,8 @@ test_speaker_kernel_math(const fs::path& dir) {
         gguf_context_ptr gctx(gguf_init_empty());
         ggml_init_params ip = {4ull * 1024 * 1024, nullptr, false};
         ggml_context_ptr ctx(ggml_init(ip));
-        auto fill = [&](const char* name, std::vector<int64_t> ne, std::vector<float>& dst, int seed) {
+        auto fill = [&](const char* name, std::vector<int64_t> ne, std::vector<float>& dst,
+                        int seed) {
             ggml_tensor* t = add_f32_tensor(ctx.get(), gctx.get(), name, ne, seed, 0.5f);
             std::memcpy(dst.data(), t->data, dst.size() * sizeof(float));
         };
@@ -425,9 +439,23 @@ test_speaker_kernel_math(const fs::path& dir) {
     // [2, T, B]: masks cover (1,0), (1,1), (0,1), (0,0) across both batch items.
     std::vector<float> spk_targets = {
         // b=0
-        1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+        1.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        0.0f,
+        1.0f,
+        0.0f,
+        0.0f,
         // b=1
-        0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        1.0f,
+        1.0f,
+        0.0f,
+        0.0f,
+        0.0f,
     };
     std::vector<float> actual(x.size(), 0.0f);
     std::vector<ggml_runtime::Session::Input> inputs = {
@@ -489,7 +517,8 @@ test_metadata_validation(const fs::path& dir) {
         bool threw = false;
         try {
             (void)AsrModel::load(bm, path);
-        } catch (const std::runtime_error&) {
+        }
+        catch (const std::runtime_error&) {
             threw = true;
         }
         if (!threw)
@@ -506,7 +535,8 @@ test_metadata_validation(const fs::path& dir) {
         bool threw = false;
         try {
             (void)AsrModel::load(bm, path);
-        } catch (const std::runtime_error&) {
+        }
+        catch (const std::runtime_error&) {
             threw = true;
         }
         if (!threw)
@@ -523,7 +553,8 @@ test_metadata_validation(const fs::path& dir) {
         bool threw = false;
         try {
             (void)AsrModel::load(bm, path);
-        } catch (const std::runtime_error&) {
+        }
+        catch (const std::runtime_error&) {
             threw = true;
         }
         if (!threw)
@@ -585,8 +616,9 @@ test_runner_masking_silence_and_overlap(const std::string& model_path) {
         // 40 frames x 4 speakers: only frames 0..1 active for spk 0; frames 2..39 all 0.0.
         // With T_enc=2 and buffer_size=2 (4 frames):
         //   chunk 0 (frames 0..1): active -> cache_filled=2
-        //   chunk 1 (frames 2..3): trailing 4 frames [0..3] still see frame 0..1 -> active -> cache_filled=4
-        //   chunk 2+ (frames 4..): trailing 4 frames all 0.0 -> 0 active -> SKIPPED, cache_filled stays 4!
+        //   chunk 1 (frames 2..3): trailing 4 frames [0..3] still see frame 0..1 -> active ->
+        //   cache_filled=4 chunk 2+ (frames 4..): trailing 4 frames all 0.0 -> 0 active -> SKIPPED,
+        //   cache_filled stays 4!
         std::vector<float> probs(40 * 4, 0.0f);
         probs[0 * 4 + 0] = 0.9f;
         probs[1 * 4 + 0] = 0.9f;
@@ -730,11 +762,13 @@ test_recognizer_and_c_abi(const std::string& model_path) {
         bool threw_invalid = false;
         try {
             (void)rec.streaming_recognize(bad_opts, "");
-        } catch (const std::invalid_argument&) {
+        }
+        catch (const std::invalid_argument&) {
             threw_invalid = true;
         }
         if (!threw_invalid)
-            return fail("expected std::invalid_argument when diarization enabled without DiarModel");
+            return fail(
+                "expected std::invalid_argument when diarization enabled without DiarModel");
     }
 
     // C ABI round-trip: enable_speaker_diarization=true without DiarModel -> INVALID_ARGUMENT

@@ -1040,11 +1040,10 @@ ConformerLayer::build_mha_cached(
         // Repeat p_p's singleton batch dim to match qv->ne[3] when batch > 1 so
         // backends that require a->ne[3] == b->ne[3] in MUL_MAT (e.g. Vulkan)
         // keep the op on-device instead of falling back to CPU.
-        ggml_tensor* p_mat = (p_p->ne[3] == qv->ne[3])
-                                 ? p_p
-                                 : ggml_repeat_4d(
-                                       bf_ctx.ctx, p_p, p_p->ne[0], p_p->ne[1], p_p->ne[2],
-                                       qv->ne[3]);
+        ggml_tensor* p_mat =
+            (p_p->ne[3] == qv->ne[3])
+                ? p_p
+                : ggml_repeat_4d(bf_ctx.ctx, p_p, p_p->ne[0], p_p->ne[1], p_p->ne[2], qv->ne[3]);
         auto matrix_bd_raw = ggml_mul_mat(bf_ctx.ctx, p_mat, qv);
 
         // Transformer-XL relative shift, NeMo reference implementation:
@@ -1503,7 +1502,8 @@ FastConformerEncoder::build_graph_from_embeddings(
             enc_out = pe_out;
             apply_speaker_kernel(0, session, enc_out, session_tensor_container, nullptr, nullptr);
             for (size_t i = 0; i < layers_->modules.size(); ++i) {
-                enc_out = layers_->modules[i]->build_graph(session, enc_out, session_tensor_container);
+                enc_out =
+                    layers_->modules[i]->build_graph(session, enc_out, session_tensor_container);
                 apply_speaker_kernel(
                     static_cast<int>(i + 1), session, enc_out, session_tensor_container, nullptr,
                     nullptr);

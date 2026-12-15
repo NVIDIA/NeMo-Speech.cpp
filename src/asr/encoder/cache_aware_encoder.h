@@ -84,10 +84,10 @@ class CacheAwareEncoder {
     // `tail_input_dim`.
     struct BatchItem {
         State* state = nullptr;
-        const float* mel = nullptr;         // [n_mels, n_mel_frames]
-        const float* attn_mask = nullptr;   // [attn_mask_len]
-        const float* spk_targets = nullptr; // optional [2, T_enc]
-        const float* tail_input = nullptr;  // optional [tail_input_dim, T_enc]
+        const float* mel = nullptr;          // [n_mels, n_mel_frames]
+        const float* attn_mask = nullptr;    // [attn_mask_len]
+        const float* spk_targets = nullptr;  // optional [2, T_enc]
+        const float* tail_input = nullptr;   // optional [tail_input_dim, T_enc]
     };
     void encode_batch(
         const std::vector<BatchItem>& items, int n_mel_frames, int attn_mask_len,
