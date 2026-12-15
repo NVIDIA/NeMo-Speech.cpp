@@ -1707,6 +1707,26 @@ MultiTalkerStreamRunner::poll_endpoint(StreamingUpdate& update) {
     return true;
 }
 
+void
+MultiTalkerStreamRunner::mask_pending_mel(int64_t up_to_frame) {
+    if (!masker_)
+        return;
+    const int64_t target = std::min(up_to_frame, total_mel_frames_produced_);
+    if (target <= mel_masked_until_)
+        return;
+    const int n_mels = model_->fe_config().n_mels;
+    const int64_t buf_frames = static_cast<int64_t>(mel_buf_.size() / static_cast<size_t>(n_mels));
+    const int64_t buf_start_frame = total_mel_frames_produced_ - buf_frames;
+    const int64_t start_g = std::max(mel_masked_until_, buf_start_frame);
+    if (start_g < target) {
+        const size_t frame_offset = static_cast<size_t>(start_g - buf_start_frame);
+        masker_->apply(
+            mel_buf_.data() + frame_offset * static_cast<size_t>(n_mels),
+            static_cast<int>(target - start_g), start_g);
+    }
+    mel_masked_until_ = target;
+}
+
 StreamingUpdate
 MultiTalkerStreamRunner::step() {
     StreamingUpdate update;
@@ -1719,22 +1739,35 @@ MultiTalkerStreamRunner::step() {
     std::vector<float> new_mel;
     const int n = produce_new_mel_frames(model_->fe(), audio_buf_, audio_base_, i_start, new_mel);
     if (n > 0) {
-        if (vad_) {
+        mel_buf_.insert(mel_buf_.end(), new_mel.begin(), new_mel.end());
+        total_mel_frames_produced_ = i_start + n;
+    }
+    if (vad_) {
+        if (audio_end > audio_fed_to_vad_) {
             const float* new_audio = audio_buf_.data() + (audio_fed_to_vad_ - audio_base_);
             const size_t n_new = audio_end - audio_fed_to_vad_;
             vad_->observe_audio(new_audio, n_new);
             audio_fed_to_vad_ = audio_end;
-            if (masker_)
-                masker_->apply(new_mel.data(), n, i_start);
         }
-        mel_buf_.insert(mel_buf_.end(), new_mel.begin(), new_mel.end());
-        total_mel_frames_produced_ = i_start + n;
+        // Defer masking of trailing real frames past vad_->committed_frames() until either
+        // more audio commits their Silero window, a full chunk consumes them, or finalize()
+        // flushes the final partial VAD window.
+        mask_pending_mel(finalizing_ ? total_mel_frames_produced_ : vad_->committed_frames());
     }
 
     last_step_new_tokens_.clear();
     const int T_enc = enc_cfg_.cache_chunk_frames;
     while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >= next_chunk_mel_frames() &&
            diar_ready_for_frame(total_frames_emitted_ + T_enc)) {
+        if (masker_) {
+            const int64_t buf_frames =
+                static_cast<int64_t>(mel_buf_.size() / static_cast<size_t>(n_mels));
+            const int64_t buf_start_frame = total_mel_frames_produced_ - buf_frames;
+            const int64_t chunk_end_frame =
+                buf_start_frame + static_cast<int64_t>(mel_offset_ / static_cast<size_t>(n_mels)) +
+                next_chunk_mel_frames();
+            mask_pending_mel(chunk_end_frame);
+        }
         process_one_chunk();
         if (!force_eou_pending_ && poll_endpoint(update))
             break;
@@ -1828,6 +1861,7 @@ MultiTalkerStreamRunner::reset() {
     mel_buf_.clear();
     mel_offset_ = 0;
     total_mel_frames_produced_ = 0;
+    mel_masked_until_ = 0;
     chunks_processed_ = 0;
     chunks_skipped_silence_ = 0;
     total_frames_emitted_ = 0;

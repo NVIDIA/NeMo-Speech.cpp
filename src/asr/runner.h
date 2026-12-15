@@ -449,6 +449,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     bool diar_ready_for_frame(int64_t end_frame) const;
     float diar_prob(int64_t frame, int speaker) const;
     void ensure_slot(int speaker);
+    void mask_pending_mel(int64_t up_to_frame);
     void process_one_chunk();
     bool poll_endpoint(StreamingUpdate& update);
     void fill_merged_output(StreamingUpdate& update, bool is_final);
@@ -492,6 +493,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     std::vector<float> mel_buf_;
     size_t mel_offset_ = 0;
     int64_t total_mel_frames_produced_ = 0;
+    int64_t mel_masked_until_ = 0;
 
     int chunks_processed_ = 0;
     int chunks_skipped_silence_ = 0;

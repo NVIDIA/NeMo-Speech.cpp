@@ -537,14 +537,16 @@ test_metadata_validation(const fs::path& dir) {
         if (!write_synthetic_multitalker_gguf(path, o))
             return fail("failed to write bad_layer.gguf");
         bool threw = false;
+        std::string err_msg;
         try {
             (void)AsrModel::load(bm, path);
         }
-        catch (const std::runtime_error&) {
+        catch (const std::runtime_error& e) {
             threw = true;
+            err_msg = e.what();
         }
-        if (!threw)
-            return fail("expected runtime_error on out-of-range spk_kernel_layers");
+        if (!threw || err_msg.find("out of range") == std::string::npos)
+            return fail("expected out-of-range runtime_error on invalid spk_kernel_layers");
     }
 
     // 3. Missing bg speaker kernel tensor
@@ -734,6 +736,57 @@ test_runner_masking_silence_and_overlap(const std::string& model_path) {
         }
     }
 
+    // 4a. Cold encoder: invalid batch (null state) must reject BEFORE initializing Session,
+    //     so set_cache_right_ctx() with a different R still succeeds; null mel / attn_mask also
+    //     throw std::invalid_argument.
+    {
+        auto cold_loaded = AsrModel::load(bm, model_path);
+        auto* cold_rnnt = dynamic_cast<RnntModel*>(cold_loaded.get());
+        if (!cold_rnnt)
+            return fail("expected RnntModel for cold-encoder batch validation test");
+        std::vector<std::vector<float>> outs;
+        int out_T = 0;
+        bool threw_null_state = false;
+        try {
+            CacheAwareEncoder::BatchItem empty_item{};
+            cold_rnnt->encode_cache_aware_batch({empty_item}, 16, 8, outs, out_T, -1);
+        }
+        catch (const std::invalid_argument&) {
+            threw_null_state = true;
+        }
+        if (!threw_null_state)
+            return fail("expected std::invalid_argument on null cache state");
+        // If ensure_session() had been called before validation, changing R here would throw.
+        cold_rnnt->set_cache_right_ctx(13);
+
+        auto cold_st = cold_rnnt->make_cache_state();
+        std::vector<float> dummy_mask(8, 0.0f);
+        std::vector<float> dummy_mel(static_cast<size_t>(cold_rnnt->fe_config().n_mels) * 16, 0.0f);
+        bool threw_null_mel = false;
+        try {
+            CacheAwareEncoder::BatchItem no_mel{
+                &cold_st, nullptr, dummy_mask.data(), nullptr, nullptr};
+            cold_rnnt->encode_cache_aware_batch({no_mel}, 16, 8, outs, out_T, -1);
+        }
+        catch (const std::invalid_argument&) {
+            threw_null_mel = true;
+        }
+        if (!threw_null_mel)
+            return fail("expected std::invalid_argument on null mel buffer");
+
+        bool threw_null_mask = false;
+        try {
+            CacheAwareEncoder::BatchItem no_mask{
+                &cold_st, dummy_mel.data(), nullptr, nullptr, nullptr};
+            cold_rnnt->encode_cache_aware_batch({no_mask}, 16, 8, outs, out_T, -1);
+        }
+        catch (const std::invalid_argument&) {
+            threw_null_mask = true;
+        }
+        if (!threw_null_mask)
+            return fail("expected std::invalid_argument on null attn_mask buffer");
+    }
+
     // 4. Reject duplicate cache state slots in encode_cache_aware_batch.
     {
         auto st = rnnt->make_cache_state();
@@ -841,6 +894,29 @@ test_recognizer_and_c_abi(const std::string& model_path) {
         auto stream = rec.streaming_recognize(ok_opts, "");
         if (!stream)
             return fail("expected single-speaker multitalker stream to succeed");
+        if (stream->stable_speaker_time() != 0.0)
+            return fail("expected stable_speaker_time() == 0.0 when diarization disabled");
+
+        // Native multitalker speaker tags (external diar probs): stable_speaker_time() is +inf.
+        {
+            ggml_runtime::Params mp;
+            mp.use_gpu = false;
+            mp.n_threads = 2;
+            mp.pe_bin_path = const_cast<char*>("");
+            ggml_runtime::BackendManager mbm(mp);
+            auto loaded = AsrModel::load(mbm, model_path);
+            auto* rnnt = dynamic_cast<RnntModel*>(loaded.get());
+            RecognizerConfig mt_cfg;
+            auto mt_runner = std::make_unique<MultiTalkerStreamRunner>(rnnt, mt_cfg, nullptr);
+            mt_runner->set_external_diar_probs(std::vector<float>(16, 1.0f), /*num_speakers=*/4);
+            AsrRequestOptions mt_opts;
+            mt_opts.enable_speaker_diarization = false;  // external diar probs already set
+            RecognitionStream mt_stream(&rec, std::move(mt_runner), mt_opts, false);
+            const double st = mt_stream.stable_speaker_time();
+            if (!std::isinf(st) || !(st > 0.0))
+                return fail(
+                    "expected stable_speaker_time() == +inf for native multitalker speaker tags");
+        }
 
         AsrRequestOptions bad_opts;
         bad_opts.enable_speaker_diarization = true;

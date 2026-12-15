@@ -63,9 +63,9 @@ column lists the short flag where one exists - the dotted form
 | `asr.vad.masker.mask_value` | `--vad-mask-value` | `-16.635` | log-mel fill for masked frames |
 | `asr.diar.model_path` | `--diar-model` | - | Sortformer diarizer GGUF (empty = diarization unavailable) |
 | `asr.diar.preset` | `--diar-preset` | model default | `streaming`/`offline` for V2 or `v3-streaming`/`v3-offline` for V3; replaces the individual keys below |
-| `asr.diar.chunk` | `--diar-chunk` | model default | chunk length (80 ms frames) |
+| `asr.diar.chunk` | `--diar-chunk` | model default | chunk length (80 ms frames); overridden by the encoder chunk length for multitalker models |
 | `asr.diar.right_context` | `--diar-rc` | model default | chunk right context (frames) |
-| `asr.diar.left_context` | `--diar-lc` | model default | chunk left context (frames) |
+| `asr.diar.left_context` | `--diar-lc` | model default | chunk left context (frames); forced to `0` for multitalker models |
 | `asr.diar.fifo` | `--diar-fifo` | model default | FIFO length (frames) |
 | `asr.diar.spkcache` | `--diar-spkcache` | model default | speaker cache length (frames) |
 | `asr.diar.update_period` | `--diar-update-period` | model default | speaker cache update period (frames) |

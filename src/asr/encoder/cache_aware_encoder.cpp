@@ -465,22 +465,21 @@ CacheAwareEncoder::encode_batch(
         T_enc = 0;
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        ensure_session();
-    }
     const int B = static_cast<int>(items.size());
-    const int Tout = cfg_.cache_chunk_frames;
     const bool has_spk_targets = items[0].spk_targets != nullptr;
     const bool has_tail = tail_input_dim > 0 && items[0].tail_input != nullptr;
 
-    // Preflight-validate all batch items (including duplicate cache states) before allocating
-    // packed buffers or mutating session state.
+    // Preflight-validate all batch items (including null buffers and duplicate cache states)
+    // before initializing the session or mutating device caches.
     std::vector<PackedBatchItem> packed_items(static_cast<size_t>(B));
     for (int b = 0; b < B; ++b) {
         const auto& item = items[static_cast<size_t>(b)];
         if (item.state == nullptr || item.state->owner_ != this || item.state->slot_ < 0)
             throw std::invalid_argument("CacheAwareEncoder::encode_batch: invalid cache state");
+        if (n_mel_frames > 0 && item.mel == nullptr)
+            throw std::invalid_argument("CacheAwareEncoder::encode_batch: null mel buffer");
+        if (attn_mask_len > 0 && item.attn_mask == nullptr)
+            throw std::invalid_argument("CacheAwareEncoder::encode_batch: null attn_mask buffer");
         if ((item.spk_targets != nullptr) != has_spk_targets)
             throw std::invalid_argument(
                 "CacheAwareEncoder::encode_batch: inconsistent spk_targets presence");
@@ -503,13 +502,25 @@ CacheAwareEncoder::encode_batch(
         };
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ensure_session();
+    }
+
+    const int Tout = cfg_.cache_chunk_frames;
+    const size_t item_floats = static_cast<size_t>(output_dim_) * static_cast<size_t>(Tout);
+    // Pre-allocate all host outputs before run_packed_batch() mutates device K/V ring caches
+    // so host state updates cannot diverge on std::bad_alloc.
+    enc_outs.resize(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) {
+        enc_outs[static_cast<size_t>(b)].resize(item_floats);
+    }
+
     std::vector<float> packed;
     run_packed_batch(
         packed_items, n_mel_frames, attn_mask_len, has_tail ? tail_input_dim : 0, has_spk_targets,
         /*device_only=*/false, "asr.encoder.multitalker_batch", packed, nullptr);
 
-    const size_t item_floats = static_cast<size_t>(output_dim_) * Tout;
-    enc_outs.resize(static_cast<size_t>(B));
     for (int b = 0; b < B; ++b) {
         items[static_cast<size_t>(b)].state->needs_reset_ = false;
         if (ring_cache_enabled_ && Tout > 0) {
@@ -517,9 +528,9 @@ CacheAwareEncoder::encode_batch(
             items[static_cast<size_t>(b)].state->ring_head_ =
                 (items[static_cast<size_t>(b)].state->ring_head_ + advance) % cfg_.cache_left_ctx;
         }
-        enc_outs[static_cast<size_t>(b)].assign(
-            packed.begin() + static_cast<size_t>(b) * item_floats,
-            packed.begin() + static_cast<size_t>(b + 1) * item_floats);
+        std::copy_n(
+            packed.data() + static_cast<size_t>(b) * item_floats, item_floats,
+            enc_outs[static_cast<size_t>(b)].data());
     }
     T_enc = Tout;
 }

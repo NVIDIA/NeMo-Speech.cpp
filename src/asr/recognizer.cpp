@@ -712,7 +712,11 @@ RecognitionStream::finish() {
 
 double
 RecognitionStream::stable_speaker_time() const {
-    return diar_ ? diar_->stable_frames() * diar_->seconds_per_frame() : 0.0;
+    if (diar_)
+        return diar_->stable_frames() * diar_->seconds_per_frame();
+    if (runner_ && runner_->emits_speaker_tags())
+        return std::numeric_limits<double>::infinity();
+    return 0.0;
 }
 
 void
