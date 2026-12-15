@@ -444,6 +444,25 @@ CacheAwareEncoder::encode_batch(
     const bool has_spk_targets = items[0].spk_targets != nullptr;
     const bool has_tail = tail_input_dim > 0 && items[0].tail_input != nullptr;
 
+    // Preflight-validate all batch items (including duplicate cache states) before allocating
+    // packed buffers or mutating session state.
+    for (int b = 0; b < B; ++b) {
+        const auto& item = items[static_cast<size_t>(b)];
+        if (item.state == nullptr || item.state->owner_ != this || item.state->slot_ < 0)
+            throw std::invalid_argument("CacheAwareEncoder::encode_batch: invalid cache state");
+        if ((item.spk_targets != nullptr) != has_spk_targets)
+            throw std::invalid_argument(
+                "CacheAwareEncoder::encode_batch: inconsistent spk_targets presence");
+        if ((item.tail_input != nullptr) != has_tail)
+            throw std::invalid_argument(
+                "CacheAwareEncoder::encode_batch: inconsistent tail_input presence");
+        for (int prev = 0; prev < b; ++prev) {
+            if (items[static_cast<size_t>(prev)].state->slot_ == item.state->slot_)
+                throw std::invalid_argument(
+                    "CacheAwareEncoder::encode_batch: duplicate cache state slot in batch");
+        }
+    }
+
     std::vector<float> mel(static_cast<size_t>(M) * n_mel_frames * B);
     std::vector<float> mask(static_cast<size_t>(attn_mask_len) * B);
     std::vector<int32_t> slots(static_cast<size_t>(2 * B));
@@ -458,14 +477,6 @@ CacheAwareEncoder::encode_batch(
 
     for (int b = 0; b < B; ++b) {
         const auto& item = items[static_cast<size_t>(b)];
-        if (item.state == nullptr || item.state->owner_ != this || item.state->slot_ < 0)
-            throw std::invalid_argument("CacheAwareEncoder::encode_batch: invalid cache state");
-        if ((item.spk_targets != nullptr) != has_spk_targets)
-            throw std::invalid_argument(
-                "CacheAwareEncoder::encode_batch: inconsistent spk_targets presence");
-        if ((item.tail_input != nullptr) != has_tail)
-            throw std::invalid_argument(
-                "CacheAwareEncoder::encode_batch: inconsistent tail_input presence");
         std::copy(
             item.mel, item.mel + static_cast<size_t>(M) * n_mel_frames,
             mel.begin() + static_cast<size_t>(b) * M * n_mel_frames);

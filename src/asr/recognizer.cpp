@@ -302,7 +302,8 @@ Recognizer::make_runner() const {
             throw std::runtime_error(
                 "this transducer encoder is offline-only and cannot serve StreamingRecognize");
         if (transducer->is_multitalker())
-            return std::make_unique<MultiTalkerStreamRunner>(transducer, cfg_, diar_model_.get());
+            return std::make_unique<MultiTalkerStreamRunner>(
+                transducer, cfg_, diar_model_.get(), vad_model_);
         return std::make_unique<CacheStreamRunner>(transducer, cfg_, vad_model_);
     }
     return std::make_unique<BufferedStreamRunner>(

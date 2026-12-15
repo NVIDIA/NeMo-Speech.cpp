@@ -628,6 +628,10 @@ def convert(
                 f"train_left_ctx={train_left_ctx} train_right_ctx={train_right_ctx}"
             )
 
+        # Validate all checkpoint tensor names before GGUFWriter setup or quantization.
+        remap = remap_for_ctc if head_type == "ctc" else remap_for_rnnt
+        name_plan = {src_name: remap(src_name) for src_name in sd}
+
         # ---- Initialize GGUF writer ----
         gw = GGUFWriter(str(out_path), arch=ARCH)
         gw.add_architecture()
@@ -769,14 +773,13 @@ def convert(
             gw.add_tensor("preprocessor.fb", fb, raw_dtype=GGMLQuantizationType.F32)
 
         # ---- Walk state_dict and emit tensors ----
-        remap = remap_for_ctc if head_type == "ctc" else remap_for_rnnt
         emitted, skipped = 0, 0
         skipped_keys: list[str] = []
         # Tally of how many tensors got each output dtype, for the post-run
         # summary.
         dtype_counts: dict[str, int] = {}
         for src_name, tensor in sd.items():
-            dst_name = remap(src_name)
+            dst_name = name_plan[src_name]
             if dst_name is None:
                 skipped += 1
                 skipped_keys.append(src_name)

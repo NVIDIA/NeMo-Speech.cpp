@@ -487,6 +487,10 @@ test_speaker_kernel_math(const fs::path& dir) {
             for (int d = 0; d < D; ++d) {
                 const double ref = x1[d] + f_bg[d];
                 const double got = actual[(b * T + t) * D + d];
+                if (!std::isfinite(ref) || !std::isfinite(got)) {
+                    std::fprintf(stderr, "[FAIL] speaker kernel produced non-finite value\n");
+                    return 1;
+                }
                 max_err = std::max(max_err, std::abs(ref - got));
             }
         }
@@ -683,6 +687,10 @@ test_runner_masking_silence_and_overlap(const std::string& model_path) {
         float max_diff = 0.0f;
         float cross_diff = 0.0f;
         for (size_t i = 0; i < solo0.size(); ++i) {
+            if (!std::isfinite(batch_outs[0][i]) || !std::isfinite(batch_outs[1][i]) ||
+                !std::isfinite(solo0[i]) || !std::isfinite(solo1[i])) {
+                return fail("batched or solo encoder produced non-finite value");
+            }
             max_diff = std::max(max_diff, std::abs(batch_outs[0][i] - solo0[i]));
             max_diff = std::max(max_diff, std::abs(batch_outs[1][i] - solo1[i]));
             cross_diff = std::max(cross_diff, std::abs(batch_outs[0][i] - batch_outs[1][i]));
@@ -724,6 +732,75 @@ test_runner_masking_silence_and_overlap(const std::string& model_path) {
                 }
             }
         }
+    }
+
+    // 4. Reject duplicate cache state slots in encode_cache_aware_batch.
+    {
+        auto st = rnnt->make_cache_state();
+        const int n_mel = rnnt->encoder_config().cache_first_chunk_mel_frames();
+        const int T_enc = rnnt->encoder_config().cache_chunk_frames;
+        std::vector<float> mel(static_cast<size_t>(n_mel) * 80, 0.1f);
+        std::vector<float> mask(
+            static_cast<size_t>(rnnt->encoder_config().cache_left_ctx + T_enc), 0.0f);
+        std::vector<float> targets(static_cast<size_t>(2) * T_enc, 0.0f);
+        CacheAwareEncoder::BatchItem item{&st, mel.data(), mask.data(), nullptr, targets.data()};
+        std::vector<std::vector<float>> outs;
+        int out_T = 0;
+        bool threw = false;
+        try {
+            rnnt->encode_cache_aware_batch(
+                {item, item}, n_mel, static_cast<int>(mask.size()), outs, out_T, -1);
+        }
+        catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw)
+            return fail("encode_cache_aware_batch must reject duplicate cache state slots");
+    }
+
+    // 5. 10 ms diarizer cadence (Sortformer v3) maps ASR 80 ms frames via exact 8x ratio.
+    // Activate speaker 0 ONLY in 10 ms diarizer frames [0..63] (0..0.64 s = ASR frames 0..7)
+    // and speaker 1 ONLY in 10 ms diarizer frames [64..255] (0.64..2.56 s = ASR frames 8..31).
+    // With 2.0 s of audio, both speaker 0 and speaker 1 must be activated (not speaker 0 alone).
+    {
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+        AsrRequestOptions opts;
+        opts.enable_word_time_offsets = true;
+        runner.set_request_options(opts);
+        const int n_diar_frames = 320;  // 3.2 s at 10 ms
+        std::vector<float> probs(static_cast<size_t>(n_diar_frames) * 4, 0.0f);
+        for (int d = 0; d < 64; ++d) probs[static_cast<size_t>(d) * 4 + 0] = 0.95f;
+        for (int d = 64; d < 256; ++d) probs[static_cast<size_t>(d) * 4 + 1] = 0.95f;
+        runner.set_external_diar_probs(probs, 4, /*frame_sec=*/0.01);
+        runner.feed_audio(audio.data(), audio.size());
+        (void)runner.step();
+        (void)runner.finalize();
+        if (!runner.slot_allocated(0) || !runner.slot_allocated(1) || runner.slot_allocated(2))
+            return fail("10 ms diarizer cadence should activate speakers 0 and 1 only");
+    }
+
+    // 6. force_eou() publishes a final update without extra audio and preserves speaker caches.
+    {
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+        AsrRequestOptions opts;
+        opts.enable_word_time_offsets = true;
+        runner.set_request_options(opts);
+        std::vector<float> probs(60 * 4, 0.0f);
+        for (int f = 0; f < 60; ++f) probs[static_cast<size_t>(f) * 4 + 0] = 0.95f;
+        runner.set_external_diar_probs(probs, 4, /*frame_sec=*/0.08);
+        runner.feed_audio(audio.data(), audio.size());
+        auto u1 = runner.step();
+        if (u1.is_final)
+            return fail("step() should not emit final before force_eou()");
+        const int cache_before = runner.slot_cache_filled_frames(0);
+        if (cache_before <= 0)
+            return fail("expected speaker 0 cache to be populated before force_eou()");
+        runner.force_eou();
+        auto u2 = runner.step();
+        if (!u2.is_final)
+            return fail("force_eou() must cause subsequent step() to publish a final update");
+        if (runner.slot_cache_filled_frames(0) != cache_before)
+            return fail("force_eou() must preserve per-speaker encoder cache state");
     }
 
     std::fprintf(stdout, "[PASS] test_runner_masking_silence_and_overlap\n");

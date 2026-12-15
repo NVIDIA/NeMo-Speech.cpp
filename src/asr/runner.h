@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "aosc_state.h"
 #include "decoder.h"
 #include "fastconformer.h"
 #include "fe.h"
@@ -406,7 +407,8 @@ class CacheStreamRunner final : public AsrRunner {
 class MultiTalkerStreamRunner final : public AsrRunner {
    public:
     MultiTalkerStreamRunner(
-        RnntModel* model, const RecognizerConfig& cfg, DiarModel* diar_model = nullptr);
+        RnntModel* model, const RecognizerConfig& cfg, DiarModel* diar_model = nullptr,
+        std::shared_ptr<SileroVadModel> shared_vad = nullptr);
     ~MultiTalkerStreamRunner() override;
 
     void feed_audio(const float* samples, size_t n_samples) override;
@@ -416,7 +418,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     void set_prompt_index(int prompt_index) override { prompt_index_ = prompt_index; }
     std::vector<std::string> detected_languages() const override { return detected_languages_; }
     void set_request_options(const AsrRequestOptions& opts) override;
-    void force_eou() override {}
+    void force_eou() override;
     bool emits_speaker_tags() const override;
 
     // Diagnostic / test accessors.
@@ -426,7 +428,8 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     bool slot_allocated(int slot) const;
     // Inject precomputed per-frame speaker probabilities [n_frames * num_speakers]
     // for deterministic unit tests without a Sortformer checkpoint.
-    void set_external_diar_probs(std::vector<float> probs, int num_speakers);
+    void set_external_diar_probs(
+        std::vector<float> probs, int num_speakers, double frame_sec = 0.08);
 
    private:
     struct SpeakerSlot {
@@ -441,10 +444,13 @@ class MultiTalkerStreamRunner final : public AsrRunner {
 
     int next_chunk_mel_frames() const;
     int64_t real_frame_limit() const;
+    int64_t asr_to_diar_frame_floor(int64_t asr_frame) const;
+    int64_t asr_to_diar_frame_ceil(int64_t asr_frame) const;
     bool diar_ready_for_frame(int64_t end_frame) const;
     float diar_prob(int64_t frame, int speaker) const;
     void ensure_slot(int speaker);
     void process_one_chunk();
+    bool poll_endpoint(StreamingUpdate& update);
     void fill_merged_output(StreamingUpdate& update, bool is_final);
     void compact_mel_buffer();
     void trim_buffers();
@@ -454,7 +460,9 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     DecoderConfig decoder_cfg_;
     AsrRequestOptions opts_;
     EncoderConfig enc_cfg_;
-    int diar_right_context_ = 0;
+    DiarGeometry diar_geo_;
+    double asr_frame_sec_ = 0.08;
+    double diar_frame_sec_ = 0.08;
     int pre_encode_cache_size_ = 9;
     int cache_drop_size_ = 0;
     int prompt_index_ = -1;
@@ -466,6 +474,15 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     bool use_external_diar_ = false;
     std::vector<float> external_diar_probs_;
     int external_diar_speakers_ = 0;
+
+    // Optional VAD + endpointer stack (shared with CacheStreamRunner).
+    std::unique_ptr<SileroVad> vad_;
+    std::unique_ptr<VadMasker> masker_;
+    std::unique_ptr<VadEndpointer> endpointer_;
+    size_t audio_fed_to_vad_ = 0;
+    int64_t vad_scan_frame_ = 0;
+    int64_t vad_speech_seen_frame_ = -1;
+    bool force_eou_pending_ = false;
 
     std::vector<SpeakerSlot> slots_;
     std::vector<std::string> detected_languages_;

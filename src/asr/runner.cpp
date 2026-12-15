@@ -1290,7 +1290,8 @@ CacheStreamRunner::take_encoder_frames(std::vector<float>& out, int& T_out, int&
 }
 
 MultiTalkerStreamRunner::MultiTalkerStreamRunner(
-    RnntModel* model, const RecognizerConfig& cfg, DiarModel* diar_model)
+    RnntModel* model, const RecognizerConfig& cfg, DiarModel* diar_model,
+    std::shared_ptr<SileroVadModel> shared_vad)
     : model_(model), diar_model_(diar_model), decoder_cfg_(cfg.decoder) {
     if (!model)
         throw std::runtime_error("MultiTalkerStreamRunner: null model");
@@ -1302,13 +1303,27 @@ MultiTalkerStreamRunner::MultiTalkerStreamRunner(
     enc_cfg_ = make_cache_aware_config(model->encoder_config(), right_ctx);
     num_speakers_ = std::max(1, enc_cfg_.speaker_kernel.num_speakers);
     slots_.resize(static_cast<size_t>(num_speakers_));
+    asr_frame_sec_ = static_cast<double>(model_->fe().hop_length()) /
+                     static_cast<double>(model_->fe_config().sample_rate) *
+                     static_cast<double>(enc_cfg_.subsampling_factor);
+    diar_frame_sec_ = asr_frame_sec_;
     if (diar_model_ != nullptr) {
-        const DiarGeometry resolved = diar_model_->resolved_geometry(cfg.diar.resolved_geometry());
-        diar_right_context_ = resolved.chunk_right_context;
+        diar_geo_ = diar_model_->resolved_geometry(cfg.diar.resolved_geometry());
     }
+    build_vad_stack(
+        model_, cfg.vad.model_path, cfg.vad.masker, cfg.endpointing, std::move(shared_vad), vad_,
+        masker_, endpointer_);
 }
 
 MultiTalkerStreamRunner::~MultiTalkerStreamRunner() = default;
+
+void
+MultiTalkerStreamRunner::force_eou() {
+    if (endpointer_) {
+        force_eou_pending_ = true;
+        endpointer_->force();
+    }
+}
 
 bool
 MultiTalkerStreamRunner::emits_speaker_tags() const {
@@ -1330,27 +1345,40 @@ MultiTalkerStreamRunner::slot_allocated(int slot) const {
 }
 
 void
-MultiTalkerStreamRunner::set_external_diar_probs(std::vector<float> probs, int num_speakers) {
+MultiTalkerStreamRunner::set_external_diar_probs(
+    std::vector<float> probs, int num_speakers, double frame_sec) {
+    if (frame_sec <= 0.0 || !std::isfinite(frame_sec))
+        throw std::invalid_argument("external diarization frame duration must be positive");
     use_external_diar_ = true;
     external_diar_probs_ = std::move(probs);
     external_diar_speakers_ = std::max(1, num_speakers);
+    diar_frame_sec_ = frame_sec;
     diar_.reset();
 }
 
 void
 MultiTalkerStreamRunner::set_request_options(const AsrRequestOptions& opts) {
     opts_ = opts;
+    if (endpointer_)
+        endpointer_->set_stop_history_eou_ms(opts.stop_history_eou_ms);
     if (opts_.enable_speaker_diarization && !use_external_diar_) {
         if (diar_model_ == nullptr) {
             throw std::invalid_argument(
                 "speaker diarization requested but no diarizer model is loaded "
                 "(start the server with --diar-model)");
         }
-        DiarGeometry geo = diar_model_->resolved_geometry(DiarGeometry{});
+        DiarGeometry geo = diar_geo_;
         geo.chunk_len = enc_cfg_.cache_chunk_frames;
         geo.chunk_left_context = 0;
-        geo.chunk_right_context = diar_right_context_;
         diar_ = std::make_unique<DiarStream>(*diar_model_, geo, /*bypass_birth_gate=*/true);
+        diar_frame_sec_ = diar_->seconds_per_frame();
+        if (diar_frame_sec_ <= 0.0 || !std::isfinite(diar_frame_sec_) || asr_frame_sec_ <= 0.0) {
+            diar_.reset();
+            throw std::invalid_argument("incompatible diarizer frame duration for multitalker ASR");
+        }
+        // Hold probabilities from the ASR cursor so >20m compaction cannot discard unread
+        // prefixes when audio arrives in one large feed_audio() call.
+        diar_->hold_frames_from(0);
     } else if (!opts_.enable_speaker_diarization) {
         diar_.reset();
     }
@@ -1383,34 +1411,63 @@ MultiTalkerStreamRunner::real_frame_limit() const {
     return real_encoder_frames(total_mel_frames_produced_, enc_cfg_.subsampling_factor);
 }
 
+int64_t
+MultiTalkerStreamRunner::asr_to_diar_frame_floor(int64_t asr_frame) const {
+    if (asr_frame <= 0)
+        return 0;
+    const double ratio = asr_frame_sec_ / diar_frame_sec_;
+    return static_cast<int64_t>(std::floor(static_cast<double>(asr_frame) * ratio + 1e-9));
+}
+
+int64_t
+MultiTalkerStreamRunner::asr_to_diar_frame_ceil(int64_t asr_frame) const {
+    if (asr_frame <= 0)
+        return 0;
+    const double ratio = asr_frame_sec_ / diar_frame_sec_;
+    return static_cast<int64_t>(std::ceil(static_cast<double>(asr_frame) * ratio - 1e-9));
+}
+
 bool
 MultiTalkerStreamRunner::diar_ready_for_frame(int64_t end_frame) const {
     if (use_external_diar_ || diar_ == nullptr || finalizing_)
         return true;
-    return diar_->n_frames() >= end_frame;
+    return diar_->n_frames() >= asr_to_diar_frame_ceil(end_frame);
 }
 
 float
 MultiTalkerStreamRunner::diar_prob(int64_t frame, int speaker) const {
     if (frame < 0 || speaker < 0)
         return 0.0f;
+    const int64_t d_start = asr_to_diar_frame_floor(frame);
+    const int64_t d_end = std::max(d_start + 1, asr_to_diar_frame_floor(frame + 1));
     if (use_external_diar_) {
         if (speaker >= external_diar_speakers_)
             return 0.0f;
         const int64_t n =
             static_cast<int64_t>(external_diar_probs_.size()) / external_diar_speakers_;
-        if (frame >= n)
+        if (d_start >= n)
             return 0.0f;
-        return external_diar_probs_[static_cast<size_t>(frame * external_diar_speakers_ + speaker)];
+        const int64_t clamped_end = std::min(d_end, n);
+        double sum = 0.0;
+        for (int64_t d = d_start; d < clamped_end; ++d) {
+            sum += external_diar_probs_[static_cast<size_t>(d * external_diar_speakers_ + speaker)];
+        }
+        return static_cast<float>(sum / static_cast<double>(clamped_end - d_start));
     }
     if (!diar_ || speaker >= diar_->num_speakers())
         return 0.0f;
     const int64_t base = diar_->frame_probs_base();
     const int64_t total = diar_->n_frames();
-    if (frame < base || frame >= total)
+    const int64_t clamped_start = std::max(d_start, base);
+    const int64_t clamped_end = std::min(d_end, total);
+    if (clamped_start >= clamped_end)
         return 0.0f;
     const auto& probs = diar_->frame_probs();
-    return probs[static_cast<size_t>((frame - base) * diar_->num_speakers() + speaker)];
+    double sum = 0.0;
+    for (int64_t d = clamped_start; d < clamped_end; ++d) {
+        sum += probs[static_cast<size_t>((d - base) * diar_->num_speakers() + speaker)];
+    }
+    return static_cast<float>(sum / static_cast<double>(clamped_end - clamped_start));
 }
 
 void
@@ -1542,6 +1599,12 @@ MultiTalkerStreamRunner::process_one_chunk() {
     total_frames_emitted_ += T_enc;
     chunks_processed_ += 1;
 
+    // Advance the diarizer compaction hold behind the 2-chunk speaker-gating window.
+    if (diar_) {
+        const int64_t next_win_start = std::max<int64_t>(0, total_frames_emitted_ - T_enc);
+        diar_->hold_frames_from(asr_to_diar_frame_floor(next_win_start));
+    }
+
     if (first_chunk_) {
         first_chunk_ = false;
         if (chunk_size_mel < pre_encode_cache_size_) {
@@ -1599,6 +1662,51 @@ MultiTalkerStreamRunner::fill_merged_output(StreamingUpdate& update, bool is_fin
     update.confidence = 1.0f;
 }
 
+bool
+MultiTalkerStreamRunner::poll_endpoint(StreamingUpdate& update) {
+    if (!endpointer_ || finalizing_)
+        return false;
+    const int sample_rate = model_->fe_config().sample_rate;
+    const int hop = model_->fe().hop_length();
+    double now_ms = 0.0;
+    double last_speech_ms = 0.0;
+    if (vad_ && endpointer_->config().vad_based) {
+        const double mel_ms = 1000.0 * hop / sample_rate;
+        const int64_t decoded_mel = enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_);
+        scan_vad_speech(*vad_, decoded_mel, vad_scan_frame_, vad_speech_seen_frame_);
+        now_ms = static_cast<double>(decoded_mel) * mel_ms;
+        last_speech_ms = (vad_speech_seen_frame_ < 0)
+                             ? 0.0
+                             : static_cast<double>(vad_speech_seen_frame_ + 1) * mel_ms;
+    } else {
+        const double frame_ms = model_->ms_per_enc_frame();
+        now_ms = static_cast<double>(total_frames_emitted_) * frame_ms;
+        int64_t lef = -1;
+        for (const auto& slot : slots_) {
+            if (slot.allocated && slot.head)
+                lef = std::max(lef, slot.head->last_speech_frame());
+        }
+        last_speech_ms = (lef < 0) ? 0.0 : static_cast<double>(lef + 1) * frame_ms;
+    }
+    if (!endpointer_->poll(now_ms, last_speech_ms))
+        return false;
+    force_eou_pending_ = false;
+    for (auto& slot : slots_) {
+        if (slot.allocated && slot.head)
+            slot.head->finalize();
+    }
+    fill_merged_output(update, /*is_final=*/true);
+    for (auto& slot : slots_) {
+        if (slot.allocated) {
+            slot.all_tokens.clear();
+            slot.transcript.clear();
+            if (slot.head)
+                slot.head->reset_utterance();
+        }
+    }
+    return true;
+}
+
 StreamingUpdate
 MultiTalkerStreamRunner::step() {
     StreamingUpdate update;
@@ -1611,6 +1719,14 @@ MultiTalkerStreamRunner::step() {
     std::vector<float> new_mel;
     const int n = produce_new_mel_frames(model_->fe(), audio_buf_, audio_base_, i_start, new_mel);
     if (n > 0) {
+        if (vad_) {
+            const float* new_audio = audio_buf_.data() + (audio_fed_to_vad_ - audio_base_);
+            const size_t n_new = audio_end - audio_fed_to_vad_;
+            vad_->observe_audio(new_audio, n_new);
+            audio_fed_to_vad_ = audio_end;
+            if (masker_)
+                masker_->apply(new_mel.data(), n, i_start);
+        }
         mel_buf_.insert(mel_buf_.end(), new_mel.begin(), new_mel.end());
         total_mel_frames_produced_ = i_start + n;
     }
@@ -1620,9 +1736,14 @@ MultiTalkerStreamRunner::step() {
     while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >= next_chunk_mel_frames() &&
            diar_ready_for_frame(total_frames_emitted_ + T_enc)) {
         process_one_chunk();
+        if (!force_eou_pending_ && poll_endpoint(update))
+            break;
     }
     update.new_token_ids = last_step_new_tokens_;
-    fill_merged_output(update, /*is_final=*/false);
+    if (!update.is_final)
+        poll_endpoint(update);
+    if (!update.is_final)
+        fill_merged_output(update, /*is_final=*/false);
     const auto decoded_samples = std::min<int64_t>(
         enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_) * model_->fe().hop_length(),
         static_cast<int64_t>(audio_end));
@@ -1695,8 +1816,18 @@ MultiTalkerStreamRunner::reset() {
     first_chunk_ = true;
     last_step_new_tokens_.clear();
     detected_languages_.clear();
-    if (diar_)
+    if (vad_)
+        vad_->reset();
+    audio_fed_to_vad_ = 0;
+    if (endpointer_)
+        endpointer_->reset();
+    force_eou_pending_ = false;
+    vad_scan_frame_ = 0;
+    vad_speech_seen_frame_ = -1;
+    if (diar_) {
         diar_->reset();
+        diar_->hold_frames_from(0);
+    }
     for (auto& slot : slots_) {
         if (slot.allocated) {
             if (slot.cache_state.valid())
@@ -1725,7 +1856,9 @@ MultiTalkerStreamRunner::trim_buffers() {
     const int hop = model_->fe().hop_length();
     const int n_fft = model_->fe_config().n_fft;
     const int64_t fe_from = total_mel_frames_produced_ * hop - n_fft / 2;
-    const size_t keep_from = (fe_from > 0) ? static_cast<size_t>(fe_from) : 0;
+    size_t keep_from = (fe_from > 0) ? static_cast<size_t>(fe_from) : 0;
+    if (vad_)
+        keep_from = std::min(keep_from, audio_fed_to_vad_);
     if (keep_from > audio_base_) {
         audio_buf_.erase(audio_buf_.begin(), audio_buf_.begin() + (keep_from - audio_base_));
         audio_base_ = keep_from;
