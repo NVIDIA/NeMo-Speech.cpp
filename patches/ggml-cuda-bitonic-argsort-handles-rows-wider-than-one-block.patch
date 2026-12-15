@@ -70,7 +70,7 @@ index 24115da099600129c3c83186121333f11601b0b5..f6a850ddac38abb5aa5f1a56e8ed670d
 +// (col, col ^ j) is exchanged by the owner of its lower index only.
 +template<ggml_sort_order order>
 +static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int ncols, int ncols_pad) {
-+    const int row = blockIdx.x;
++    const int64_t row = blockIdx.x;
  
      const float * x_row = x + row * ncols;
      extern __shared__ int dst_row[];
@@ -144,13 +144,16 @@ diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
 index c8ca08464f2b5d7021ca815819ff8a0047d07427..d9b004b5e69d0cae6cf74f5827cbc072068fef3e 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -6352,7 +6352,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6352,7 +6352,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  #endif // defined(GGML_USE_HIP) || defined(GGML_CUDA_USE_CUB)
          case GGML_OP_ARGSORT:
  #ifndef GGML_CUDA_USE_CUB
 -            return op->src[0]->ne[0] <= 1024;
 +            {
 +                // bitonic path: the padded row must fit in shared memory
++                if (!ggml_is_contiguous(op->src[0])) {
++                    return false;
++                }
 +                int64_t ncols_pad = 1;
 +                while (ncols_pad < op->src[0]->ne[0]) {
 +                    ncols_pad *= 2;
