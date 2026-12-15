@@ -134,12 +134,21 @@ main(int argc, char** argv) {
     std::condition_variable cv;
     int remaining = static_cast<int>(requests.size());
     int failed = 0;
+    // Keep the long request's audio consumer blocked until every short request can finish.
+    // One slot cannot serve a second request while the first is still active.
+    bool release_audio = slots < 2;
     for (size_t i = 0; i < requests.size(); ++i) {
         tts::magpie_stream_params params;
         params.seed = 1234;
+        if (i == 0)
+            params.codec_queue_depth = 1;
         const int64_t id = engine.submit(
             params, requests[i],
             [&, i](const std::vector<uint8_t>& b) {
+                if (i == 0) {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cv.wait(lock, [&] { return release_audio; });
+                }
                 std::lock_guard<std::mutex> lock(pcm_mutex[i]);
                 batched[i].insert(batched[i].end(), b.begin(), b.end());
                 return true;
@@ -154,14 +163,30 @@ main(int argc, char** argv) {
             &error);
         if (id < 0) {
             std::fprintf(stderr, "FAIL: submit: %s\n", error.c_str());
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                release_audio = true;
+            }
+            cv.notify_all();
+            engine.stop();
             return 1;
         }
     }
+    bool isolated = true;
     {
         std::unique_lock<std::mutex> lock(mutex);
+        if (!release_audio) {
+            isolated = cv.wait_for(lock, std::chrono::seconds(30), [&] { return remaining <= 1; });
+            release_audio = true;
+            cv.notify_all();
+        }
         cv.wait(lock, [&] { return remaining == 0; });
     }
     engine.stop();
+    if (!isolated) {
+        std::fprintf(stderr, "FAIL: blocking a long request's audio stalled the short requests\n");
+        return 1;
+    }
     if (failed) {
         std::fprintf(stderr, "FAIL: %d request(s) failed in the engine\n", failed);
         return 1;

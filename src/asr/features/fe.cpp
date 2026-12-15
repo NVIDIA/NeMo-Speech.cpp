@@ -149,11 +149,11 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
         return GpuFft::None;  // a CPU-only backend runs the CPU frontend
     const std::string& fft = params.gpu_fft;
     GpuFft mode;
-    if (fft == "radix2" || fft.empty())
+    if (fft == "radix2")
         mode = GpuFft::Radix2;
     else if (fft == "bluestein")
         mode = GpuFft::Bluestein;
-    else if (fft == "dft")
+    else if (fft == "dft" || fft.empty())
         mode = GpuFft::Dft;
     else
         throw std::invalid_argument("gpu_fft must be radix2, bluestein or dft (got '" + fft + "')");

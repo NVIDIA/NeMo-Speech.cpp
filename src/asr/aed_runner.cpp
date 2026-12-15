@@ -28,8 +28,7 @@ AedRunner::finalize() {
         return u;
     }
     AedTask task;
-    const std::string requested = aed_base_language(opts_.language_code);
-    task.source_lang = requested.empty() || requested == "auto" ? "en" : requested;
+    task.source_lang = aed_base_language(opts_.language_code);
     task.target_lang = opts_.target_language.empty() ? task.source_lang : opts_.target_language;
     task.pnc = opts_.enable_automatic_punctuation;
     task.timestamps = opts_.needs_word_timings() && model_->supports_timestamps();

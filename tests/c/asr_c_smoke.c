@@ -153,6 +153,37 @@ main(int argc, char** argv) {
 
     nemo_speech_asr_recognition_options opt = nemo_speech_asr_recognition_options_default();
     opt.enable_word_time_offsets = salm_encoder == NULL; /* SALM timestamps need a CTC adapter */
+    if (translate_to) {
+        /* The Canary smoke fixture is English. Missing source language must fail. */
+        nemo_speech_asr_result* missing = NULL;
+        const nemo_speech_asr_status status =
+            nemo_speech_asr_recognize_f32(rec, &opt, audio, n, 16000, &missing);
+        if (status != NEMO_SPEECH_ASR_ERROR_INVALID_ARGUMENT || missing) {
+            fprintf(stderr, "Canary accepted a request without a source language\n");
+            if (missing)
+                nemo_speech_asr_result_destroy(missing);
+            free(audio);
+            nemo_speech_asr_destroy(rec);
+            return 1;
+        }
+        opt.language_code = "en";
+        /* 20 ms through just under 80 ms exercise single-frame encoder attention. */
+        const size_t short_clips[] = {320, 640, 1279};
+        for (size_t i = 0; i < sizeof(short_clips) / sizeof(short_clips[0]); ++i) {
+            const size_t count = short_clips[i];
+            if (count > n)
+                continue;
+            nemo_speech_asr_result* short_result = NULL;
+            if (nemo_speech_asr_recognize_f32(rec, &opt, audio, count, 16000, &short_result) !=
+                NEMO_SPEECH_ASR_OK) {
+                fprintf(stderr, "Canary short clip failed: %s\n", nemo_speech_asr_last_error());
+                free(audio);
+                nemo_speech_asr_destroy(rec);
+                return 1;
+            }
+            nemo_speech_asr_result_destroy(short_result);
+        }
+    }
 
     /* ---- offline ---- */
     nemo_speech_asr_result* r = NULL;

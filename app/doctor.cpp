@@ -60,6 +60,11 @@ build_features() {
 #else
     result["tts"] = false;
 #endif
+#if defined(NEMO_SPEECH_CLI_TTS) && defined(NEMO_SPEECH_GGML_PATCHED)
+    result["tts_batching"] = true;
+#else
+    result["tts_batching"] = false;
+#endif
 #if defined(NEMO_SPEECH_CLI_NMT)
     result["translation"] = true;
 #else

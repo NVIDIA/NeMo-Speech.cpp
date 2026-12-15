@@ -95,11 +95,14 @@ target_include_directories(nemo_speech_asr_c PUBLIC
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_definitions(nemo_speech_asr_c PRIVATE NEMO_SPEECH_ASR_BUILD)
-# SOVERSION 2: nemo_speech_asr_salm_config grew (n_cpu_moe, batched)
+# SOVERSION 3: nemo_speech_asr_recognition_options gained target_language.
 set_target_properties(nemo_speech_asr_c PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
-    SOVERSION 2)
+    SOVERSION 3)
+if(WIN32)
+    set_target_properties(nemo_speech_asr_c PROPERTIES RUNTIME_OUTPUT_NAME nemo_speech_asr_c-3)
+endif()
 if(UNIX AND NOT APPLE)
     target_link_options(nemo_speech_asr_c PRIVATE
         "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/c_api.map")

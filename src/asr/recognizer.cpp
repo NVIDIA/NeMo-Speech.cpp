@@ -331,6 +331,7 @@ Recognizer::warmup() {
         // batching engine when batching is enabled).
         auto runner = make_runner();
         AsrRequestOptions opts;
+        opts.language_code = supported_languages().front();
         opts.enable_automatic_punctuation = true;
         runner->set_request_options(opts);
         std::vector<float> silence(static_cast<size_t>(model_->sample_rate()), 0.0f);
@@ -750,7 +751,7 @@ std::unique_ptr<RecognitionStream>
 Recognizer::streaming_recognize(
     AsrRequestOptions opts, const std::string& language_code, bool coordinate_ingress) {
     auto runner = make_runner();  // rejects offline-only (SALM) backends, which have no model_
-    check_target_language(opts, language_code);
+    check_request_languages(opts, language_code);
     opts.language_code = language_code;
     opts.preserve_model_formatting = model_->decodes_whole_requests();
     log_execution_status(/*streaming=*/true);
@@ -761,8 +762,18 @@ Recognizer::streaming_recognize(
 }
 
 void
-Recognizer::check_target_language(
+Recognizer::validate_source_language(const std::string& language_code) const {
+    if (model_ && model_->head_kind() == HeadKind::Aed) {
+        const std::string source = aed_base_language(language_code);
+        if (source.empty() || source == "auto")
+            throw std::invalid_argument("Canary requires an explicit source language");
+    }
+}
+
+void
+Recognizer::check_request_languages(
     const AsrRequestOptions& opts, const std::string& language_code) const {
+    validate_source_language(language_code);
     if (opts.target_language.empty())
         return;
     const std::string src = aed_base_language(language_code);
@@ -784,7 +795,7 @@ Recognizer::recognize(
         opts.enable_automatic_punctuation = true;
         return offline_backend_->recognize(samples, n, std::move(opts), language_code, sample_rate);
     }
-    check_target_language(opts, language_code);
+    check_request_languages(opts, language_code);
     // A lone in-flight request skips the ingress gather wait entirely.
     const ScopedActiveCount active(active_offline_requests_);
     const ScopedBatchCohort cohort_scope(offline_ingress_batches_.arrive(active.count()));

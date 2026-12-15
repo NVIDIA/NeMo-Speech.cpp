@@ -90,14 +90,14 @@ No GGUF is published yet: the index entries are placeholders. Convert the
 ```bash
 python3 convert_model.py canary-1b-flash.nemo --outfile canary-1b-flash.q8_0.gguf --outtype q8_0
 nemo-speech transcribe audio.wav --model canary-1b-flash.q8_0.gguf --language de
-nemo-speech transcribe audio.wav --model canary-1b-flash.q8_0.gguf --translate-to de
+nemo-speech transcribe audio.wav --model canary-1b-flash.q8_0.gguf --language en --translate-to de
 ```
 
 `--outtype f32` keeps every weight in F32 and runs the encoder and decoder with
 full FP32 math; it matches NeMo token for token. `q8_0` is about four times
 smaller.
 
-`--language` selects the source language (default `en`). `--translate-to`
+`--language` is required and selects the source language. `--translate-to`
 translates natively instead of cascading through an NMT model; the HTTP
 `/v1/audio/translations` endpoint and gRPC `custom_configuration`
 (`target_language`, `pnc`, `timestamps`) do the same.

@@ -955,6 +955,8 @@ struct Server::Impl {
                 }
                 catch (const std::exception&) {
                 }
+                if (recognizer)
+                    recognizer->validate_source_language(requested_source);
                 if (!recognizer || !recognizer->supports_translation()) {
                     fail(
                         response, 501,

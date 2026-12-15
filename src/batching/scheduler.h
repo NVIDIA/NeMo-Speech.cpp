@@ -177,6 +177,7 @@ class Scheduler {
 
     // One scheduler iteration; false when there was nothing to do.
     bool runOnce() {
+        waiting_for_output_ = false;
         ingest();
         dropCancelled();
         admit();
@@ -276,11 +277,11 @@ class Scheduler {
             if (runOnce()) {
                 continue;
             }
-            // a forming batch (static batching, or a batched prefill gathering requests) is
-            // checked again soon so its timeout fires on time
-            const bool forming = (config_.static_batching && !waiting_.empty()) || window_open_;
+            // Recheck gathering batches and requests waiting for their output consumer soon.
+            const bool check_soon = (config_.static_batching && !waiting_.empty()) ||
+                                    window_open_ || waiting_for_output_;
             std::unique_lock<std::mutex> lock(mutex_);
-            wake_.wait_for(lock, std::chrono::milliseconds(forming ? 2 : 50), [&] {
+            wake_.wait_for(lock, std::chrono::milliseconds(check_soon ? 2 : 50), [&] {
                 return stopping_ || !incoming_.empty() || !cancel_ids_.empty();
             });
         }
@@ -544,17 +545,29 @@ class Scheduler {
         return gathered || (ahead && n_decoding < decodeRows());
     }
 
+    bool readyToStep(const EntryPtr& e) {
+        if (e->request->readyToStep())
+            return true;
+        waiting_for_output_ = true;
+        return false;
+    }
+
     bool runPrefills() {
         std::vector<EntryPtr> pending;
+        for (const EntryPtr& e : active_) {
+            if (e->phase == Phase::Prefill && readyToStep(e))
+                pending.push_back(e);
+        }
+        if (pending.empty())
+            return false;
+
         int n_decoding = 0;
         for (const EntryPtr& e : active_) {
-            if (e->phase == Phase::Prefill)
-                pending.push_back(e);
-            else if (e->phase == Phase::Decode)
+            if (e->phase == Phase::Decode && readyToStep(e))
                 ++n_decoding;
         }
         const bool async = backend_.prefillsAsync();
-        if (pending.empty() || !prefillDue(static_cast<int>(pending.size()), n_decoding, async) ||
+        if (!prefillDue(static_cast<int>(pending.size()), n_decoding, async) ||
             !prefillWindowClosed(static_cast<int>(pending.size()))) {
             return false;
         }
@@ -659,6 +672,8 @@ class Scheduler {
             if (static_cast<int>(batch.size()) >= decodeRows()) {
                 break;  // the rest wait for a row
             }
+            if (!readyToStep(e))
+                continue;
             const Next next = Driver::prepare(*e->request, e->row);
             if (next == Next::Ready) {
                 batch.push_back(e);
@@ -721,6 +736,8 @@ class Scheduler {
                 if (static_cast<int>(batch.size()) >= decodeRows()) {
                     break;
                 }
+                if (!readyToStep(e))
+                    continue;
                 const Next next = Driver::prepare(*e->request, e->row);
                 if (next == Next::Ready) {
                     batch.push_back(e);
@@ -823,6 +840,7 @@ class Scheduler {
     int prefilling_ = 0;               // requests in Phase::Prefilling
     std::vector<int64_t> slot_owner_;  // slot -> request id (or 0), read by slotOf
     bool window_open_ = false;         // a batched prefill gathers requests (prefill_wait_ms)
+    bool waiting_for_output_ = false;
     std::chrono::steady_clock::time_point window_start_{};
     bool batch_forming_ = false;  // static batching: a batch gathers requests
     std::chrono::steady_clock::time_point batch_wait_start_{};

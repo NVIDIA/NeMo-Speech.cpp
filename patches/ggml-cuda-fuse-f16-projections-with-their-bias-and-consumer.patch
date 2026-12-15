@@ -23,7 +23,7 @@ Upstream: candidate (needs a test-backend-ops case for each pattern).
 
 diff --git a/ggml/src/ggml-cuda/gemm-epilogue.cu b/ggml/src/ggml-cuda/gemm-epilogue.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..c06c9051ef60def1e4d582f85e28b0b85e25cf00
+index 0000000000000000000000000000000000000000..94bdff95fb9d1447fbce7761efa258f3c8aebc9e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gemm-epilogue.cu
 @@ -0,0 +1,193 @@
@@ -55,7 +55,7 @@ index 0000000000000000000000000000000000000000..c06c9051ef60def1e4d582f85e28b0b8
 +    return mm->op == GGML_OP_MUL_MAT && mm->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16 &&
 +        (x->type == GGML_TYPE_F16 || x->type == GGML_TYPE_F32) &&
 +        w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
-+        ggml_is_contiguous(mm) && mm->op_params[0] != GGML_PREC_F32 &&
++        mm->ne[0] % 2 == 0 && ggml_is_contiguous(mm) && mm->op_params[0] != GGML_PREC_F32 &&
 +        // where ggml would pick this same cuBLAS GEMM (narrower F32 inputs use mmvf/mmf)
 +        (x->type == GGML_TYPE_F16 || x->ne[1] > 16) && getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") == nullptr &&
 +        gemm_epilogue_bias_ok(mm, bias_add, &b);

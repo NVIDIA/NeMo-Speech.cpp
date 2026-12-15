@@ -13,6 +13,7 @@ Models are pulled by the CLI from the indexed Hugging Face repos into
 NEMO_SPEECH_MODEL_DIR, so a warm cache makes this cheap. Text comparisons use a
 similarity ratio rather than exact match so backend numerics cannot flake it.
 """
+
 import argparse
 import difflib
 import itertools
@@ -140,11 +141,15 @@ def main() -> None:
     args = parser.parse_args()
     asr_model = ["--model", args.asr_model] if args.asr_model else []
 
+    is_canary = args.asr_model and "canary" in pathlib.Path(args.asr_model).name.lower()
+    if is_canary:
+        asr_model += ["--language", "en"]
+
     with tempfile.TemporaryDirectory(prefix="nemo-speech-smoke-") as temporary:
         work = pathlib.Path(temporary)
 
+        features = json.loads(run(args.binary, "doctor", "--json"))["features"]
         if args.itn_model_dir or args.tn_model_dir:
-            features = json.loads(run(args.binary, "doctor", "--json"))["features"]
             check(features.get("text_normalization") is True, "build includes text normalization")
 
         text = run(args.binary, "transcribe", args.audio, "--backend", args.backend, *asr_model)
@@ -152,7 +157,7 @@ def main() -> None:
         print(f"asr transcript: {text.strip()!r} (similarity {ratio:.2f})")
         check(ratio >= 0.9, "ASR offline transcript matches the reference")
 
-        if args.asr_model and "canary" in pathlib.Path(args.asr_model).name.lower():
+        if is_canary:
             translated = run(
                 args.binary,
                 "transcribe",
@@ -267,28 +272,30 @@ def main() -> None:
         print(f"tts round trip: {round_trip.strip()!r} (similarity {ratio:.2f})")
         check(ratio >= 0.8, "TTS output transcribes back to the input text")
 
-        # In-flight batching: four concurrent requests share batched decoder steps.
-        texts = [
-            TTS_TEXT,
-            "Batched requests share every decoder step.",
-            "Each one streams its own audio.",
-            "Short one.",
-        ]
-        bench_args = ["bench", "tts", "--backend", args.backend, "--concurrency", "4"]
-        bench_args += ["--max-batch-size", "4", "--warmup", "0", "--json"]
-        for text in texts:
-            bench_args += ["--text", text]
-        batched = json.loads(run(args.binary, *bench_args))
-        durations = [
-            item["metrics"]["audio_seconds"]["mean"] for item in batched["runs"][0]["inputs"]
-        ]
-        print(
-            f"batched tts: {['%.2fs' % d for d in durations]}, rtfx {batched['runs'][0]['rtfx']:.1f}"
-        )
-        check(len(durations) == len(texts), "every batched request returned a result")
-        check(
-            all(0.3 <= d <= 8.0 for d in durations), "batched TTS outputs have plausible durations"
-        )
+        if features.get("tts_batching"):
+            # In-flight batching: four concurrent requests share batched decoder steps.
+            texts = [
+                TTS_TEXT,
+                "Batched requests share every decoder step.",
+                "Each one streams its own audio.",
+                "Short one.",
+            ]
+            bench_args = ["bench", "tts", "--backend", args.backend, "--concurrency", "4"]
+            bench_args += ["--max-batch-size", "4", "--warmup", "0", "--json"]
+            for text in texts:
+                bench_args += ["--text", text]
+            batched = json.loads(run(args.binary, *bench_args))
+            durations = [
+                item["metrics"]["audio_seconds"]["mean"] for item in batched["runs"][0]["inputs"]
+            ]
+            print(
+                f"batched tts: {['%.2fs' % d for d in durations]}, rtfx {batched['runs'][0]['rtfx']:.1f}"
+            )
+            check(len(durations) == len(texts), "every batched request returned a result")
+            check(
+                all(0.3 <= d <= 8.0 for d in durations),
+                "batched TTS outputs have plausible durations",
+            )
 
         if args.tn_model_dir:
             wav = work / "tn.wav"

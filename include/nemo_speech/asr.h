@@ -197,7 +197,7 @@ typedef struct nemo_speech_asr_speech_context {
 typedef struct nemo_speech_asr_recognition_options {
     size_t size;
     const char* request_id;     // echoed by transports; not used for state
-    const char* language_code;  // prompt selection; NULL/"" = auto/default
+    const char* language_code;  // prompt selection; Canary requires an explicit language
     bool interim_results;
     bool enable_word_time_offsets;      // SALM: requires the CTC timestamp head (encoder file)
     bool enable_automatic_punctuation;  // SALM keeps the model's own punctuation either way

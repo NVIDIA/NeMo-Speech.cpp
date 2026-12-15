@@ -829,6 +829,7 @@ command_transcribe(int argc, char** argv) {
 #endif
         nemo_speech::EngineRegistry engines(registry_config);
         auto recognizer = engines.load_asr(std::move(config));
+        recognizer->validate_source_language(options.language);
         // Speech translation models (Canary) translate natively: no NMT model needed.
         bool asr_translates = false;
         if (!options.translate_to.empty() && !options.speech_llm_translates &&

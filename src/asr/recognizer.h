@@ -33,18 +33,17 @@ class Recognizer;
 struct BackendConfig {
     int gpu = 0;                     // -1 = CPU
     int threads = 0;                 // CPU backend threads; 0 = min(8, hardware threads)
-    std::string fe_backend = "cpu";  // log-mel frontend device (ggml_runtime::Params)
-    std::string gpu_fft = "radix2";  // its transform on the GPU
+    std::string fe_backend = "gpu";  // log-mel frontend device (ggml_runtime::Params)
+    std::string gpu_fft = "dft";     // its transform on the GPU
     void Register(common::ParameterParser& p) {
         p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
         p.Register("threads", &threads, "CPU backend threads (0 = min(8, hardware threads))");
         p.Register(
-            "fe_backend", &fe_backend, "Log-mel frontend: cpu (default) or gpu (the GPU backend)",
+            "fe_backend", &fe_backend, "Log-mel frontend: gpu (default when available) or cpu",
             {"--fe-backend"});
         p.Register(
             "gpu_fft", &gpu_fft,
-            "GPU log-mel transform: radix2 (default) or bluestein FFT (patched CUDA builds; others "
-            "use dft), or dft (DFT matrix products)",
+            "GPU log-mel transform: dft (default), radix2 or bluestein FFT (patched CUDA builds)",
             {"--gpu-fft"});
     }
 };
@@ -279,13 +278,15 @@ class Recognizer {
     // Whether the model itself translates speech in `source` into `target` (Canary), so a
     // request with AsrRequestOptions::target_language needs no separate translation model.
     bool translates_natively(const std::string& source, const std::string& target) const;
+    // Throws if Canary receives an empty or automatic source language.
+    void validate_source_language(const std::string& language_code) const;
     // Decoder steps and rows of the model's in-flight batching engine (Canary); false when the
     // model has none (mean batch = rows / steps).
     bool decoder_batch_stats(uint64_t& steps, uint64_t& rows) const;
 
    private:
-    // Rejects a target_language the model cannot produce.
-    void check_target_language(
+    // Checks the required source language and whether the model can produce the target.
+    void check_request_languages(
         const AsrRequestOptions& opts, const std::string& language_code) const;
 
    public:

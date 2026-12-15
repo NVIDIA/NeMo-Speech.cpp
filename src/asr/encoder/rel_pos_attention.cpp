@@ -263,7 +263,8 @@ RelPositionMultiHeadAttention::build_graph_masked(
         auto q_can = ggml_permute(bf_ctx.ctx, q_multi_head, 0, 2, 1, 3);
         const ggml_type kv_type = f32_kv ? GGML_TYPE_F32 : GGML_TYPE_F16;
         // The tensor-core path converts F32 K/V views itself, in its pass over Q.
-        const bool tc = tensor_cores && kv_type == GGML_TYPE_F16 && session->params.use_gpu;
+        const bool tc = tensor_cores && kv_type == GGML_TYPE_F16 && session->params.use_gpu &&
+                        q_can->ne[1] > 1 && k_multi_head->ne[1] == q_can->ne[1];
         auto v_view = ggml_permute(bf_ctx.ctx, v_reshaped, 0, 2, 1, 3);
         auto k_can = tc ? k_multi_head : ggml_cast(bf_ctx.ctx, k_multi_head, kv_type);
         auto v_can = tc ? v_view : ggml_cast(bf_ctx.ctx, v_view, kv_type);
@@ -271,7 +272,7 @@ RelPositionMultiHeadAttention::build_graph_masked(
         auto out = ggml_fused_relpos_attn(
             bf_ctx.ctx, q_can, k_can, v_can, p_can, pos_bias_u_tensor.tensor,
             pos_bias_v_tensor.tensor, attn_mask, scale_factor, /*merge_heads=*/true);
-        if (tensor_cores && kv_type == GGML_TYPE_F16) {
+        if (tc) {
             ggml_fused_attn_set_tensor_cores(out, true);
         }
         attn = ggml_permute(bf_ctx.ctx, out, 0, 2, 1, 3);  // [d_k, n_head, q, batch]

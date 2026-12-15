@@ -35,6 +35,9 @@ class IRequest {
     // Admission into `slot` (a model may key per-request state on it, e.g. a codec stream).
     // False = failed.
     virtual bool start(int slot) = 0;
+    // The in-flight scheduler checks this before prefilling or decoding. Return false
+    // while the request's output consumer has no room for another step.
+    virtual bool readyToStep() { return true; }
     // Prepare the next segment. False = failed.
     virtual bool beginSegment() = 0;
     // Before every step: fill the row (prefill fields included on a segment's first step).

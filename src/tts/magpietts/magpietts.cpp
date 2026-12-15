@@ -830,13 +830,11 @@ struct codec_stream_worker {
 
     void start() { worker = std::thread(&codec_stream_worker::run, this); }
 
-    bool write_frame(const std::vector<int32_t>& frame) {
+    bool write_frame(const std::vector<int32_t>& frame, bool wait_for_room) {
         const ggml_nvtx::range nvtx_range("magpietts_stream_queue_write_frame");
         std::unique_lock<std::mutex> lock(mutex);
-        has_room.wait(lock, [&] {
-            const int buffered = write_idx - read_idx;
-            return buffered < (int)max_buffered_frames || failed || abort_requested || input_closed;
-        });
+        if (wait_for_room)
+            has_room.wait(lock, [&] { return can_write_locked(); });
         if (failed || abort_requested || input_closed) {
             return false;
         }
@@ -844,6 +842,16 @@ struct codec_stream_worker {
         ++write_idx;
         has_work.notify_one();
         return true;
+    }
+
+    bool can_write_locked() const {
+        return (size_t)(write_idx - read_idx) < max_buffered_frames || failed || abort_requested ||
+               input_closed;
+    }
+
+    bool can_write() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return can_write_locked();
     }
 
     bool is_failed() {
@@ -1267,6 +1275,10 @@ class MagpieRequestRunner {
         return true;
     }
 
+    // The scheduler is this queue's only producer, and checks for room before each step.
+    // A step can add one stack of frames and a chunk boundary's silence before it yields.
+    bool engineReady() { return codec_worker_->can_write(); }
+
     // The next text chunk's window and encoder pass (its prefill runs as the chunk's first step).
     bool engineBeginChunk(size_t chunk_index) {
         if (!beginTextChunk(chunk_index)) {
@@ -1355,7 +1367,8 @@ class MagpieRequestRunner {
 
    private:
     bool cancelWorker() {
-        codec_worker_->cancel();
+        if (!engine_mode_)
+            codec_worker_->cancel();
         return false;
     }
 
@@ -1847,7 +1860,8 @@ class MagpieRequestRunner {
             return StepStatus::EndSegment;
         }
         if (codec_worker_->is_failed()) {
-            codec_worker_->join();
+            if (!engine_mode_)
+                codec_worker_->join();
             return StepStatus::Failed;
         }
         if (params_.verbose && step % 10 == 0) {
@@ -2182,9 +2196,11 @@ class MagpieRequestRunner {
         if (!chunk.suppress_nonfinal_codec_output) {
             for (int lane = 0; lane < frames_to_emit; ++lane) {
                 const auto& frame = codec_frames[(size_t)lane];
-                if (!code_writer_.write_frame(frame) || !codec_worker_->write_frame(frame)) {
+                if (!code_writer_.write_frame(frame) ||
+                    !codec_worker_->write_frame(frame, !engine_mode_)) {
                     fprintf(stderr, "failed to write streamed codec frame\n");
-                    codec_worker_->join();
+                    if (!engine_mode_)
+                        codec_worker_->join();
                     return StepStatus::Failed;
                 }
                 ++state_.frames_generated;
@@ -2242,8 +2258,9 @@ class MagpieRequestRunner {
                     return cancelWorker();
                 }
                 ++state_.frames_generated;
-                if (!codec_worker_->write_frame(silence)) {
-                    codec_worker_->join();
+                if (!codec_worker_->write_frame(silence, !engine_mode_)) {
+                    if (!engine_mode_)
+                        codec_worker_->join();
                     return false;
                 }
             }
@@ -2384,6 +2401,7 @@ class MagpieBatchRequestAdapter final : public IMagpieBatchRequest {
     }
 
     bool start(int) override { return runner_->engineStart(); }
+    bool readyToStep() override { return runner_->engineReady(); }
 
     bool beginSegment() override {
         const auto& chunks = runner_->state().token_chunks;

@@ -279,7 +279,7 @@ AedModel::translates(const std::string& source, const std::string& target) const
     if (target.empty())
         return false;
     const std::string src = aed_base_language(source);
-    return supports_language(target) && (src.empty() || src == "auto" || supports_language(src));
+    return supports_language(src) && supports_language(target);
 }
 
 bool
