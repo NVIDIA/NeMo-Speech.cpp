@@ -84,11 +84,13 @@ timestamps. Hugging Face:
 [nvidia/canary-1b-flash](https://huggingface.co/nvidia/canary-1b-flash) (CC-BY-4.0),
 [nvidia/canary-1b](https://huggingface.co/nvidia/canary-1b) (CC-BY-NC-4.0)
 
-No GGUF is published yet: the index entries are placeholders. Convert the
-`.nemo` checkpoint and pass the GGUF path to `--model`:
+NVIDIA publishes Canary as NeMo checkpoints. Download the `.nemo` checkpoint
+for the model you want, convert it to GGUF, and pass the local path to
+`--model`.
 
 ```bash
 python3 convert_model.py canary-1b-flash.nemo --outfile canary-1b-flash.q8_0.gguf --outtype q8_0
+python3 convert_model.py canary-1b.nemo --outfile canary-1b.q8_0.gguf --outtype q8_0
 nemo-speech transcribe audio.wav --model canary-1b-flash.q8_0.gguf --language de
 nemo-speech transcribe audio.wav --model canary-1b-flash.q8_0.gguf --language en --translate-to de
 ```
