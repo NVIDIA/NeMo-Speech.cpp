@@ -137,6 +137,18 @@ report_if_endpointing_inert(const VadEndpointer& endpointer, bool vad_loaded, bo
     if (warned || !endpointer.ineffective())
         return;
     warned = true;
+    if (vad_loaded && endpointer.config().vad_based) {
+        std::fprintf(
+            stderr,
+            "[asr] endpointing: ineffective - no EOU after %.1f s of decoded audio "
+            "(threshold %.0f ms, largest trailing VAD silence gap %.0f ms). VAD-based "
+            "endpointing needs a silence gap at least as long as the threshold; "
+            "continuous speech never fires it.\n",
+            endpointer.audio_polled_ms() / 1000.0,
+            static_cast<double>(endpointer.stop_history_eou_ms()),
+            static_cast<double>(endpointer.trailing_silence_ms()));
+        return;
+    }
     std::fprintf(
         stderr,
         "[asr] endpointing: ineffective - no EOU after %.1f s of decoded audio "
@@ -488,9 +500,30 @@ BufferedStreamRunner::finalize() {
     fill_final_update(
         update, head_.get(), opts_.needs_word_timings(), transcript_,
         static_cast<float>(audio_end) / static_cast<float>(sample_rate_), opts_.max_alternatives);
-    // Judge effectiveness once, on the whole stream: a run that fired EOUs at
-    // any point is never reported inert, and a run that never fired says so.
-    report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
+    // Judge effectiveness once, on the whole stream: include the final drained
+    // tail in the diagnostic counters (without firing an EOU) so streams that
+    // cross the observation window during finalize() are judged accurately.
+    if (endpointer_) {
+        double now_ms = 0.0;
+        double last_speech_ms = 0.0;
+        if (vad_ && endpointer_->config().vad_based) {
+            const int hop = model_->fe().hop_length();
+            const double mel_ms = 1000.0 * hop / sample_rate_;
+            const int64_t decoded_mel = static_cast<int64_t>(emit_start_) / hop;
+            scan_vad_speech(*vad_, decoded_mel, vad_scan_frame_, vad_speech_seen_frame_);
+            now_ms = static_cast<double>(decoded_mel) * mel_ms;
+            last_speech_ms = (vad_speech_seen_frame_ < 0)
+                                 ? 0.0
+                                 : static_cast<double>(vad_speech_seen_frame_ + 1) * mel_ms;
+        } else {
+            const double frame_ms = model_->ms_per_enc_frame();
+            now_ms = static_cast<double>(emit_start_) / sample_rate_ * 1000.0;
+            const int64_t lef = head_ ? head_->last_emit_frame() : -1;
+            last_speech_ms = (lef < 0) ? 0.0 : static_cast<double>(lef + 1) * frame_ms;
+        }
+        endpointer_->observe(now_ms, last_speech_ms);
+        report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
+    }
     bound_update_words(update, real_frame_limit());
     return update;
 }
@@ -1277,9 +1310,31 @@ CacheStreamRunner::finalize() {
         opts_.max_alternatives);
     if (head_)
         update.late_punctuation += head_->take_late_punctuation(/*end_of_stream=*/true);
-    // Judge effectiveness once, on the whole stream: a run that fired EOUs at
-    // any point is never reported inert, and a run that never fired says so.
-    report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
+    // Judge effectiveness once, on the whole stream: include the final drained
+    // tail in the diagnostic counters (without firing an EOU) so streams that
+    // cross the observation window during finalize() are judged accurately.
+    if (endpointer_) {
+        double now_ms = 0.0;
+        double last_speech_ms = 0.0;
+        if (vad_ && endpointer_->config().vad_based) {
+            const int sample_rate = model_->fe_config().sample_rate;
+            const int hop = model_->fe().hop_length();
+            const double mel_ms = 1000.0 * hop / sample_rate;
+            const int64_t decoded_mel = enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_);
+            scan_vad_speech(*vad_, decoded_mel, vad_scan_frame_, vad_speech_seen_frame_);
+            now_ms = static_cast<double>(decoded_mel) * mel_ms;
+            last_speech_ms = (vad_speech_seen_frame_ < 0)
+                                 ? 0.0
+                                 : static_cast<double>(vad_speech_seen_frame_ + 1) * mel_ms;
+        } else {
+            const double frame_ms = model_->ms_per_enc_frame();
+            now_ms = static_cast<double>(total_frames_emitted_) * frame_ms;
+            const int64_t lef = head_ ? head_->last_speech_frame() : -1;
+            last_speech_ms = (lef < 0) ? 0.0 : static_cast<double>(lef + 1) * frame_ms;
+        }
+        endpointer_->observe(now_ms, last_speech_ms);
+        report_if_endpointing_inert(*endpointer_, /*vad_loaded=*/vad_ != nullptr, warned_inert_);
+    }
     bound_update_words(update, real_frame_limit());
     return update;
 }

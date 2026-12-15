@@ -12,10 +12,13 @@
 //   bound_word_frames  end-of-stream flush words stay on real frames.
 //
 // Usage: ./test_decoders   (no model files, no GPU)
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <string>
@@ -1251,11 +1254,18 @@ void
 test_rnnt_tokenizer_path_override() {
     const std::vector<std::string> spm_pieces = {
         "<unk>", "<s>", "</s>", "\xE2\x96\x81weigh", "\xE2\x96\x81tank", "\xE2\x96\x81way"};
-    const std::string tmp_path = "/tmp/test_rnnt_tokenizer_override.model";
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto addr = reinterpret_cast<std::uintptr_t>(&spm_pieces);
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() /
+        ("test_rnnt_tokenizer_override_" + std::to_string(stamp) + "_" + std::to_string(addr) +
+         ".model");
     {
         std::ofstream f(tmp_path, std::ios::binary);
         const std::string proto = build_minimal_spm_proto(spm_pieces);
         f.write(proto.data(), static_cast<std::streamsize>(proto.size()));
+        f.flush();
+        check(f.good(), "rnnt --tokenizer: temp model written");
     }
 
     // Engine's own encode_phrase returns a different token ({5} = "▁way"), so
@@ -1265,7 +1275,7 @@ test_rnnt_tokenizer_path_override() {
     eng.custom_encode = [](const std::string&) { return std::vector<int>{5}; };
 
     DecoderConfig cfg;
-    cfg.tokenizer_path = tmp_path;
+    cfg.tokenizer_path = tmp_path.string();
     RnntGreedyDecoder dec(&eng, cfg);
 
     AsrRequestOptions opts;
@@ -1278,7 +1288,8 @@ test_rnnt_tokenizer_path_override() {
         {eng.make_blank_logits()}};
     std::vector<float> enc(4, 0.0f);
     const auto emitted = dec.step(enc.data(), 4, 1, 0);
-    std::remove(tmp_path.c_str());
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
 
     check(
         emitted == std::vector<int>({3, 4}),

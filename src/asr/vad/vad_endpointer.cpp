@@ -37,6 +37,17 @@ VadEndpointer::poll(double now_ms, double last_speech_ms) {
 }
 
 void
+VadEndpointer::observe(double now_ms, double last_speech_ms) {
+    if (last_speech_ms > last_speech_ms_) {
+        last_speech_ms_ = last_speech_ms;
+        speech_seen_ = true;
+    }
+    polled_ms_ = std::max(polled_ms_, now_ms);
+    if (cfg_.enable)
+        observed_gap_ms_ = std::max(observed_gap_ms_, now_ms - last_speech_ms_);
+}
+
+void
 VadEndpointer::reset() {
     last_speech_ms_ = 0.0;
     armed_ = false;

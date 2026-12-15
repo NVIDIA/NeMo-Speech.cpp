@@ -22,6 +22,8 @@
 //
 // Usage: test_offline_init_retry <rnnt-or-tdt.gguf> [--gpu N] [--mb-threshold M]
 
+#if defined(__ELF__)
+
 #include <dlfcn.h>
 #include <ggml-backend.h>
 
@@ -42,12 +44,6 @@
 using namespace nemo_speech::asr;
 
 namespace {
-
-#if defined(__ELF__)
-constexpr bool kHookSupported = true;
-#else
-constexpr bool kHookSupported = false;
-#endif
 
 constexpr int kSkip = 77;
 
@@ -131,10 +127,6 @@ run_offline_once(RnntModel& model, const std::vector<float>& audio, int prompt_i
 
 int
 main(int argc, char** argv) {
-    if (!kHookSupported) {
-        std::fprintf(stderr, "[skip] allocation interposition needs an ELF platform\n");
-        return kSkip;
-    }
     std::string model_path;
     int first_flag = 1;
     if (argc >= 2 && argv[1][0] != '\0' && std::strncmp(argv[1], "--", 2) != 0) {
@@ -338,3 +330,15 @@ main(int argc, char** argv) {
     std::fprintf(stderr, "[PASS] offline initialisation is retryable after allocation failure\n");
     return 0;
 }
+
+#else
+
+#include <cstdio>
+
+int
+main() {
+    std::fprintf(stderr, "[skip] allocation interposition needs an ELF platform\n");
+    return 77;
+}
+
+#endif

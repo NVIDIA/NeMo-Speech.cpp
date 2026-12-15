@@ -419,7 +419,21 @@ test_issue40(
     std::fprintf(stdout, "[issue40/B2] endpointing that cannot fire (3000ms threshold):\n");
     print_outcome("never fires", b);
     if (b.endpoint_fires == 0) {
-        check(b.ineffective, "issue40/B2: endpointing that never fires reports itself ineffective");
+        const double audio_ms = 1000.0 * static_cast<double>(raw_audio.size()) /
+                                static_cast<double>(model->sample_rate());
+        const double min_inert_ms =
+            static_cast<double>(slow.endpointing.stop_history_eou_ms) + VadEndpointer::kInertWarnMs;
+        if (audio_ms >= min_inert_ms) {
+            check(
+                b.ineffective,
+                "issue40/B2: endpointing that never fires reports itself ineffective");
+        } else {
+            std::fprintf(
+                stdout,
+                "[issue40/B2] NOT EXERCISED: fixture is %.0f ms (< %.0f ms diagnostic window); "
+                "the inert path is covered by test_policy_inert()\n",
+                audio_ms, min_inert_ms);
+        }
         check(
             b.finals == 0,
             "issue40/B2: the inert run emitted no EOU finals (it really did not fire)");

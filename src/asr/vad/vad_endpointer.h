@@ -46,6 +46,10 @@ class VadEndpointer {
     // cfg.enable; force() does not.
     bool poll(double now_ms, double last_speech_ms);
 
+    // Diagnostic-only timeline update (used during end-of-stream finalize()
+    // when threshold EOU firing is suppressed). Never fires an EOU.
+    void observe(double now_ms, double last_speech_ms);
+
     // Client force_eou (riva runtime_config["force_eou"]): the next poll()
     // fires regardless of silence/threshold (and regardless of `enable`),
     // then re-arms on the next speech.
