@@ -1048,6 +1048,58 @@ issue_112_regression_tests(const Value& g) {
             pub.size() == 2 && pub[0].word == 0 && pub[1].word == 1,
             "overlapping segments: public_words must publish in transcript order");
     }
+    // 8. Tied refined starts (exact tie and sub-millisecond 3-decimal rounded tie) when word 1
+    // ends earlier than word 0: public_words() breaks start ties by end time, so global
+    // refinement must retain word 1's later acoustic onset instead of creating a tie.
+    for (const double label_sec : {0.04, 0.04002}) {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.words = {{"first", 0, 0}, {"second", 0, 1}};
+        targets.columns = {0, 1, 2};
+        ts::SpeakerStream st;
+        st.tag = 0;
+        st.words = {0, 1};
+        st.labels = {0, 1, 0, 2, 0};
+        st.state_to_word = {-1, 0, -1, 1, -1};
+        targets.streams.push_back(std::move(st));
+
+        // Col 0 active [20*label_sec, 34*label_sec) -> word 0 ends near 1.28s.
+        // Col 1 active [17*label_sec (or 20*label_sec+0.4ms via 0.04002), 28*label_sec) -> word 1
+        // ends near 1.12s (< word 0's end).
+        const int T = 50, C = 3, S = 2;
+        auto lp = make_log_probs(T, C, {{20, 1}, {25, 2}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 20; t < 34; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.6f;
+        const int col1_start = (label_sec == 0.04) ? 17 : 20;
+        for (int t = col1_start; t < 28; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.55f;
+        spk[static_cast<size_t>(20) * S + 0] = 0.95f;
+        spk[static_cast<size_t>(25) * S + 1] = 0.95f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.activity10 = spk.data();
+        inputs.label_frames = T;
+        inputs.label_speakers = S;
+        inputs.label_seconds = label_sec;
+        inputs.duration = T * label_sec;
+
+        ts::AlignmentConfig cfg;
+        cfg.max_word_frames = 12;
+        const auto res = ts::align_transcript(targets, inputs, cfg);
+        require(
+            res.words.size() == 2 && res.words[1].start > res.words[0].start &&
+                ts::round_decimals(res.words[1].start, 3) >
+                    ts::round_decimals(res.words[0].start, 3),
+            "tied-start guard: word 1 must keep a strictly later rounded start than word 0");
+        const auto pub = ts::public_words(res.words);
+        require(
+            pub.size() == 2 && pub[0].word == 0 && pub[1].word == 1,
+            "tied-start guard: public_words must not reverse words when word 1 ends earlier");
+    }
     std::puts(
         "issue #112 regression (untagged multi-speaker + reused tags + pauses + failed-stream "
         "recovery + overlapping-segment refinement + NeMo parity): PASS");

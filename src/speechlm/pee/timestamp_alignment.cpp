@@ -1106,10 +1106,19 @@ refine_word_span(
         }
         const auto key = std::make_pair(columns[k], member[k]);
         if (!seen[key]) {
-            double onset = segments.at(columns[k])[member[k]].first;
-            if (preserve_monotonic_starts && k > 0)
-                onset = std::max(onset, words[first + k - 1].start);
-            if (0 < word.start - onset && word.start - onset <= limit) {
+            const double onset = segments.at(columns[k])[member[k]].first;
+            bool skip_pullback = false;
+            if (preserve_monotonic_starts && k > 0) {
+                const double prev_start = words[first + k - 1].start;
+                // Do not pull a later word's start onto or before the preceding word's start
+                // (including ties after public_words()'s 3-decimal millisecond rounding),
+                // otherwise public_words() can reverse them when breaking ties by end time.
+                if (onset <= prev_start ||
+                    round_decimals(onset, 3) <= round_decimals(prev_start, 3)) {
+                    skip_pullback = true;
+                }
+            }
+            if (!skip_pullback && 0 < word.start - onset && word.start - onset <= limit) {
                 word.start = onset;
                 ++stats.onsets_moved;
             }
