@@ -78,8 +78,11 @@ class ParameterParser {
 
     // Apply a dotted key or registered alias. A boolean uses "--flag=value" or
     // "--flag" (true). Other fields accept an attached value or use `next`
-    // (argv[i+1]), setting *consumed_next. Returns false if no key or alias matches.
-    bool ParseCliArg(const std::string& arg, const char* next, bool* consumed_next) const;
+    // (argv[i+1]), setting *consumed_next. When supplied, `warning` reports an
+    // ambiguous boolean word after a bare flag. Returns false if no key or alias matches.
+    bool ParseCliArg(
+        const std::string& arg, const char* next, bool* consumed_next,
+        std::string* warning = nullptr) const;
 
     // Apply <env_prefix>_<KEY> environment variables (dotted key uppercased,
     // '.' and '-' -> '_') for any registered field present in the environment.

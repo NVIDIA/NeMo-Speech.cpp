@@ -14,6 +14,7 @@
 
 #include "audio_file.h"
 #include "audio_ingest.h"
+#include "json.h"
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
 #include "errors.h"
 #endif
@@ -294,15 +295,21 @@ cli_verbose() {
 
 int
 print_cli_error(
-    const std::string& command, const std::string& message, int exit_code,
-    const std::string& type) {
+    const std::string& command, const std::string& message, int exit_code, const std::string& type,
+    const std::vector<std::string>& warnings) {
     if (output_state.json) {
+        std::string warning_field;
+        if (!warnings.empty()) {
+            const nemo_speech::json::Value items(
+                nemo_speech::json::Value::Array(warnings.begin(), warnings.end()));
+            warning_field = ",\"warnings\":" + items.dump();
+        }
         std::fprintf(
             stderr,
             "{\"error\":{\"message\":\"%s\",\"type\":\"%s\",\"command\":\"%s\","
-            "\"exit_code\":%d}}\n",
+            "\"exit_code\":%d}%s}\n",
             json_escape(message).c_str(), json_escape(type).c_str(), json_escape(command).c_str(),
-            exit_code);
+            exit_code, warning_field.c_str());
     } else {
         std::fprintf(
             stderr, "nemo-speech%s%s: %s\n", command.empty() ? "" : " ", command.c_str(),
@@ -329,7 +336,9 @@ cli_error_kind(const std::exception& error) {
 }
 
 int
-print_cli_exception(const std::string& command, const std::exception& error) {
+print_cli_exception(
+    const std::string& command, const std::exception& error,
+    const std::vector<std::string>& warnings) {
     const auto kind = cli_error_kind(error);
-    return print_cli_error(command, error.what(), kind.exit_code, kind.type);
+    return print_cli_error(command, error.what(), kind.exit_code, kind.type, warnings);
 }

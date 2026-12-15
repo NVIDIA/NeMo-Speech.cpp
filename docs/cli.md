@@ -209,8 +209,14 @@ to a file.
 nemo-speech synthesize "Hello" --output hello.wav
 ```
 
-For boolean configuration flags, use the bare flag to set it to true or attach
-a value with `=`, as in `--tts.use-cfg=false`.
+Pass text as one positional argument or read it from `--input FILE`. Quote text
+that contains spaces. Options can go before or after the text.
+
+Attach explicit boolean values with `=`, as in
+`nemo-speech synthesize --tts.use-cfg=false "Hello world"`. A bare boolean flag
+sets the flag to true. When a word such as `false` or `No` follows a bare flag,
+the CLI warns that it is positional text. In JSON mode, warnings appear in the
+`warnings` array of the result or error response.
 
 ## Select a backend
 
