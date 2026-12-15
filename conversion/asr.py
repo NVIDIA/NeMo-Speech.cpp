@@ -36,7 +36,7 @@ from typing import Optional
 import numpy as np
 import torch
 import yaml
-from gguf import GGMLQuantizationType, GGUFWriter
+from gguf import GGMLQuantizationType, GGUFValueType, GGUFWriter
 
 from .quantization import DEPLOYMENT_WEIGHT_TYPES
 from .quantization import K_QUANTS as _K_QUANTS
@@ -75,6 +75,8 @@ _LINEAR_WEIGHT_PATTERNS = [
     # 2D (out, in) tensor; the runtime detects 2D stored shape and dispatches
     # the matmul through ggml_mul_mat (see Conv1D::build_graph).
     re.compile(r"^encoder\.layers\.\d+\.conv\.pointwise_conv[12]\.weight$"),
+    # Multitalker speaker kernel FFN weights (Linear(d, d) -> ReLU -> Linear(d, d)).
+    re.compile(r"^(bg_)?spk_kernels\.\d+\.[03]\.weight$"),
 ]
 
 
@@ -237,6 +239,13 @@ KEY_RNNT_NUM_PROMPTS = f"{ARCH}.rnnt.num_prompts"
 KEY_RNNT_PROMPT_DICT = f"{ARCH}.rnnt.prompt_dictionary"
 KEY_TDT_DURATIONS = f"{ARCH}.tdt.durations"
 
+# Multitalker speaker kernel metadata (nvidia/multitalker-parakeet-streaming-*)
+KEY_MT_ENABLED = f"{ARCH}.multitalker.enabled"
+KEY_MT_SPK_KERNEL_TYPE = f"{ARCH}.multitalker.spk_kernel_type"
+KEY_MT_SPK_KERNEL_LAYERS = f"{ARCH}.multitalker.spk_kernel_layers"
+KEY_MT_ADD_BG_SPK_KERNEL = f"{ARCH}.multitalker.add_bg_spk_kernel"
+KEY_MT_NUM_SPEAKERS = f"{ARCH}.multitalker.num_speakers"
+
 # Tokenizer
 KEY_TOK_TYPE = f"{ARCH}.tokenizer.type"
 KEY_TOK_VOCAB = f"{ARCH}.tokenizer.vocab"
@@ -305,20 +314,54 @@ SKIP_PREFIXES = (
     "transcriber.",  # Some older RNNT checkpoints have this — unused.
 )
 
+_SKIP_EXACT = frozenset({
+    "encoder.pos_enc.pe",  # rebuilt analytically
+})
+
+_ENCODER_ALLOWED_PATTERNS = (
+    re.compile(r"^encoder\.pre_encode\.conv\.\d+\.(weight|bias)$"),
+    re.compile(r"^encoder\.pre_encode\.out\.(weight|bias)$"),
+    re.compile(r"^encoder\.layers\.\d+\.norm_(feed_forward1|self_att|conv|feed_forward2|out)\.(weight|bias)$"),
+    re.compile(r"^encoder\.layers\.\d+\.feed_forward[12]\.linear[12]\.(weight|bias)$"),
+    re.compile(r"^encoder\.layers\.\d+\.self_attn\.linear_(q|k|v|pos|out)\.(weight|bias)$"),
+    re.compile(r"^encoder\.layers\.\d+\.self_attn\.pos_bias_(u|v)$"),
+    re.compile(r"^encoder\.layers\.\d+\.conv\.pointwise_conv[12]\.(weight|bias)$"),
+    re.compile(r"^encoder\.layers\.\d+\.conv\.depthwise_conv\.(weight|bias)$"),
+    re.compile(r"^encoder\.layers\.\d+\.conv\.batch_norm\.(weight|bias|running_mean|running_var)$"),
+)
+
+_CTC_ALLOWED_PATTERNS = _ENCODER_ALLOWED_PATTERNS + (
+    re.compile(r"^decoder\.decoder_layers\.0\.(weight|bias)$"),
+)
+
+_RNNT_ALLOWED_PATTERNS = _ENCODER_ALLOWED_PATTERNS + (
+    re.compile(r"^decoder\.prediction\.embed\.weight$"),
+    re.compile(r"^decoder\.prediction\.dec_rnn\.lstm\.(ih|hh)_l\d+\.(weight|bias)$"),
+    re.compile(r"^joint\.enc\.(weight|bias)$"),
+    re.compile(r"^joint\.pred\.(weight|bias)$"),
+    re.compile(r"^joint\.joint_net\.2\.(weight|bias)$"),
+    re.compile(r"^prompt_kernel\.\d+\.(weight|bias)$"),
+    re.compile(r"^proj\.(weight|bias)$"),
+    re.compile(r"^(bg_)?spk_kernels\.\d+\.[03]\.(weight|bias)$"),
+)
+
+
+def _is_skipped_common(name: str) -> bool:
+    return (
+        name.startswith(SKIP_PREFIXES)
+        or name in _SKIP_EXACT
+        or name.endswith(".num_batches_tracked")
+        or name.endswith(".inv_freq")
+    )
+
 
 def remap_for_ctc(name: str) -> Optional[str]:
     """CTC remapping. We keep encoder.* + decoder.decoder_layers.0.{weight,bias}."""
-    if name.startswith(SKIP_PREFIXES):
+    if _is_skipped_common(name) or name.startswith("joint."):
         return None
-    if name.startswith("joint."):
-        return None
-    if name.endswith(".num_batches_tracked"):
-        return None
-    if name.endswith(".inv_freq"):
-        return None
-    if name == "encoder.pos_enc.pe":
-        return None  # rebuilt analytically
-    return name
+    if any(p.match(name) for p in _CTC_ALLOWED_PATTERNS):
+        return name
+    raise RuntimeError(f"Unmapped CTC checkpoint tensor: {name!r}")
 
 
 # Rename PyTorch LSTM tensor names into a form compatible with our runtime's
@@ -332,20 +375,16 @@ _LSTM_RE = re.compile(r"(.*\.lstm)\.(weight|bias)_(ih|hh)_l(\d+)$")
 
 
 def remap_for_rnnt(name: str) -> Optional[str]:
-    if name.startswith(SKIP_PREFIXES):
-        return None
-    if name.endswith(".num_batches_tracked"):
-        return None
-    if name.endswith(".inv_freq"):
-        return None
-    if name == "encoder.pos_enc.pe":
+    if _is_skipped_common(name):
         return None
     m = _LSTM_RE.match(name)
     if m:
         # `{lstm_prefix}.{ih|hh}_l{n}.{weight|bias}`
         prefix, weight_or_bias, ih_hh, layer_n = m.groups()
-        return f"{prefix}.{ih_hh}_l{layer_n}.{weight_or_bias}"
-    return name
+        name = f"{prefix}.{ih_hh}_l{layer_n}.{weight_or_bias}"
+    if any(p.match(name) for p in _RNNT_ALLOWED_PATTERNS):
+        return name
+    raise RuntimeError(f"Unmapped RNNT checkpoint tensor: {name!r}")
 
 
 def reshape_for_emission(name: str, arr: np.ndarray) -> np.ndarray:
@@ -530,11 +569,47 @@ def convert(
                 if not tdt_durations:
                     raise ValueError("TDT model has no decoding.durations metadata")
 
+        # ---- Multitalker speaker kernel config ----
+        spk_kernel_type_raw = cfg.get("spk_kernel_type")
+        spk_kernel_layers_raw = cfg.get("spk_kernel_layers") or []
+        has_spk_tensors = any(k.startswith(("spk_kernels.", "bg_spk_kernels.")) for k in sd.keys())
+        multitalker_enabled = bool(spk_kernel_layers_raw) or bool(spk_kernel_type_raw) or has_spk_tensors
+        spk_kernel_type = ""
+        spk_kernel_layers: list[int] = []
+        add_bg_spk_kernel = False
+        num_speakers = 4
+        if multitalker_enabled:
+            spk_kernel_type = str(spk_kernel_type_raw or "").strip()
+            if spk_kernel_type != "ff":
+                raise ValueError(
+                    f"Unsupported multitalker spk_kernel_type={spk_kernel_type!r}; "
+                    f"only 'ff' is supported"
+                )
+            spk_kernel_layers = sorted(set(int(x) for x in spk_kernel_layers_raw))
+            if not spk_kernel_layers:
+                raise ValueError("Multitalker model has empty spk_kernel_layers")
+            for layer_idx in spk_kernel_layers:
+                if layer_idx < 0 or layer_idx > n_layers:
+                    raise ValueError(
+                        f"Multitalker spk_kernel_layers index {layer_idx} out of range "
+                        f"[0, {n_layers}]"
+                    )
+            add_bg_spk_kernel = bool(cfg.get("add_bg_spk_kernel", False))
+            num_speakers = int(cfg.get("num_speakers", 4) or 4)
+            if num_speakers <= 0:
+                raise ValueError(f"Invalid multitalker num_speakers={num_speakers}")
+
         print(
             f"[convert] d_model={d_model} n_layers={n_layers} n_heads={n_heads} "
             f"d_ff={d_ff} conv_kernel={conv_kernel} subsample={subsample} "
             f"feat_in={feat_in} xscaling={xscaling}"
         )
+        if multitalker_enabled:
+            print(
+                f"[convert] multitalker: spk_kernel_type={spk_kernel_type} "
+                f"layers={spk_kernel_layers} add_bg_spk_kernel={add_bg_spk_kernel} "
+                f"num_speakers={num_speakers}"
+            )
         if head_type in ("rnnt", "tdt"):
             print(
                 f"[convert] rnnt vocab_size={vocab_size} blank_id={blank_id} "
@@ -579,6 +654,18 @@ def convert(
         gw.add_string(KEY_ENC_CONV_NORM, conv_norm)
         gw.add_string(KEY_ENC_CONV_CONTEXT, conv_context)
         gw.add_string(KEY_ENC_ATT_CONTEXT_STYLE, att_context_style)
+
+        if multitalker_enabled:
+            gw.add_bool(KEY_MT_ENABLED, True)
+            gw.add_string(KEY_MT_SPK_KERNEL_TYPE, spk_kernel_type)
+            gw.add_key_value(
+                KEY_MT_SPK_KERNEL_LAYERS,
+                [int(x) for x in spk_kernel_layers],
+                GGUFValueType.ARRAY,
+                sub_type=GGUFValueType.UINT32,
+            )
+            gw.add_bool(KEY_MT_ADD_BG_SPK_KERNEL, add_bg_spk_kernel)
+            gw.add_uint32(KEY_MT_NUM_SPEAKERS, num_speakers)
 
         gw.add_uint32(KEY_FE_SAMPLE_RATE, int(pp_cfg.get("sample_rate", 16000)))
         gw.add_float32(KEY_FE_WINDOW_SIZE, float(pp_cfg.get("window_size", 0.025)))

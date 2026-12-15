@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from conversion.asr import _pick_dtype
 from conversion.asr import convert as convert_asr
-from conversion.asr import reshape_for_emission
+from conversion.asr import remap_for_ctc, remap_for_rnnt, reshape_for_emission
 from conversion.diarization import is_high_resolution_v3
 from conversion.diarization import remap as remap_diarization
 from conversion.registry import (
@@ -154,6 +154,100 @@ class ConverterContractTest(unittest.TestCase):
                     np.testing.assert_array_equal(
                         tensors[name].data, values.squeeze(-1).half().numpy()
                     )
+
+    def test_multitalker_metadata_and_tensors(self) -> None:
+        w = torch.randn(32, 32, dtype=torch.float32)
+        b = torch.randn(32, dtype=torch.float32)
+        config = {
+            "encoder": {
+                "d_model": 32,
+                "n_layers": 2,
+                "n_heads": 4,
+                "conv_kernel_size": 3,
+                "feat_in": 128,
+                "pos_emb_max_len": 32,
+                "att_context_size": [[70, 13]],
+                "att_context_style": "chunked_limited",
+                "conv_norm_type": "layer_norm",
+                "conv_context_size": "causal",
+            },
+            "decoder": {"vocab_size": 32},
+            "joint": {"num_classes": 32},
+            "spk_kernel_type": "ff",
+            "spk_kernel_layers": [0, 1],
+            "add_bg_spk_kernel": True,
+        }
+        state_dict = {
+            "encoder.layers.0.feed_forward1.linear1.weight": w,
+            "spk_kernels.0.0.weight": w,
+            "spk_kernels.0.0.bias": b,
+            "spk_kernels.0.3.weight": w,
+            "spk_kernels.0.3.bias": b,
+            "bg_spk_kernels.0.0.weight": w,
+            "bg_spk_kernels.0.0.bias": b,
+            "bg_spk_kernels.0.3.weight": w,
+            "bg_spk_kernels.0.3.bias": b,
+            "spk_kernels.1.0.weight": w,
+            "spk_kernels.1.0.bias": b,
+            "spk_kernels.1.3.weight": w,
+            "spk_kernels.1.3.bias": b,
+            "bg_spk_kernels.1.0.weight": w,
+            "bg_spk_kernels.1.0.bias": b,
+            "bg_spk_kernels.1.3.weight": w,
+            "bg_spk_kernels.1.3.bias": b,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            torch.save(state_dict, root / "model_weights.ckpt")
+            (root / "model_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+            output = root / "multitalker.gguf"
+            with redirect_stdout(io.StringIO()):
+                convert_asr(root, output, "rnnt", "q8_0")
+            reader = GGUFReader(output)
+            self.assertTrue(reader.fields["asr.multitalker.enabled"].contents())
+            self.assertEqual(reader.fields["asr.multitalker.spk_kernel_type"].contents(), "ff")
+            self.assertEqual(reader.fields["asr.multitalker.spk_kernel_layers"].contents(), [0, 1])
+            self.assertTrue(reader.fields["asr.multitalker.add_bg_spk_kernel"].contents())
+            self.assertEqual(reader.fields["asr.multitalker.num_speakers"].contents(), 4)
+            tensors = {t.name: t for t in reader.tensors}
+            for prefix in ("spk_kernels", "bg_spk_kernels"):
+                for layer in (0, 1):
+                    for idx in (0, 3):
+                        self.assertEqual(
+                            tensors[f"{prefix}.{layer}.{idx}.weight"].tensor_type,
+                            GGMLQuantizationType.Q8_0,
+                        )
+                        self.assertEqual(
+                            tensors[f"{prefix}.{layer}.{idx}.bias"].tensor_type,
+                            GGMLQuantizationType.F32,
+                        )
+
+            # Unknown spk_kernel_type must fail fast.
+            bad_cfg = dict(config, spk_kernel_type="conv")
+            (root / "model_config.yaml").write_text(yaml.safe_dump(bad_cfg), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unsupported multitalker spk_kernel_type"):
+                with redirect_stdout(io.StringIO()):
+                    convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+
+    def test_asr_unmapped_tensor_raises(self) -> None:
+        self.assertIsNone(remap_for_rnnt("preprocessor.featurizer.fb"))
+        self.assertIsNone(remap_for_rnnt("encoder.pos_enc.pe"))
+        self.assertEqual(
+            remap_for_rnnt("spk_kernels.0.0.weight"),
+            "spk_kernels.0.0.weight",
+        )
+        self.assertEqual(
+            remap_for_rnnt("bg_spk_kernels.0.3.bias"),
+            "bg_spk_kernels.0.3.bias",
+        )
+        self.assertEqual(
+            remap_for_rnnt("decoder.prediction.dec_rnn.lstm.weight_ih_l0"),
+            "decoder.prediction.dec_rnn.lstm.ih_l0.weight",
+        )
+        with self.assertRaisesRegex(RuntimeError, "Unmapped RNNT checkpoint tensor"):
+            remap_for_rnnt("mystery_module.0.weight")
+        with self.assertRaisesRegex(RuntimeError, "Unmapped CTC checkpoint tensor"):
+            remap_for_ctc("mystery_module.0.weight")
 
     def _checkpoint(self, root: Path, name: str, config: dict) -> Path:
         checkpoint = root / f"{name}.nemo"
