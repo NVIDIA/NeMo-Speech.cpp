@@ -994,9 +994,63 @@ issue_112_regression_tests(const Value& g) {
             by_idx[4].start >= 3.2 - 1e-6 && by_idx[4].end <= 3.6 + 1e-6,
             ">4-speaker reused-tag: word 4 must stay within its diarization segment");
     }
+
+    // 7. Overlapping speaker segments on the global path must not reverse word start order when
+    //    pulling each column's first word back to its segment onset.
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.words = {{"first", 0, 0}, {"second", 0, 1}};
+        targets.columns = {0, 1, 2};
+        ts::SpeakerStream st;
+        st.tag = 0;
+        st.words = {0, 1};
+        st.labels = {0, 1, 0, 2, 0};
+        st.state_to_word = {-1, 0, -1, 1, -1};
+        targets.streams.push_back(std::move(st));
+
+        // 50 frames (2.0s, 0.04s/frame): word 0 at frame 20 (0.80s), word 1 at frame 25 (1.00s).
+        // Col 0 active [0.80, 1.20), stronger at frame 20; col 1 active [0.68, 1.40), stronger at
+        // frame 25. Without clamping, word 1's onset would be pulled back to 0.68s < 0.80s.
+        const int T = 50, C = 3, S = 2;
+        auto lp = make_log_probs(T, C, {{20, 1}, {25, 2}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 20; t < 30; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.6f;
+        for (int t = 17; t < 35; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.55f;
+        spk[static_cast<size_t>(20) * S + 0] = 0.95f;
+        spk[static_cast<size_t>(25) * S + 1] = 0.95f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.activity10 = spk.data();
+        inputs.label_frames = T;
+        inputs.label_speakers = S;
+        inputs.label_seconds = 0.04;
+        inputs.duration = 2.0;
+
+        ts::AlignmentConfig cfg;
+        cfg.max_word_frames = 12;  // limit = 0.48s (> 1.00 - 0.68 = 0.32s)
+        const auto res = ts::align_transcript(targets, inputs, cfg);
+        require(
+            res.failed_streams.empty() && res.words.size() == 2 &&
+                ts::transcript_order_holds(res.words),
+            "overlapping segments: global refinement must keep transcript order");
+        require(
+            res.words[0].word == 0 && res.words[1].word == 1 &&
+                res.words[1].start >= res.words[0].start - 1e-9,
+            "overlapping segments: word 1 start must not move before word 0 start");
+        const auto pub = ts::public_words(res.words);
+        require(
+            pub.size() == 2 && pub[0].word == 0 && pub[1].word == 1,
+            "overlapping segments: public_words must publish in transcript order");
+    }
     std::puts(
         "issue #112 regression (untagged multi-speaker + reused tags + pauses + failed-stream "
-        "recovery + NeMo parity): PASS");
+        "recovery + overlapping-segment refinement + NeMo parity): PASS");
 }
 
 void

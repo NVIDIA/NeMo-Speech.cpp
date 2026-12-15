@@ -1049,23 +1049,116 @@ diarization_segments(
     return segments;
 }
 
-RefinementStats
-refine_word_timestamps(
-    std::vector<WordRow>& words, const std::vector<std::pair<int, int>>& mapping,
-    const std::vector<Segment>& diarization, double ctc_step, int max_frames) {
+namespace {
+
+using SegmentMap = std::map<int, std::vector<std::pair<double, double>>>;
+
+SegmentMap
+prepare_refinement_segments(
+    const std::vector<Segment>& diarization, double ctc_step, int max_frames,
+    RefinementStats& stats) {
     if (max_frames < 1)
         throw std::invalid_argument("max_frames must be a positive integer");
     if (!std::isfinite(ctc_step) || ctc_step <= 0)
         throw std::invalid_argument("ctc_frame_seconds must be positive and finite");
-    RefinementStats stats;
-    const double limit = max_frames * std::min(ctc_step, 0.08);
-    stats.max_seconds = limit;
-    std::map<int, std::vector<std::pair<double, double>>> segments;
+    stats.max_seconds = max_frames * std::min(ctc_step, 0.08);
+    SegmentMap segments;
     for (const auto& segment : diarization)
         if (segment.end > segment.start)
             segments[segment.speaker].emplace_back(segment.start, segment.end);
     for (auto& [speaker, intervals] : segments) std::sort(intervals.begin(), intervals.end());
-    const std::vector<std::pair<double, double>> none;
+    return segments;
+}
+
+int
+find_segment_member(const std::vector<std::pair<double, double>>& intervals, double start) {
+    const int index = static_cast<int>(
+                          std::upper_bound(
+                              intervals.begin(), intervals.end(), start,
+                              [](double v, const auto& iv) { return v < iv.first; }) -
+                          intervals.begin()) -
+                      1;
+    return index >= 0 && start < intervals[index].second ? index : -1;
+}
+
+template <typename ColumnFn>
+void
+refine_word_span(
+    std::vector<WordRow>& words, size_t first, size_t last, const SegmentMap& segments,
+    double limit, bool preserve_monotonic_starts, ColumnFn&& column_of, RefinementStats& stats) {
+    const size_t n = last - first;
+    std::vector<int> columns(n, -1);
+    std::vector<int> member(n, -1);
+    for (size_t k = 0; k < n; ++k) {
+        const int column = column_of(k);
+        columns[k] = column;
+        const auto found = segments.find(column);
+        if (column >= 0 && found != segments.end())
+            member[k] = find_segment_member(found->second, words[first + k].start);
+    }
+
+    std::map<std::pair<int, int>, bool> seen;
+    for (size_t k = 0; k < n; ++k) {
+        auto& word = words[first + k];
+        if (member[k] < 0) {
+            ++stats.unmatched_words;
+            continue;
+        }
+        const auto key = std::make_pair(columns[k], member[k]);
+        if (!seen[key]) {
+            double onset = segments.at(columns[k])[member[k]].first;
+            if (preserve_monotonic_starts && k > 0)
+                onset = std::max(onset, words[first + k - 1].start);
+            if (0 < word.start - onset && word.start - onset <= limit) {
+                word.start = onset;
+                ++stats.onsets_moved;
+            }
+            seen[key] = true;
+        }
+    }
+
+    for (size_t k = 0; k < n; ++k) {
+        auto& word = words[first + k];
+        double stop;
+        if (member[k] < 0) {
+            if (k + 1 < n) {
+                stop = preserve_monotonic_starts ? std::max(word.end, words[first + k + 1].start)
+                                                 : words[first + k + 1].start;
+            } else {
+                stop = word.end;
+            }
+        } else if (k + 1 < n && columns[k + 1] == columns[k] && member[k + 1] == member[k]) {
+            stop = words[first + k + 1].start;
+        } else {
+            stop = segments.at(columns[k])[member[k]].second;
+        }
+        word.end = std::max(word.start, std::min(stop, word.start + limit));
+    }
+    stats.words += static_cast<int>(n);
+}
+
+RefinementStats
+refine_word_timestamps_per_word(
+    std::vector<WordRow>& words, const std::vector<Segment>& diarization, double ctc_step,
+    int max_frames) {
+    RefinementStats stats;
+    const SegmentMap segments =
+        prepare_refinement_segments(diarization, ctc_step, max_frames, stats);
+    refine_word_span(
+        words, 0, words.size(), segments, stats.max_seconds, /*preserve_monotonic_starts=*/true,
+        [&](size_t k) { return words[k].column; }, stats);
+    return stats;
+}
+
+}  // namespace
+
+RefinementStats
+refine_word_timestamps(
+    std::vector<WordRow>& words, const std::vector<std::pair<int, int>>& mapping,
+    const std::vector<Segment>& diarization, double ctc_step, int max_frames) {
+    RefinementStats stats;
+    const SegmentMap segments =
+        prepare_refinement_segments(diarization, ctc_step, max_frames, stats);
     for (size_t first = 0; first < words.size();) {
         size_t last = first;
         while (last < words.size() && words[last].tag == words[first].tag) ++last;
@@ -1076,120 +1169,15 @@ refine_word_timestamps(
         for (const auto& [tag, mapped] : mapping)
             if (tag == words[first].tag)
                 column = mapped;
-        const auto found = segments.find(column);
-        const auto& intervals = column >= 0 && found != segments.end() ? found->second : none;
-        const size_t n = last - first;
-        std::vector<int> member(n, -1);
-        for (size_t k = 0; k < n; ++k) {
-            const double start = words[first + k].start;
-            const int index = static_cast<int>(
-                                  std::upper_bound(
-                                      intervals.begin(), intervals.end(), start,
-                                      [](double v, const auto& iv) { return v < iv.first; }) -
-                                  intervals.begin()) -
-                              1;
-            member[k] = index >= 0 && start < intervals[index].second ? index : -1;
-        }
-        std::vector<char> seen(intervals.size(), 0);
-        for (size_t k = 0; k < n; ++k) {
-            auto& word = words[first + k];
-            if (member[k] < 0) {
-                ++stats.unmatched_words;
-            } else if (!seen[member[k]]) {
-                const double onset = intervals[member[k]].first;
-                if (0 < word.start - onset && word.start - onset <= limit) {
-                    word.start = onset;
-                    ++stats.onsets_moved;
-                }
-                seen[member[k]] = 1;
-            }
-        }
-        for (size_t k = 0; k < n; ++k) {
-            auto& word = words[first + k];
-            double stop;
-            if (member[k] < 0)
-                stop = k + 1 < n ? words[first + k + 1].start : word.end;
-            else if (k + 1 < n && member[k + 1] == member[k])
-                stop = words[first + k + 1].start;
-            else
-                stop = intervals[member[k]].second;
-            word.end = std::max(word.start, std::min(stop, word.start + limit));
-        }
-        stats.words += static_cast<int>(n);
+        refine_word_span(
+            words, first, last, segments, stats.max_seconds, /*preserve_monotonic_starts=*/false,
+            [column](size_t) { return column; }, stats);
         first = last;
     }
     return stats;
 }
 
 namespace {
-
-RefinementStats
-refine_word_timestamps_per_word(
-    std::vector<WordRow>& words, const std::vector<Segment>& diarization, double ctc_step,
-    int max_frames) {
-    if (max_frames < 1)
-        throw std::invalid_argument("max_frames must be a positive integer");
-    if (!std::isfinite(ctc_step) || ctc_step <= 0)
-        throw std::invalid_argument("ctc_frame_seconds must be positive and finite");
-    RefinementStats stats;
-    const double limit = max_frames * std::min(ctc_step, 0.08);
-    stats.max_seconds = limit;
-    std::map<int, std::vector<std::pair<double, double>>> segments;
-    for (const auto& segment : diarization)
-        if (segment.end > segment.start)
-            segments[segment.speaker].emplace_back(segment.start, segment.end);
-    for (auto& [speaker, intervals] : segments) std::sort(intervals.begin(), intervals.end());
-
-    const size_t n = words.size();
-    std::vector<int> member(n, -1);
-    for (size_t k = 0; k < n; ++k) {
-        const int column = words[k].column;
-        const auto found = segments.find(column);
-        if (column < 0 || found == segments.end())
-            continue;
-        const auto& intervals = found->second;
-        const double start = words[k].start;
-        const int index = static_cast<int>(
-                              std::upper_bound(
-                                  intervals.begin(), intervals.end(), start,
-                                  [](double v, const auto& iv) { return v < iv.first; }) -
-                              intervals.begin()) -
-                          1;
-        member[k] = index >= 0 && start < intervals[index].second ? index : -1;
-    }
-
-    std::map<std::pair<int, int>, bool> seen;
-    for (size_t k = 0; k < n; ++k) {
-        auto& word = words[k];
-        if (member[k] < 0) {
-            ++stats.unmatched_words;
-        } else {
-            const auto key = std::make_pair(word.column, member[k]);
-            if (!seen[key]) {
-                const double onset = segments[word.column][member[k]].first;
-                if (0 < word.start - onset && word.start - onset <= limit) {
-                    word.start = onset;
-                    ++stats.onsets_moved;
-                }
-                seen[key] = true;
-            }
-        }
-    }
-
-    for (size_t k = 0; k < n; ++k) {
-        auto& word = words[k];
-        double stop;
-        if (member[k] < 0)
-            stop = k + 1 < n ? std::max(word.end, words[k + 1].start) : word.end;
-        else if (k + 1 < n && words[k + 1].column == word.column && member[k + 1] == member[k])
-            stop = words[k + 1].start;
-        else
-            stop = segments[word.column][member[k]].second;
-        word.end = std::max(word.start, std::min(stop, word.start + limit));
-    }
-    stats.words = static_cast<int>(n);
-    return stats;
-}
 
 AlignmentResult
 align_record_unrefined(
@@ -1226,10 +1214,9 @@ align_record_unrefined(
         result.mapping.emplace_back(stream.tag, column);
         positions.clear();
         for (int t = 0; t < frames; ++t) {
-            const float activity =
-                !inputs.speaker_probs
-                    ? 1.0f
-                    : column < 0 ? 0.0f : speaker[static_cast<size_t>(t) * S + column];
+            const float activity = !inputs.speaker_probs ? 1.0f
+                                   : column < 0          ? 0.0f
+                                                : speaker[static_cast<size_t>(t) * S + column];
             if (activity >= 0.01f)
                 positions.push_back(t);
             prior[t] =
