@@ -99,13 +99,18 @@ exceeds_offline_position_limit(const AsrModel& model, size_t n_samples, int inpu
 
 bool
 should_use_streaming_for_offline_recognize(
-    HeadKind head_kind, bool supports_cache_streaming, bool exceeds_offline_limit, bool is_vulkan) {
+    HeadKind head_kind, bool supports_cache_streaming, bool exceeds_offline_limit, bool is_vulkan,
+    bool vad_masking_enabled) {
     // Cache-aware streaming encoders stream arbitrarily long audio in O(T), and
     // Vulkan RNNT was validated on the cache-aware graph. CTC only has the
     // sliding-window BufferedStreamRunner (~25x redundant encoder compute at
     // default 0.16 s stride / 4 s window), so CTC and offline-only transducers
-    // stay on OfflineRunner (which splits at quiet points past pos_emb_max_len).
-    if (head_kind == HeadKind::Ctc || !supports_cache_streaming)
+    // stay on OfflineRunner (which splits at quiet points past pos_emb_max_len),
+    // except over-limit CTC audio with active VAD masking (OfflineRunner does
+    // not apply a VAD feature masker).
+    if (head_kind == HeadKind::Ctc)
+        return exceeds_offline_limit && vad_masking_enabled;
+    if (!supports_cache_streaming)
         return false;
     return exceeds_offline_limit || is_vulkan;
 }
@@ -765,8 +770,10 @@ Recognizer::recognize(
     const bool supports_cache_streaming =
         model_->head_kind() != HeadKind::Ctc &&
         static_cast<RnntModel*>(model_.get())->supports_cache_streaming();
+    const bool vad_masking_enabled = vad_model_ != nullptr && cfg_.vad.masker.mask_enable;
     const bool use_streaming = should_use_streaming_for_offline_recognize(
-        model_->head_kind(), supports_cache_streaming, exceeds_offline_limit, vulkan);
+        model_->head_kind(), supports_cache_streaming, exceeds_offline_limit, vulkan,
+        vad_masking_enabled);
     std::unique_ptr<AsrRunner> runner;
     if (use_streaming) {
         runner = make_runner();

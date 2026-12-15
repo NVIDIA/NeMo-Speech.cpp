@@ -247,7 +247,8 @@ class OfflineRunner final : public AsrRunner {
 bool exceeds_offline_position_limit(const AsrModel& model, size_t n_samples, int input_sample_rate);
 
 bool should_use_streaming_for_offline_recognize(
-    HeadKind head_kind, bool supports_cache_streaming, bool exceeds_offline_limit, bool is_vulkan);
+    HeadKind head_kind, bool supports_cache_streaming, bool exceeds_offline_limit, bool is_vulkan,
+    bool vad_masking_enabled = false);
 
 // Drives first/steady-state encoder shapes (each producing chunk_enc_frames)
 // with per-layer K/V/conv caches threaded across chunks in a

@@ -796,7 +796,7 @@ OfflineRunner::finalize() {
     if (update.transcript_so_far.empty())
         update.transcript_so_far = detokenize_sentencepiece(tokens, decoder->vocab());
     detected_languages_ = extract_lang_tags(update.transcript_so_far);
-    if (opts_.enable_word_time_offsets)
+    if (opts_.needs_word_timings())
         update.words = decoder->word_timings();
     update.confidence = decoder->confidence();
     if (opts_.max_alternatives > 1)

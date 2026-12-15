@@ -32,14 +32,25 @@ main() {
     using nemo_speech::asr::should_use_streaming_for_offline_recognize;
 
     // CTC has only sliding-window BufferedStreamRunner (no cache-aware streaming).
-    // Offline recognize() must always use OfflineRunner (which segments past
-    // pos_emb_max_len), regardless of duration or backend.
+    // Offline recognize() stays on OfflineRunner (which segments past
+    // pos_emb_max_len), regardless of duration or backend, unless VAD feature
+    // masking is active on over-limit audio (OfflineRunner has no VAD masker).
     for (bool exceeds : {false, true}) {
         for (bool vulkan : {false, true}) {
             CHECK(!should_use_streaming_for_offline_recognize(
-                HeadKind::Ctc, /*supports_cache_streaming=*/false, exceeds, vulkan));
+                HeadKind::Ctc, /*supports_cache_streaming=*/false, exceeds, vulkan,
+                /*vad_masking_enabled=*/false));
             CHECK(!should_use_streaming_for_offline_recognize(
-                HeadKind::Ctc, /*supports_cache_streaming=*/true, exceeds, vulkan));
+                HeadKind::Ctc, /*supports_cache_streaming=*/true, exceeds, vulkan,
+                /*vad_masking_enabled=*/false));
+            CHECK(
+                should_use_streaming_for_offline_recognize(
+                    HeadKind::Ctc, /*supports_cache_streaming=*/false, exceeds, vulkan,
+                    /*vad_masking_enabled=*/true) == exceeds);
+            CHECK(
+                should_use_streaming_for_offline_recognize(
+                    HeadKind::Ctc, /*supports_cache_streaming=*/true, exceeds, vulkan,
+                    /*vad_masking_enabled=*/true) == exceeds);
         }
     }
 
