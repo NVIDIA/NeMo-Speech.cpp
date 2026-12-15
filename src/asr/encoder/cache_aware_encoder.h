@@ -76,7 +76,10 @@ class CacheAwareEncoder {
         int tail_input_dim = 0, ggml_runtime::DeviceTensor* device_output = nullptr);
 
     // Null before the first use builds the session.
-    ggml_runtime::Session* session() const { return session_.get(); }
+    ggml_runtime::Session* session() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return session_.get();
+    }
     BatchMetrics batch_metrics() const;
 
    private:
@@ -92,7 +95,7 @@ class CacheAwareEncoder {
 
     // Guards the lazy Session build + right-context config. The per-run cache
     // binding + compute are serialized by the session's compute_mutex.
-    std::mutex mu_;
+    mutable std::mutex mu_;
     EncoderConfig cfg_;  // cache-aware variant of base_cfg (derived in ensure_session)
     class EncoderRoot;
     std::unique_ptr<FastConformerEncoder> encoder_;

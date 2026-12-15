@@ -1778,8 +1778,7 @@ RnntModel::ensure_offline_path() {
     // unwinds the pieces built so far and the members keep their previous value, so the
     // next request retries the whole path from a clean slate (and keeps failing cleanly
     // for as long as the allocation does).
-    auto fe =
-        std::make_unique<MelSpectrogramExtractor>(fe_cfg_, &backend_manager(), batching_cfg_);
+    auto fe = std::make_unique<MelSpectrogramExtractor>(fe_cfg_, &backend_manager(), batching_cfg_);
     apply_model_mel_basis(*fe);
 
     EncoderConfig offline_cfg = enc_cfg_;
@@ -1796,8 +1795,7 @@ RnntModel::ensure_offline_path() {
     auto encoder = std::make_unique<FastConformerEncoder>("encoder", offline_cfg);
     auto root = std::make_unique<OfflineEncoderRoot>(
         encoder.get(), rnnt_encoder_tail_.get(), s2s_projection_.get());
-    auto session = std::make_unique<ggml_runtime::Session>(
-        backend_manager(), root.get(), loader());
+    auto session = std::make_unique<ggml_runtime::Session>(backend_manager(), root.get(), loader());
     session->set_weight_load_hook(planar_q8_weight_load_hook());
     session->set_run_cache_capacity(16);
     session->setup();
@@ -1873,16 +1871,19 @@ RnntModel::infer_s2s_from_mel(
 
 BatchMetrics
 RnntModel::offline_encoder_batch_metrics() const {
+    std::lock_guard<std::mutex> lock(offline_init_mu_);
     return offline_encoder_batcher_ ? offline_encoder_batcher_->metrics() : BatchMetrics{};
 }
 
 BatchMetrics
 RnntModel::offline_frontend_batch_metrics() const {
+    std::lock_guard<std::mutex> lock(offline_init_mu_);
     return offline_fe_ ? offline_fe_->batch_metrics() : BatchMetrics{};
 }
 
 bool
 RnntModel::offline_frontend_uses_gpu() const {
+    std::lock_guard<std::mutex> lock(offline_init_mu_);
     return offline_fe_ && offline_fe_->uses_gpu();
 }
 
@@ -2196,10 +2197,13 @@ RnntModel::diagnostic_sessions() const {
          decoder_session_.get()});
     if (cache_encoder_)
         out.push_back({"cache-aware encoder", cache_encoder_->session()});
-    if (offline_fe_ && offline_fe_->diagnostic_session())
-        out.push_back({"offline frontend", offline_fe_->diagnostic_session()});
-    if (offline_encoder_session_)
-        out.push_back({"offline transducer encoder", offline_encoder_session_.get()});
+    {
+        std::lock_guard<std::mutex> lock(offline_init_mu_);
+        if (offline_fe_ && offline_fe_->diagnostic_session())
+            out.push_back({"offline frontend", offline_fe_->diagnostic_session()});
+        if (offline_encoder_session_)
+            out.push_back({"offline transducer encoder", offline_encoder_session_.get()});
+    }
     return out;
 }
 

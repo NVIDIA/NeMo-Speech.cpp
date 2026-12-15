@@ -23,6 +23,7 @@
 // Usage: test_offline_init_retry <rnnt-or-tdt.gguf> [--gpu N] [--mb-threshold M]
 
 #include <dlfcn.h>
+#include <ggml-backend.h>
 
 #include <atomic>
 #include <cmath>
@@ -33,8 +34,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-
-#include <ggml-backend.h>
 
 #include "fe.h"
 #include "model.h"
@@ -120,7 +119,8 @@ run_offline_once(RnntModel& model, const std::vector<float>& audio, int prompt_i
     try {
         model.infer_offline(audio.data(), audio.size(), enc, T, prompt_index);
         r.ok = T > 0 && enc.size() == static_cast<size_t>(T) * model.rnnt_config().joint_dim;
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception& e) {
         r.threw = true;
         r.what = e.what();
     }
@@ -135,7 +135,16 @@ main(int argc, char** argv) {
         std::fprintf(stderr, "[skip] allocation interposition needs an ELF platform\n");
         return kSkip;
     }
-    if (argc < 2 || argv[1][0] == '\0') {
+    std::string model_path;
+    int first_flag = 1;
+    if (argc >= 2 && argv[1][0] != '\0' && std::strncmp(argv[1], "--", 2) != 0) {
+        model_path = argv[1];
+        first_flag = 2;
+    } else if (const char* env = std::getenv("NEMO_SPEECH_TEST_RNNT_OFFLINE_MODEL");
+               env != nullptr && env[0] != '\0') {
+        model_path = env;
+    }
+    if (model_path.empty()) {
         std::fprintf(
             stderr,
             "[skip] no model: set NEMO_SPEECH_TEST_RNNT_OFFLINE_MODEL, or pass a transducer "
@@ -144,7 +153,7 @@ main(int argc, char** argv) {
     }
     int gpu = -1;
     size_t min_bytes = 16u * 1024u * 1024u;
-    for (int i = 2; i < argc; ++i) {
+    for (int i = first_flag; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--gpu" && i + 1 < argc)
             gpu = std::atoi(argv[++i]);
@@ -164,7 +173,7 @@ main(int argc, char** argv) {
     batching.state_arena_slots = 8;
 
     auto load_model = [&]() -> std::unique_ptr<AsrModel> {
-        auto base = AsrModel::load(backend, argv[1], batching);
+        auto base = AsrModel::load(backend, model_path, batching);
         if (base->head_kind() == HeadKind::Ctc) {
             std::fprintf(stderr, "[FAIL] expected a transducer model\n");
             std::exit(2);
@@ -213,6 +222,42 @@ main(int argc, char** argv) {
             return fail_reason("retry returned an empty or garbled encoder output");
         }
         std::fprintf(stderr, "[ok] retry after one failure produced encoder output\n");
+
+        // 5. Graph-allocation OOM inside Session::run_impl: the offline Session is
+        //    already set up (3 s succeeded above). Running a longer utterance forces
+        //    ggml_backend_sched_alloc_graph() to grow its compute buffer. Failing that
+        //    allocation must leave the Session retryable rather than leaving
+        //    sched->galloc corrupted (-> SIGSEGV on the next run).
+        std::vector<float> longer_audio(static_cast<size_t>(sr) * 8);
+        for (size_t i = 0; i < longer_audio.size(); ++i) {
+            longer_audio[i] = 0.05f * std::sin(0.02f * static_cast<float>(i));
+        }
+        arm_fault(10, min_bytes);
+        auto oom_run = run_offline_once(model, longer_audio, prompt);
+        disarm_fault();
+
+        if (g_injected.load() == 0) {
+            return fail_reason("no allocation was injected for Session::run_impl graph-alloc OOM");
+        }
+        if (!oom_run.threw) {
+            return fail_reason("a failed graph allocation did not surface as an error");
+        }
+        std::fprintf(stderr, "[ok] graph-alloc OOM threw: %s\n", oom_run.what.c_str());
+
+        auto after_oom = run_offline_once(model, longer_audio, prompt);
+        if (after_oom.threw) {
+            std::fprintf(
+                stderr, "[FAIL] retry after graph-alloc OOM threw: %s\n", after_oom.what.c_str());
+            return fail_reason("Session did not recover after graph-alloc OOM");
+        }
+        if (!after_oom.ok) {
+            return fail_reason("retry after graph-alloc OOM returned empty output");
+        }
+        auto replay_cached = run_offline_once(model, audio, prompt);
+        if (replay_cached.threw || !replay_cached.ok) {
+            return fail_reason("previously cached shape failed after graph-alloc OOM recovery");
+        }
+        std::fprintf(stderr, "[ok] retry after graph-alloc OOM produced encoder output\n");
     }
 
     // 3. Repeated failure: fail, fail, fail, then succeed, on a fresh model instance so
@@ -235,14 +280,59 @@ main(int argc, char** argv) {
         auto recovered = run_offline_once(model, audio, prompt);
         if (recovered.threw) {
             std::fprintf(
-                stderr, "[FAIL] recovery after three failures threw: %s\n",
-                recovered.what.c_str());
+                stderr, "[FAIL] recovery after three failures threw: %s\n", recovered.what.c_str());
             return fail_reason("the offline path did not recover after repeated failures");
         }
         if (!recovered.ok) {
             return fail_reason("recovery after three failures returned empty output");
         }
         std::fprintf(stderr, "[ok] fail/fail/fail then succeed produced encoder output\n");
+    }
+
+    // 4. Sibling cache-aware streaming encoder lazy init: a failed allocation in
+    //    CacheAwareEncoder::ensure_session() must leave make_cache_state() retryable
+    //    instead of leaving session_ non-null with empty slots_used_ (-> SIGSEGV).
+    {
+        auto base = load_model();
+        auto& model = static_cast<RnntModel&>(*base);
+        if (model.supports_cache_streaming()) {
+            arm_fault(1, min_bytes);
+            bool threw = false;
+            std::string what;
+            try {
+                auto state = model.make_cache_state();
+                (void)state;
+            }
+            catch (const std::exception& e) {
+                threw = true;
+                what = e.what();
+            }
+            disarm_fault();
+
+            if (g_injected.load() == 0) {
+                return fail_reason("no allocation was injected for cache-aware encoder init");
+            }
+            if (!threw) {
+                return fail_reason(
+                    "a failed cache-aware encoder initialisation did not surface as an error");
+            }
+            std::fprintf(stderr, "[ok] first make_cache_state threw: %s\n", what.c_str());
+
+            try {
+                auto state = model.make_cache_state();
+                if (!state.valid()) {
+                    return fail_reason("retry make_cache_state returned an invalid state");
+                }
+            }
+            catch (const std::exception& e) {
+                std::fprintf(
+                    stderr, "[FAIL] retry make_cache_state threw instead of recovering: %s\n",
+                    e.what());
+                return fail_reason(
+                    "cache-aware encoder did not recover after a failed initialisation");
+            }
+            std::fprintf(stderr, "[ok] retry make_cache_state succeeded after failure\n");
+        }
     }
 
     std::fprintf(stderr, "[PASS] offline initialisation is retryable after allocation failure\n");
