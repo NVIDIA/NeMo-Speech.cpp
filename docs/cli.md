@@ -209,6 +209,9 @@ to a file.
 nemo-speech synthesize "Hello" --output hello.wav
 ```
 
+For boolean configuration flags, use the bare flag to set it to true or attach
+a value with `=`, as in `--tts.use-cfg=false`.
+
 ## Select a backend
 
 Backend selection is automatic. Override it with `--device` or its `--backend`

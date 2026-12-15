@@ -128,7 +128,8 @@ print_synthesize_help(const char* program) {
         "                            auto, cpu, cuda[:N], metal, or vulkan[:N]\n"
         "  --seed N --steps N --top-k N --temperature N --cfg-scale N\n"
         "  --config FILE             Load the complete TTS YAML config tree\n"
-        "  --tts.KEY VALUE           Override any C++ TTS setting\n"
+        "  --tts.KEY VALUE           Override a C++ TTS setting\n"
+        "  --tts.FLAG[=BOOL]         Set a boolean TTS setting (bare flag sets true)\n"
         "  --no-warmup               Skip warmup\n"
         "  --force                   Replace an existing WAV\n",
         program);

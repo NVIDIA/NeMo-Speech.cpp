@@ -197,6 +197,16 @@ def main() -> None:
         if synthesize_help.returncode == 0:
             assert "metal" in synthesize_help.stdout
             assert "vulkan" in synthesize_help.stdout
+            missing_model = str(pathlib.Path(temporary) / "missing-magpie.gguf")
+            for flag in ("--tts.use-cfg", "--tts.use-cfg=false"):
+                error = expect_json_error(
+                    run(
+                        binary, "--json", "synthesize", "--magpie-model", missing_model, flag, "No"
+                    ),
+                    3,
+                    "missing_model",
+                )
+                assert missing_model in error["message"]
 
         doctor = run(binary, "doctor", "--json")
         assert doctor.returncode in (0, 1), doctor.stdout + doctor.stderr

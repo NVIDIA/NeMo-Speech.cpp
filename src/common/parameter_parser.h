@@ -76,10 +76,9 @@ class ParameterParser {
         prefix_.resize(base);
     }
 
-    // Apply one CLI token: a dotted form ("--asr.x.y=v" / "--asr.x.y v") or a
-    // registered alias ("--vad-onset 0.5", "--endpointing"). Pulls a value from
-    // `next` (argv[i+1]) when the token has no '=' and the field needs one,
-    // setting *consumed_next. Returns false if `arg` matches no key/alias.
+    // Apply a dotted key or registered alias. A boolean uses "--flag=value" or
+    // "--flag" (true). Other fields accept an attached value or use `next`
+    // (argv[i+1]), setting *consumed_next. Returns false if no key or alias matches.
     bool ParseCliArg(const std::string& arg, const char* next, bool* consumed_next) const;
 
     // Apply <env_prefix>_<KEY> environment variables (dotted key uppercased,
