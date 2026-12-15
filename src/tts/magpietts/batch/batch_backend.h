@@ -43,6 +43,10 @@ class MagpieBatchModelBackend final : public IMagpieBatchBackend {
    private:
     struct Fused;
     bool initFused(std::string* reason);
+    bool canSampleFused(int top_k) const;
+    bool decodeGraphs(
+        const std::vector<int>& slots, const std::vector<const MagpieBatchRowInput*>& rows,
+        std::vector<MagpieBatchRowOutput>& out);
     bool decodeFused(
         const std::vector<int>& slots, const std::vector<const MagpieBatchRowInput*>& rows,
         std::vector<MagpieBatchRowOutput>& out);

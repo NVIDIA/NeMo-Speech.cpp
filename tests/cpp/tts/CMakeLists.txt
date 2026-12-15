@@ -50,12 +50,20 @@ if(NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_magpietts_batch_engine test_magpietts_batch_engine.cpp)
     target_link_libraries(test_magpietts_batch_engine PRIVATE nemo_speech_tts_magpietts Threads::Threads)
     add_test(NAME magpietts_batch_engine COMMAND test_magpietts_batch_engine --check --slots 4)
-    set_tests_properties(magpietts_batch_engine PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    add_test(NAME magpietts_batch_stateless_codec
+             COMMAND test_magpietts_batch_engine --slots 4 --no-stateful-codec)
+    set_tests_properties(magpietts_batch_engine magpietts_batch_stateless_codec
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
     # Batch invariance of the fused CUDA step (Q8_0 model; skipped otherwise).
     add_executable(test_magpietts_batch_fused test_magpietts_batch_fused.cpp)
     target_link_libraries(test_magpietts_batch_fused PRIVATE nemo_speech_tts_magpietts)
     add_test(NAME magpietts_batch_fused COMMAND test_magpietts_batch_fused --rows 1,3,8 --steps 16)
-    set_tests_properties(magpietts_batch_fused PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    add_test(NAME magpietts_batch_fused_no_cfg
+             COMMAND test_magpietts_batch_fused --no-cfg --rows 17,32 --steps 4)
+    add_test(NAME magpietts_batch_top_k
+             COMMAND test_magpietts_batch_fused --large-top-k --rows 8 --steps 16)
+    set_tests_properties(magpietts_batch_fused magpietts_batch_fused_no_cfg magpietts_batch_top_k
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     add_executable(test_magpietts_batch_longform test_magpietts_batch_longform.cpp)
     target_link_libraries(test_magpietts_batch_longform PRIVATE nemo_speech_tts_magpietts)
     add_test(NAME magpietts_batch_longform COMMAND test_magpietts_batch_longform)

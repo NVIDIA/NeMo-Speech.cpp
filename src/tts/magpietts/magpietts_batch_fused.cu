@@ -60,7 +60,9 @@ constexpr int BF_ATTN_SPLITS = 2;  // = DF_ATTN_SPLITS of the two-lane decoder
 constexpr int BF_ATTN_MAX_RANGE = 2048 / BF_ATTN_SPLITS;
 constexpr int BF_XATTN_BLOCKS = 8;  // = DF_XATTN_BLOCKS
 constexpr int BF_XATTN_MAX_KEYS = 64;
-constexpr int BF_SX = 2048;  // floats of the shared scratch (attention, cross context, staging)
+constexpr int BF_MAX_CROSS_DIM = BF_XATTN_BLOCKS * 2 * LTF_WARPS;
+// Cross-attention keeps one context per request. Without CFG, every lane is a request.
+constexpr int BF_SX = BF_MAX_ROWS * BF_MAX_CROSS_DIM;
 
 struct bf_gemv_smem {
     __align__(16) int s_q[BF_LANE_ALLOC * (BF_MAX_PROLOGUE_K / 4)];
@@ -1489,7 +1491,7 @@ magpietts_batch_decoder_fused_create(
         cache.cache_len + 1 > BF_ATTN_SPLITS * BF_ATTN_MAX_RANGE || !cache.cross_k ||
         !cache.cross_v || (w.emb_type != LTF_TYPE_F16 && w.emb_type != LTF_TYPE_F32) ||
         (w.pos_type != LTF_TYPE_F16 && w.pos_type != LTF_TYPE_F32) ||
-        BF_MAX_LANES / 2 * w.cross_dim > BF_SX) {
+        BF_MAX_ROWS * w.cross_dim > BF_SX) {
         ltf_set_error(error, error_size, "batched fused decoder: unsupported shape");
         return nullptr;
     }

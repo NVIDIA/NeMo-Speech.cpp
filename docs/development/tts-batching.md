@@ -54,7 +54,11 @@ codes are therefore the same whether it decodes alone or with 15 others, and the
 same as the serial runtime's (`test_magpietts_batch_fused`,
 `test_magpietts_batch_longform`).
 
-Otherwise (F16 models, CPU, other GPUs), steps run fixed-shape ggml graphs per
+When the fused kernels are enabled, requests with an effective top-k above 256
+use ggml graphs for prefill and decode. Other requests in the same batch can
+still use the fused kernels.
+
+On F16 models, CPU, or other GPUs, all requests run fixed-shape ggml graphs per
 batch-size bucket (`batch_decoder.*`, `batch_lt.*`). The decoder's cached
 attention uses `ggml_fused_attn_cached` over the slot arena, which also has a
 CPU implementation. Sampling then happens on the host with each request's own

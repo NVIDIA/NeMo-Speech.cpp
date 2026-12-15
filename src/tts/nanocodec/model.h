@@ -115,7 +115,10 @@ class NanoCodecDecoder {
    public:
     explicit NanoCodecDecoder(const NanoCodecModel& model);
 
-    bool decode(const NanoCodecFrames& frames, int threads, std::vector<float>& audio) const;
+    // An optional backend from NanoCodecModel::createComputeBackend lets decodes run in parallel.
+    bool decode(
+        const NanoCodecFrames& frames, int threads, std::vector<float>& audio,
+        ggml_backend_t backend = nullptr) const;
     bool initStreamGraph(
         NanoCodecStreamState& state, int chunk_frames, NanoCodecStreamGraph& graph) const;
     // `backend` (optional, from NanoCodecModel::createComputeBackend) computes the chunk instead

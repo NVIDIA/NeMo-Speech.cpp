@@ -8,7 +8,7 @@
 //
 // Usage: test_magpietts_batch_engine --magpie M.gguf --codec C.gguf --tokenizer DIR
 //            --texts FILE [--n N] [--slots S] [--out DIR] [--seed X] [--cpu] [--no-cfg]
-//            [--check] [--max-steps N] [--stress N]
+//            [--check] [--max-steps N] [--stress N] [--no-stateful-codec]
 // --stress N submits N requests at random times and cancels about one in six at random moments;
 // every request must report exactly once, every uncancelled one must succeed and the engine must
 // end empty.
@@ -90,6 +90,7 @@ main(int argc, char** argv) {
     int n = 0, slots = 8, seed = 1234, max_steps = 0, stress = 0;
     int prefills_per_iter = -1, decode_steps_before_prefill = -1;
     bool force_cpu = false, use_cfg = true, check = false, same_seed = false;
+    bool use_stateful_codec = true;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -121,6 +122,8 @@ main(int argc, char** argv) {
             force_cpu = true;
         else if (a == "--no-cfg")
             use_cfg = false;
+        else if (a == "--no-stateful-codec")
+            use_stateful_codec = false;
         else if (a == "--check")
             check = true;
         else if (a == "--same-seed")
@@ -184,6 +187,7 @@ main(int argc, char** argv) {
         for (const auto& chunk : tok.chunks) job->chunks.push_back(chunk.tokens);
         job->params.seed = same_seed ? seed : seed + static_cast<int>(i);
         job->params.use_cfg = use_cfg;
+        job->params.use_stateful_codec = use_stateful_codec;
         if (max_steps > 0)
             job->params.steps = max_steps;
         jobs.push_back(std::move(job));
@@ -195,6 +199,7 @@ main(int argc, char** argv) {
         tts::magpie_stream_params p;
         p.seed = 1;
         p.use_cfg = use_cfg;
+        p.use_stateful_codec = use_stateful_codec;
         if (!engine.synthesize(
                 p, jobs[0]->chunks, [](const std::vector<uint8_t>&) { return true; }, m, "warmup",
                 &error)) {
@@ -277,6 +282,10 @@ main(int argc, char** argv) {
         (unsigned long long)st.prefills, st.max_active, st.prefill_ms, st.decode_ms,
         st.decode_steps ? st.decode_ms / st.decode_steps : 0.0);
 
+    if (!use_stateful_codec && slots > 1 && jobs.size() > 1 && st.max_active < 2) {
+        std::fprintf(stderr, "FAIL: stateless codec test did not exercise concurrent requests\n");
+        ++failures;
+    }
     if (check) {
         if (st.max_active > slots) {
             std::fprintf(stderr, "FAIL: %d requests active with %d slots\n", st.max_active, slots);
@@ -295,6 +304,7 @@ main(int argc, char** argv) {
             job->chunks = jobs[i == 0 ? longest : static_cast<size_t>(i) % jobs.size()]->chunks;
             job->params.seed = 99 + i;
             job->params.use_cfg = use_cfg;
+            job->params.use_stateful_codec = use_stateful_codec;
             Job* jp = job.get();
             jp->id = engine.submit(
                 jp->params, jp->chunks, [](const std::vector<uint8_t>&) { return true; },
@@ -357,6 +367,7 @@ main(int argc, char** argv) {
             s->job.chunks = jobs[static_cast<size_t>(pick(rng))]->chunks;
             s->job.params.seed = 5000 + i;
             s->job.params.use_cfg = use_cfg;
+            s->job.params.use_stateful_codec = use_stateful_codec;
             if (max_steps > 0)
                 s->job.params.steps = max_steps;
             s->cancel_target = coin(rng) == 0;

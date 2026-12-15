@@ -5,13 +5,15 @@
 // exactly the codes, greedy codes and alignments they get when each one is decoded alone. Also
 // reports the cost of a step at each batch size.
 //
-// Usage: test_magpietts_batch_fused <magpie.q8_0.gguf> [--rows 1,2,4,8,16] [--steps K] [--no-cfg]
+// Usage: test_magpietts_batch_fused <magpie.q8_0.gguf> [--rows 1,2,4,8,16] [--steps K]
+//            [--no-cfg] [--large-top-k]
 // The model may also come from NEMO_SPEECH_TEST_TTS_MODEL (a Q8_0 model is needed for the fused
 // kernels); the test is skipped without a model, a GPU or fused-kernel support.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -29,6 +31,8 @@ struct Request {
     std::vector<int32_t> tokens;
     int speaker = 0;
     uint64_t seed = 0;
+    int top_k = 80;
+    float temperature = 0.6f;
     tts::magpietts_backend_tensor text_device;
     std::vector<float> text_host;
     std::mt19937 rng;
@@ -47,9 +51,9 @@ make_row(
     row.text_len = static_cast<int>(r.tokens.size());
     row.prior = prior;
     row.collect_alignment = true;
-    row.temperature = 0.6f;
+    row.temperature = r.temperature;
     row.cfg_scale = 2.5f;
-    row.top_k = 80;
+    row.top_k = r.top_k;
     row.forbid_eos = step < 2;
     row.seed = r.seed;
     row.frame_index = step * h.frame_stacking_factor;
@@ -78,6 +82,7 @@ main(int argc, char** argv) {
     std::vector<int> row_counts = {1, 2, 4, 8, 16};
     int steps = 24;
     bool use_cfg = true;
+    bool large_top_k = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--rows" && i + 1 < argc) {
@@ -89,6 +94,8 @@ main(int argc, char** argv) {
             steps = std::atoi(argv[++i]);
         } else if (a == "--no-cfg") {
             use_cfg = false;
+        } else if (a == "--large-top-k") {
+            large_top_k = true;
         } else {
             model_path = a;
         }
@@ -111,6 +118,10 @@ main(int argc, char** argv) {
         return 77;
     }
     const tts::magpietts_hparams& h = model.hparams;
+    if (large_top_k && h.audio_vocab_size <= 256) {
+        std::printf("SKIP: model vocabulary fits the fused sampler\n");
+        return 77;
+    }
     const int max_rows = *std::max_element(row_counts.begin(), row_counts.end());
     tts::MagpieBatchConfig config;
     config.max_slots = max_rows;
@@ -129,6 +140,10 @@ main(int argc, char** argv) {
     tts::MagpieEncoder encoder(model);
     std::mt19937 rng(77);
     std::vector<Request> reqs(static_cast<size_t>(max_rows));
+    if (large_top_k) {
+        reqs.front().top_k = 512;
+        reqs.front().temperature = 5.0f;
+    }
     for (int i = 0; i < max_rows; ++i) {
         Request& r = reqs[static_cast<size_t>(i)];
         std::uniform_int_distribution<int> len(8, 120), tok(5, h.text_vocab_size - 10);
@@ -143,7 +158,8 @@ main(int argc, char** argv) {
     }
 
     // Run `ids` together (slot = position in ids) for `steps` steps; record each request's outputs.
-    auto run = [&](const std::vector<int>& ids, double* ms_per_step) -> bool {
+    auto run = [&](tts::MagpieBatchModelBackend& backend, const std::vector<int>& ids,
+                   double* ms_per_step) -> bool {
         const int B = static_cast<int>(ids.size());
         std::vector<std::vector<int32_t>> prev(static_cast<size_t>(B));
         for (int b = 0; b < B; ++b) {
@@ -197,12 +213,22 @@ main(int argc, char** argv) {
         return true;
     };
 
-    // Reference: every request alone.
+    // Reference: every request alone, forcing graphs for the request above the fused sampler limit.
+    std::unique_ptr<tts::MagpieBatchModelBackend> graphs;
+    if (large_top_k) {
+        config.max_slots = 1;
+        config.use_fused_kernels = false;
+        graphs = std::make_unique<tts::MagpieBatchModelBackend>(model, config);
+        if (!graphs->init(&error)) {
+            std::fprintf(stderr, "FAIL: graph backend init: %s\n", error.c_str());
+            return 1;
+        }
+    }
     std::vector<Request> alone(static_cast<size_t>(max_rows));
     double alone_ms = 0.0;
     for (int i = 0; i < max_rows; ++i) {
         double ms = 0.0;
-        if (!run({i}, &ms)) {
+        if (!run(graphs && i == 0 ? *graphs : backend, {i}, &ms)) {
             std::fprintf(stderr, "FAIL: request %d alone\n", i);
             return 1;
         }
@@ -227,7 +253,7 @@ main(int argc, char** argv) {
                 ids.push_back(i);
         std::reverse(ids.begin(), ids.end());
         double ms = 0.0;
-        if (!run(ids, &ms)) {
+        if (!run(backend, ids, &ms)) {
             std::fprintf(stderr, "FAIL: batched run rows=%d\n", B);
             return 1;
         }
@@ -244,6 +270,13 @@ main(int argc, char** argv) {
             B, ms, (B / ms) / (1.0 / (alone_ms / max_rows)), B - mismatched, B);
         backend.kernelTimingReport();
         failures += mismatched;
+    }
+    if (graphs) {
+        reqs.front().top_k = 256;
+        if (!run(*graphs, {0}, nullptr) || reqs.front().codes == alone.front().codes) {
+            std::fprintf(stderr, "FAIL: large top-k test did not distinguish top-k 512 from 256\n");
+            ++failures;
+        }
     }
     if (failures) {
         std::fprintf(

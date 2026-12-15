@@ -341,7 +341,7 @@ MagpieBatchModelBackend::prefill(
         fprintf(stderr, "MagpieTTS batch: prefill failed for slot %d\n", slot);
         return false;
     }
-    if (fused_) {
+    if (canSampleFused(row.top_k)) {
         std::vector<const MagpieBatchRowInput*> rows = {&row};
         std::vector<MagpieBatchRowOutput> outs;
         if (!sampleFused(1, rows, outs, true)) {
@@ -386,12 +386,68 @@ MagpieBatchModelBackend::prefill(
 }
 
 bool
+MagpieBatchModelBackend::canSampleFused(int top_k) const {
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    return fused_ &&
+           std::min(top_k, model_.hparams.audio_vocab_size) <= MAGPIETTS_BATCH_FUSED_MAX_TOPK;
+#else
+    (void)top_k;
+    return false;
+#endif
+}
+
+bool
 MagpieBatchModelBackend::decode(
     const std::vector<int>& slots, const std::vector<const MagpieBatchRowInput*>& rows,
     std::vector<MagpieBatchRowOutput>& out) {
-    if (fused_) {
+    if (!fused_) {
+        return decodeGraphs(slots, rows, out);
+    }
+    if (rows.empty() || slots.size() != rows.size()) {
+        return false;
+    }
+    const auto fused_row = [&](const MagpieBatchRowInput* row) {
+        return canSampleFused(row->top_k);
+    };
+    const size_t fused_count =
+        static_cast<size_t>(std::count_if(rows.begin(), rows.end(), fused_row));
+    if (fused_count == rows.size()) {
         return decodeFused(slots, rows, out);
     }
+    if (fused_count == 0) {
+        return decodeGraphs(slots, rows, out);
+    }
+
+    // Large top-k requests use the graph sampler. Keep other requests on the fused path
+    // so their results are independent of the sampling settings of neighboring requests.
+    out.resize(rows.size());
+    for (bool use_fused : {true, false}) {
+        std::vector<size_t> indices;
+        std::vector<int> group_slots;
+        std::vector<const MagpieBatchRowInput*> group_rows;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (fused_row(rows[i]) == use_fused) {
+                indices.push_back(i);
+                group_slots.push_back(slots[i]);
+                group_rows.push_back(rows[i]);
+            }
+        }
+        std::vector<MagpieBatchRowOutput> group_out;
+        if (!(use_fused ? decodeFused(group_slots, group_rows, group_out)
+                        : decodeGraphs(group_slots, group_rows, group_out))) {
+            return false;
+        }
+        for (size_t i = 0; i < indices.size(); ++i) {
+            out[indices[i]] = std::move(group_out[i]);
+        }
+    }
+    return true;
+}
+
+bool
+MagpieBatchModelBackend::decodeGraphs(
+    const std::vector<int>& slots, const std::vector<const MagpieBatchRowInput*>& rows,
+    std::vector<MagpieBatchRowOutput>& out) {
     const int n = static_cast<int>(rows.size());
     const int bucket = batching::bucket_for(decoder_.buckets(), n);
     if (n < 1 || static_cast<int>(slots.size()) != n || bucket < 0) {

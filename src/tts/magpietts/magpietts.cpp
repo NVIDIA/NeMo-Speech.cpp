@@ -687,7 +687,7 @@ decode_and_stream_chunk(
         metrics->codec.begin(t_start);
     }
     bool decoded = false;
-    // Requests of the batching engine share the codec backend: one decode at a time.
+    // Requests assigned to the same codec backend decode one at a time.
     std::unique_lock<std::mutex> decode_lock;
     if (decode_mutex) {
         decode_lock = std::unique_lock<std::mutex>(*decode_mutex);
@@ -706,7 +706,7 @@ decode_and_stream_chunk(
         decoded = decoder.decodeStream(
             *stream_state, *stream_graph, codec_frames, threads, audio, decode_backend);
     } else {
-        decoded = decoder.decode(codec_frames, threads, audio);
+        decoded = decoder.decode(codec_frames, threads, audio, decode_backend);
     }
     if (decode_lock.owns_lock()) {
         decode_lock.unlock();
