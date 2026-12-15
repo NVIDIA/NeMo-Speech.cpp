@@ -24,7 +24,7 @@ device instead of silently demoting them.
 Upstream: https://github.com/ggml-org/llama.cpp/pull/28957
 
 diff --git a/ggml/src/ggml-cuda/argsort.cu b/ggml/src/ggml-cuda/argsort.cu
-index 24115da099600129c3c83186121333f11601b0b5..f6a850ddac38abb5aa5f1a56e8ed670dfc3eeb9e 100644
+index 24115da099600129c3c83186121333f11601b0b5..8f64413de431b6a89986ac2cc523de02ea34b1f1 100644
 --- a/ggml/src/ggml-cuda/argsort.cu
 +++ b/ggml/src/ggml-cuda/argsort.cu
 @@ -166,52 +166,62 @@ static inline __device__ void ggml_cuda_swap(T & a, T & b) {
@@ -141,10 +141,10 @@ index 3abb6448a05733d5da519d89a7b79d81a2a76315..c9adfcb98eb3a7c808db73603779742c
  
  #ifdef GGML_CUDA_USE_CUB
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index c8ca08464f2b5d7021ca815819ff8a0047d07427..d9b004b5e69d0cae6cf74f5827cbc072068fef3e 100644
+index c3295849dbc5013685dec6e718b444de3d7d8fe9..0bc5febace77be2ef4a80ca7a158a2be9e8c0368 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -6352,7 +6352,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6366,7 +6366,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
  #endif // defined(GGML_USE_HIP) || defined(GGML_CUDA_USE_CUB)
          case GGML_OP_ARGSORT:
  #ifndef GGML_CUDA_USE_CUB

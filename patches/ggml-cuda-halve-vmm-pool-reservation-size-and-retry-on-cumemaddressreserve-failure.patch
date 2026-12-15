@@ -14,7 +14,7 @@ actual max_size in ~ggml_cuda_pool_vmm().
 Upstream: https://github.com/ggml-org/llama.cpp/pull/30542
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d9b004b5e69d0cae6cf74f5827cbc072068fef3e..a5cee1d15834a2b68c9737c2cabe10e62eb65a5d 100644
+index 0bc5febace77be2ef4a80ca7a158a2be9e8c0368..381f2fe6dd8707f30461535ea77e7b12d2245e2d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -546,6 +546,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
