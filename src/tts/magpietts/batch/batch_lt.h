@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Batched MagpieTTS local transformer (in-flight batching, see GOAL.md): samples the stacked
 // codebooks of one frame for every row of a decoder step. Each round is one fixed-shape ggml
-// graph per bucket; the logits come back to the host, where every row is sampled with its own
-// parameters and random generator, exactly as the serial CPU sampler does.
+// graph per bucket. The host or CUDA sampler uses each row's own settings.
 #pragma once
 
 #include <cstdint>
@@ -23,6 +22,8 @@ struct MagpieBatchSampling {
     int top_k = 80;
     bool forbid_eos = false;
     std::mt19937* rng = nullptr;
+    uint64_t seed = 0;
+    int frame_index = 0;
 };
 
 class MagpieBatchLocalTransformer {
@@ -33,7 +34,8 @@ class MagpieBatchLocalTransformer {
     MagpieBatchLocalTransformer(const MagpieBatchLocalTransformer&) = delete;
     MagpieBatchLocalTransformer& operator=(const MagpieBatchLocalTransformer&) = delete;
 
-    bool init(std::string* error);
+    bool init(bool cuda_sampling, std::string* error);
+    ggml_backend_t backend() const { return model_.backend; }
 
     // Lanes of a bucket's input: [n_embd, lanes] (planar: cond rows, then uncond rows).
     int lanes(int bucket) const { return bucket * (use_cfg_ ? 2 : 1); }
@@ -49,6 +51,7 @@ class MagpieBatchLocalTransformer {
    private:
     struct Graph;
     struct Bucket;
+    struct CudaSampler;
     bool buildBucket(int bucket, Bucket& out);
 
     const magpietts_model& model_;
@@ -56,6 +59,7 @@ class MagpieBatchLocalTransformer {
     int threads_ = 1;
     std::vector<std::unique_ptr<Bucket>> buckets_;  // indexed by bucket size
     std::vector<float> logits_;
+    std::unique_ptr<CudaSampler> cuda_sampler_;
 };
 
 }  // namespace nemo_speech::tts

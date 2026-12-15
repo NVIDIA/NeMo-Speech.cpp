@@ -643,14 +643,14 @@ run_server(int argc, char** argv) {
                    device_name.rfind("gpu:", 0) == 0;
 #endif
         if (device_set) {
+            if (tts_config.runtime.lt_backend == nemo_speech::tts::MagpieBackendPreference::Auto) {
+                tts_config.runtime.lt_backend =
+                    tts_cuda ? nemo_speech::tts::MagpieBackendPreference::Cuda
+                             : nemo_speech::tts::MagpieBackendPreference::Cpu;
+            }
             if (!tts_cuda) {
-                tts_config.runtime.lt_backend = nemo_speech::tts::MagpieBackendPreference::Cpu;
-                tts_config.runtime.sampling_backend =
-                    nemo_speech::tts::MagpieBackendPreference::Cpu;
                 tts_config.runtime.magpie_cpu = gpu < 0;
                 tts_config.runtime.codec_cpu = gpu < 0;
-            } else {
-                tts_config.runtime.lt_backend = nemo_speech::tts::MagpieBackendPreference::Cuda;
             }
         }
         tts_config.runtime.magpie_model = magpie_path;

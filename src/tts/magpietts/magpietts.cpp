@@ -1423,28 +1423,20 @@ class MagpieRequestRunner {
         state_.rng.seed((uint32_t)params.seed);
         state_.boundary_silence_rng.seed((uint32_t)params.seed ^ 0x9E3779B9u);
         state_.use_cuda_lt = false;
-        if (params.use_local_transformer &&
-            !magpietts_resolve_lt_backend(magpie_, params.lt_backend, state_.use_cuda_lt)) {
-            return false;
-        }
         state_.use_cuda_sampling = false;
-        if (!magpietts_resolve_sampling_backend(
-                magpie_, params.sampling_backend, state_.use_cuda_sampling)) {
-            return false;
+        // The batch engine has already selected its local transformer and sampler.
+        if (!engine_mode_) {
+            if (params.use_local_transformer &&
+                !magpietts_resolve_lt_backend(magpie_, params.lt_backend, state_.use_cuda_lt)) {
+                return false;
+            }
+            if (!magpietts_resolve_sampling_backend(
+                    magpie_, params.sampling_backend,
+                    params.use_local_transformer && !state_.use_cuda_lt,
+                    state_.use_cuda_sampling)) {
+                return false;
+            }
         }
-        if (params.sampling_backend == MAGPIETTS_BACKEND_AUTO && params.use_local_transformer &&
-            !state_.use_cuda_lt) {
-            state_.use_cuda_sampling = false;
-        }
-        if (params.use_local_transformer && !state_.use_cuda_lt && state_.use_cuda_sampling) {
-            fprintf(
-                stderr,
-                "--lt-backend cpu with --sampling-backend cuda is not supported when the local "
-                "transformer is enabled\n");
-            return false;
-        }
-        const char* local_transformer_effective =
-            params.use_local_transformer ? (state_.use_cuda_lt ? "cuda" : "cpu") : "off";
         state_.codec_fps = codec_.samplesPerFrame() > 0
                                ? (double)codec_.sampleRate() / (double)codec_.samplesPerFrame()
                                : 0.0;
@@ -1457,26 +1449,33 @@ class MagpieRequestRunner {
             return false;
         }
         if (params.verbose) {
+            std::string backends;
+            if (!engine_mode_) {
+                const char* effective_lt =
+                    params.use_local_transformer ? (state_.use_cuda_lt ? "cuda" : "cpu") : "off";
+                backends = std::string(" lt-backend=") +
+                           magpietts_backend_preference_name(params.lt_backend) +
+                           " effective=" + effective_lt +
+                           " lt-precision=" + (params.lt_fp32 ? "fp32" : "native") +
+                           " sampling-backend=" +
+                           magpietts_backend_preference_name(params.sampling_backend) +
+                           " effective=" + (state_.use_cuda_sampling ? "cuda" : "cpu");
+            }
             fprintf(
                 stderr,
                 "%s encoding %zu text tokens in %zu chunk(s) longform=%s with speaker=%d "
                 "seed=%d; "
                 "audio worker chunk=%d history=%d "
                 "future=%d "
-                "stateful=%s kv-cache=%s lt-backend=%s effective=%s lt-precision=%s "
-                "sampling-backend=%s effective=%s managed=%s "
+                "stateful=%s kv-cache=%s%s managed=%s "
                 "rf=%d frames/%lld samples hanning window=%d ms (%d samples, %.2f fps)\n",
                 label_, state_.total_text_tokens, state_.token_chunks.size(),
                 state_.longform_active ? "on" : "off", params.speaker, params.seed,
                 params.chunk_frames, params.codec_history_frames, params.codec_future_frames,
                 params.use_stateful_codec ? "yes" : "no", params.use_kv_cache ? "yes" : "no",
-                magpietts_backend_preference_name(params.lt_backend), local_transformer_effective,
-                params.lt_fp32 ? "fp32" : "native",
-                magpietts_backend_preference_name(params.sampling_backend),
-                state_.use_cuda_sampling ? "cuda" : "cpu",
-                magpie_.cuda_unified_memory ? "on" : "off", stateful_history_frames,
-                (long long)stateful_history_samples, params.window_ms, state_.window_samples,
-                state_.codec_fps);
+                backends.c_str(), magpie_.cuda_unified_memory ? "on" : "off",
+                stateful_history_frames, (long long)stateful_history_samples, params.window_ms,
+                state_.window_samples, state_.codec_fps);
         }
         return true;
     }

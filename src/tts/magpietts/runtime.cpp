@@ -140,6 +140,9 @@ class MagpieTtsRuntime::Impl {
             batch.max_slots = config_.max_batch_size;
             batch.use_cfg = config_.use_cfg;
             batch.threads = config_.threads;
+            batch.lt_backend = to_internal(config_.lt_backend);
+            batch.sampling_backend = to_internal(config_.sampling_backend);
+            batch.lt_fp32 = config_.lt_fp32;
             std::string error;
             batch_ = stream_->createBatchEngine(batch, &error);
             if (!batch_) {

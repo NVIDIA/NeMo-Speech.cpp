@@ -7,6 +7,10 @@
 #include <stdexcept>
 #include <string>
 
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+#include <cuda_runtime.h>
+#endif
+
 #include "decoder.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -52,6 +56,31 @@ struct MagpieBatchLocalTransformer::Bucket {
     }
 };
 
+struct MagpieBatchLocalTransformer::CudaSampler {
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    magpietts_cuda_sampler* sampler = nullptr;
+    ~CudaSampler() { magpietts_cuda_sampler_free(sampler); }
+
+    bool init(ggml_backend_t backend) {
+        sampler = magpietts_cuda_sampler_create(1);
+        if (!sampler) {
+            (void)cudaGetLastError();
+            fprintf(stderr, "batched local transformer: failed to allocate the CUDA sampler\n");
+            return false;
+        }
+        char reason[256] = {};
+        if (!magpietts_cuda_sampler_bind_stream(
+                sampler, ggml_backend_cuda_get_stream(backend), reason, sizeof(reason))) {
+            fprintf(stderr, "batched local transformer: %s\n", reason);
+            magpietts_cuda_sampler_free(sampler);
+            sampler = nullptr;
+            return false;
+        }
+        return true;
+    }
+#endif
+};
+
 MagpieBatchLocalTransformer::MagpieBatchLocalTransformer(
     const magpietts_model& model, bool use_cfg, int threads)
     : model_(model), use_cfg_(use_cfg), threads_(std::max(1, threads)) {}
@@ -59,7 +88,7 @@ MagpieBatchLocalTransformer::MagpieBatchLocalTransformer(
 MagpieBatchLocalTransformer::~MagpieBatchLocalTransformer() = default;
 
 bool
-MagpieBatchLocalTransformer::init(std::string* error) {
+MagpieBatchLocalTransformer::init(bool cuda_sampling, std::string* error) {
     auto fail = [&](const char* message) {
         if (error)
             *error = message;
@@ -83,6 +112,13 @@ MagpieBatchLocalTransformer::init(std::string* error) {
         if (layer.ff_proj.size() != 1 || layer.ff_out.size() != 1) {
             return fail("the batched local transformer needs kernel-size-1 feed-forward layers");
         }
+    }
+    if (cuda_sampling) {
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+        cuda_sampler_ = std::make_unique<CudaSampler>();
+#else
+        return fail("CUDA sampling was not compiled in");
+#endif
     }
     return true;
 }
@@ -228,7 +264,10 @@ MagpieBatchLocalTransformer::sample(
     codes.assign(static_cast<size_t>(rows), std::vector<int32_t>(static_cast<size_t>(rounds), 0));
     argmax.assign(static_cast<size_t>(rows), std::vector<int32_t>(static_cast<size_t>(rounds), 0));
     std::vector<int32_t> prev(static_cast<size_t>(bucket), 0);
-    std::vector<float> combined(static_cast<size_t>(V));
+    std::vector<float> combined;
+    if (!cuda_sampler_) {
+        combined.resize(static_cast<size_t>(V));
+    }
     for (int c = 0; c < rounds; ++c) {
         Graph& g = *b.rounds[static_cast<size_t>(c)];
         if (c > 0) {
@@ -241,6 +280,34 @@ MagpieBatchLocalTransformer::sample(
             fprintf(stderr, "batched local transformer: round %d failed\n", c);
             return false;
         }
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+        if (cuda_sampler_) {
+            // ggml has selected the local transformer's CUDA device for this thread.
+            if (!cuda_sampler_->sampler && !cuda_sampler_->init(model_.backend)) {
+                return false;
+            }
+            const auto* logits = static_cast<const float*>(g.logits->data);
+            for (int r = 0; r < rows; ++r) {
+                const MagpieBatchSampling& s = sampling[static_cast<size_t>(r)];
+                const float* cond = logits + static_cast<size_t>(r) * V;
+                const float* uncond =
+                    use_cfg_ ? logits + static_cast<size_t>(bucket + r) * V : nullptr;
+                char error[256] = {};
+                if (!magpietts_cuda_sample_codebooks(
+                        cuda_sampler_->sampler, cond, uncond, 1, V, h.audio_codebook_size,
+                        h.audio_eos_id, use_cfg_, s.cfg_scale, s.temperature, s.top_k, s.forbid_eos,
+                        s.seed, s.frame_index, c, &codes[r][c], &argmax[r][c], error,
+                        sizeof(error))) {
+                    (void)cudaStreamSynchronize(
+                        static_cast<cudaStream_t>(ggml_backend_cuda_get_stream(model_.backend)));
+                    (void)cudaGetLastError();
+                    fprintf(stderr, "batched local transformer: CUDA sampling failed: %s\n", error);
+                    return false;
+                }
+            }
+            continue;
+        }
+#endif
         // rows' cond lanes are the first `rows` columns, their uncond lanes start at `bucket`
         const size_t row_bytes = static_cast<size_t>(V) * sizeof(float);
         logits_.resize(static_cast<size_t>(V) * lanes(bucket));

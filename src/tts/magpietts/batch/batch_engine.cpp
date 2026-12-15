@@ -59,10 +59,26 @@ MagpieBatchEngine::submit(
     const magpie_stream_params& params, const std::vector<std::vector<int32_t>>& token_chunks,
     const magpie_pcm_callback& pcm_callback, stream_run_metrics* metrics,
     const std::string& run_label, Done done, std::string* error) {
-    if (!scheduler_) {
+    auto reject = [&](const char* message) -> int64_t {
         if (error)
-            *error = "the batching engine is not initialized";
+            *error = message;
         return -1;
+    };
+    if (!scheduler_) {
+        return reject("the batching engine is not initialized");
+    }
+    if (params.lt_fp32 && !config_.lt_fp32) {
+        return reject("--tts.lt-fp32 must be enabled when configuring the batching engine");
+    }
+    const ggml_backend_t lt_backend = backend_->localTransformerBackend();
+    if ((params.lt_backend == MAGPIETTS_BACKEND_CPU && !ggml_backend_is_cpu(lt_backend)) ||
+        (params.lt_backend == MAGPIETTS_BACKEND_CUDA && !magpietts_backend_is_cuda(lt_backend))) {
+        return reject("--tts.lt-backend does not match the batching engine's local transformer");
+    }
+    if (magpietts_backend_is_cuda(lt_backend) &&
+        params.sampling_backend != MAGPIETTS_BACKEND_AUTO &&
+        (params.sampling_backend == MAGPIETTS_BACKEND_CUDA) != backend_->usesCudaSampling()) {
+        return reject("--tts.sampling-backend must match the batching engine's configuration");
     }
     MagpieBatchRequestLimits limits;
     limits.use_cfg = config_.use_cfg;

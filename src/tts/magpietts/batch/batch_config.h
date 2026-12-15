@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "batching/scheduler.h"
+#include "model.h"
 
 namespace nemo_speech::tts {
 
@@ -36,6 +37,9 @@ struct MagpieBatchConfig {
     size_t max_queue_depth = 256;
     // CPU threads for CPU backends (encoder, decoder, local transformer).
     int threads = 4;
+    magpietts_backend_preference lt_backend = MAGPIETTS_BACKEND_AUTO;
+    magpietts_backend_preference sampling_backend = MAGPIETTS_BACKEND_AUTO;
+    bool lt_fp32 = false;
     // Use the fused CUDA kernels (Q8_0 models on sm_80+) when available.
     bool use_fused_kernels = true;
 

@@ -8,7 +8,8 @@
 //
 // Usage: test_magpietts_batch_engine --magpie M.gguf --codec C.gguf --tokenizer DIR
 //            --texts FILE [--n N] [--slots S] [--out DIR] [--seed X] [--cpu] [--no-cfg]
-//            [--check] [--max-steps N] [--stress N] [--no-stateful-codec]
+//            [--check] [--max-steps N] [--stress N] [--no-stateful-codec] [--cpu-fp32-lt]
+//            [--cuda-graph-sampling]
 // --stress N submits N requests at random times and cancels about one in six at random moments;
 // every request must report exactly once, every uncancelled one must succeed and the engine must
 // end empty.
@@ -91,6 +92,8 @@ main(int argc, char** argv) {
     int prefills_per_iter = -1, decode_steps_before_prefill = -1;
     bool force_cpu = false, use_cfg = true, check = false, same_seed = false;
     bool use_stateful_codec = true;
+    bool cpu_fp32_lt = false;
+    bool cuda_graph_sampling = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -124,6 +127,10 @@ main(int argc, char** argv) {
             use_cfg = false;
         else if (a == "--no-stateful-codec")
             use_stateful_codec = false;
+        else if (a == "--cpu-fp32-lt")
+            cpu_fp32_lt = true;
+        else if (a == "--cuda-graph-sampling")
+            cuda_graph_sampling = true;
         else if (a == "--check")
             check = true;
         else if (a == "--same-seed")
@@ -164,10 +171,23 @@ main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: cannot load models\n");
         return 1;
     }
+    if (cuda_graph_sampling && !tts::magpietts_backend_is_cuda(magpie.backend)) {
+        std::printf("SKIP: graph CUDA sampling requires a CUDA backend\n");
+        return 77;
+    }
     tts::MagpieBatchConfig config;
     config.max_slots = slots;
     config.use_cfg = use_cfg;
     config.threads = 8;
+    if (cpu_fp32_lt) {
+        config.lt_backend = tts::MAGPIETTS_BACKEND_CPU;
+        config.sampling_backend = tts::MAGPIETTS_BACKEND_CUDA;
+        config.lt_fp32 = true;
+    }
+    if (cuda_graph_sampling) {
+        config.lt_backend = tts::MAGPIETTS_BACKEND_CUDA;
+        config.use_fused_kernels = false;
+    }
     if (prefills_per_iter > 0)
         config.max_prefills_per_iter = prefills_per_iter;
     if (decode_steps_before_prefill >= 0)
@@ -176,6 +196,11 @@ main(int argc, char** argv) {
     std::string error;
     if (!engine.init(&error)) {
         std::fprintf(stderr, "FAIL: engine init: %s\n", error.c_str());
+        return 1;
+    }
+    if (cpu_fp32_lt && engine.fusedKernels()) {
+        std::fprintf(
+            stderr, "FAIL: fused CUDA kernels cannot honor a CPU FP32 local transformer\n");
         return 1;
     }
     tts::MagpieNativeTokenizer tokenizer(tokenizer_dir);
@@ -200,6 +225,11 @@ main(int argc, char** argv) {
         p.seed = 1;
         p.use_cfg = use_cfg;
         p.use_stateful_codec = use_stateful_codec;
+        p.lt_backend = config.lt_backend;
+        // Check that an explicit CUDA request is accepted with either local transformer.
+        if (cpu_fp32_lt || cuda_graph_sampling)
+            p.sampling_backend = tts::MAGPIETTS_BACKEND_CUDA;
+        p.lt_fp32 = config.lt_fp32;
         if (!engine.synthesize(
                 p, jobs[0]->chunks, [](const std::vector<uint8_t>&) { return true; }, m, "warmup",
                 &error)) {
@@ -284,6 +314,11 @@ main(int argc, char** argv) {
 
     if (!use_stateful_codec && slots > 1 && jobs.size() > 1 && st.max_active < 2) {
         std::fprintf(stderr, "FAIL: stateless codec test did not exercise concurrent requests\n");
+        ++failures;
+    }
+    if ((cpu_fp32_lt || cuda_graph_sampling) && slots > 1 && jobs.size() > 1 &&
+        st.decode_rows <= st.decode_steps) {
+        std::fprintf(stderr, "FAIL: local transformer test did not exercise a multi-row step\n");
         ++failures;
     }
     if (check) {

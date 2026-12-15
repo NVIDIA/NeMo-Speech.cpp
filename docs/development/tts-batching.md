@@ -58,12 +58,16 @@ When the fused kernels are enabled, requests with an effective top-k above 256
 use ggml graphs for prefill and decode. Other requests in the same batch can
 still use the fused kernels.
 
-On F16 models, CPU, or other GPUs, all requests run fixed-shape ggml graphs per
-batch-size bucket (`batch_decoder.*`, `batch_lt.*`). The decoder's cached
-attention uses `ggml_fused_attn_cached` over the slot arena, which also has a
-CPU implementation. Sampling then happens on the host with each request's own
-random generator. Results match the serial runtime to within floating-point
-noise, but not bit for bit.
+The batch engine uses ggml graphs on F16 models, CPU, or other GPUs. It also
+uses graphs for `--tts.lt-fp32`, for a CPU local transformer paired with a GPU
+model, or for `--tts.sampling-backend=cpu`. The local-transformer setting affects
+only that stage. The text encoder and decoder keep the model's backend.
+
+With `--tts.sampling-backend=auto`, sampling follows the local transformer's
+backend in both fused and graph steps. `--tts.sampling-backend=cpu` uses CPU
+sampling. A CPU local transformer always uses CPU sampling, even when
+`--tts.sampling-backend=cuda` is set. The graph decoder's cached attention uses
+`ggml_fused_attn_cached`, which also has a CPU implementation.
 
 ## Architecture
 

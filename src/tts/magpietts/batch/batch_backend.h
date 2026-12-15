@@ -28,6 +28,11 @@ class MagpieBatchModelBackend final : public IMagpieBatchBackend {
     int textCapacity() const { return decoder_.textCapacity(); }
     int maxDecoderPositions() const { return decoder_.maxDecoderPositions(); }
     const MagpieBatchConfig& config() const { return config_; }
+    ggml_backend_t localTransformerBackend() const { return lt_->backend(); }
+    bool usesCudaSampling() const {
+        return config_.sampling_backend != MAGPIETTS_BACKEND_CPU &&
+               magpietts_backend_is_cuda(localTransformerBackend());
+    }
 
     bool prefill(int slot, const MagpieBatchRowInput& row, MagpieBatchRowOutput& out) override;
     bool decode(
@@ -59,7 +64,8 @@ class MagpieBatchModelBackend final : public IMagpieBatchBackend {
     const magpietts_model& model_;
     MagpieBatchConfig config_;
     MagpieBatchDecoder decoder_;
-    MagpieBatchLocalTransformer lt_;
+    magpietts_model lt_mirror_;
+    std::unique_ptr<MagpieBatchLocalTransformer> lt_;
     MagpieDecoder prefill_decoder_;
     // prefill scratch, reused by every prefill (the scheduler runs them one at a time)
     DecoderKvCache cond_kv_;

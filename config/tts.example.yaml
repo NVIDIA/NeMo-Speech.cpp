@@ -40,7 +40,7 @@ tts:
   codec-cpu: false
 
   lt-backend: auto              # auto | cpu | cuda
-  sampling-backend: auto        # CUDA with a CUDA Magpie/LT path; otherwise CPU
+  sampling-backend: auto        # Follow lt-backend. A CPU local transformer always samples on CPU.
   uma-mode: auto                # auto | off | on
   longform: auto                # auto | off | on
 

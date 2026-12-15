@@ -1925,9 +1925,10 @@ magpietts_resolve_lt_backend(
 
 bool
 magpietts_resolve_sampling_backend(
-    const magpietts_model& model, magpietts_backend_preference requested, bool& use_cuda_sampling) {
+    const magpietts_model& model, magpietts_backend_preference requested,
+    bool cpu_local_transformer, bool& use_cuda_sampling) {
     use_cuda_sampling = false;
-    if (requested == MAGPIETTS_BACKEND_CPU) {
+    if (cpu_local_transformer || requested == MAGPIETTS_BACKEND_CPU) {
         return true;
     }
 
@@ -1972,18 +1973,9 @@ MagpieCodeGenerator::generate(
         return false;
     }
     bool use_cuda_sampling = false;
-    if (!magpietts_resolve_sampling_backend(model, params.sampling_backend, use_cuda_sampling)) {
-        return false;
-    }
-    if (params.sampling_backend == MAGPIETTS_BACKEND_AUTO && params.use_local_transformer &&
-        !use_cuda_lt) {
-        use_cuda_sampling = false;
-    }
-    if (params.use_local_transformer && !use_cuda_lt && use_cuda_sampling) {
-        fprintf(
-            stderr,
-            "--lt-backend cpu with --sampling-backend cuda is not supported when the local "
-            "transformer is enabled\n");
+    if (!magpietts_resolve_sampling_backend(
+            model, params.sampling_backend, params.use_local_transformer && !use_cuda_lt,
+            use_cuda_sampling)) {
         return false;
     }
 

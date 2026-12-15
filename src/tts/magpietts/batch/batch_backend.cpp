@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "ggml-alloc.h"
+#include "lt.h"
 #include "nvtx_utils.h"
 #if defined(MAGPIETTS_CUDA_SAMPLING)
 #include <cuda_runtime.h>
@@ -24,6 +25,12 @@ bool
 layer_selected(const std::vector<int32_t>& layers, int layer) {
     return layers.empty() ||
            std::find(layers.begin(), layers.end(), static_cast<int32_t>(layer)) != layers.end();
+}
+
+MagpieBatchSampling
+sampling_for(const MagpieBatchRowInput& row) {
+    return {row.temperature, row.cfg_scale, row.top_k,      row.forbid_eos,
+            row.rng,         row.seed,      row.frame_index};
 }
 
 }  // namespace
@@ -74,8 +81,7 @@ struct MagpieBatchModelBackend::Fused {};
 
 MagpieBatchModelBackend::MagpieBatchModelBackend(
     const magpietts_model& model, const MagpieBatchConfig& config)
-    : model_(model), config_(config), decoder_(model, config),
-      lt_(model, config.use_cfg, config.threads), prefill_decoder_(model) {}
+    : model_(model), config_(config), decoder_(model, config), prefill_decoder_(model) {}
 
 MagpieBatchModelBackend::~MagpieBatchModelBackend() {
     if (prefill_allocr_)
@@ -86,7 +92,34 @@ MagpieBatchModelBackend::~MagpieBatchModelBackend() {
 
 bool
 MagpieBatchModelBackend::init(std::string* error) {
-    if (!decoder_.init(error) || !lt_.init(error)) {
+    auto fail = [&](const char* message) {
+        if (error)
+            *error = message;
+        return false;
+    };
+    const bool cuda_model = magpietts_backend_is_cuda(model_.backend);
+    if (config_.lt_backend == MAGPIETTS_BACKEND_CUDA && !cuda_model) {
+        return fail("--tts.lt-backend=cuda requires a CUDA Magpie model backend");
+    }
+    const bool cuda_lt = cuda_model && config_.lt_backend != MAGPIETTS_BACKEND_CPU;
+
+    const magpietts_model* lt_model = &model_;
+    if (config_.lt_fp32) {
+        if (!magpietts_model_init_local_transformer_fp32(model_, lt_mirror_, cuda_lt)) {
+            return fail("failed to initialize the batched FP32 local transformer");
+        }
+        lt_model = &lt_mirror_;
+    } else if (
+        config_.lt_backend == MAGPIETTS_BACKEND_CPU && !ggml_backend_is_cpu(model_.backend)) {
+        if (!magpietts_model_init_local_transformer_cpu(model_, lt_mirror_)) {
+            return fail("failed to initialize the batched CPU local transformer");
+        }
+        lt_model = &lt_mirror_;
+    }
+    lt_ =
+        std::make_unique<MagpieBatchLocalTransformer>(*lt_model, config_.use_cfg, config_.threads);
+    const bool cuda_sampling = usesCudaSampling();
+    if (!decoder_.init(error) || !lt_->init(cuda_sampling, error)) {
         return false;
     }
     const int E = model_.hparams.n_embd;
@@ -97,7 +130,7 @@ MagpieBatchModelBackend::init(std::string* error) {
             *error = "prefill hidden-state allocation failed";
         return false;
     }
-    if (config_.use_fused_kernels && magpietts_backend_is_cuda(model_.backend)) {
+    if (config_.use_fused_kernels && cuda_sampling && lt_model == &model_) {
         std::string reason;
         if (initFused(&reason)) {
             fprintf(
@@ -107,6 +140,12 @@ MagpieBatchModelBackend::init(std::string* error) {
         } else {
             fprintf(stderr, "MagpieTTS batch: using the ggml graphs (%s)\n", reason.c_str());
         }
+    }
+    if (!fused_) {
+        fprintf(
+            stderr, "MagpieTTS batch: ggml local transformer on %s (%s), %s sampling\n",
+            ggml_backend_name(lt_->backend()), config_.lt_fp32 ? "FP32" : "native",
+            cuda_sampling ? "CUDA" : "CPU");
     }
     return true;
 }
@@ -351,15 +390,10 @@ MagpieBatchModelBackend::prefill(
         out.argmax = std::move(outs[0].argmax);
         return true;
     }
-    std::vector<MagpieBatchSampling> sampling(1);
-    sampling[0].temperature = row.temperature;
-    sampling[0].cfg_scale = row.cfg_scale;
-    sampling[0].top_k = row.top_k;
-    sampling[0].forbid_eos = row.forbid_eos;
-    sampling[0].rng = row.rng;
+    const std::vector<MagpieBatchSampling> sampling = {sampling_for(row)};
     std::vector<std::vector<int32_t>> codes, argmax;
     const bool cfg = config_.use_cfg;
-    const bool sampled = lt_.sample(
+    const bool sampled = lt_->sample(
         1, sampling,
         [&](ggml_tensor* input) {
             ggml_init_params params = {ggml_tensor_overhead() * 2, nullptr, true};
@@ -368,9 +402,8 @@ MagpieBatchModelBackend::prefill(
             for (int lane = 0; lane < (cfg ? 2 : 1); ++lane) {
                 ggml_tensor* dst = ggml_view_1d(ctx, input, model_.hparams.n_embd, lane * col);
                 ggml_backend_view_init(dst);
-                // stream-ordered after the prefill graph on the model backend
                 ggml_backend_tensor_copy_async(
-                    model_.backend, model_.backend,
+                    model_.backend, lt_->backend(),
                     lane == 0 ? hidden_cond_.tensor : hidden_uncond_.tensor, dst);
             }
             ggml_free(ctx);
@@ -467,12 +500,7 @@ MagpieBatchModelBackend::decodeGraphs(
         r.text_len = in.text_len;
         r.prior = in.prior;
         r.collect_alignment = in.collect_alignment;
-        MagpieBatchSampling& s = sampling[static_cast<size_t>(i)];
-        s.temperature = in.temperature;
-        s.cfg_scale = in.cfg_scale;
-        s.top_k = in.top_k;
-        s.forbid_eos = in.forbid_eos;
-        s.rng = in.rng;
+        sampling[static_cast<size_t>(i)] = sampling_for(in);
     }
     ggml_runtime::DeviceTensor hidden;
     std::vector<std::vector<float>> alignment;
@@ -480,16 +508,15 @@ MagpieBatchModelBackend::decodeGraphs(
         return false;
     }
     std::vector<std::vector<int32_t>> codes, argmax;
-    if (!lt_.sample(
+    if (!lt_->sample(
             bucket, sampling,
             [&](ggml_tensor* input) {
                 if (ggml_nbytes(input) != ggml_nbytes(hidden.tensor)) {
                     fprintf(stderr, "MagpieTTS batch: decoder/LT lane mismatch\n");
                     return false;
                 }
-                // the decoder graph ran asynchronously on the same backend stream
                 ggml_backend_tensor_copy_async(
-                    model_.backend, model_.backend, hidden.tensor, input);
+                    model_.backend, lt_->backend(), hidden.tensor, input);
                 return true;
             },
             codes, argmax)) {

@@ -52,7 +52,12 @@ if(NEMO_SPEECH_GGML_PATCHED)
     add_test(NAME magpietts_batch_engine COMMAND test_magpietts_batch_engine --check --slots 4)
     add_test(NAME magpietts_batch_stateless_codec
              COMMAND test_magpietts_batch_engine --slots 4 --no-stateful-codec)
+    add_test(NAME magpietts_batch_cpu_fp32_lt
+             COMMAND test_magpietts_batch_engine --slots 2 --n 2 --cpu-fp32-lt)
+    add_test(NAME magpietts_batch_cuda_graph_sampling
+             COMMAND test_magpietts_batch_engine --slots 2 --n 2 --cuda-graph-sampling)
     set_tests_properties(magpietts_batch_engine magpietts_batch_stateless_codec
+                         magpietts_batch_cpu_fp32_lt magpietts_batch_cuda_graph_sampling
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
     # Batch invariance of the fused CUDA step (Q8_0 model; skipped otherwise).
     add_executable(test_magpietts_batch_fused test_magpietts_batch_fused.cpp)
