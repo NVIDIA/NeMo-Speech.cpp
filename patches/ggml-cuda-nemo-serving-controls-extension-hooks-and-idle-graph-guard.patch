@@ -150,21 +150,22 @@ index a226d1895aae9cbe987f84c71f68faa86e247ef1..40ead65b984e64566bdee832a85d06bd
  
      GGML_API struct ggml_tensor * ggml_cross_entropy_loss(
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index b7e35d176b64e92c2ce833446a48edd99dcb07ba..9168ae59ae2f249b52cd38a7b1520111b71b7f3d 100644
+index b7e35d176b64e92c2ce833446a48edd99dcb07ba..905055f25429966d0660fd9cd7f358a1c560e57f 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -441,6 +441,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+@@ -440,6 +440,12 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         }
      }
  
++    if (op->op == GGML_OP_CUSTOM) {
++        // an extended custom op (ggml_custom_op_ext) has no CPU function
++        ggml_custom_op_t fun = nullptr;
++        memcpy(&fun, op->op_params, sizeof(fun));
++        return fun != nullptr;
++    }
      switch (op->op) {
-+        case GGML_OP_CUSTOM: {
-+            ggml_custom_op_t fun = nullptr;
-+            memcpy(&fun, op->op_params, sizeof(fun));
-+            return fun != nullptr;
-+        }
          case GGML_OP_CPY:
          case GGML_OP_SET_ROWS:
-             return
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
 index d05ec3213fb2b5fe56f976db95a2d31807ba0ef3..ee71569b4bb9e4e8958adc0a1f1b88138ddbd31b 100644
 --- a/ggml/src/ggml-cuda/common.cuh
@@ -210,7 +211,7 @@ index d05ec3213fb2b5fe56f976db95a2d31807ba0ef3..ee71569b4bb9e4e8958adc0a1f1b8813
          return streams[device][stream];
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f162bbd215 100644
+index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..47bad25187a81909822cb38f4b8f555dde08a0c2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -34,6 +34,7 @@
@@ -221,17 +222,18 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f1
  #include "ggml-cuda/mmq.cuh"
  #include "ggml-cuda/mmq-few.cuh"
  #include "ggml-cuda/mmvf.cuh"
-@@ -3154,6 +3155,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
-         case GGML_OP_FLASH_ATTN_EXT:
-             ggml_cuda_flash_attn_ext(ctx, dst);
-             break;
-+        case GGML_OP_CUSTOM:
-+            ggml_cuda_custom_op_compute(ctx, dst);
-+            break;
-         case GGML_OP_CROSS_ENTROPY_LOSS:
-             ggml_cuda_cross_entropy_loss(ctx, dst);
-             break;
-@@ -3516,6 +3520,66 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
+@@ -2850,6 +2851,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ }
+ 
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
++    if (dst->op == GGML_OP_CUSTOM) {
++        ggml_cuda_custom_op_compute(ctx, dst);
++        return true;
++    }
+     switch (dst->op) {
+         case GGML_OP_ARGMAX:
+             ggml_cuda_argmax(ctx, dst);
+@@ -3516,6 +3521,66 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
      return res;
  }
  
@@ -298,7 +300,7 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f1
  #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
  static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGraph_t cuda_graph, int device) {
      std::vector<ggml_cuda_graph_cluster> clusters;
-@@ -3613,7 +3677,15 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -3613,7 +3678,15 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
          graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
  #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
      }
@@ -315,19 +317,20 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f1
  
      CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
  }
-@@ -5706,6 +5778,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -5702,6 +5775,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                      continue;
                  }
  
++                // registered fusion passes (they skip nodes that are not computed)
 +                if (const int n_consumed = ggml_cuda_try_registered_fusions(cuda_ctx, cgraph, i)) {
 +                    i += n_consumed - 1;
 +                    continue;
 +                }
 +
-                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
- 
-                 if (nodes_to_skip != 0) {
-@@ -5767,10 +5844,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                     continue;
+                 }
+@@ -5767,10 +5846,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
          }
      }
  
@@ -345,7 +348,7 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f1
          }
  #else
          GGML_UNUSED(graph_key);
-@@ -5806,12 +5886,26 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -5806,12 +5888,26 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
      ggml_cuda_graph_key graph_key = {};
  
  #ifdef USE_CUDA_GRAPH
@@ -373,7 +376,7 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f1
          // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
          const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
          const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
-@@ -6037,7 +6131,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -6037,7 +6133,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
  
  #ifdef USE_CUDA_GRAPH
      const ggml_cuda_graph_key graph_key = ggml_cuda_graph_get_key(cgraph);
@@ -382,7 +385,7 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f1
  #else
      const bool use_cuda_graph = false;
      GGML_UNUSED(cuda_ctx);
-@@ -6306,6 +6400,81 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
+@@ -6306,6 +6402,81 @@ bool ggml_backend_is_cuda(ggml_backend_t backend) {
      return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
  }
  
@@ -464,16 +467,18 @@ index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..68ac5b7177d3e1cc448e5e58eaa961f1
  int ggml_backend_cuda_get_device_count() {
      return ggml_cuda_info().device_count;
  }
-@@ -7051,6 +7220,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
-                 op->type == GGML_TYPE_F32;
-         case GGML_OP_FLASH_ATTN_EXT:
-             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
-+        case GGML_OP_CUSTOM:
-+            return ggml_cuda_custom_op_supports(dev_ctx->device, op);
-         case GGML_OP_CROSS_ENTROPY_LOSS:
-         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-         case GGML_OP_OPT_STEP_ADAMW:
-@@ -7273,6 +7444,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -6583,6 +6754,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         }
+     }
+ 
++    if (op->op == GGML_OP_CUSTOM) {
++        return ggml_cuda_custom_op_supports(dev_ctx->device, op);
++    }
++
+     switch (op->op) {
+         case GGML_OP_UNARY:
+             switch (ggml_get_unary_op(op)) {
+@@ -7273,6 +7448,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_get_features") == 0) {
          return (void *)ggml_backend_cuda_get_features;
      }
@@ -516,7 +521,7 @@ index 873f587ba54918006ce1d50fe7e36f9f3df0e2a1..d6bcd8b7ce57f20d0fda88bdc2c52715
          void *   node_src_data_ptrs[GGML_MAX_SRC];
 diff --git a/ggml/src/ggml-cuda/nemo-hooks.cu b/ggml/src/ggml-cuda/nemo-hooks.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..b9db6a673ad97ab2d0ec1caebcd20b1b80f77306
+index 0000000000000000000000000000000000000000..24654df1c471dc745941f22a8ec803261db9ad30
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/nemo-hooks.cu
 @@ -0,0 +1,244 @@
@@ -740,7 +745,7 @@ index 0000000000000000000000000000000000000000..b9db6a673ad97ab2d0ec1caebcd20b1b
 +    static const bool disable_fusion =
 +        std::getenv("GGML_CUDA_DISABLE_FUSION") != nullptr &&
 +        std::atoi(std::getenv("GGML_CUDA_DISABLE_FUSION")) != 0;
-+    if (disable_fusion) {
++    if (disable_fusion || (cgraph->nodes[node_idx]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
 +        return 0;
 +    }
 +    Registry & r = registry();

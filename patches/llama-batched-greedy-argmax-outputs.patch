@@ -26,10 +26,10 @@ index a39fd7e375afa72814200ab63ca659d1c4c81568..6b6c03b13615db8463369cb8af5f1a2e
      // The index matches llama_get_sampled_token_ith().
      // Returns NULL if no probabilities were generated.
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 784464ffe75d21f9e25af6ef8caab691911b4265..5460b980da1c8144a37c26c248aadbe2d726e8cb 100644
+index c73b9ccf718d306870dd01c11848e62d95a312e7..4b4d2e535889b74304ebf8b3f427deb747fbe8a2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1456,12 +1456,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+@@ -1457,12 +1457,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
  
      cparams.embeddings_nextn        = value;
      cparams.embeddings_nextn_masked = masked;
@@ -43,7 +43,7 @@ index 784464ffe75d21f9e25af6ef8caab691911b4265..5460b980da1c8144a37c26c248aadbe2
  }
  
  void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
-@@ -2132,6 +2132,22 @@ static void copy_tensor_async_rows(
+@@ -2133,6 +2133,22 @@ static void copy_tensor_async_rows(
              continue;
          }
  
@@ -66,7 +66,7 @@ index 784464ffe75d21f9e25af6ef8caab691911b4265..5460b980da1c8144a37c26c248aadbe2
          const uint32_t row = row_offset + i;
          const size_t n_elements = ggml_nelements(tensor);
          GGML_ASSERT(ggml_is_contiguous(tensor) && "sampling tensor must be contiguous for async copy");
-@@ -2647,7 +2663,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2648,7 +2664,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      const auto & hparams = model.hparams;
      const auto & vocab   = model.vocab;
  
@@ -94,10 +94,10 @@ index 3a19216b1dc4ce1e6b60bc7051e3b06204ebb674..84118214b5322df0797b7948c99cee91
 +    }
 +}
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index d910c33db5e9151086223937b836743e8d16aad2..5f6492815360d1d26ccbcb5429e6d1f1b6667e74 100644
+index 6d5b02de5c00f8fc117e91cabd8dec8880f68a9b..8d8690f6842fe21cf9d698b7f607fcc6eb32af2d 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4869,6 +4869,52 @@ void llm_graph_context::build_sampling() const {
+@@ -4849,6 +4849,52 @@ void llm_graph_context::build_sampling() const {
      res->t_sampled_logits.resize(n_rows, nullptr);
      res->t_candidates.resize(n_rows, nullptr);
  

@@ -120,19 +120,19 @@ index 40ead65b984e64566bdee832a85d06bd1f2434f0..2c166b47d633a674c3d54acf917036b1
              struct ggml_context * ctx,
              struct ggml_tensor  * s,
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 9168ae59ae2f249b52cd38a7b1520111b71b7f3d..4abc2ccb2b3cb1be06920911b9121b870a34af14 100644
+index 905055f25429966d0660fd9cd7f358a1c560e57f..95344f8fe24b8bce5bfbfbe17c95e837d95e4c81 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -440,6 +440,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
-         }
+@@ -446,6 +446,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         memcpy(&fun, op->op_params, sizeof(fun));
+         return fun != nullptr;
      }
- 
 +    if (op->op == GGML_OP_SSM_SCAN && (op->src[7] || op->src[8])) {
 +        return false; // the packed Mamba scan currently has a CUDA implementation
 +    }
      switch (op->op) {
-         case GGML_OP_CUSTOM: {
-             ggml_custom_op_t fun = nullptr;
+         case GGML_OP_CPY:
+         case GGML_OP_SET_ROWS:
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
 index 59fd16abdf365565b974eaeedf63787cfff24fad..f8c3185df68e0d211b537baf6c1a32d8cd4db987 100644
 --- a/ggml/src/ggml-cuda/fattn-common.cuh

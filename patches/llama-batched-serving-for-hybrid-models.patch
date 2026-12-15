@@ -214,7 +214,7 @@ index 0000000000000000000000000000000000000000..be579d22478d4d4cb4b671682154c60f
 +    return result;
 +}
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index aa0b93045b9167e6638ba754c08b33801799089c..784464ffe75d21f9e25af6ef8caab691911b4265 100644
+index aa0b93045b9167e6638ba754c08b33801799089c..c73b9ccf718d306870dd01c11848e62d95a312e7 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -12,6 +12,7 @@
@@ -225,15 +225,16 @@ index aa0b93045b9167e6638ba754c08b33801799089c..784464ffe75d21f9e25af6ef8caab691
  #include "llama.h"
  
  #include <algorithm>
-@@ -375,6 +376,7 @@ llama_context::llama_context(
+@@ -178,6 +179,8 @@ llama_context::llama_context(
  
-     cparams.op_offload     = params.op_offload;
-     cparams.kv_unified     = params.kv_unified;
-+    cparams.serving        = params.serving;
+     const auto & hparams = model.hparams;
  
-     // the Hy4 flash pools gather their members from a single KV stream
-     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
-@@ -391,7 +393,7 @@ llama_context::llama_context(
++    cparams.serving = params.serving;
++
+     cparams.n_seq_max = std::max(1u, params.n_seq_max);
+     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
+         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
+@@ -391,7 +394,7 @@ llama_context::llama_context(
  
          const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
          if (!LLAMA_KV_ROWS_DISABLE) {
@@ -242,7 +243,7 @@ index aa0b93045b9167e6638ba754c08b33801799089c..784464ffe75d21f9e25af6ef8caab691
          } else {
              LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
              cparams.auto_fkvr = false;
-@@ -480,6 +482,26 @@ llama_context::llama_context(
+@@ -480,6 +483,26 @@ llama_context::llama_context(
              if (backend == nullptr) {
                  throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
              }
@@ -269,7 +270,7 @@ index aa0b93045b9167e6638ba754c08b33801799089c..784464ffe75d21f9e25af6ef8caab691
              backends.emplace_back(backend);
          }
  
-@@ -4445,6 +4467,7 @@ llama_context_params llama_context_default_params() {
+@@ -4445,6 +4468,7 @@ llama_context_params llama_context_default_params() {
          /*.sampler                     =*/ nullptr,
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
@@ -277,7 +278,7 @@ index aa0b93045b9167e6638ba754c08b33801799089c..784464ffe75d21f9e25af6ef8caab691
      };
  
      return result;
-@@ -5176,3 +5199,5 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5176,3 +5200,5 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
  llama_context * llama_get_ctx_other(struct llama_context * ctx) {
      return ctx->get_cparams().ctx_other;
  }
@@ -309,7 +310,7 @@ index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..a02e84096636875fe9d28b95a4e04594
      bool offload_kqv;
      bool flash_attn;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e8d16aad2 100644
+index a96577f11cef90d0ace744de7e2ea7392f3dc153..6d5b02de5c00f8fc117e91cabd8dec8880f68a9b 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -30,12 +30,25 @@
@@ -423,20 +424,15 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
          GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
          int32_t * data = (int32_t *) s_copy->data;
  
-@@ -581,6 +637,12 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+@@ -574,6 +630,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+     this->mctx = mctx;
  
-     res &= head == mctx->get_head();
-     res &= rs_z == mctx->get_rs_z();
-+    res &= pinned == (!params.ubatch.seq_offsets.empty() && mctx->is_pinned());
-+    {
-+        const int64_t nch = !params.ubatch.seq_offsets.empty() && mctx->is_pinned() ?
-+            llama_ssd_chunk_rows(params.ubatch, nullptr) : 0;
-+        res &= (ssd_chunks ? ssd_chunks->ne[1] : 0) == nch;
-+    }
+     bool res = true;
++    res &= can_reuse_pinned(params.ubatch, mctx->is_pinned());
  
-     return res;
- }
-@@ -1270,6 +1332,15 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+     res &= s_copy->ne[0] == mctx->get_n_rs();
+ 
+@@ -1270,6 +1327,15 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
  }
  
  void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
@@ -452,7 +448,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
      mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
      mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
  
-@@ -1278,7 +1349,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1278,7 +1344,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
@@ -463,20 +459,15 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -1309,6 +1382,12 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+@@ -1297,6 +1365,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+     this->mctx = mctx;
  
-     res &= inp_rs->head == mctx->get_recr()->get_head();
-     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-+    res &= inp_rs->pinned == (!params.ubatch.seq_offsets.empty() && mctx->get_recr()->is_pinned());
-+    {
-+        const int64_t nch = !params.ubatch.seq_offsets.empty() && mctx->get_recr()->is_pinned() ?
-+            llama_ssd_chunk_rows(params.ubatch, nullptr) : 0;
-+        res &= (inp_rs->ssd_chunks ? inp_rs->ssd_chunks->ne[1] : 0) == nch;
-+    }
+     bool res = true;
++    res &= inp_rs->can_reuse_pinned(params.ubatch, mctx->get_recr()->is_pinned());
  
-     return res;
- }
-@@ -1326,7 +1405,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+@@ -1326,7 +1395,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
@@ -487,20 +478,15 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -1356,6 +1437,12 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+@@ -1345,6 +1416,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+     this->mctx = mctx;
  
-     res &= inp_rs->head == mctx->get_recr()->get_head();
-     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-+    res &= inp_rs->pinned == (!params.ubatch.seq_offsets.empty() && mctx->get_recr()->is_pinned());
-+    {
-+        const int64_t nch = !params.ubatch.seq_offsets.empty() && mctx->get_recr()->is_pinned() ?
-+            llama_ssd_chunk_rows(params.ubatch, nullptr) : 0;
-+        res &= (inp_rs->ssd_chunks ? inp_rs->ssd_chunks->ne[1] : 0) == nch;
-+    }
+     bool res = true;
++    res &= inp_rs->can_reuse_pinned(params.ubatch, mctx->get_recr()->is_pinned());
  
-     return res;
- }
-@@ -1385,7 +1472,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+ 
+@@ -1385,7 +1457,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
@@ -511,23 +497,28 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -1516,6 +1605,12 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+@@ -1485,6 +1559,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+     this->mctx = mctx;
  
-     res &= inp_rs->head == mctx->get_recr()->get_head();
-     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-+    res &= inp_rs->pinned == (!params.ubatch.seq_offsets.empty() && mctx->get_recr()->is_pinned());
-+    {
-+        const int64_t nch = !params.ubatch.seq_offsets.empty() && mctx->get_recr()->is_pinned() ?
-+            llama_ssd_chunk_rows(params.ubatch, nullptr) : 0;
-+        res &= (inp_rs->ssd_chunks ? inp_rs->ssd_chunks->ne[1] : 0) == nch;
+     bool res = true;
++    res &= inp_rs->can_reuse_pinned(params.ubatch, mctx->get_recr()->is_pinned());
+ 
+     const auto * attn_ctx = mctx->get_attn();
+ 
+@@ -3155,6 +3230,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+ 
+     // split the batch into streams if needed
+     const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
++    if (const auto * mask_params = ggml_kq_mask_get_params(kq_mask); mask_params && mask_params->n_kv_seq_max > 0) {
++        n_kv_max = mask_params->n_kv_seq_max;  // the longest per-sequence cell list of a device-built mask
 +    }
  
-     return res;
- }
-@@ -3211,6 +3306,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
-         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
- 
-         ggml_flash_attn_ext_add_sinks(cur, sinks);
+     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
+     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
+@@ -3214,6 +3292,15 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+         ggml_prec_set_acc(cur, GGML_PREC_F32);
 +        if (ggml_is_kq_mask_meta(kq_mask)) {
 +            // Flash attention reads the metadata-only mask's sources after the mask node has run. Make the ones it
 +            // reads (cell positions, queries, list offsets, cells) sources of the attention node, so that they stay
@@ -537,13 +528,10 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
 +            static const int meta_src[4] = { 0, 2, 3, 4 };
 +            for (int i = 0; i < 4; ++i) cur->src[6 + i] = kq_mask->src[meta_src[i]];
 +        }
-+        if (const auto * mask_params = ggml_kq_mask_get_params(kq_mask); mask_params && mask_params->n_kv_seq_max > 0) {
-+            n_kv_max = mask_params->n_kv_seq_max;
-+        }
-         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
-         ggml_prec_set_acc(cur, GGML_PREC_F32);
-@@ -3415,7 +3522,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+ 
+         if (bias_table) {
+             ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
+@@ -3415,7 +3502,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
  
@@ -552,7 +540,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
      }
  
      inp->self_k_rot = mctx_cur->get_k_rot();
-@@ -4200,6 +4307,36 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4200,6 +4287,36 @@ ggml_tensor * llm_graph_context::build_rs(
      return output_states;
  }
  
@@ -589,7 +577,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
  static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
             ggml_context * ctx0,
       const llama_ubatch & ubatch,
-@@ -4219,8 +4356,24 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4219,8 +4336,24 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
      inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
      inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
  
@@ -615,24 +603,24 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e
      inp->has_rep = mctx_cur->get_rs_replay();
      if (inp->has_rep) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 508d055315318829bec1a2f942364ec9fb9a5a9c..25c6b81b27acf347fa8d39aaad97763176f31a55 100644
+index 508d055315318829bec1a2f942364ec9fb9a5a9c..3ffa94c6d7565f5763bc3ff262aaace0e112b269 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -317,6 +317,8 @@ public:
+@@ -317,6 +317,12 @@ public:
      bool can_reuse(const llm_graph_params & params) override;
  
      ggml_tensor * s_copy;  // I32 [n_rs]
 +    ggml_tensor * seq_offsets = nullptr; // I32 [n_seqs+1] for packed Mamba
 +    ggml_tensor * ssd_chunks  = nullptr; // I32 [4, n_chunks] chunked-SSD rows
++    bool     pinned   = false; // ragged ubatch on pinned recurrent cells (states never move); part of the reuse key
++    ggml_tensor * own_ids = nullptr; // I32 [read cells | write cells (| committed verify rows)], n_seqs each
++    // graph reuse: the pinned state and the chunk rows the graph was built with
++    bool can_reuse_pinned(const llama_ubatch & ubatch, bool mem_pinned) const;
  
      // views of s_copy, computed once per graph
      // and shared across layers which use build_rs
-@@ -341,8 +343,17 @@ public:
-     // used in view offsets, need to match for valid graph reuse
-     uint32_t head;
+@@ -343,6 +349,18 @@ public:
      int32_t rs_z;
-+    bool     pinned   = false; // ragged ubatch on pinned recurrent cells (states never move); part of the reuse key
-+    ggml_tensor * own_ids = nullptr; // I32 [read cells | write cells (| committed verify rows)], n_seqs each
  };
  
 +// Rows for llm_graph_input_rs::ssd_chunks; returns the row count, fills rows when not null.
@@ -642,10 +630,15 @@ index 508d055315318829bec1a2f942364ec9fb9a5a9c..25c6b81b27acf347fa8d39aaad977631
 +void llama_rs_fill_pinned(const llm_graph_input_rs * inp, const llama_ubatch * ubatch,
 +                          const llama_memory_recurrent_context * rctx);
 +
++inline bool llm_graph_input_rs::can_reuse_pinned(const llama_ubatch & ubatch, bool mem_pinned) const {
++    const bool now = !ubatch.seq_offsets.empty() && mem_pinned;
++    return pinned == now && (ssd_chunks ? ssd_chunks->ne[1] : 0) == (now ? llama_ssd_chunk_rows(ubatch, nullptr) : 0);
++}
++
  class llm_graph_input_cross_embd : public llm_graph_input_i {
  public:
      llm_graph_input_cross_embd(
-@@ -365,6 +376,10 @@ struct llm_attn_mask {
+@@ -365,6 +383,10 @@ struct llm_attn_mask {
      ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
      uint32_t      n_kv = 0;
  
@@ -656,7 +649,7 @@ index 508d055315318829bec1a2f942364ec9fb9a5a9c..25c6b81b27acf347fa8d39aaad977631
      // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
      bool block_uniform = false;
  };
-@@ -912,6 +927,7 @@ struct llm_graph_params {
+@@ -912,6 +934,7 @@ struct llm_graph_params {
              ubatch.n_seqs       == other.ubatch.n_seqs &&
              ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
              ubatch.is_mixed()   == other.ubatch.is_mixed() &&
