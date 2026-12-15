@@ -27,7 +27,6 @@
 #endif
 
 #include "audio_resampler.h"
-#include "common.h"
 #include "features/fe.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -37,9 +36,9 @@
 #include "pee/pee_model.h"
 #include "pee/timestamp_alignment.h"
 #include "runtime.h"
+#include "salm_drafter.h"
 #include "salm_guards.h"
 #include "salm_policy.h"
-#include "speculative.h"
 #include "types.h"
 
 // The batched serving path needs the patched llama.cpp/ggml (patches/) and a CUDA GPU; other builds
@@ -200,9 +199,9 @@ struct SalmEngine::Impl {
 
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
-    llama_context* ctx_dft = nullptr;  // draft context (MTP: same model; DFlash: model_dft)
-    llama_model* model_dft = nullptr;  // DFlash2 drafter, null with MTP
-    common_speculative* spec = nullptr;
+    llama_context* ctx_dft = nullptr;        // draft context (MTP: same model; DFlash: model_dft)
+    llama_model* model_dft = nullptr;        // DFlash2 drafter, null with MTP
+    std::unique_ptr<DeviceDrafter> drafter;  // set with ctx_dft (batched serving path only)
     const llama_vocab* vocab = nullptr;
     int n_embd = 0, n_vocab = 0;
     uint32_t n_ctx_seq = 0;  // longest sequence (prompt + generated tokens)
@@ -211,7 +210,6 @@ struct SalmEngine::Impl {
     // prompt.
     struct Prompt {
         std::vector<llama_token> prefix, suffix;
-        std::vector<llama_token> text_prompt;  // prefix + suffix, handed to the speculative driver
     };
     std::map<std::string, std::shared_ptr<Prompt>> prompts;  // by user turn
     std::shared_ptr<Prompt> default_prompt;
@@ -222,8 +220,7 @@ struct SalmEngine::Impl {
     struct CacheEntry {
         std::vector<llama_token> tokens;
         int seq = -1;
-        std::vector<uint8_t> draft_state;  // drafter state after the tokens (copied to sequences)
-        uint64_t used = 0;                 // admission round of the last use (LRU eviction)
+        uint64_t used = 0;  // admission round of the last use (LRU eviction)
     };
     bool prefix_cache = false;                             // fast path
     std::vector<std::shared_ptr<CacheEntry>> cache_owner;  // per prompt-cache sequence
@@ -477,10 +474,12 @@ struct SalmEngine::Impl {
                 {"token_embd\\.weight", ggml_backend_dev_buffer_type(decoder_devices[0])});
         }
         if (cfg.gpu >= 0 && cfg.n_cpu_moe > 0) {
-            // llm_add_n_cpu_ffn_overrides, with per-engine strings instead of a shared static list
+            // the expert weights of the first n_cpu_moe blocks (the tensors llama.cpp's
+            // --n-cpu-moe keeps on the CPU)
             cpu_moe_patterns.reserve(cfg.n_cpu_moe);
             for (int i = 0; i < cfg.n_cpu_moe; ++i)
-                cpu_moe_patterns.push_back(llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX));
+                cpu_moe_patterns.push_back(
+                    "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_(ch|)exps");
             for (const auto& pattern : cpu_moe_patterns)
                 buft_overrides.push_back({pattern.c_str(), ggml_backend_cpu_buffer_type()});
         }
@@ -614,16 +613,7 @@ struct SalmEngine::Impl {
             ctx_dft = llama_init_from_model(model_dft, cpd);
             if (!ctx_dft)
                 throw std::runtime_error("failed to create the DFlash draft context");
-            common_params_speculative sp;
-            sp.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH};
-            sp.draft.n_max = cfg.mtp_draft;
-            sp.draft.n_min = 0;
-            sp.draft.p_min = 0.0f;
-            sp.draft.ctx_tgt = ctx;
-            sp.draft.ctx_dft = ctx_dft;
-            spec = common_speculative_init(sp, cp.n_seq_max);
-            if (!spec)
-                throw std::runtime_error("failed to initialise DFlash speculative decoding");
+            drafter = make_drafter(cp.n_seq_max);
         } else if (cfg.mtp_draft > 0) {
             llama_context_params cpd = cp;
             cpd.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
@@ -635,17 +625,7 @@ struct SalmEngine::Impl {
             ctx_dft = llama_init_from_model(model, cpd);
             if (!ctx_dft)
                 throw std::runtime_error("failed to create the MTP draft context");
-            common_params_speculative sp;
-            sp.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
-            sp.draft.n_max = cfg.mtp_draft;
-            sp.draft.n_min = 0;
-            sp.draft.p_min = 0.0f;
-            sp.draft.ctx_tgt = ctx;
-            sp.draft.ctx_dft = ctx_dft;
-            spec =
-                common_speculative_init(sp, cp.n_seq_max);  // includes the prompt-template sequence
-            if (!spec)
-                throw std::runtime_error("failed to initialise MTP speculative decoding");
+            drafter = make_drafter(cp.n_seq_max);  // includes the prompt-cache sequences
         }
         // one unified KV stream: any sequence may use cells up to max_context, as long as the pool
         // holds them
@@ -693,6 +673,17 @@ struct SalmEngine::Impl {
         log_configuration();
     }
 
+    // The drafter over ctx and ctx_dft. Drafting needs the batched serving path (mtp_draft is 0
+    // otherwise).
+    std::unique_ptr<DeviceDrafter> make_drafter(uint32_t n_seq) {
+#if SALM_FAST_PATH
+        return DeviceDrafter::create(ctx, ctx_dft, cfg.mtp_draft, static_cast<int>(n_seq));
+#else
+        (void)n_seq;
+        throw std::logic_error("SALM: drafting needs the batched serving path");
+#endif
+    }
+
     // The path the engine runs and its main settings.
     void log_configuration() const {
         std::fprintf(
@@ -716,8 +707,6 @@ struct SalmEngine::Impl {
         p->suffix = tokenize(
             vocab,
             turn.substr(loc + policy::kAudioLocator.size()) + std::string(policy::kChatSuffix));
-        p->text_prompt = p->prefix;
-        p->text_prompt.insert(p->text_prompt.end(), p->suffix.begin(), p->suffix.end());
         constexpr size_t kMaxPrompts = 4096;
         if (prompts.size() >= kMaxPrompts) {
             for (auto it = prompts.begin(); it != prompts.end();) {
@@ -825,15 +814,13 @@ struct SalmEngine::Impl {
             if (auto& old =
                     cache_owner[best]) {  // its cells stay with the sequences that copied them
                 llama_memory_seq_rm(mem, seq, -1, -1);
-                if (spec)
+                if (ctx_dft)
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), seq, -1, -1);
                 kv_cached -= old->tokens.size();
                 old->seq = -1;
-                old->draft_state.clear();
             }
             cache_owner[best] = e;
             e->seq = seq;
-            e->draft_state.clear();
             kv_cached += e->tokens.size();
             todo.push_back(e);
         }
@@ -843,9 +830,8 @@ struct SalmEngine::Impl {
         auto flush = [&]() {
             tok_batch.n_tokens = static_cast<int32_t>(n);
             decode(tok_batch);
-            if (spec)
-                common_speculative_process(
-                    spec, to_common_batch(tok_batch));  // the drafter ingests the prefix too
+            if (drafter)
+                drafter->process(tok_batch);  // the drafter ingests the prefix too
             n = 0;
         };
         for (const auto& e : todo) {
@@ -872,10 +858,8 @@ struct SalmEngine::Impl {
     // Drop every computed prefix (the decoder memory was cleared).
     void reset_prompt_cache() {
         for (auto& owner : cache_owner) {
-            if (owner) {
+            if (owner)
                 owner->seq = -1;
-                owner->draft_state.clear();
-            }
             owner.reset();
         }
         kv_cached = 0;
@@ -896,8 +880,7 @@ struct SalmEngine::Impl {
             ggml_backend_buffer_free(emb_pinned);
         }
         llama_batch_free(emb_batch);
-        if (spec)
-            common_speculative_free(spec);
+        drafter.reset();
         if (ctx_dft)
             llama_free(ctx_dft);
         if (model_dft)
@@ -1210,24 +1193,6 @@ struct SalmEngine::Impl {
 
     // ------------------------------------------------------------ decoder --
 
-    static common_batch to_common_batch(const llama_batch& b) {
-        common_batch cb;
-        cb.tokens.reserve(b.n_tokens);
-        for (int32_t i = 0; i < b.n_tokens; ++i) {
-            common_batch::token t{};
-            t.id = b.token ? b.token[i] : LLAMA_TOKEN_NULL;
-            t.pos[0] = b.pos ? b.pos[i] : 0;
-            t.seq_id = (b.seq_id && b.n_seq_id && b.n_seq_id[i] > 0) ? b.seq_id[i][0] : 0;
-            t.output = b.logits && b.logits[i] != 0;
-            cb.tokens.push_back(std::move(t));
-        }
-#if defined(NEMO_SPEECH_GGML_PATCHED)
-        cb.embd_input = b.embd_input;
-        cb.embd_input_device = b.embd_input_device;
-#endif
-        return cb;
-    }
-
     // The drafter ingests the target's rows of a pass; positions handed to the driver are shifted
     // by the slot's dft_offset. `slot_of` maps seq id -> Slot.
     void spec_process(const std::vector<Slot*>& slot_of) {
@@ -1238,7 +1203,7 @@ struct SalmEngine::Impl {
             dft_pos[i] = tok_batch.pos[i] - s->dft_offset;
         }
         view.pos = dft_pos.data();
-        common_speculative_process(spec, to_common_batch(view));
+        drafter->process(view);
     }
 
     void decode(llama_batch& b) {
@@ -1288,14 +1253,10 @@ struct SalmEngine::Impl {
                 continue;
             CacheEntry& c = *s->cached;
             llama_memory_seq_cp(llama_get_memory(ctx), c.seq, s->seq_id, -1, -1);
-            if (spec) {
+            if (drafter) {
                 llama_memory_seq_cp(llama_get_memory(ctx_dft), c.seq, s->seq_id, -1, -1);
                 // copied on the GPU, queued with the drafter's other row moves
-                if (!common_speculative_copy_state(spec, c.seq, s->seq_id)) {
-                    if (c.draft_state.empty())
-                        common_speculative_get_state(spec, c.seq, c.draft_state);
-                    common_speculative_set_state(spec, s->seq_id, c.draft_state);
-                }
+                drafter->copy_state(c.seq, s->seq_id);
             }
             s->pos = static_cast<llama_pos>(c.tokens.size());
         }
@@ -1343,7 +1304,7 @@ struct SalmEngine::Impl {
             } else {
                 decode(tok_batch);
             }
-            if (spec)
+            if (ctx_dft)
                 spec_process(slot_of);  // reads this pass's rows: before the next pass is packed
             tok_batch.embd_input_device = nullptr;
             tok_batch.embd_input = nullptr;
@@ -1712,7 +1673,7 @@ struct SalmEngine::Impl {
         llama_memory_t mem = llama_get_memory(ctx);
         for (Slot* f : finished) {
             llama_memory_seq_rm(mem, f->seq_id, -1, -1);
-            if (spec)
+            if (ctx_dft)
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), f->seq_id, -1, -1);
             f->active = false;
         }
@@ -1760,7 +1721,7 @@ struct SalmEngine::Impl {
             if (!owner)
                 continue;
             llama_memory_seq_rm(llama_get_memory(ctx), owner->seq, -1, -1);
-            if (spec)
+            if (ctx_dft)
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), owner->seq, -1, -1);
         }
         reset_prompt_cache();
@@ -1794,7 +1755,7 @@ struct SalmEngine::Impl {
         }
         // as for a finished sequence; a prepared step that holds it runs it as a zombie
         llama_memory_seq_rm(llama_get_memory(ctx), v->seq_id, -1, -1);
-        if (spec)
+        if (ctx_dft)
             llama_memory_seq_rm(llama_get_memory(ctx_dft), v->seq_id, -1, -1);
         kv_reserved -= v->kv_cells;
         v->kv_cells = 0;
@@ -1907,7 +1868,7 @@ struct SalmEngine::Impl {
             lanes = active;
         }
 #if SALM_FAST_PATH
-        if (fast && prepare_ok && !spec) {
+        if (fast && prepare_ok && !ctx_dft) {
             // the next step: this step's live lanes (some may finish now and become zombies there)
             std::vector<Slot*> next;
             for (Slot* s : lanes)
@@ -1949,16 +1910,9 @@ struct SalmEngine::Impl {
     void draft_mtp(const std::vector<Slot*>& active) {
         for (Slot* s : active) {
             s->draft.clear();
-            common_speculative_get_draft_params(spec, s->seq_id) = {
-                /* .drafting = */ true,
-                /* .n_max    = */ cfg.mtp_draft,
-                /* .pos0     = */ s->pos - s->dft_offset,
-                /* .id_last  = */ s->last,
-                /* .prompt   = */ &s->prompt->text_prompt,
-                /* .result   = */ &s->draft,
-            };
+            drafter->request(s->seq_id) = {true, s->pos - s->dft_offset, s->last, &s->draft};
         }
-        common_speculative_draft(spec);
+        drafter->draft();
         // Drafting extended the draft context with the candidate tokens; process()
         // will re-decode the verified rows at those positions, so drop them first
         // (the server does the same right after drafting).
@@ -2009,7 +1963,7 @@ struct SalmEngine::Impl {
                 llama_memory_seq_rm(mem, s->seq_id, cut, -1);
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), s->seq_id, cut - s->dft_offset, -1);
             }
-            common_speculative_accept(spec, s->seq_id, static_cast<uint16_t>(n_acc));
+            drafter->accept(s->seq_id, static_cast<int>(n_acc));
             s->pos += static_cast<llama_pos>(accepted.size());
             s->last = accepted.back();
             s->pending = std::move(accepted);
@@ -2065,7 +2019,7 @@ struct SalmEngine::Impl {
         timestamp_ready.clear();
         finished_reqs.clear();
         llama_memory_clear(llama_get_memory(ctx), true);
-        if (spec)
+        if (ctx_dft)
             llama_memory_clear(llama_get_memory(ctx_dft), true);
         reset_prompt_cache();
         kv_reserved = 0;
@@ -2818,7 +2772,7 @@ struct SalmEngine::Impl {
             prepare_ok =
                 cfg.max_sequences - static_cast<int>(active.size()) + kPrepareMargin < group;
             // ---- one decode step for all active sequences
-            if (spec)
+            if (ctx_dft)
                 step_mtp(active);
             else
                 step(active);

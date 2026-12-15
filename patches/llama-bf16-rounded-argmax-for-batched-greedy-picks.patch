@@ -26,7 +26,7 @@ index c9c7488824d9c9f045ef71f80572ce9a08512516..182e1c131a19af607e995bf545cb34e2
  
      // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index dc8297691c003caf6f7795839eaf0cf957a81335..8306bdb3856593183aa95b895582e28d6e753113 100644
+index dae10899d5761bcd09a85d3e185d2f757f1ef3b7..956c52939bcacc032838cdba2dc7c1ed0fc617be 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -5052,7 +5052,7 @@ void llm_graph_context::build_sampling() const {

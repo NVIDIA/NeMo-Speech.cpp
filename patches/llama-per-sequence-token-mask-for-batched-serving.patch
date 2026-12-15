@@ -27,10 +27,10 @@ index 6b6c03b13615db8463369cb8af5f1a2e83f5c4ad..7b437efcc9008f573f47c3854e12273d
      LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
      LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 906307eae8a044eaa7e3a3ff3aa88f12edc739a4..89f257463462c56a5917789da3081ab590e217fd 100644
+index 8f9746cd7f664d2920ce2c02fa7f96e8ef41812b..9e818c8a78d5e108785fdd367eaaf526a117d849 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3116,6 +3116,8 @@ llm_graph_params llama_context::graph_params(
+@@ -3117,6 +3117,8 @@ llm_graph_params llama_context::graph_params(
          /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
          /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
          /*.samplers    =*/ sampling.samplers,
@@ -39,7 +39,7 @@ index 906307eae8a044eaa7e3a3ff3aa88f12edc739a4..89f257463462c56a5917789da3081ab5
          /*.n_outputs   =*/ n_outputs,
          /*.cb          =*/ graph_get_cb(),
          /*.res         =*/ res,
-@@ -4823,6 +4825,32 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
+@@ -4824,6 +4826,32 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
      return ctx->set_sampler(seq_id, smpl);
  }
  

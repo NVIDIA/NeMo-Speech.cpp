@@ -13,6 +13,24 @@ one cohesive patch:
 Upstream: not planned in this form (NeMo batched hybrid-model serving).
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
+diff --git a/include/llama-serving.h b/include/llama-serving.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..380b035c70a27b385467e3ab94c62c46e43fc5e2
+--- /dev/null
++++ b/include/llama-serving.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++// Extension API of the batched serving path (llama_context_params.serving) for NeMo-Speech.cpp.
++// Not part of upstream llama.cpp; it can change with every release of the patch series.
++
++#include "llama.h"
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++// Serving parameters the context was created with (llama_context_params.serving).
++LLAMA_API struct llama_serving_params llama_get_serving_params(const struct llama_context * ctx);
 diff --git a/include/llama.h b/include/llama.h
 index 9cc17a82b529098c8849f3f023f22818bf3d64eb..a39fd7e375afa72814200ab63ca659d1c4c81568 100644
 --- a/include/llama.h
@@ -189,10 +207,18 @@ index e6f4be6a28a02287f47367342a2457d67e11f5ed..72f89ee4a645c52babdc1b8058525cbf
      // a helper method for creating a well-defined ubatch of tokens
      // TODO: support embeddings if needed in the future
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index aa0b93045b9167e6638ba754c08b33801799089c..a80b8967e529fb2a80c6fc72174ca73cdaba828d 100644
+index aa0b93045b9167e6638ba754c08b33801799089c..29598c1e53e2b00fc2258965c7fe9816e987d2e6 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -375,6 +375,7 @@ llama_context::llama_context(
+@@ -12,6 +12,7 @@
+ #include "llama-moe-cache.h"
+ #include "llama-ext.h"
+ #include "llama-sampler.h"
++#include "llama-serving.h"
+ #include "llama.h"
+ 
+ #include <algorithm>
+@@ -375,6 +376,7 @@ llama_context::llama_context(
  
      cparams.op_offload     = params.op_offload;
      cparams.kv_unified     = params.kv_unified;
@@ -200,7 +226,7 @@ index aa0b93045b9167e6638ba754c08b33801799089c..a80b8967e529fb2a80c6fc72174ca73c
  
      // the Hy4 flash pools gather their members from a single KV stream
      if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
-@@ -391,7 +392,7 @@ llama_context::llama_context(
+@@ -391,7 +393,7 @@ llama_context::llama_context(
  
          const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
          if (!LLAMA_KV_ROWS_DISABLE) {
@@ -209,7 +235,7 @@ index aa0b93045b9167e6638ba754c08b33801799089c..a80b8967e529fb2a80c6fc72174ca73c
          } else {
              LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
              cparams.auto_fkvr = false;
-@@ -480,6 +481,26 @@ llama_context::llama_context(
+@@ -480,6 +482,26 @@ llama_context::llama_context(
              if (backend == nullptr) {
                  throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
              }
@@ -236,7 +262,7 @@ index aa0b93045b9167e6638ba754c08b33801799089c..a80b8967e529fb2a80c6fc72174ca73c
              backends.emplace_back(backend);
          }
  
-@@ -4445,6 +4466,7 @@ llama_context_params llama_context_default_params() {
+@@ -4445,6 +4467,7 @@ llama_context_params llama_context_default_params() {
          /*.sampler                     =*/ nullptr,
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
@@ -244,7 +270,7 @@ index aa0b93045b9167e6638ba754c08b33801799089c..a80b8967e529fb2a80c6fc72174ca73c
      };
  
      return result;
-@@ -4741,6 +4763,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+@@ -4741,6 +4764,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
      return ctx->supports_embd_row();
  }
  
@@ -268,25 +294,6 @@ index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..a02e84096636875fe9d28b95a4e04594
      bool causal_attn;
      bool offload_kqv;
      bool flash_attn;
-diff --git a/src/llama-ext.h b/src/llama-ext.h
-index a77b2f40948a287b9d839f8c1cdc6dd0ed950561..39cc092ae679ad6a27548adbf8fc20c174cfec25 100644
---- a/src/llama-ext.h
-+++ b/src/llama-ext.h
-@@ -121,6 +121,14 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
- // the backend buffers that a state write of this memory would touch - empty caches report none
- LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
- 
-+// Serving parameters the context was created with (llama_context_params.serving).
-+LLAMA_API struct llama_serving_params llama_get_serving_params(const struct llama_context * ctx);
-+
-+// Select which appended NextN block the DECODER_MTP graph runs (offset past
-+// the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
-+// chain multiple trained NextN heads. Default 0 (first head).
-+LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
-+
- // Turn the KV cache attention rotation on or off for the contexts created from this model.
- // Useful for testing purposes.
- LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index a96577f11cef90d0ace744de7e2ea7392f3dc153..d910c33db5e9151086223937b836743e8d16aad2 100644
 --- a/src/llama-graph.cpp

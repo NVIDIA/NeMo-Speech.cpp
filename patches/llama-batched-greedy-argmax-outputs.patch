@@ -26,10 +26,10 @@ index a39fd7e375afa72814200ab63ca659d1c4c81568..6b6c03b13615db8463369cb8af5f1a2e
      // The index matches llama_get_sampled_token_ith().
      // Returns NULL if no probabilities were generated.
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index a80b8967e529fb2a80c6fc72174ca73cdaba828d..906307eae8a044eaa7e3a3ff3aa88f12edc739a4 100644
+index 29598c1e53e2b00fc2258965c7fe9816e987d2e6..8f9746cd7f664d2920ce2c02fa7f96e8ef41812b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1455,12 +1455,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+@@ -1456,12 +1456,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
  
      cparams.embeddings_nextn        = value;
      cparams.embeddings_nextn_masked = masked;
@@ -43,7 +43,7 @@ index a80b8967e529fb2a80c6fc72174ca73cdaba828d..906307eae8a044eaa7e3a3ff3aa88f12
  }
  
  void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
-@@ -2131,6 +2131,22 @@ static void copy_tensor_async_rows(
+@@ -2132,6 +2132,22 @@ static void copy_tensor_async_rows(
              continue;
          }
  
@@ -66,7 +66,7 @@ index a80b8967e529fb2a80c6fc72174ca73cdaba828d..906307eae8a044eaa7e3a3ff3aa88f12
          const uint32_t row = row_offset + i;
          const size_t n_elements = ggml_nelements(tensor);
          GGML_ASSERT(ggml_is_contiguous(tensor) && "sampling tensor must be contiguous for async copy");
-@@ -2646,7 +2662,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2647,7 +2663,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      const auto & hparams = model.hparams;
      const auto & vocab   = model.vocab;
  
@@ -77,7 +77,7 @@ index a80b8967e529fb2a80c6fc72174ca73cdaba828d..906307eae8a044eaa7e3a3ff3aa88f12
  
      const auto n_batch    = cparams.n_batch;
      const auto n_vocab    = vocab.n_tokens();
-@@ -4811,6 +4829,14 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
+@@ -4812,6 +4830,14 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
      return ctx->get_sampled_token_ith(i);
  }
  
