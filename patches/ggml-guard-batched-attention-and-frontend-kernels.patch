@@ -5,6 +5,40 @@ Keep relative attention on a recoverable path when temporary CUDA memory is shor
 
 Upstream: candidate (requires backend coverage for these downstream ops).
 
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 8569e5a12af177d33d393813347bb83bd87e5aec..e8ed256d826b930294d36127b862bbd2cde37acb 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2533,9 +2533,12 @@ extern "C" {
+             struct ggml_tensor * a,
+             struct ggml_tensor * sinks);
+ 
+-    // Fused CUDA multi-head attention with optional relative-position terms
+-    // and an optional persistent circular K/V cache. CPU and other backends
+-    // report this op as unsupported.
++    // Fused multi-head attention with optional relative-position terms
++    // and an optional persistent circular K/V cache, on the CUDA and CPU
++    // backends; others report this op as unsupported.
++    //
++    // Types: Q and the output are F32. K and V share one type, F32 or F16,
++    // and P has the same type. The CUDA backend also needs a power-of-two d_k.
+     //
+     // Logical shapes, with head dimension d_k as ne[0]:
+     //   q      [d_k, q_len,  n_head, batch]  pre-bias query (Qu/Qv added inside)
+@@ -2570,10 +2573,10 @@ extern "C" {
+             float                 scale,
+             bool                  merge_heads);
+ 
+-    // Compute an offline ggml_fused_relpos_attn node with F16 K/V as cuBLAS tensor-core
++    // Compute an offline ggml_fused_relpos_attn node with F16 K/V/P as cuBLAS tensor-core
+     // GEMMs (F16 operands, F32 accumulation) and one shift/mask/softmax kernel in the CUDA
+-    // backend, instead of the per-query kernels. Such a node may also take K/V as F32 strided views
+-    // (converted in the op). Other backends ignore the flag.
++    // backend, instead of the per-query kernels. Other backends, and nodes with F32 K/V/P,
++    // ignore the flag.
+     GGML_API void ggml_fused_attn_set_tensor_cores(struct ggml_tensor * a, bool enable);
+ 
+     // Streaming CUDA variant. K/V contain only the current chunk; cached K/V
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
 index 8272ebbe00dc89c06d90baa62d7f325f1c403688..46926ca42b040dbdd4d8a9ebb644737d3ece29d3 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp

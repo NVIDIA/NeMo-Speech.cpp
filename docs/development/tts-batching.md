@@ -16,7 +16,7 @@ Set `tts.max-batch-size` to the number of requests that may decode together:
 nemo-speech serve --config config/tts.example.yaml --tts.max-batch-size 8
 ```
 
-The HTTP server, `riva_server`, the C API (`nemo_speech_tts_runtime_config.max_batch_size`)
+The HTTP server, `riva_server`, the C API (`nemo_speech_tts_synthesizer_config.max_batch_size`)
 and the C++ `MagpieTtsRuntime` (`MagpieRuntimeConfig::max_batch_size`) all use
 the same setting. Concurrent `synthesize` calls are batched automatically,
 with no other client change.

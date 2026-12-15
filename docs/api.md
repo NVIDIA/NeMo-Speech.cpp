@@ -44,7 +44,7 @@ uses the `/v1/audio/transcriptions/realtime` WebSocket described below.
 |---|---|---|---|
 | `model` | string | loaded ASR model | omitted or empty: the loaded ASR model; otherwise its id from `GET /v1/models`, the chat API's served id, or the name `serve` loaded it by (indexed name, repository ID or path) or its file name; any other id is a 404 `unknown_model` |
 | `file` | WAV upload | required | audio to transcribe |
-| `language` | string | model default | language code; prompt-conditioned models select their language prompt |
+| `language` | string | model default | language code; prompt-conditioned models select their language prompt. Required for Canary, which has no default (`GET /v1/models` reports `"source_language_required": true`) |
 | `response_format` | string | `json` | `json`, `verbose_json` (adds words/timestamps), `text`, `srt`, or `vtt` |
 | `automatic_punctuation` | bool | `true` | punctuation + capitalization |
 | `verbatim` | bool | `false` | skip inverse text normalization |
@@ -313,12 +313,19 @@ Speech translation (multipart): ASR then NMT when an NMT model is loaded; otherw
 |---|---|---|---|
 | `model` | string | loaded model | as on `/v1/audio/transcriptions`; the `speech-translation` id from `GET /v1/models` is also accepted |
 | `file` | WAV upload | required | source speech |
-| `language` | string | auto | source language code |
+| `language` | string | auto | source language code; required for Canary |
 | `target_language` | string | `en-US` | target language code |
 | `response_format` | string | `json` | `json`, `verbose_json`, or `text` |
 
 Response (`json`): `{"text": "..."}` (the translation); `verbose_json` adds
 `task`, `language` (the target), and `duration`.
+
+With a Canary model loaded as the ASR model, the server translates natively when
+Canary supports the language pair: source and target are the same language or
+one of them is English, and both are among the model's languages. Other pairs
+go through the NMT model when one is loaded and are a 400 otherwise. Canary
+needs an explicit source `language` (a blank or `auto` source is a 400) and
+does not accept `prompt` or `speech_contexts`.
 
 ## POST /v1/audio/speech/translations
 

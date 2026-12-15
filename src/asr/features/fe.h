@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// NeMo-compatible log-mel extraction. The CPU frontend (the default) uses a radix-2 FFT in FP32 or
-// FP64. With the backend's fe_backend=gpu, a cached ggml graph runs on the GPU backend; its gpu_fft
-// option picks an FP32 radix-2 (default) or Bluestein FFT (CUDA builds with the patched ggml) or
-// DFT matrix products (any GPU backend). Both return the same frame-major layout.
+// NeMo-compatible log-mel extraction. With a GPU backend, fe_backend=gpu (the default) runs a
+// cached ggml graph there; its gpu_fft option picks DFT matrix products (the default, any GPU
+// backend) or an FP32 radix-2 or Bluestein FFT (CUDA builds with the patched ggml). Without a GPU
+// backend, or with fe_backend=cpu, the CPU frontend uses a radix-2 FFT in FP32 or FP64. Both
+// return the same frame-major layout.
 #pragma once
 
 #include <cstdint>

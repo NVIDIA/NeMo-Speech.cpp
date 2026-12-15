@@ -107,8 +107,8 @@ One thread owns the model. Each iteration:
    worker, so draining output (MagpieTTS's codec) never blocks the batch.
 
 With asynchronous prefill, step 2 starts a prefill only when none is running, and
-then with every waiting request once `prefill_batch_min` of them wait or a
-decode row would stay empty. Finished prefills are collected at the start of
+then with up to `max_prefills_per_iter` waiting requests once
+`prefill_batch_min` of them wait or a decode row would stay empty. Finished prefills are collected at the start of
 each iteration; when nothing can decode, the scheduler waits for the running
 one. A request cancelled during its prefill leaves once the prefill finished.
 
