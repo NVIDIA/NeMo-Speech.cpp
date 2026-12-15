@@ -113,6 +113,11 @@ class MagpieTtsRuntime::Impl {
    public:
     explicit Impl(MagpieRuntimeConfig config) : config_(std::move(config)) {
         validate_config(config_);
+        const unsigned hardware_threads = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned requested_threads = static_cast<unsigned>(config_.threads);
+        config_.threads = static_cast<int>(
+            requested_threads == 0 ? hardware_threads
+                                   : std::min(requested_threads, hardware_threads));
         nemo_speech::common::ensure_ggml_logging(config_.verbose);
         ggml_time_init();
 
@@ -134,7 +139,7 @@ class MagpieTtsRuntime::Impl {
             MagpieBatchConfig batch;
             batch.max_slots = config_.max_batch_size;
             batch.use_cfg = config_.use_cfg;
-            batch.threads = config_.threads > 0 ? config_.threads : 8;
+            batch.threads = config_.threads;
             std::string error;
             batch_ = stream_->createBatchEngine(batch, &error);
             if (!batch_) {
@@ -193,13 +198,7 @@ class MagpieTtsRuntime::Impl {
         params.warmup_tokens = tokens;
         params.warmup_token_chunks = token_chunks;
         params.speaker = options.speaker >= 0 ? options.speaker : config_.speaker;
-        if (config_.threads > 0) {
-            params.threads = config_.threads;
-        } else {
-            // More busy-waiting CPU workers than hardware threads slows the graphs down.
-            const unsigned hw = std::thread::hardware_concurrency();
-            params.threads = hw > 0 ? std::min(8, static_cast<int>(hw)) : 8;
-        }
+        params.threads = config_.threads;
         params.codec_threads = config_.codec_threads > 0 ? config_.codec_threads : params.threads;
         params.seed = options.seed >= 0 ? options.seed : config_.seed;
         params.steps = options.steps > 0 ? options.steps : config_.steps;
