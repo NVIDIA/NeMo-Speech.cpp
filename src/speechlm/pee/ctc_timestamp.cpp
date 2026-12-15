@@ -904,7 +904,7 @@ CtcTimestampModel::word_timestamps(
                     "the speaker tags and the audio's speaker turns disagree about the order of "
                     "speech, so the word times are not usable",
                     true);
-                d.unaligned_words = static_cast<int>(result.words.size());
+                d.unaligned_words = static_cast<int>(p.targets.words.size());
                 continue;
             }
             d.alignment_status = status;

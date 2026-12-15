@@ -1121,8 +1121,78 @@ refine_word_timestamps(
     return stats;
 }
 
+namespace {
+
+RefinementStats
+refine_word_timestamps_per_word(
+    std::vector<WordRow>& words, const std::vector<Segment>& diarization, double ctc_step,
+    int max_frames) {
+    if (max_frames < 1)
+        throw std::invalid_argument("max_frames must be a positive integer");
+    if (!std::isfinite(ctc_step) || ctc_step <= 0)
+        throw std::invalid_argument("ctc_frame_seconds must be positive and finite");
+    RefinementStats stats;
+    const double limit = max_frames * std::min(ctc_step, 0.08);
+    stats.max_seconds = limit;
+    std::map<int, std::vector<std::pair<double, double>>> segments;
+    for (const auto& segment : diarization)
+        if (segment.end > segment.start)
+            segments[segment.speaker].emplace_back(segment.start, segment.end);
+    for (auto& [speaker, intervals] : segments) std::sort(intervals.begin(), intervals.end());
+
+    const size_t n = words.size();
+    std::vector<int> member(n, -1);
+    for (size_t k = 0; k < n; ++k) {
+        const int column = words[k].column;
+        const auto found = segments.find(column);
+        if (column < 0 || found == segments.end())
+            continue;
+        const auto& intervals = found->second;
+        const double start = words[k].start;
+        const int index = static_cast<int>(
+                              std::upper_bound(
+                                  intervals.begin(), intervals.end(), start,
+                                  [](double v, const auto& iv) { return v < iv.first; }) -
+                              intervals.begin()) -
+                          1;
+        member[k] = index >= 0 && start < intervals[index].second ? index : -1;
+    }
+
+    std::map<std::pair<int, int>, bool> seen;
+    for (size_t k = 0; k < n; ++k) {
+        auto& word = words[k];
+        if (member[k] < 0) {
+            ++stats.unmatched_words;
+        } else {
+            const auto key = std::make_pair(word.column, member[k]);
+            if (!seen[key]) {
+                const double onset = segments[word.column][member[k]].first;
+                if (0 < word.start - onset && word.start - onset <= limit) {
+                    word.start = onset;
+                    ++stats.onsets_moved;
+                }
+                seen[key] = true;
+            }
+        }
+    }
+
+    for (size_t k = 0; k < n; ++k) {
+        auto& word = words[k];
+        double stop;
+        if (member[k] < 0)
+            stop = k + 1 < n ? std::max(word.end, words[k + 1].start) : word.end;
+        else if (k + 1 < n && words[k + 1].column == word.column && member[k + 1] == member[k])
+            stop = words[k + 1].start;
+        else
+            stop = segments[word.column][member[k]].second;
+        word.end = std::max(word.start, std::min(stop, word.start + limit));
+    }
+    stats.words = static_cast<int>(n);
+    return stats;
+}
+
 AlignmentResult
-align_record(
+align_record_unrefined(
     const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
     const int frames = inputs.frames, C = static_cast<int>(targets.columns.size());
     if (frames < 1 || C < 1 || !inputs.log_probs || !(inputs.duration > 0.0))
@@ -1156,9 +1226,10 @@ align_record(
         result.mapping.emplace_back(stream.tag, column);
         positions.clear();
         for (int t = 0; t < frames; ++t) {
-            const float activity = !inputs.speaker_probs ? 1.0f
-                                   : column < 0          ? 0.0f
-                                                : speaker[static_cast<size_t>(t) * S + column];
+            const float activity =
+                !inputs.speaker_probs
+                    ? 1.0f
+                    : column < 0 ? 0.0f : speaker[static_cast<size_t>(t) * S + column];
             if (activity >= 0.01f)
                 positions.push_back(t);
             prior[t] =
@@ -1211,6 +1282,15 @@ align_record(
     result.diarization = diarization_segments(
         inputs.activity10, inputs.label_frames, inputs.label_speakers, inputs.label_seconds,
         inputs.duration, inputs.time_offset);
+    return result;
+}
+
+}  // namespace
+
+AlignmentResult
+align_record(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
+    auto result = align_record_unrefined(targets, inputs, config);
     result.refinement = refine_word_timestamps(
         result.words, result.mapping, result.diarization, result.ctc_step, config.max_word_frames);
     return result;
@@ -1260,7 +1340,7 @@ align_record_global(
     }
     merged.streams.push_back(std::move(all));
 
-    auto result = align_record(merged, no_spk, config);
+    auto result = align_record_unrefined(merged, no_spk, config);
     result.mapping.clear();
     for (const auto& stream : targets.streams) result.mapping.emplace_back(stream.tag, -1);
 
@@ -1299,6 +1379,8 @@ align_record_global(
             }
         }
     }
+    result.refinement = refine_word_timestamps_per_word(
+        result.words, result.diarization, result.ctc_step, config.max_word_frames);
     return result;
 }
 
@@ -1312,10 +1394,12 @@ align_transcript(
     if (!targets.has_speaker_tags || targets.streams.size() <= 1)
         return align_record_global(targets, inputs, config);
     auto result = align_record(targets, inputs, config);
-    if (transcript_order_holds(result.words))
+    if (result.failed_streams.empty() && !result.words.empty() &&
+        transcript_order_holds(result.words))
         return result;
-    // Per-speaker column restriction violated transcript order (e.g. >4 speakers reusing tags).
-    // Recover monotonic, globally accurate word boundaries via transcript-ordered CTC alignment.
+    // Per-speaker column restriction failed a stream or violated transcript order (e.g. >4
+    // speakers reusing tags). Recover monotonic, globally accurate word boundaries via
+    // transcript-ordered CTC alignment.
     auto global = align_record_global(targets, inputs, config);
     if (global.failed_streams.empty() && transcript_order_holds(global.words) &&
         global.words.size() == targets.words.size())
