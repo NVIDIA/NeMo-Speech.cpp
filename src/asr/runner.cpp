@@ -1740,6 +1740,10 @@ MultiTalkerStreamRunner::step() {
             break;
     }
     update.new_token_ids = last_step_new_tokens_;
+    for (auto& slot : slots_) {
+        if (slot.allocated && slot.head)
+            update.late_punctuation += slot.head->take_late_punctuation();
+    }
     if (!update.is_final)
         poll_endpoint(update);
     if (!update.is_final)
@@ -1768,8 +1772,20 @@ MultiTalkerStreamRunner::finalize() {
     if (diar_)
         diar_->finish();
 
+    if (vad_) {
+        const size_t audio_end = audio_base_ + audio_buf_.size();
+        if (audio_end > audio_fed_to_vad_) {
+            vad_->observe_audio(
+                audio_buf_.data() + (audio_fed_to_vad_ - audio_base_),
+                audio_end - audio_fed_to_vad_);
+            audio_fed_to_vad_ = audio_end;
+        }
+        vad_->flush_timeline();
+    }
+
     auto drained = step();
     update.new_token_ids = std::move(drained.new_token_ids);
+    update.late_punctuation = std::move(drained.late_punctuation);
 
     const int n_mels = model_->fe_config().n_mels;
     const int sub = enc_cfg_.subsampling_factor;
@@ -1795,6 +1811,10 @@ MultiTalkerStreamRunner::finalize() {
             slot.head->finalize();
     }
     fill_merged_output(update, /*is_final=*/true);
+    for (auto& slot : slots_) {
+        if (slot.allocated && slot.head)
+            update.late_punctuation += slot.head->take_late_punctuation(/*end_of_stream=*/true);
+    }
     update.audio_processed_sec = static_cast<float>(audio_base_ + audio_buf_.size()) /
                                  static_cast<float>(model_->fe_config().sample_rate);
     bound_update_words(update, real_frame_limit());
@@ -1862,6 +1882,13 @@ MultiTalkerStreamRunner::trim_buffers() {
     if (keep_from > audio_base_) {
         audio_buf_.erase(audio_buf_.begin(), audio_buf_.begin() + (keep_from - audio_base_));
         audio_base_ = keep_from;
+    }
+    if (vad_) {
+        const int64_t margin = std::max<int64_t>(256, masker_ ? 2 * masker_->max_scan() : 0);
+        const int64_t decoded_mel = enc_cfg_.cache_decoded_mel_frames(total_frames_emitted_);
+        const int64_t g = decoded_mel - margin;
+        if (g > 0)
+            vad_->discard_timeline_before(g);
     }
 }
 

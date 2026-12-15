@@ -30,7 +30,7 @@ column lists the short flag where one exists - the dotted form
 | `asr.streaming.chunk_size` | `--chunk-sec` | `0.16` | CTC buffered window (s) |
 | `asr.streaming.ctc_left_padding` | `--left-pad-sec` | `1.92` | CTC left context (s) |
 | `asr.streaming.ctc_right_padding` | `--right-pad-sec` | `1.92` | CTC right context (s) |
-| `asr.streaming.rnnt_right_context` | - | `-2` (`1`, or `13` for multitalker) | cache-aware R; `-2` = model default (`1` standard, `13` multitalker), `-1` = model max |
+| `asr.streaming.rnnt_right_context` | - | `-2` (`1`, or `13` for multitalker) | cache-aware R; `-2` = automatic selection (`1` standard, `13` multitalker), `-1` = serialized model default |
 | `asr.batching.enabled` | - | surface-dependent | batch compatible neural work; see below |
 | `asr.batching.max_batch_size` | - | `1024` | maximum items combined in one neural batch |
 | `asr.batching.max_queue_delay_us` | - | `5000` | bounded wait for compatible work (µs) |

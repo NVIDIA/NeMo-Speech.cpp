@@ -121,6 +121,19 @@ class CacheAwareEncoder {
     std::mutex slots_mu_;
     std::vector<bool> slots_used_;
     std::vector<bool> slots_need_reset_;
+    struct PackedBatchItem {
+        int slot = -1;
+        int ring_head = 0;
+        bool reset = false;
+        const float* mel = nullptr;
+        const float* mask = nullptr;
+        const float* tail = nullptr;
+        const float* spk_targets = nullptr;
+    };
+    void run_packed_batch(
+        const std::vector<PackedBatchItem>& items, int n_mel_frames, int attn_mask_len,
+        int tail_input_dim, bool has_spk_targets, bool device_only, const char* nvtx_name,
+        std::vector<float>& packed_out, ggml_runtime::DeviceTensor* device_output);
     void release_slot(int slot);
     void zero_slot(int slot);
     void zero_slots(std::vector<int> slots);

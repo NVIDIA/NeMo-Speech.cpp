@@ -737,24 +737,32 @@ test_runner_masking_silence_and_overlap(const std::string& model_path) {
     // 4. Reject duplicate cache state slots in encode_cache_aware_batch.
     {
         auto st = rnnt->make_cache_state();
-        const int n_mel = rnnt->encoder_config().cache_first_chunk_mel_frames();
-        const int T_enc = rnnt->encoder_config().cache_chunk_frames;
-        std::vector<float> mel(static_cast<size_t>(n_mel) * 80, 0.1f);
-        std::vector<float> mask(
-            static_cast<size_t>(rnnt->encoder_config().cache_left_ctx + T_enc), 0.0f);
+        const auto enc_cfg = make_cache_aware_config(rnnt->encoder_config(), /*right_ctx=*/1);
+        const int n_mel = enc_cfg.cache_first_chunk_mel_frames();
+        const int T_enc = enc_cfg.cache_chunk_frames;
+        std::vector<float> mel(
+            static_cast<size_t>(rnnt->fe_config().n_mels) * static_cast<size_t>(n_mel), 0.1f);
+        std::vector<float> mask(static_cast<size_t>(enc_cfg.cache_left_ctx + T_enc), 0.0f);
         std::vector<float> targets(static_cast<size_t>(2) * T_enc, 0.0f);
-        CacheAwareEncoder::BatchItem item{&st, mel.data(), mask.data(), nullptr, targets.data()};
+        CacheAwareEncoder::BatchItem item{&st, mel.data(), mask.data(), targets.data(), nullptr};
         std::vector<std::vector<float>> outs;
         int out_T = 0;
+        // Valid single-item control: proves the item layout itself is accepted.
+        rnnt->encode_cache_aware_batch(
+            {item}, n_mel, static_cast<int>(mask.size()), outs, out_T, -1);
+        if (outs.size() != 1 || out_T != T_enc)
+            return fail("single-item encode_cache_aware_batch control failed");
         bool threw = false;
+        std::string err_msg;
         try {
             rnnt->encode_cache_aware_batch(
                 {item, item}, n_mel, static_cast<int>(mask.size()), outs, out_T, -1);
         }
-        catch (const std::invalid_argument&) {
+        catch (const std::invalid_argument& e) {
             threw = true;
+            err_msg = e.what();
         }
-        if (!threw)
+        if (!threw || err_msg.find("duplicate") == std::string::npos)
             return fail("encode_cache_aware_batch must reject duplicate cache state slots");
     }
 
