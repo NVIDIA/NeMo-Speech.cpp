@@ -44,14 +44,20 @@ def similarity(actual: str, expected: str) -> float:
     return difflib.SequenceMatcher(None, normalize(actual), normalize(expected)).ratio()
 
 
-def run(binary: str, *args: str) -> str:
+def run(binary: str, *args: str, allowed_codes: tuple = (0,)) -> str:
     command = [binary, *args]
     print("+", " ".join(command), flush=True)
     result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
     sys.stderr.write(result.stderr)
-    if result.returncode != 0:
+    if result.returncode not in allowed_codes:
         raise SystemExit(f"command failed with exit code {result.returncode}")
     return result.stdout
+
+
+def build_features(binary: str) -> dict:
+    # doctor exits 1 when the build has a GPU backend but finds no usable device (the Windows
+    # Vulkan runner); its JSON still lists the build's features.
+    return json.loads(run(binary, "doctor", "--json", allowed_codes=(0, 1)))["features"]
 
 
 def check(condition: bool, message: str) -> None:
@@ -156,7 +162,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="nemo-speech-smoke-") as temporary:
         work = pathlib.Path(temporary)
 
-        features = json.loads(run(args.binary, "doctor", "--json"))["features"]
+        features = build_features(args.binary)
         if args.itn_model_dir or args.tn_model_dir:
             check(
                 features.get("text_normalization") is True,
