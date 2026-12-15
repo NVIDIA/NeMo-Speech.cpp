@@ -252,7 +252,7 @@ index 0000000000000000000000000000000000000000..91582940ea3cb5e9e0ddf70a8b73d096
 +        const ggml_tensor * residual, ggml_tensor * r_out, const ggml_tensor * gamma, const ggml_tensor * beta,
 +        float eps, ggml_tensor * ln_out);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fd9e5cba3cece3025f20ec0746fb15d432544fbe..9df5e29dfec2ec7f051c61aff49e87fcf3135856 100644
+index 8dca1508225b10781123994bb0514bca51319f61..a16397198136cb30f88e7d9a19c8836adde44aef 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -49,6 +49,7 @@
@@ -283,7 +283,7 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..9df5e29dfec2ec7f051c61aff49e87fc
      } else if (compute_type == GGML_TYPE_BF16) {
          prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
      }
-@@ -3564,16 +3569,16 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+@@ -3578,16 +3583,16 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
  
          const ggml_tensor * gamma =
              mul->src[0] == norm ? mul->src[1] : (mul->src[1] == norm ? mul->src[0] : nullptr);
@@ -304,7 +304,7 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..9df5e29dfec2ec7f051c61aff49e87fc
                  return false;
              }
          }
-@@ -4683,6 +4688,134 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4697,6 +4702,134 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          return fused_node_count - 1;
      }
  
@@ -439,7 +439,7 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..9df5e29dfec2ec7f051c61aff49e87fc
      // A 16-bit projection immediately following SiLU would otherwise launch an
      // F32 SiLU kernel and then a separate input conversion.
      if (ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_CPY })) {
-@@ -4850,9 +4983,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4864,9 +4997,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          ggml_tensor * add  = cgraph->nodes[i + 2];
          ggml_tensor * cast = cgraph->nodes[i + 3];
          const ggml_tensor * gamma =
@@ -451,7 +451,7 @@ index fd9e5cba3cece3025f20ec0746fb15d432544fbe..9df5e29dfec2ec7f051c61aff49e87fc
          const bool cast_supported =
              cast->type == GGML_TYPE_F16 ||
              (cast->type == GGML_TYPE_BF16 && native_bf16);
-@@ -4860,9 +4993,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4874,9 +5007,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
              cast_supported && cast->src[0] == add && norm->src[0]->type == GGML_TYPE_F32 &&
              norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
              add->type == GGML_TYPE_F32 &&

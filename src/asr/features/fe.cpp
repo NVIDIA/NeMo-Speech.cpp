@@ -179,7 +179,7 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
 
 // GPU graph: framed, windowed power spectrum → mel projection → log. The spectrum comes from
 // ggml_stft_power (radix-2 or Bluestein FFT, FP32 throughout, with an FP32 mel projection) or from
-// DFT matrix products (ggml matmuls at the backend's default precision; TF32 on CUDA).
+// DFT matrix products (ggml matmuls in strict FP32, GGML_PREC_F32).
 class FeModule : public ggml_runtime::Module {
    public:
     FeModule(
@@ -324,8 +324,14 @@ class FeModule : public ggml_runtime::Module {
             ggml_tensor* windowed = ggml_mul(g, frames, window_2d);
             ggml_tensor* re_spec = ggml_mul_mat(g, dft_re.tensor, windowed);
             ggml_tensor* im_spec = ggml_mul_mat(g, dft_im.tensor, windowed);
+            // Keep the STFT DFT and mel-filterbank projections in strict IEEE FP32:
+            // cuBLAS's default TF32 math mode truncates inputs to 10-bit mantissas,
+            // which log(mel + eps) turns into ~1e-3 error and diverges across B=1/B=4.
+            ggml_prec_set_acc(re_spec, GGML_PREC_F32);
+            ggml_prec_set_acc(im_spec, GGML_PREC_F32);
             ggml_tensor* power = ggml_add(g, ggml_sqr(g, re_spec), ggml_sqr(g, im_spec));
             mel = ggml_mul_mat(g, mel_basis.tensor, power);
+            ggml_prec_set_acc(mel, GGML_PREC_F32);
         }
         ggml_tensor* mel_eps = ggml_scale_bias(g, mel, 1.0f, cfg_.log_zero_guard);
         ggml_tensor* log_mel = ggml_log(g, mel_eps);

@@ -242,7 +242,7 @@ index 835570f481087c16c03b0fe3572330f8456be266..8a9f36fec3d79cb37e3bb9baaab0fa51
          w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
          mm->ne[0] % 2 == 0 && ggml_is_contiguous(mm) && mm->op_params[0] != GGML_PREC_F32 &&
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e91377232d4b442995353a2a2cba45edd69aaef6..d6510d21581e498f01cd4443d46918926479532f 100644
+index a1892156f0178fc81b6ad9b05d41bdb7724be567..843e046fc9be6a68f53cd2b9015df9a71ed8ebf6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -458,7 +458,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
@@ -318,7 +318,7 @@ index e91377232d4b442995353a2a2cba45edd69aaef6..d6510d21581e498f01cd4443d4691892
  #if defined(GGML_USE_HIP)
              mappings.push_back({start_ptr, reserve_size});
  #endif
-@@ -4746,7 +4767,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4760,7 +4781,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
              ggml_tensor * cast = cgraph->nodes[i + 3];
              if (ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == bias_add &&
                  silu->type == GGML_TYPE_F32 && cast->src[0] == silu && cast->type == GGML_TYPE_F16 &&
@@ -327,7 +327,7 @@ index e91377232d4b442995353a2a2cba45edd69aaef6..d6510d21581e498f01cd4443d4691892
                  ggml_cuda_op_gemm_bias_silu_f16(*cuda_ctx, node, bias_add, cast);
                  return 3;
              }
-@@ -4754,7 +4775,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4768,7 +4789,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          auto residual_of = [&](const ggml_tensor * add, const ggml_tensor * operand) -> const ggml_tensor * {
              const ggml_tensor * r = add->src[0] == operand ? add->src[1] : add->src[1] == operand ? add->src[0] : nullptr;
              return r && add->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) &&
@@ -338,7 +338,7 @@ index e91377232d4b442995353a2a2cba45edd69aaef6..d6510d21581e498f01cd4443d4691892
                         ? r : nullptr;
          };
          // A residual add (node j) followed by the next LayerNorm (NORM, MUL gamma, ADD beta, and an
-@@ -4831,7 +4854,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4845,7 +4868,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
                  return 2;
              }
          }
@@ -348,7 +348,7 @@ index e91377232d4b442995353a2a2cba45edd69aaef6..d6510d21581e498f01cd4443d4691892
              ggml_cuda_op_gemm_bias_residual(*cuda_ctx, node, bias_add, 1.0f, nullptr, bias_add);
              return 1;
          }
-@@ -6564,15 +6588,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6578,15 +6602,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_FLASH_ATTN_EXT:
              return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
          case GGML_OP_FUSED_ATTN:
