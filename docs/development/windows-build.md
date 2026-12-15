@@ -138,7 +138,7 @@ native binary and a smoke test that runs on Arm64:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\windows\build.ps1 -Backend cpu -Profile server `
-    -CMakeArgs '-DGGML_NATIVE=OFF'
+    -Architecture arm64 -CMakeArgs '-DGGML_NATIVE=OFF'
 powershell -ExecutionPolicy Bypass -File scripts\windows\package-release.ps1 `
     -BuildDir build-cpu-server-arm64 -Backend cpu -Architecture arm64
 ```
