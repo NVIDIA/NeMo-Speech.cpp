@@ -277,17 +277,59 @@ Text-to-speech (OpenAI-compatible JSON subset).
 | `language` | string | model default | language code |
 | `speed` | number | `1.0` | only `1.0` is accepted; other values return 400 |
 | `sample_rate` | int | model default | output sample rate, from 8000 Hz through the model rate (22050 Hz for the supported NanoCodec model) |
-| `response_format` | string | `wav` | `wav` or `pcm` |
+| `response_format` | string | `wav` (buffered), `pcm` (streamed) | `wav` or `pcm`; streaming requires `pcm` |
+| `stream` | bool | `false` | extension: stream raw PCM over HTTP/1.1 chunked transfer |
 
 Response: mono signed PCM16, either in a WAV container or raw little-endian
-bytes with the matching content type. The complete audio is buffered before the
-HTTP response; streaming synthesis is not part of this compatibility subset.
+bytes with the matching content type. By default the complete audio is buffered
+before the HTTP response. With `stream: true`, native PCM callbacks are sent
+as chunked `audio/pcm` instead; no final audio length is known up front.
+The response contains `X-Sample-Rate`, `X-Audio-Format: pcm_s16le`,
+`X-Audio-Channels: 1`, `Cache-Control: no-store` and `X-Accel-Buffering: no`.
+Request validation happens before the streaming response. If inference fails or
+is preempted after headers, the transfer terminates without a successful final
+chunk; clients must treat incomplete transfers as failures. A disconnected
+client cancels generation when the PCM callback detects the failed transport.
+HTTP chunk and TCP receive boundaries need not match.
+
+```bash
+curl --no-buffer --fail -H 'Content-Type: application/json' \
+    -d '{"input":"Hello world","voice":"John","language":"en-US","sample_rate":16000,"stream":true,"response_format":"pcm"}' \
+    http://127.0.0.1:8080/v1/audio/speech -o speech.pcm
+```
 
 Local voice names are case-insensitive and are listed in the `voices` field of
 the speech entry returned by `GET /v1/models`. `<model-id>.<voice>` is also
 accepted. `default` and supported OpenAI voice aliases such as `alloy` select
 the server's configured default local speaker; they do not provide the
 corresponding hosted OpenAI voices. An unrecognized local name returns 400.
+
+## WebSocket /v1/audio/speech/realtime
+
+Dedicated TTS extension, separate from the ASR and VoiceChat WebSockets.
+Connect using `ws://host:8080/v1/audio/speech/realtime` (or `wss` with TLS).
+The existing API-key header or query parameter applies. The server sends
+`{"type":"session.created"}` after connection. Send a JSON text message:
+
+```json
+{"type":"speech.create","input":"Hello world","voice":"John","language":"en-US","sample_rate":16000}
+```
+
+Fields follow the HTTP TTS request; `response_format`, if present, must be `pcm`.
+The response sequence is:
+
+1. `{"type":"speech.started","request_id":"1","sample_rate":16000,"channels":1,"format":"pcm_s16le"}`
+2. Zero or more binary frames containing mono signed PCM16 little-endian audio.
+3. `{"type":"speech.completed","request_id":"1","samples":12345}` (sample count is an example).
+
+Errors arrive as JSON `error` events; a preempted request may end with
+`speech.cancelled`. Send the next request only after the terminal event. Models
+are reused across requests and the upstream runtime still serializes inference.
+This minimal implementation does not read new commands during synthesis:
+disconnect the transport to interrupt delivery (detected on a subsequent
+PCM write; a graceful WebSocket close frame alone is not processed until the
+utterance ends). In-band `speech.cancel` and multiplexed requests are not supported.
+The endpoint is not an implementation of the OpenAI Realtime API.
 
 ## POST /v1/translations
 
