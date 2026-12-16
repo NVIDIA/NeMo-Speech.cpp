@@ -1485,6 +1485,74 @@ test_tdt_confidence_and_silence() {
         "tdt conf: all-blank silence yields 0.0 confidence");
 }
 
+void
+test_rnnt_and_tdt_confidence_contract() {
+    auto softmax_prob = [](const std::vector<float>& logits, int idx) {
+        float m = *std::max_element(logits.begin(), logits.end());
+        double sum = 0.0;
+        for (float v : logits) sum += std::exp(static_cast<double>(v - m));
+        return static_cast<float>(std::exp(static_cast<double>(logits[static_cast<size_t>(idx)] - m)) / sum);
+    };
+
+    // RNNT: empty decode is exactly 0.0f; non-empty decode is in (0, 1] and equals mean softmax.
+    {
+        MockRnntEngine eng;
+        RnntGreedyDecoder dec(&eng);
+        check(dec.confidence() == 0.0f, "rnnt conf contract: fresh empty decode is exact 0.0");
+
+        const int V = eng.rnnt_config().vocab_size;
+        const int blank = eng.rnnt_config().blank_id;
+        std::vector<float> l0(static_cast<size_t>(V), 0.0f);
+        l0[0] = 2.0f;
+        std::vector<float> l1(static_cast<size_t>(V), 0.0f);
+        l1[1] = 4.0f;
+        std::vector<float> lb(static_cast<size_t>(V), 0.0f);
+        lb[static_cast<size_t>(blank)] = 5.0f;
+        eng.logit_rounds = {{l0}, {l1}, {lb}};
+
+        std::vector<float> enc(eng.rnnt_config().joint_dim, 0.0f);
+        auto ids = dec.step(enc.data(), eng.rnnt_config().joint_dim, 1, 0);
+        dec.finalize();
+        const float expected = 0.5f * (softmax_prob(l0, 0) + softmax_prob(l1, 1));
+        const float got = dec.confidence();
+        check(
+            ids == std::vector<int>({0, 1}) && got > 0.0f && got <= 1.0f && near(got, expected, 1e-5f),
+            "rnnt conf contract: non-empty decode confidence in (0, 1] matches mean softmax");
+
+        dec.reset_utterance();
+        check(dec.confidence() == 0.0f, "rnnt conf contract: empty after reset_utterance is exact 0.0");
+    }
+
+    // TDT: empty decode is exactly 0.0f; non-empty decode is in (0, 1] and equals mean token softmax.
+    {
+        MockTdtEngine eng;
+        TdtGreedyDecoder dec(&eng);
+        check(dec.confidence() == 0.0f, "tdt conf contract: fresh empty decode is exact 0.0");
+
+        const RnntConfig cfg = eng.rnnt_config();
+        const int V = cfg.vocab_size;
+        const int D = static_cast<int>(cfg.durations.size());
+        std::vector<float> tok0(static_cast<size_t>(V), 0.0f);
+        tok0[0] = 3.0f;
+        std::vector<float> full0 = tok0;
+        full0.insert(full0.end(), static_cast<size_t>(D), 0.0f);
+        full0[static_cast<size_t>(V + 1)] = 10.0f;  // duration = 1
+        eng.logit_rounds = {full0};
+
+        std::vector<float> enc(cfg.joint_dim, 0.0f);
+        auto ids = dec.step(enc.data(), cfg.joint_dim, 1, 0);
+        dec.finalize();
+        const float expected = softmax_prob(tok0, 0);
+        const float got = dec.confidence();
+        check(
+            ids == std::vector<int>({0}) && got > 0.0f && got <= 1.0f && near(got, expected, 1e-5f),
+            "tdt conf contract: non-empty decode confidence in (0, 1] matches token softmax");
+
+        dec.reset_utterance();
+        check(dec.confidence() == 0.0f, "tdt conf contract: empty after reset_utterance is exact 0.0");
+    }
+}
+
 }  // namespace
 
 int
@@ -1521,6 +1589,7 @@ main() {
 #endif
     test_rnnt_confidence_and_silence();
     test_tdt_confidence_and_silence();
+    test_rnnt_and_tdt_confidence_contract();
     std::fprintf(stdout, g_fail ? "FAILED (%d)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

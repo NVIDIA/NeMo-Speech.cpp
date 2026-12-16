@@ -69,7 +69,10 @@ punctuation-aware cue grouping as the file CLI.
 Word timestamps cover every language. As in NeMo's aligner, a Chinese or Japanese transcript is timed per
 character: each letter or digit is one entry of `words` (punctuation is not). A Thai transcript is timed per
 character too, each with its combining marks (NeMo uses a dictionary word segmenter there). SRT, WebVTT and the
-transcript keep the text as written. `confidence` is 0 for SALM models.
+transcript keep the text as written. `words[].confidence` is the minimum
+constituent subword softmax probability for greedy CTC, RNNT, and TDT models
+(computed from the unboosted distribution when RNNT word boosting is active),
+`1.0` for beam-decoded CTC, and `0` for SALM models.
 
 ## POST /v1/chat/completions
 
