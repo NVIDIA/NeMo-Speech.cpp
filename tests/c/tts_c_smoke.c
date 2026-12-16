@@ -114,6 +114,10 @@ create_synth(const char* magpie, const char* codec, const char* tokenizer_dir) {
 int
 main(int argc, char** argv) {
     printf("nemo_speech_tts_version: %s\n", nemo_speech_tts_version());
+    if (nemo_speech_tts_runtime_config_default().threads != 8) {
+        fprintf(stderr, "TTS runtime should default to an 8-thread limit\n");
+        return 1;
+    }
     if (argc == 1) {
         printf("[link/header OK] pass --text or --tokens to run synthesis\n");
         return 0;

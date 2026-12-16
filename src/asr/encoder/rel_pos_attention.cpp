@@ -10,6 +10,9 @@
 
 #include <ggml-backend.h>
 #include <ggml.h>
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+#include <ggml-cuda.h>
+#endif
 
 #include <cmath>
 #include <stdexcept>
@@ -178,8 +181,9 @@ RelPositionMultiHeadAttention::build_graph_masked(
         session->model_tensor_container->get_tensor_by_name(qkv_weight_name);
     ggml_tensor* qkv_input = input_tensor.tensor;
     if (session->params.use_gpu && qkv_input->type == GGML_TYPE_F32 &&
-        qkv_weight.tensor->type == GGML_TYPE_BF16) {
-        qkv_input = ggml_cast(bf_ctx.ctx, qkv_input, GGML_TYPE_BF16);
+        (qkv_weight.tensor->type == GGML_TYPE_BF16 ||
+         (f16_inputs && qkv_weight.tensor->type == GGML_TYPE_F16))) {
+        qkv_input = ggml_cast(bf_ctx.ctx, qkv_input, qkv_weight.tensor->type);
     }
     const int64_t qlen = input_tensor.tensor->ne[1];
     const int64_t batch = input_tensor.tensor->ne[2];
@@ -231,20 +235,15 @@ RelPositionMultiHeadAttention::build_graph_masked(
     // the shared merge-heads reshape below.
     ggml_tensor* attn = nullptr;
     bool attn_heads_merged = false;
+#if defined(NEMO_SPEECH_GGML_PATCHED)
 #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
-    // The fused CUDA op accepts both the streaming per-key mask and the
-    // offline per-(key,query) band mask. This entire branch is compiled ONLY
-    // with a patched ggml: ggml_fused_relpos_attn is a patch-only symbol, so a
-    // stock-ggml build (NEMO_SPEECH_GGML_PATCHED=OFF) must not reference it
-    // — it takes the unfused path unconditionally.
-    //
-    // Runtime gate too, not just compile-time: the op is CUDA-only (the CPU
-    // backend reports it unsupported), so a CPU-only session (use_gpu=false ->
-    // no GPU backend in the scheduler) must build the unfused graph or
-    // ggml_backend_sched_split_graph aborts with no backend able to take the
-    // node. use_gpu=true guarantees the GPU backend exists (BackendManager
-    // throws otherwise), and the scheduler places the op there.
-    const bool use_fused = session->params.use_gpu;
+    const bool cuda_attention = session->params.use_gpu && session->gpu_backend_handle() &&
+                                ggml_backend_is_cuda(session->gpu_backend_handle()) &&
+                                (d_k & (d_k - 1)) == 0;
+#else
+    const bool cuda_attention = false;
+#endif
+    const bool use_fused = cuda_attention || (!session->params.use_gpu && fused_cpu);
     if (use_fused) {
         // Canonical contiguous [d_k, len, n_head, batch] operands. Bias add and
         // rel-shift happen inside the kernel, so q_can is passed pre-bias.
@@ -255,13 +254,20 @@ RelPositionMultiHeadAttention::build_graph_masked(
         // kernel consumes arbitrary q_sq/q_sh/q_sb strides, so staging a
         // contiguous F32 copy here only adds a full activation round trip.
         auto q_can = ggml_permute(bf_ctx.ctx, q_multi_head, 0, 2, 1, 3);
-        auto k_can = ggml_cast(bf_ctx.ctx, k_multi_head, GGML_TYPE_F16);
-        auto v_can =
-            ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, v_reshaped, 0, 2, 1, 3), GGML_TYPE_F16);
-        auto p_can = ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, p, 0, 2, 1, 3), GGML_TYPE_F16);
+        const ggml_type kv_type = f32_kv ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        // Keep K, V and P in the same type so both CUDA attention paths and the CPU can read them.
+        const bool tc = tensor_cores && kv_type == GGML_TYPE_F16 && cuda_attention &&
+                        q_can->ne[1] > 1 && k_multi_head->ne[1] == q_can->ne[1];
+        auto v_view = ggml_permute(bf_ctx.ctx, v_reshaped, 0, 2, 1, 3);
+        auto k_can = ggml_cast(bf_ctx.ctx, k_multi_head, kv_type);
+        auto v_can = ggml_cast(bf_ctx.ctx, v_view, kv_type);
+        auto p_can = ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, p, 0, 2, 1, 3), kv_type);
         auto out = ggml_fused_relpos_attn(
             bf_ctx.ctx, q_can, k_can, v_can, p_can, pos_bias_u_tensor.tensor,
             pos_bias_v_tensor.tensor, attn_mask, scale_factor, /*merge_heads=*/true);
+        if (tc) {
+            ggml_fused_attn_set_tensor_cores(out, true);
+        }
         attn = ggml_permute(bf_ctx.ctx, out, 0, 2, 1, 3);  // [d_k, n_head, q, batch]
         attn_heads_merged = true;
     }

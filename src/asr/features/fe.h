@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// NeMo-compatible log-mel extraction. GPU execution uses a cached ggml graph;
-// CPU execution uses a radix-2 FFT. Both return the same frame-major layout.
+// NeMo-compatible log-mel extraction. With a GPU backend, fe_backend=gpu (the default) runs a
+// cached ggml graph there; its gpu_fft option picks DFT matrix products (the default, any GPU
+// backend) or an FP32 radix-2 or Bluestein FFT (CUDA builds with the patched ggml). Without a GPU
+// backend, or with fe_backend=cpu, the CPU frontend uses a radix-2 FFT in FP32 or FP64. Both
+// return the same frame-major layout.
 #pragma once
 
 #include <cstdint>
@@ -56,6 +59,15 @@ struct MelSpecConfig {
     // audio boundary. Cache-aware ASR models with normalize="NA" need this
     // explicitly because the normalization path does not otherwise mask it.
     bool mask_invalid_frames = false;
+    // Count that final centered frame as valid (NeMo's FilterbankFeatures.get_seq_len:
+    // floor((samples + 2 * (n_fft / 2) - n_fft) / hop) + 1): it is then normalized and kept, as
+    // for Canary. false keeps floor(samples / hop) valid frames.
+    bool count_final_frame = false;
+    // Pad the centered STFT by reflection (torch.stft's default pad_mode, which NeMo 2.x uses)
+    // instead of with zeros. Full-utterance (reflect_left) calls only.
+    bool stft_pad_reflect = false;
+    // CPU path: window, FFT, power and mel in double precision.
+    bool fft_double = false;
 };
 
 namespace ggml_runtime {
@@ -114,11 +126,8 @@ class MelSpectrogramExtractor {
         float* mean, float* var) const;
 
     // Frames compute() returns for n_samples (reflect_left = true).
-    int frames_for(size_t n_samples) const {
-        return (static_cast<int>(n_samples) + 1 + 2 * (cfg_.n_fft / 2) - cfg_.n_fft) /
-                   hop_length() +
-               1;
-    }
+    int frames_for(size_t n_samples) const;
+    const char* gpu_fft_mode() const;
 
     // Override the generated filterbank with the model's training-time basis.
     // `fb` is row-major (n_mels, n_fft / 2 + 1).
@@ -130,6 +139,9 @@ class MelSpectrogramExtractor {
     }
     int n_fft() const { return cfg_.n_fft; }
     int n_mels() const { return cfg_.n_mels; }
+    // The configuration and (n_mels, n_fft/2 + 1) filterbank in use, e.g. to build a CPU reference.
+    const MelSpecConfig& config() const { return cfg_; }
+    const std::vector<float>& mel_basis() const { return mel_basis_; }
     bool uses_gpu() const { return session_ != nullptr; }
     nemo_speech::asr::BatchMetrics batch_metrics() const;
     ggml_runtime::Session* diagnostic_session() const { return session_.get(); }
@@ -152,10 +164,12 @@ class MelSpectrogramExtractor {
     std::vector<float> mel_basis_;  // (n_mels, n_fft/2 + 1) row-major
 
     // CPU fast-path tables, built once and rebuilt whenever mel_basis_ changes.
-    std::vector<std::pair<int, int>> fft_swaps_;  // bit-reversal swap list
-    std::vector<float> fft_tw_re_, fft_tw_im_;    // per-stage FFT twiddles
-    std::vector<int> mel_kbeg_, mel_kend_;        // nonzero span of each mel row
+    std::vector<std::pair<int, int>> fft_swaps_;     // bit-reversal swap list
+    std::vector<float> fft_tw_re_, fft_tw_im_;       // per-stage FFT twiddles
+    std::vector<double> fft_tw_re_d_, fft_tw_im_d_;  // exact twiddles (fft_double)
+    std::vector<int> mel_kbeg_, mel_kend_;           // nonzero span of each mel row
 
+    int padded_frame_count(size_t samples, bool reflect_left, bool extra_zero) const;
     void init_window();
     void init_mel_basis();
     void init_cpu_tables();

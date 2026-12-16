@@ -270,6 +270,10 @@ struct Params {
     int gpu_device_idx = 0;
     char* pe_bin_path = nullptr;
     int n_threads = 4;  // CPU backend threads
+    // Log-mel frontend: "gpu" (default when a GPU backend is available) or "cpu".
+    std::string fe_backend = "gpu";
+    // GPU transform: "dft" (default), "radix2", or "bluestein" (patched CUDA FFTs).
+    std::string gpu_fft = "dft";
 };
 
 // Owns ggml backend handles shared by one or more Sessions.
@@ -419,6 +423,8 @@ class Session {
     ~Session();
 
     int setup();
+    ggml_backend_t gpu_backend_handle() const { return backend_manager_->gpu_backend_handle(); }
+
 
     // Allows exact dtype copies and F32-to-F16 conversion.
     void load_weight(const std::string& gguf_key);

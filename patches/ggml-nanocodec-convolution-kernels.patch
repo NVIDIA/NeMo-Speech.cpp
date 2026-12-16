@@ -211,10 +211,10 @@ index ebf2aa8045eab22120d1fca4a6357f6188680d88..69ef05593937693692ea6942d8b767ef
          src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
 diff --git a/ggml/src/ggml-cuda/conv1d-fused.cu b/ggml/src/ggml-cuda/conv1d-fused.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..849f7d34f836d1c5b36d1a505663e3a7d5b86045
+index 0000000000000000000000000000000000000000..3b13885b8862143c25e0bffc919343fad7c5be15
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/conv1d-fused.cu
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,547 @@
 +#include "conv1d-fused.cuh"
 +
 +#include <map>
@@ -650,8 +650,10 @@ index 0000000000000000000000000000000000000000..849f7d34f836d1c5b36d1a505663e3a7
 +// Split-K scratch: partial tiles plus arrival counters, one allocation per CUDA stream.
 +// Launches on a stream are serialized and every launch's reduction completes inside it, so a
 +// stream's buffer is reused without synchronization, and kernels on different streams never share
-+// one. Counters are zero-initialized once and reset by the last block of every tile. (A per-op
-+// pool allocation here caused host-side frees and stalls.)
++// one. Counters are zero-initialized once, on the stream that uses them, and reset by the last
++// block of every tile. (A cudaMemset on the legacy default stream is not ordered against ggml's
++// non-blocking streams: a first launch on a busy GPU could read them before they were zeroed. A
++// per-op pool allocation here caused host-side frees and stalls.)
 +constexpr size_t CF_SCRATCH_FLOATS = 1u << 20;  // 4 MB of partials
 +constexpr int    CF_MAX_TILES      = 4096;
 +struct conv1d_fused_scratch { float * partials = nullptr; int * counters = nullptr; };
@@ -663,7 +665,7 @@ index 0000000000000000000000000000000000000000..849f7d34f836d1c5b36d1a505663e3a7
 +    if (!sc.partials) {
 +        CUDA_CHECK(cudaMalloc(&sc.partials, CF_SCRATCH_FLOATS * sizeof(float)));
 +        CUDA_CHECK(cudaMalloc(&sc.counters, CF_MAX_TILES * sizeof(int)));
-+        CUDA_CHECK(cudaMemset(sc.counters, 0, CF_MAX_TILES * sizeof(int)));
++        CUDA_CHECK(cudaMemsetAsync(sc.counters, 0, CF_MAX_TILES * sizeof(int), stream));
 +        CUDA_CHECK(cudaFuncSetAttribute(conv1d_fused_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
 +        CUDA_CHECK(cudaFuncSetAttribute(conv1d_fused_kernel<32>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
 +        CUDA_CHECK(cudaFuncSetAttribute(conv1d_fused_kernel<64, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));

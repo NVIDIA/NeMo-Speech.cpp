@@ -204,7 +204,7 @@ main() {
     backend_model.backend = backend;
     bool use_cuda_sampling = false;
     if (!nemo_speech::tts::magpietts_resolve_sampling_backend(
-            backend_model, nemo_speech::tts::MAGPIETTS_BACKEND_AUTO, use_cuda_sampling) ||
+            backend_model, nemo_speech::tts::MAGPIETTS_BACKEND_AUTO, false, use_cuda_sampling) ||
         !use_cuda_sampling) {
         std::fprintf(stderr, "FAIL: automatic sampling did not select CUDA\n");
         backend_model.backend = nullptr;

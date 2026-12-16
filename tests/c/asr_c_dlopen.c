@@ -11,13 +11,13 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#define DL_DEFAULT "nemo_speech_asr_c.dll"
+#define DL_DEFAULT "nemo_speech_asr_c-3.dll"
 #elif defined(__APPLE__)
 #include <dlfcn.h>
-#define DL_DEFAULT "libnemo_speech_asr_c.2.dylib"
+#define DL_DEFAULT "libnemo_speech_asr_c.3.dylib"
 #else
 #include <dlfcn.h>
-#define DL_DEFAULT "libnemo_speech_asr_c.so.2"
+#define DL_DEFAULT "libnemo_speech_asr_c.so.3"
 #endif
 
 typedef const char* (*ver_fn)(void);

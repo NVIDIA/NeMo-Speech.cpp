@@ -1,0 +1,293 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml: fused FastConformer convolution-module core
+
+Between its two pointwise convolutions a FastConformer convolution module runs
+GLU, a padding mask, a depthwise convolution with bias, BatchNorm and SiLU:
+seven full-tensor passes on the CUDA backend, two of them layout transposes
+between the channel-inner pointwise convolutions and the time-inner depthwise
+kernel, plus a cast for an F16 pointwise convolution.
+
+ggml_conformer_conv_dw computes them in one tiled pass over the channel-inner
+[2C, T, B] output of the first pointwise convolution and writes [C, T, B] in
+F32 or F16, the second one's input. The BatchNorm follows the unfused graph's
+(y - mean) / sqrt(var + eps) * gamma + beta. CUDA only.
+
+Upstream: not planned (model-specific).
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index fee5bd19d5b39174c0da2494961b53003fea5f60..0036f856cd65c20c26cef58bf23755f11c015a69 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -606,6 +606,7 @@ extern "C" {
+         GGML_OP_BUILD_KQ_MASK,
+         GGML_OP_SSM_GATE_NORM,
+         GGML_OP_DFLASH_CONV,
++        GGML_OP_CONFORMER_CONV_DW,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -2609,6 +2610,26 @@ extern "C" {
+             float                 scale,
+             bool                  merge_heads);
+ 
++    // FastConformer convolution-module core over channel-inner activations (CUDA only):
++    //   g   = x[0:C] * sigmoid(x[C:2C]) * valid          (GLU, then zeroed padding frames)
++    //   y   = depthwise_conv(g, w, "same" padding) + dw_bias
++    //   out = silu((y - mean) / sqrt(var + eps) * gamma + beta)
++    // x [2C, T, B] F32 contiguous; valid: T*B elements (frame t of item b at b*T + t) or NULL;
++    // w: K*C elements, F32 or F16, ne[0] = K (odd); dw_bias (or NULL), mean, var, gamma, beta:
++    // C elements F32; eps: 1 element F32. Output [C, T, B] of `type` (F32 or F16).
++    GGML_API struct ggml_tensor * ggml_conformer_conv_dw(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * valid,
++            struct ggml_tensor  * w,
++            struct ggml_tensor  * dw_bias,
++            struct ggml_tensor  * mean,
++            struct ggml_tensor  * var,
++            struct ggml_tensor  * gamma,
++            struct ggml_tensor  * beta,
++            struct ggml_tensor  * eps,
++            enum ggml_type        type);
++
+     // Fused causal 1-D convolution over [T, C] activations (T contiguous, CUDA only):
+     //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
+     // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 428a5cc3793fbdc01617f68951245032c6897917..a946c9af3ada6d75d700453ff78c15e3ce518c15 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2054,6 +2054,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 GGML_ABORT("SSM_GATE_NORM has no CPU path (CUDA-only)");
+             } break;
++        case GGML_OP_CONFORMER_CONV_DW:
++            {
++                GGML_ABORT("CONFORMER_CONV_DW has no CPU path (CUDA-only)");
++            } break;
+         case GGML_OP_FLASH_ATTN_BACK:
+             {
+                 int32_t t = ggml_get_op_params_i32(tensor, 0);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 8a9d762102fc75ddefacb579bfdb135200d09a69..57af39900c2bb731029fb8fdd2a4c71f8cfa59f8 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -445,6 +445,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+     }
+     switch (op->op) {
+         case GGML_OP_CONV1D_FUSED:
++        case GGML_OP_CONFORMER_CONV_DW:
+             return false;  // CUDA-only; CPU falls back to the unfused graph
+         case GGML_OP_FUSED_ATTN:
+             return op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16;
+diff --git a/ggml/src/ggml-cuda/conformer-conv.cu b/ggml/src/ggml-cuda/conformer-conv.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b132e488fd45d4e016e9563f4d0815f860af439
+--- /dev/null
++++ b/ggml/src/ggml-cuda/conformer-conv.cu
+@@ -0,0 +1,84 @@
++#include "conformer-conv.cuh"
++#include "unary.cuh"
++
++// GLU -> padding mask -> depthwise conv -> BatchNorm -> SiLU in one pass over
++// channel-inner [2C, T, B] activations. Unfused, these are seven full-tensor
++// passes with two layout transposes between the channel-inner pointwise convs
++// and the time-inner depthwise conv.
++
++static constexpr int CCDW_C = 32;   // channels per block (one warp, coalesced)
++static constexpr int CCDW_T = 64;   // output frames per block
++static constexpr int CCDW_ROWS = 8; // warps per block
++
++template <typename W, typename O>
++static __global__ void conformer_conv_dw_kernel(
++        const float * __restrict__ x, const float * __restrict__ valid, const W * __restrict__ w,
++        const float * __restrict__ dw_bias, const float * __restrict__ mean, const float * __restrict__ var,
++        const float * __restrict__ gamma, const float * __restrict__ beta, const float * __restrict__ eps,
++        O * __restrict__ dst, int C, int T, int K) {
++    __shared__ float g[(CCDW_T + CONFORMER_CONV_DW_MAX_K - 1) * CCDW_C];
++    const int lane = threadIdx.x, row = threadIdx.y;
++    const int c = blockIdx.x * CCDW_C + lane;
++    const int t0 = blockIdx.y * CCDW_T;
++    const int b = blockIdx.z;
++    const int pad = (K - 1) / 2;
++    const int span = CCDW_T + K - 1;
++
++    for (int r = row; r < span; r += CCDW_ROWS) {
++        const int t = t0 + r - pad;
++        float v = 0.0f;
++        if (c < C && t >= 0 && t < T) {
++            const float * xt = x + ((size_t) b * T + t) * 2 * C;
++            v = xt[c] * (1.0f / (1.0f + expf(-xt[C + c])));
++            if (valid) {
++                v *= valid[(size_t) b * T + t];
++            }
++        }
++        g[r * CCDW_C + lane] = v;
++    }
++    __syncthreads();
++    if (c >= C) {
++        return;
++    }
++
++    const float bias = dw_bias ? dw_bias[c] : 0.0f;
++    const float m = mean[c], sd = sqrtf(var[c] + eps[0]), ga = gamma[c], be = beta[c];
++    for (int r = row; r < CCDW_T; r += CCDW_ROWS) {
++        const int t = t0 + r;
++        if (t >= T) {
++            break;
++        }
++        float acc = 0.0f;
++        for (int k = 0; k < K; ++k) {
++            acc += (float) w[(size_t) c * K + k] * g[(r + k) * CCDW_C + lane];
++        }
++        const float y = ((acc + bias - m) / sd) * ga + be;
++        dst[((size_t) b * T + t) * C + c] = (O) ggml_cuda_op_silu_single(y);
++    }
++}
++
++void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * w = dst->src[2];
++    const int C = (int) dst->ne[0], T = (int) dst->ne[1], B = (int) dst->ne[2];
++    const int K = (int) w->ne[0];
++    GGML_ASSERT(K <= CONFORMER_CONV_DW_MAX_K && K % 2 == 1);
++
++    auto f = [](const ggml_tensor * t) { return t ? (const float *) t->data : nullptr; };
++    const dim3 grid((C + CCDW_C - 1) / CCDW_C, (T + CCDW_T - 1) / CCDW_T, B);
++    const dim3 block(CCDW_C, CCDW_ROWS);
++    cudaStream_t stream = ctx.stream();
++    auto launch = [&](auto wtag, auto otag) {
++        using W = decltype(wtag);
++        using O = decltype(otag);
++        conformer_conv_dw_kernel<W, O><<<grid, block, 0, stream>>>(
++            f(x), f(dst->src[1]), (const W *) w->data, f(dst->src[3]), f(dst->src[4]), f(dst->src[5]),
++            f(dst->src[6]), f(dst->src[7]), f(dst->src[8]), (O *) dst->data, C, T, K);
++    };
++    if (w->type == GGML_TYPE_F16) {
++        dst->type == GGML_TYPE_F16 ? launch(half(), half()) : launch(half(), float());
++    } else {
++        dst->type == GGML_TYPE_F16 ? launch(float(), half()) : launch(float(), float());
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/conformer-conv.cuh b/ggml/src/ggml-cuda/conformer-conv.cuh
+new file mode 100644
+index 0000000000000000000000000000000000000000..1af63846dc3f79d5b49bac16c7579949f82ee358
+--- /dev/null
++++ b/ggml/src/ggml-cuda/conformer-conv.cuh
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include "common.cuh"
++
++#define CONFORMER_CONV_DW_MAX_K 31
++
++void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a16397198136cb30f88e7d9a19c8836adde44aef..6efacf9adb82fd49ae7036344f60fa75c277fe71 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -50,6 +50,7 @@
+ #include "ggml-cuda/roll.cuh"
+ #include "ggml-cuda/scale.cuh"
+ #include "ggml-cuda/gemm-epilogue.cuh"
++#include "ggml-cuda/conformer-conv.cuh"
+ #include "ggml-cuda/snake.cuh"
+ #include "ggml-cuda/softcap.cuh"
+ #include "ggml-cuda/softmax.cuh"
+@@ -2524,6 +2525,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_CONV1D_FUSED:
+             ggml_cuda_op_conv1d_fused(ctx, dst);
+             break;
++        case GGML_OP_CONFORMER_CONV_DW:
++            ggml_cuda_op_conformer_conv_dw(ctx, dst);
++            break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -6560,6 +6564,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0;  // d_k power of two
+         case GGML_OP_CONV1D_FUSED:
+             return ggml_cuda_conv1d_fused_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
++        case GGML_OP_CONFORMER_CONV_DW:
++            return op->src[2]->ne[0] <= CONFORMER_CONV_DW_MAX_K;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+         case GGML_OP_OPT_STEP_ADAMW:
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 3790aca518e085b508bdedda60ebdbade6a61413..40a8ee68019607a64b61d880686783aa7441a9d6 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1105,9 +1105,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "BUILD_KQ_MASK",
+     "SSM_GATE_NORM",
+     "DFLASH_CONV",
++    "CONFORMER_CONV_DW",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1226,9 +1227,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "build_kq_mask(pos,seq,query)",
+     "ssm_gate_norm(y,x,D,z,w)",
+     "dflash_conv(x,coef,base)",
++    "conformer_conv_dw(x,w)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
++static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5730,6 +5732,48 @@ struct ggml_tensor * ggml_fused_attn_cached(
+         merge_heads);
+ }
+ 
++struct ggml_tensor * ggml_conformer_conv_dw(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * valid,
++        struct ggml_tensor  * w,
++        struct ggml_tensor  * dw_bias,
++        struct ggml_tensor  * mean,
++        struct ggml_tensor  * var,
++        struct ggml_tensor  * gamma,
++        struct ggml_tensor  * beta,
++        struct ggml_tensor  * eps,
++        enum ggml_type        type) {
++    const int64_t C = x->ne[0] / 2;
++    const int64_t K = w->ne[0];
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == 2 * C && x->ne[3] == 1);
++    GGML_ASSERT(w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16);
++    GGML_ASSERT(ggml_is_contiguous(w) && ggml_nelements(w) == K * C && K % 2 == 1);
++    GGML_ASSERT(valid == NULL || (valid->type == GGML_TYPE_F32 && ggml_is_contiguous(valid) &&
++                                  ggml_nelements(valid) == x->ne[1] * x->ne[2]));
++    struct ggml_tensor * per_channel[] = { dw_bias, mean, var, gamma, beta };
++    for (int i = 0; i < 5; ++i) {
++        GGML_ASSERT(per_channel[i] == NULL ? i == 0 :
++                    per_channel[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(per_channel[i]) &&
++                    ggml_nelements(per_channel[i]) == C);
++    }
++    GGML_ASSERT(eps->type == GGML_TYPE_F32 && ggml_nelements(eps) == 1);
++    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, type, C, x->ne[1], x->ne[2]);
++    result->op     = GGML_OP_CONFORMER_CONV_DW;
++    result->src[0] = x;
++    result->src[1] = valid;
++    result->src[2] = w;
++    result->src[3] = dw_bias;
++    result->src[4] = mean;
++    result->src[5] = var;
++    result->src[6] = gamma;
++    result->src[7] = beta;
++    result->src[8] = eps;
++    return result;
++}
++
+ struct ggml_tensor * ggml_conv1d_fused(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,

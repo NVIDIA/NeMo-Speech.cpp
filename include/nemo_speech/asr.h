@@ -197,7 +197,7 @@ typedef struct nemo_speech_asr_speech_context {
 typedef struct nemo_speech_asr_recognition_options {
     size_t size;
     const char* request_id;     // echoed by transports; not used for state
-    const char* language_code;  // prompt selection; NULL/"" = auto/default
+    const char* language_code;  // prompt selection; Canary requires an explicit language
     bool interim_results;
     bool enable_word_time_offsets;      // SALM: requires the CTC timestamp head (encoder file)
     bool enable_automatic_punctuation;  // SALM keeps the model's own punctuation either way
@@ -219,6 +219,9 @@ typedef struct nemo_speech_asr_recognition_options {
     // loaded Sortformer model (four speakers for V2, eight for supported V3).
     bool enable_speaker_diarization;
     int32_t max_speaker_count;
+    // Speech translation target ("de", "fr", ...) for models that translate natively (Canary);
+    // NULL/"" or the source language = transcription. Other models reject a different target.
+    const char* target_language;
 } nemo_speech_asr_recognition_options;
 
 // Zero-initialized structs with `size` set to the current sizeof, holding the

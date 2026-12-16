@@ -4,9 +4,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "commands.h"
 #if defined(_WIN32)
@@ -79,17 +81,15 @@ make_synthesizer_config(
         cuda_device = cuda_device || device_name == "auto" || device_name == "gpu" ||
                       device_name.rfind("gpu:", 0) == 0;
 #endif
+        if (parsed.runtime.lt_backend == nemo_speech::tts::MagpieBackendPreference::Auto) {
+            parsed.runtime.lt_backend = cuda_device
+                                            ? nemo_speech::tts::MagpieBackendPreference::Cuda
+                                            : nemo_speech::tts::MagpieBackendPreference::Cpu;
+        }
         if (gpu < 0) {
-            parsed.runtime.lt_backend = nemo_speech::tts::MagpieBackendPreference::Cpu;
-            parsed.runtime.sampling_backend = nemo_speech::tts::MagpieBackendPreference::Cpu;
             parsed.runtime.magpie_cpu = true;
             parsed.runtime.codec_cpu = true;
-        } else if (cuda_device) {
-            parsed.runtime.lt_backend = nemo_speech::tts::MagpieBackendPreference::Cuda;
-            parsed.runtime.codec_cpu = false;
         } else {
-            parsed.runtime.lt_backend = nemo_speech::tts::MagpieBackendPreference::Cpu;
-            parsed.runtime.sampling_backend = nemo_speech::tts::MagpieBackendPreference::Cpu;
             parsed.runtime.codec_cpu = false;
         }
     }
@@ -109,6 +109,7 @@ void
 print_synthesize_help(const char* program) {
     std::printf(
         "Usage: %s synthesize TEXT [options]\n\n"
+        "Pass TEXT as one argument. Quote text containing spaces.\n\n"
         "Options:\n"
         "  --magpie-model MODEL      MagpieTTS GGUF path or indexed HF repo\n"
         "                            (default: nvidia/magpie_tts_multilingual_357m)\n"
@@ -128,7 +129,8 @@ print_synthesize_help(const char* program) {
         "                            auto, cpu, cuda[:N], metal, or vulkan[:N]\n"
         "  --seed N --steps N --top-k N --temperature N --cfg-scale N\n"
         "  --config FILE             Load the complete TTS YAML config tree\n"
-        "  --tts.KEY VALUE           Override any C++ TTS setting\n"
+        "  --tts.KEY VALUE           Override a C++ TTS setting\n"
+        "  --tts.FLAG[=BOOL]         Set a boolean TTS setting (bare flag sets true)\n"
         "  --no-warmup               Skip warmup\n"
         "  --force                   Replace an existing WAV\n",
         program);
@@ -136,6 +138,7 @@ print_synthesize_help(const char* program) {
 
 int
 command_synthesize(int argc, char** argv) {
+    std::vector<std::string> warnings;
     try {
         if (argc > 0 && is_help_argument(argv[0])) {
             print_synthesize_help("nemo-speech");
@@ -156,10 +159,13 @@ command_synthesize(int argc, char** argv) {
             parser.ApplyYaml(config_file);
         parser.ApplyEnv("NEMO_SPEECH");
 
-        std::string text, input_path, output_path = "speech.wav", language, voice;
+        std::optional<std::string> text;
+        std::string input_path, output_path = "speech.wav", language, voice;
         std::string format = "wav";
         bool force = false;
-        bool warmup = true;
+        bool no_warmup = false;
+        parser.Register("force", &force, "Replace an existing WAV");
+        parser.Register("no-warmup", &no_warmup, "Skip warmup");
         int output_rate = 0;
         bool device_set = false;
         std::string device_name = "auto";
@@ -211,27 +217,34 @@ command_synthesize(int argc, char** argv) {
             } else if (arg == "--cfg-scale") {
                 request_options.cfg_scale = static_cast<float>(parse_double(value(i, arg), arg));
                 request_options.override_cfg_scale = true;
-            } else if (arg == "--no-warmup")
-                warmup = false;
-            else if (arg == "--force")
-                force = true;
-            else if (!arg.empty() && arg[0] == '-') {
+            } else if (!arg.empty() && arg[0] == '-') {
                 bool consumed = false;
-                if (!parser.ParseCliArg(arg, i + 1 < argc ? argv[i + 1] : nullptr, &consumed))
+                std::string warning;
+                if (!parser.ParseCliArg(
+                        arg, i + 1 < argc ? argv[i + 1] : nullptr, &consumed, &warning))
                     throw std::invalid_argument("unknown option: " + arg);
+                if (!warning.empty()) {
+                    if (cli_json())
+                        warnings.push_back(std::move(warning));
+                    else
+                        std::fprintf(
+                            stderr, "nemo-speech synthesize: warning: %s\n", warning.c_str());
+                }
                 if (consumed)
                     ++i;
-            } else if (text.empty())
+            } else {
+                if (text)
+                    throw std::invalid_argument(
+                        "expected one TEXT argument. Quote text containing spaces or use --input.");
                 text = arg;
-            else
-                text += " " + arg;
+            }
         }
         if (!input_path.empty()) {
-            if (!text.empty())
+            if (text)
                 throw std::invalid_argument("TEXT and --input cannot be used together");
             text = read_text_file(input_path);
         }
-        if (text.empty())
+        if (!text || text->empty())
             throw std::invalid_argument("TEXT is required");
         if (format != "wav" && format != "pcm")
             throw std::invalid_argument("--format must be wav or pcm");
@@ -241,11 +254,11 @@ command_synthesize(int argc, char** argv) {
         auto config = make_synthesizer_config(std::move(parsed), device_name, device_set);
         nemo_speech::EngineRegistry engines;
         auto synthesizer = engines.load_tts(std::move(config));
-        if (warmup)
+        if (!no_warmup)
             synthesizer->warmup("Hello", 8);
 
         nemo_speech::tts::SynthesisRequest request;
-        request.text = text;
+        request.text = std::move(*text);
         request.language_code = language;
         request.voice_name = voice;
         request.output_sample_rate = output_rate;
@@ -272,6 +285,9 @@ command_synthesize(int argc, char** argv) {
             report["duration"] =
                 static_cast<double>(result.output_samples) / result.metadata.sample_rate;
             report["rtfx"] = result.stats.e2e_rtfx;
+            if (!warnings.empty())
+                report["warnings"] =
+                    nemo_speech::json::Value::Array(warnings.begin(), warnings.end());
             std::printf("%s\n", report.dump(2).c_str());
         } else if (!cli_quiet()) {
             std::fprintf(
@@ -281,11 +297,7 @@ command_synthesize(int argc, char** argv) {
         }
         return 0;
     }
-    catch (const std::invalid_argument& error) {
-        return print_cli_error(
-            "synthesize", error.what(), kCliExitInvalidArgument, "invalid_argument");
-    }
     catch (const std::exception& error) {
-        return print_cli_exception("synthesize", error);
+        return print_cli_exception("synthesize", error, warnings);
     }
 }

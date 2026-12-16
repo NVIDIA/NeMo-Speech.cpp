@@ -998,6 +998,9 @@ Session::run_impl(
         }
     }
     catch (...) {
+        // A failed run can leave uploads, compute, or downloads in flight. Wait before
+        // releasing graph storage or returning to a caller that may free the host buffers.
+        for (ggml_backend_t backend : backends) ggml_backend_synchronize(backend);
         if (fresh) {
             auto lru_it = std::find(run_cache_lru_.begin(), run_cache_lru_.end(), key);
             if (lru_it != run_cache_lru_.end())

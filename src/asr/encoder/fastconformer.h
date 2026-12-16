@@ -97,6 +97,25 @@ struct EncoderConfig {
     int offline_left_ctx = -1;
     int offline_right_ctx = -1;
 
+    // Keep the fused CUDA attention's K/V/P in F32 instead of F16 storage (F32 parity models).
+    bool f32_attention = false;
+    // Padded batches: zero the padded frames after the conv module's GLU, right before the
+    // depthwise convolution (NeMo's ConformerConvolution pad_mask), not only on its input, so a
+    // row never sees its neighbours' padding through the GLU biases.
+    bool mask_conv_after_glu = false;
+    // CPU sessions run the fused attention op too (patched ggml): masked padding then cannot change
+    // a row's attention sums, so padded batches equal unpadded runs on the CPU as well.
+    bool fused_attention_cpu = false;
+    // CUDA: offline F16 attention runs as tensor-core GEMMs instead of the per-query kernel.
+    bool tensor_core_attention = false;
+    // CUDA: projections with F16 weights take F16 inputs (cast where they are produced), so the
+    // backend fuses the cast into LayerNorm/SiLU and the bias into the GEMM epilogue.
+    bool f16_activations = false;
+    // CUDA: offline BatchNorm convolution modules run GLU through SiLU as one fused op.
+    bool fused_conv_module = false;
+    // CUDA: the striding subsampler's first stage (conv, bias, ReLU, mask) runs as one op.
+    bool fused_subsampling = false;
+
     // Output length after subsampling at feat_in==80, factor 8.
     int subsample_out_length() const {
         int len = feat_in;
@@ -184,7 +203,20 @@ class SubSampling : public ggml_runtime::Module {
         ggml_runtime::TensorContainer* tc) override;
     void set_data(ggml_runtime::Session* session) override;
 
+    // Symmetric (offline) subsampling of a padded batch: after every strided stage but the
+    // last, the frames past each row's valid length are zeroed (stage_masks[i]: [1, T_i, 1, B]
+    // of 1/0), so each row sees the zero padding its unpadded run would.
+    ggml_runtime::TensorBag build_graph_masked(
+        ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
+        ggml_runtime::TensorContainer* tc);
+
    private:
+    // (W=F_sub, H=T_sub, C, B) conv output -> (d_model, T_sub, B) projection.
+    ggml_runtime::TensorBag project(
+        ggml_runtime::Session* session, ggml_runtime::TensorBag conv_output,
+        ggml_runtime::TensorContainer* tc);
+
     std::string name_;
     EncoderConfig cfg_;
     ggml_runtime::SequenceModule* conv_;
@@ -203,10 +235,14 @@ class ConformerFF : public ggml_runtime::Module {
         ggml_runtime::TensorContainer* tc) override;
     void set_data(ggml_runtime::Session* session) override;
 
+    // GPU: feed F16-weight projections F16 activations, as BF16 weights already are.
+    void set_f16_inputs(bool on) { f16_inputs_ = on; }
+
    private:
     std::string name_;
     ggml_runtime::Linear* linear1_;
     ggml_runtime::Linear* linear2_;
+    bool f16_inputs_ = false;
 };
 
 // Conformer convolution module (pointwise + GLU + depthwise + norm + pointwise).
@@ -252,11 +288,18 @@ class ConformerConv : public ggml_runtime::Module {
 
     int kernel_size() const { return kernel_size_; }
 
+    // GPU: feed F16-weight pointwise convolutions F16 activations, as BF16 weights already are.
+    void set_f16_inputs(bool on) { f16_inputs_ = on; }
+    // CUDA, offline BatchNorm modules: GLU through SiLU as one fused op (ggml_conformer_conv_dw).
+    void set_fused_core(bool on) { fused_core_ = on; }
+
    private:
     std::string name_;
     int d_model_;
     int kernel_size_;
     bool use_bias_;
+    bool f16_inputs_ = false;
+    bool fused_core_ = false;
     ConvNorm norm_kind_;
     ConvContext context_;
     ggml_runtime::Conv1D* pointwise_conv1_;
@@ -366,6 +409,11 @@ class FastConformerEncoder : public ggml_runtime::Module {
     // embeddings are stored pre-scale).
     ggml_runtime::TensorBag build_pre_encode(
         ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+        ggml_runtime::TensorContainer* tc);
+    // build_pre_encode over a padded batch with SubSampling::build_graph_masked's stage masks.
+    ggml_runtime::TensorBag build_pre_encode_masked(
+        ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+        const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
         ggml_runtime::TensorContainer* tc);
     // build_graph_from_embeddings: (d_model, T, B) embeddings -> encoder
     // output. Optional inputs are an additive attention key mask followed by

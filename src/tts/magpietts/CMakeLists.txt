@@ -15,6 +15,10 @@ add_library(nemo_speech_tts SHARED
     ../synthesizer.cpp
     magpietts.cpp
     runtime.cpp
+    batch/batch_backend.cpp
+    batch/batch_decoder.cpp
+    batch/batch_engine.cpp
+    batch/batch_lt.cpp
 )
 
 # Windows: this DLL relies on Linux default symbol visibility to export its C++ API.
@@ -35,12 +39,17 @@ target_include_directories(nemo_speech_tts PUBLIC
 )
 target_link_libraries(nemo_speech_tts PUBLIC
     ggml
+    nemo_speech_batching
     nemo_speech_common
     nemo_speech_runtime_ggml
     nemo_speech_tts_nanocodec_obj
     nemo_speech_tts_preproc
     nemo_speech_tts_tokenizer_obj
 )
+
+# The shared K/V arena's objects live in this library (its header is public through
+# nemo_speech_batching).
+target_link_libraries(nemo_speech_tts PRIVATE nemo_speech_batching_kv)
 
 # Stable C ABI (nemo_speech_tts_*) and the in-tree C++ API share one implementation
 # library. Aliases preserve existing target names without producing extra DSOs.
@@ -83,7 +92,7 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     if(CUDAToolkit_FOUND)
         enable_language(CUDA)
         foreach(target ${MAGPIETTS_TARGETS})
-            target_sources(${target} PRIVATE magpietts_cuda_sampling.cu magpietts_lt_fused.cu magpietts_decoder_fused.cu)
+            target_sources(${target} PRIVATE magpietts_cuda_sampling.cu magpietts_lt_fused.cu magpietts_decoder_fused.cu magpietts_batch_fused.cu)
             target_compile_definitions(${target} PRIVATE MAGPIETTS_CUDA_SAMPLING)
             target_link_libraries(${target} PRIVATE CUDA::cudart CUDA::cuda_driver)
             set_target_properties(${target} PROPERTIES

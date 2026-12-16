@@ -302,10 +302,13 @@ Postprocessor::apply(
         text = pnc_runner_->postprocess(text);
     const auto pnc_end = std::chrono::steady_clock::now();
 
-    if (opts.enable_automatic_punctuation)
+    if (opts.preserve_model_formatting) {
+        // the model's own formatting (Canary)
+    } else if (opts.enable_automatic_punctuation) {
         text = sanitize_punctuation_spacing(text);
-    else
+    } else {
         text = strip_formatting(text);
+    }
 
     if (t_log) {
         const double total_ms =

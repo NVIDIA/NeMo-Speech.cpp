@@ -25,6 +25,16 @@ add_executable(test_audio_ingest
 target_link_libraries(test_audio_ingest PRIVATE nemo_speech_common)
 add_test(NAME audio_ingest COMMAND test_audio_ingest)
 
+if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
+    add_executable(test_cuda_gemm_epilogue common/test_cuda_gemm_epilogue.cpp)
+    target_link_libraries(test_cuda_gemm_epilogue PRIVATE ggml CUDA::cuda_driver)
+    add_test(NAME cuda_gemm_epilogue COMMAND test_cuda_gemm_epilogue)
+    set_tests_properties(cuda_gemm_epilogue PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 120
+        ENVIRONMENT "GGML_CUDA_DISABLE_FUSION=0"
+        ENVIRONMENT_MODIFICATION "GGML_CUDA_CUBLAS_COMPUTE_TYPE=unset:")
+endif()
+
 if(TARGET nemo_speech_http_server)
     add_executable(test_http_server_config
         ${CMAKE_SOURCE_DIR}/tests/cpp/common/test_http_server_config.cpp)
@@ -166,6 +176,7 @@ if(TARGET nemo_speech_cli)
     endif()
 endif()
 
+add_subdirectory(batching)
 if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR)
     add_subdirectory(asr)
 endif()

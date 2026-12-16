@@ -93,6 +93,15 @@ struct magpietts_hparams {
     std::vector<int32_t> apply_prior_to_layers;
 };
 
+// Decoder positions needed for max_decoder_steps frames (partial stacks round up). Divides
+// instead of adding factor - 1, which overflows for steps near INT_MAX.
+inline int
+magpietts_max_decoder_positions(const magpietts_hparams& h) {
+    const int factor = h.frame_stacking_factor > 0 ? h.frame_stacking_factor : 1;
+    const int steps = h.max_decoder_steps > 0 ? h.max_decoder_steps : 0;
+    return steps / factor + (steps % factor != 0 ? 1 : 0);
+}
+
 inline std::string
 magpietts_infer_tokenizer_profile(const magpietts_hparams& h) {
     if (h.text_vocab_size == 2362 && h.frame_stacking_factor == 1) {
@@ -436,7 +445,10 @@ bool generate_magpietts_codes(
 bool magpietts_resolve_lt_backend(
     const magpietts_model& model, magpietts_backend_preference requested, bool& use_cuda_lt);
 
+bool magpietts_uses_cpu_local_transformer(
+    const magpietts_model& model, magpietts_backend_preference requested, bool fp32);
 bool magpietts_resolve_sampling_backend(
-    const magpietts_model& model, magpietts_backend_preference requested, bool& use_cuda_sampling);
+    const magpietts_model& model, magpietts_backend_preference requested,
+    bool cpu_local_transformer, bool& use_cuda_sampling);
 
 }  // namespace nemo_speech::tts

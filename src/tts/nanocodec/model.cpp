@@ -1476,8 +1476,9 @@ dequantize_tokens_padded(
 static bool
 decode_eval(
     const nc_model& model, const std::vector<std::array<int32_t, 8>>& frames, int threads,
-    std::vector<float>& audio) {
+    std::vector<float>& audio, ggml_backend_t compute_backend) {
     const ggml_nvtx::range nvtx_range("nanocodec_decode_eval");
+    ggml_backend_t backend = compute_backend ? compute_backend : model.backend;
     const nc_hparams& h = model.hparams;
     std::vector<float> latent;
     try {
@@ -1523,7 +1524,7 @@ decode_eval(
         tag_graph_first_node(gf);
     }
 
-    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(model.backend));
+    ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
     if (!allocr) {
         fprintf(stderr, "failed to create graph allocator\n");
         ggml_free(ctx);
@@ -1531,21 +1532,26 @@ decode_eval(
     }
     {
         const ggml_nvtx::range nvtx_alloc("nanocodec_graph_alloc");
-        ggml_gallocr_alloc_graph(allocr, gf);
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            fprintf(stderr, "failed to allocate nanocodec graph\n");
+            ggml_gallocr_free(allocr);
+            ggml_free(ctx);
+            return false;
+        }
     }
     {
         const ggml_nvtx::range nvtx_inputs("nanocodec_graph_set_inputs");
         ggml_backend_tensor_set(inp, latent.data(), 0, latent.size() * sizeof(float));
     }
 
-    if (ggml_backend_is_cpu(model.backend)) {
-        ggml_backend_cpu_set_n_threads(model.backend, threads);
+    if (ggml_backend_is_cpu(backend)) {
+        ggml_backend_cpu_set_n_threads(backend, threads);
     }
 
     ggml_status status = GGML_STATUS_FAILED;
     {
         const ggml_nvtx::range nvtx_compute("nanocodec_graph_compute");
-        status = ggml_backend_graph_compute(model.backend, gf);
+        status = ggml_backend_graph_compute(backend, gf);
     }
     if (status != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "ggml graph compute failed: %s\n", ggml_status_to_string(status));
@@ -1660,7 +1666,9 @@ nc_stream_decode_graph_init(
 static bool
 decode_eval_stream(
     const nc_model& model, nc_stream_state& state, nc_stream_decode_graph& graph,
-    const std::vector<std::array<int32_t, 8>>& frames, int threads, std::vector<float>& audio) {
+    const std::vector<std::array<int32_t, 8>>& frames, int threads, std::vector<float>& audio,
+    ggml_backend_t compute_backend = nullptr) {
+    ggml_backend_t backend = compute_backend ? compute_backend : model.backend;
     const ggml_nvtx::range nvtx_range("nanocodec_decode_eval_stream");
     if (frames.empty()) {
         audio.clear();
@@ -1694,14 +1702,14 @@ decode_eval_stream(
     }
     // Streaming history is device-resident and updated inside the graph.
 
-    if (ggml_backend_is_cpu(model.backend)) {
-        ggml_backend_cpu_set_n_threads(model.backend, threads);
+    if (ggml_backend_is_cpu(backend)) {
+        ggml_backend_cpu_set_n_threads(backend, threads);
     }
 
     ggml_status status = GGML_STATUS_FAILED;
     {
         const ggml_nvtx::range nvtx_compute("nanocodec_stream_graph_compute");
-        status = ggml_backend_graph_compute(model.backend, graph.gf);
+        status = ggml_backend_graph_compute(backend, graph.gf);
     }
     if (status != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "ggml stream graph compute failed: %s\n", ggml_status_to_string(status));
@@ -1855,6 +1863,21 @@ NanoCodecModel::onAccelerator() const {
     return loaded() && !ggml_backend_is_cpu(impl_->model.backend);
 }
 
+ggml_backend_t
+NanoCodecModel::createComputeBackend() const {
+    if (!onAccelerator()) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(impl_->model.backend);
+    ggml_backend_t backend = dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+#if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED)
+    if (backend && ggml_backend_is_cuda(backend)) {
+        ggml_backend_cuda_set_stream_priority(backend, -2);  // as the default codec backend
+    }
+#endif
+    return backend;
+}
+
 const NanoCodecHParams&
 NanoCodecModel::hparams() const {
     return impl_ ? impl_->model.hparams : empty_hparams();
@@ -1953,11 +1976,12 @@ NanoCodecDecoder::NanoCodecDecoder(const NanoCodecModel& model) : model_(&model)
 
 bool
 NanoCodecDecoder::decode(
-    const NanoCodecFrames& frames, int threads, std::vector<float>& audio) const {
+    const NanoCodecFrames& frames, int threads, std::vector<float>& audio,
+    ggml_backend_t backend) const {
     if (!require_loaded(model_)) {
         return false;
     }
-    return decode_eval(model_->impl_->model, frames, threads, audio);
+    return decode_eval(model_->impl_->model, frames, threads, audio, backend);
 }
 
 bool
@@ -1979,7 +2003,7 @@ NanoCodecDecoder::initStreamGraph(
 bool
 NanoCodecDecoder::decodeStream(
     NanoCodecStreamState& state, NanoCodecStreamGraph& graph, const NanoCodecFrames& frames,
-    int threads, std::vector<float>& audio) const {
+    int threads, std::vector<float>& audio, ggml_backend_t backend) const {
     if (!require_loaded(model_) || !state.impl_ || !graph.impl_) {
         return false;
     }
@@ -1994,7 +2018,8 @@ NanoCodecDecoder::decodeStream(
         }
     }
     return decode_eval_stream(
-        model_->impl_->model, state.impl_->state, graph.impl_->graph, frames, threads, audio);
+        model_->impl_->model, state.impl_->state, graph.impl_->graph, frames, threads, audio,
+        backend);
 }
 
 bool

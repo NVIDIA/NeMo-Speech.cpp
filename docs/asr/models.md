@@ -74,12 +74,55 @@ streaming. Hugging Face:
 nemo-speech pull parakeet-ctc
 ```
 
+## Canary (1B and 1B-flash, attention encoder-decoder, ASR + translation)
+
+Canary requires a build with `NEMO_SPEECH_GGML_PATCHED=ON`. The unpatched
+Metal and Vulkan presets do not include the operators used by its decoder.
+
+A FastConformer encoder with a Transformer decoder that generates text token by
+token from a task prompt: speech recognition in English, German, Spanish and
+French with or without punctuation and capitalization, and speech translation
+between English and each of the other three. canary-1b-flash also returns word
+timestamps. Hugging Face:
+[nvidia/canary-1b-flash](https://huggingface.co/nvidia/canary-1b-flash) (CC-BY-4.0),
+[nvidia/canary-1b](https://huggingface.co/nvidia/canary-1b) (CC-BY-NC-4.0)
+
+NVIDIA publishes Canary as NeMo checkpoints. Download the `.nemo` checkpoint
+for the model you want, convert it to GGUF, and pass the local path to
+`--model`.
+
+```bash
+python3 convert_model.py canary-1b-flash.nemo --outfile canary-1b-flash.q8_0.gguf --outtype q8_0
+python3 convert_model.py canary-1b.nemo --outfile canary-1b.q8_0.gguf --outtype q8_0
+nemo-speech transcribe audio.wav --model canary-1b-flash.q8_0.gguf --language de
+nemo-speech transcribe audio.wav --model canary-1b-flash.q8_0.gguf --language en --translate-to de
+```
+
+`--outtype f32` keeps every weight in F32 and runs the encoder and decoder with
+full FP32 math; it matches NeMo token for token. `q8_0` is about four times
+smaller.
+
+`--language` is required and selects the source language. `--translate-to`
+translates natively instead of cascading through an NMT model; the HTTP
+`/v1/audio/translations` endpoint and gRPC `custom_configuration` field
+`target_language` do the same. For Canary, the gRPC keys `pnc` and
+`timestamps` accept case-insensitive boolean values such as `true` and `False`
+and override `enable_automatic_punctuation` and `enable_word_time_offsets`.
+
+Inference is offline only. Audio longer than 40 s is split at quiet points and
+the segments are decoded in turn; `--stream` buffers the whole input first.
+With `asr.batching.enabled`, concurrent requests share batched decoder steps
+through the in-flight batching engine, up to
+`min(max_batch_size, state_arena_slots)` requests at a time (see
+[batching](../development/batching.md)). Greedy decoding only; beam search is
+not supported.
+
 ## Converting custom ASR checkpoints
 
 Use the root [`convert_model.py`](../../convert_model.py) converter for a custom
 checkpoint or alternate quantization. Follow the [model conversion
 guide](../model-conversion.md) to set up its isolated Python environment and
-choose a supported source. ASR head type (CTC, RNNT, or TDT) is auto-detected;
+choose a supported source. ASR head type (CTC, RNNT, TDT, or AED for Canary) is auto-detected;
 use `--head-type` only when an override is needed.
 
 ## Quantization (`--outtype`)
