@@ -384,7 +384,8 @@ ensure_decoder_cross_kv_cache(
         ggml_build_forward_expand(gf, v_copy);
     }
 
-    const bool ok = compute_graph(model, ctx, gf, {}, f32_inputs, threads, keep_allocr, backend);
+    const bool ok =
+        compute_graph(model, ctx, gf, {}, f32_inputs, threads, keep_allocr, backend, true);
     ggml_free(ctx);
     if (!ok) {
         cross_kv->clear();
@@ -2241,7 +2242,7 @@ decoder_eval_cached_pair_impl(
     }
 
     const bool ok =
-        compute_graph(model, ctx, gf, i32_inputs, f32_inputs, threads, &allocr, backend);
+        compute_graph(model, ctx, gf, i32_inputs, f32_inputs, threads, &allocr, backend, refill);
     if (!ok) {
         ggml_free(ctx);
         return false;
