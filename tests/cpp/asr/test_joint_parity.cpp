@@ -97,8 +97,7 @@ class JointTailTestModule : public ggml_runtime::Module {
     void set_data(ggml_runtime::Session* s) override {
         joint_.set_decoder_data(s);
         auto t = s->model_tensor_container->get_tensor_by_name("test.pred_proj");
-        ggml_backend_tensor_set(
-            t.tensor, pred_proj_.data(), 0, pred_proj_.size() * sizeof(float));
+        ggml_backend_tensor_set(t.tensor, pred_proj_.data(), 0, pred_proj_.size() * sizeof(float));
     }
 
    private:
@@ -116,9 +115,9 @@ test_build_joint_outputs_layout() {
     auto rnnt_out = build_joint_outputs(7, /*include_durations=*/false, tokens, nullptr, probs);
     check(
         rnnt_out.size() == 2 && tokens.size() == 7 && probs.size() == 7 && rnnt_out[0].index == 0 &&
-            rnnt_out[0].host_buffer == tokens.data() &&
-            rnnt_out[0].nbytes == 7 * sizeof(int32_t) && rnnt_out[1].index == 1 &&
-            rnnt_out[1].host_buffer == probs.data() && rnnt_out[1].nbytes == 7 * sizeof(float),
+            rnnt_out[0].host_buffer == tokens.data() && rnnt_out[0].nbytes == 7 * sizeof(int32_t) &&
+            rnnt_out[1].index == 1 && rnnt_out[1].host_buffer == probs.data() &&
+            rnnt_out[1].nbytes == 7 * sizeof(float),
         "build_joint_outputs: RNNT binds [0]=tokens, [1]=probs");
 
     auto tdt_out = build_joint_outputs(5, /*include_durations=*/true, tokens, &durations, probs);
@@ -135,10 +134,9 @@ test_build_joint_outputs_layout() {
 void
 test_host_vs_device_joint_parity(
     ggml_runtime::BackendManager& bm, const char* label, const RnntConfig& cfg) {
-    const std::string gguf_path =
-        (std::filesystem::temp_directory_path() /
-         (std::string("nemo_speech_joint_parity_") + label + ".gguf"))
-            .string();
+    const std::string gguf_path = (std::filesystem::temp_directory_path() /
+                                   (std::string("nemo_speech_joint_parity_") + label + ".gguf"))
+                                      .string();
 
     std::vector<float> out_w, out_b;
     check(
@@ -147,7 +145,8 @@ test_host_vs_device_joint_parity(
 
     std::vector<float> pred_proj(static_cast<size_t>(cfg.joint_dim));
     for (int i = 0; i < cfg.joint_dim; ++i) {
-        pred_proj[static_cast<size_t>(i)] = 0.15f + 0.25f * std::sin(static_cast<float>(i + 1) * 0.21f);
+        pred_proj[static_cast<size_t>(i)] =
+            0.15f + 0.25f * std::sin(static_cast<float>(i + 1) * 0.21f);
     }
 
     ggml_runtime::GGUFLoader loader(gguf_path);
@@ -174,7 +173,8 @@ test_host_vs_device_joint_parity(
         static_cast<size_t>(kT), cfg.is_tdt(), host_tokens, &host_durations, host_probs);
     sess.run({{"rnnt.joint.enc", GGML_TYPE_F32, host_slice, {J, kT}}}, host_outputs);
 
-    // Device tensor holding all kTotalFrames, sliced via byte_offset = kFrameOffset * J * sizeof(float)
+    // Device tensor holding all kTotalFrames, sliced via byte_offset = kFrameOffset * J *
+    // sizeof(float)
     auto bufts = bm.get_buft_list();
     auto* buft = bufts.back().second;
     ggml_backend_buffer_t dev_buf =
@@ -229,8 +229,8 @@ test_host_vs_device_joint_parity(
         // CPU reference: relu(enc + pred) * out_w + out_b
         std::vector<float> act(static_cast<size_t>(J));
         for (int j = 0; j < J; ++j) {
-            float v = host_slice[static_cast<size_t>(t) * J + j] +
-                      pred_proj[static_cast<size_t>(j)];
+            float v =
+                host_slice[static_cast<size_t>(t) * J + j] + pred_proj[static_cast<size_t>(j)];
             act[static_cast<size_t>(j)] = v > 0.0f ? v : 0.0f;
         }
         std::vector<float> logits(static_cast<size_t>(O));

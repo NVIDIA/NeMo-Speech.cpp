@@ -1491,7 +1491,8 @@ test_rnnt_and_tdt_confidence_contract() {
         float m = *std::max_element(logits.begin(), logits.end());
         double sum = 0.0;
         for (float v : logits) sum += std::exp(static_cast<double>(v - m));
-        return static_cast<float>(std::exp(static_cast<double>(logits[static_cast<size_t>(idx)] - m)) / sum);
+        return static_cast<float>(
+            std::exp(static_cast<double>(logits[static_cast<size_t>(idx)] - m)) / sum);
     };
 
     // RNNT: empty decode is exactly 0.0f; non-empty decode is in (0, 1] and equals mean softmax.
@@ -1516,14 +1517,18 @@ test_rnnt_and_tdt_confidence_contract() {
         const float expected = 0.5f * (softmax_prob(l0, 0) + softmax_prob(l1, 1));
         const float got = dec.confidence();
         check(
-            ids == std::vector<int>({0, 1}) && got > 0.0f && got <= 1.0f && near(got, expected, 1e-5f),
+            ids == std::vector<int>({0, 1}) && got > 0.0f && got <= 1.0f &&
+                near(got, expected, 1e-5f),
             "rnnt conf contract: non-empty decode confidence in (0, 1] matches mean softmax");
 
         dec.reset_utterance();
-        check(dec.confidence() == 0.0f, "rnnt conf contract: empty after reset_utterance is exact 0.0");
+        check(
+            dec.confidence() == 0.0f,
+            "rnnt conf contract: empty after reset_utterance is exact 0.0");
     }
 
-    // TDT: empty decode is exactly 0.0f; non-empty decode is in (0, 1] and equals mean token softmax.
+    // TDT: empty decode is exactly 0.0f; non-empty decode is in (0, 1] and equals mean token
+    // softmax.
     {
         MockTdtEngine eng;
         TdtGreedyDecoder dec(&eng);
@@ -1549,7 +1554,9 @@ test_rnnt_and_tdt_confidence_contract() {
             "tdt conf contract: non-empty decode confidence in (0, 1] matches token softmax");
 
         dec.reset_utterance();
-        check(dec.confidence() == 0.0f, "tdt conf contract: empty after reset_utterance is exact 0.0");
+        check(
+            dec.confidence() == 0.0f,
+            "tdt conf contract: empty after reset_utterance is exact 0.0");
     }
 }
 
