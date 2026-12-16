@@ -224,6 +224,7 @@ class RnntModel final : public AsrModel, public RnntEngine {
     // falling back to longest-piece matching over `vocab_` when no tokenizer
     // proto is embedded in the GGUF.
     std::vector<int> encode_phrase(const std::string& text) const override;
+    bool has_phrase_encoder() const override { return true; }
 
     // Full-utterance frontend + non-cache-aware encoder + joint encoder
     // projection. Compatible requests batch as [feature,time,batch].
@@ -343,6 +344,7 @@ class RnntModel final : public AsrModel, public RnntEngine {
     std::unique_ptr<ggml_runtime::Session> offline_encoder_session_;
     std::unique_ptr<OfflineEncoderBatcher> offline_encoder_batcher_;
     BatchingConfig batching_cfg_;
+    VocabPhraseEncoder vocab_encoder_;
     mutable std::mutex offline_init_mu_;
     void ensure_offline_path();
 };

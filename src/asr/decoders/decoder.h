@@ -10,6 +10,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "parameter_parser.h"
@@ -292,6 +293,23 @@ std::string detokenize_sentencepiece(
     const std::vector<int>& ids, const std::vector<std::string>& vocab);
 void append_sentencepiece_tokens(
     std::string& text, const std::vector<int>& ids, const std::vector<std::string>& vocab);
+
+// Pre-built vocabulary lookup for fallback phrase tokenization when no
+// SentencePiece model proto is embedded in the GGUF. Built once per vocabulary
+// and reused across phrases and requests.
+class VocabPhraseEncoder {
+   public:
+    VocabPhraseEncoder() = default;
+    VocabPhraseEncoder(const std::vector<std::string>& vocab, int blank_id = -1);
+
+    bool empty() const { return piece_to_id_.empty(); }
+    std::vector<int> encode(const std::string& text) const;
+
+   private:
+    std::unordered_map<std::string, int> piece_to_id_;
+    size_t max_piece_len_ = 0;
+    bool vocab_has_sp_boundary_ = false;
+};
 
 // Fallback phrase tokenization when no SentencePiece model proto is embedded in
 // the GGUF: deterministic longest-piece greedy match over `vocab`, handling

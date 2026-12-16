@@ -140,6 +140,9 @@ class RnntEngine {
     // tokenizer (for RNNT context biasing). Returns empty when no tokenizer is
     // available, in which case boosting is silently skipped.
     virtual std::vector<int> encode_phrase(const std::string& /*text*/) const { return {}; }
+    // True when encode_phrase() already covers both tokenizer and vocabulary
+    // fallback, so callers do not need to re-run vocabulary lookup on empty results.
+    virtual bool has_phrase_encoder() const { return false; }
 };
 
 // Head impl for RNNT models.
@@ -251,6 +254,7 @@ class RnntGreedyDecoder : public Decoder {
     std::string tokenizer_path_;   // optional --tokenizer SentencePiece override
     std::unique_ptr<sentencepiece::SentencePieceProcessor> override_spm_;
     bool override_spm_attempted_ = false;
+    std::unique_ptr<VocabPhraseEncoder> vocab_encoder_;  // lazy fallback for custom engines
     std::vector<float> bias_scratch_;       // dense per-round joint-logit bias
     std::vector<int32_t> boost_token_ids_;  // blank-excluded re-rank pass output
     std::vector<float> boost_token_probs_;  // unboosted probs for re-ranked tokens

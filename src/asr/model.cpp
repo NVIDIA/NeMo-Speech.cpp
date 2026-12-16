@@ -1692,6 +1692,8 @@ RnntModel::RnntModel(ggml_runtime::BackendManager& bm, Common&& c, const Batchin
             backend_manager(), loader(), enc_cfg_, fe_cfg_.n_mels, rnnt_encoder_tail_.get(),
             rnnt_cfg_.joint_dim, batching);
     }
+    if (!spm_ && !vocab_.empty())
+        vocab_encoder_ = VocabPhraseEncoder(vocab_, rnnt_cfg_.blank_id);
 }
 
 RnntModel::~RnntModel() = default;
@@ -1704,8 +1706,8 @@ RnntModel::encode_phrase(const std::string& text) const {
             return {};
         return ids;
     }
-    if (!vocab_.empty())
-        return encode_phrase_from_vocab(text, vocab_, rnnt_cfg_.blank_id);
+    if (!vocab_encoder_.empty())
+        return vocab_encoder_.encode(text);
     return {};
 }
 

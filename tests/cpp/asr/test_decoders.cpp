@@ -1560,6 +1560,49 @@ test_rnnt_and_tdt_confidence_contract() {
     }
 }
 
+void
+test_vocab_phrase_encoder_and_no_duplicate_fallback() {
+    const std::vector<std::string> vocab = {
+        "<unk>",
+        "\xE2\x96\x81weigh",
+        "\xE2\x96\x81t",
+        "ank",
+        "\xE2\x96\x81tank",
+        "<blank>",
+    };
+    VocabPhraseEncoder enc(vocab, /*blank_id=*/5);
+    check(!enc.empty(), "vocab encoder: non-empty for valid vocab");
+    check(
+        enc.encode("weigh tank") == encode_phrase_from_vocab("weigh tank", vocab, 5) &&
+            enc.encode("weigh tank") == std::vector<int>({1, 4}),
+        "vocab encoder: matches encode_phrase_from_vocab on multi-word phrase");
+    check(
+        enc.encode("WEIGH TANK") == std::vector<int>({1, 4}),
+        "vocab encoder: supports ASCII case fallback");
+    check(enc.encode("<unk>").empty(), "vocab encoder: skips special control tokens");
+    check(enc.encode("zzz").empty(), "vocab encoder: unencodable phrase returns empty");
+
+    // When the engine already handles fallback (has_phrase_encoder() == true),
+    // RnntGreedyDecoder must not re-run vocabulary fallback when encode_phrase() returns {}.
+    struct EngineWithOwnEncoder : MockRnntEngine {
+        int encode_calls = 0;
+        bool has_phrase_encoder() const override { return true; }
+        std::vector<int> encode_phrase(const std::string& /*text*/) const override {
+            const_cast<EngineWithOwnEncoder*>(this)->encode_calls++;
+            return {};
+        }
+    };
+    EngineWithOwnEncoder own_eng;
+    own_eng.set_piece(0, "\xE2\x96\x81weigh");
+    RnntGreedyDecoder dec(&own_eng);
+    AsrRequestOptions opts;
+    opts.speech_contexts = {{{"weigh"}, 3.0f}};
+    dec.set_request_options(opts);
+    check(
+        own_eng.encode_calls == 1,
+        "vocab encoder: decoder calls engine encode_phrase once without duplicate fallback");
+}
+
 }  // namespace
 
 int
@@ -1597,6 +1640,7 @@ main() {
     test_rnnt_confidence_and_silence();
     test_tdt_confidence_and_silence();
     test_rnnt_and_tdt_confidence_contract();
+    test_vocab_phrase_encoder_and_no_duplicate_fallback();
     std::fprintf(stdout, g_fail ? "FAILED (%d)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

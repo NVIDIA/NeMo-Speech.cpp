@@ -93,8 +93,12 @@ RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
             return ids;
         }
         std::vector<int> ids = engine_->encode_phrase(phrase);
-        if (ids.empty() && !engine_->vocab().empty())
-            ids = encode_phrase_from_vocab(phrase, engine_->vocab(), cfg.blank_id);
+        if (ids.empty() && !engine_->has_phrase_encoder() && !engine_->vocab().empty()) {
+            if (!vocab_encoder_)
+                vocab_encoder_ =
+                    std::make_unique<VocabPhraseEncoder>(engine_->vocab(), cfg.blank_id);
+            ids = vocab_encoder_->encode(phrase);
+        }
         return ids;
     };
 

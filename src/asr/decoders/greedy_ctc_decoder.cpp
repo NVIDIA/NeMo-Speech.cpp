@@ -241,10 +241,27 @@ detokenize_sentencepiece(const std::vector<int>& ids, const std::vector<std::str
     return out;
 }
 
+VocabPhraseEncoder::VocabPhraseEncoder(const std::vector<std::string>& vocab, int blank_id) {
+    piece_to_id_.reserve(vocab.size());
+    for (int id = 0; id < static_cast<int>(vocab.size()); ++id) {
+        if (id == blank_id)
+            continue;
+        const std::string& p = vocab[static_cast<size_t>(id)];
+        if (p.empty())
+            continue;
+        // Skip special / control / byte-fallback tokens like <unk>, <s>, </s>, <bg-BG>.
+        if (p.size() >= 2 && p.front() == '<' && p.back() == '>')
+            continue;
+        if (sp_is_word_boundary(p))
+            vocab_has_sp_boundary_ = true;
+        if (piece_to_id_.emplace(p, id).second)
+            max_piece_len_ = std::max(max_piece_len_, p.size());
+    }
+}
+
 std::vector<int>
-encode_phrase_from_vocab(
-    const std::string& text, const std::vector<std::string>& vocab, int blank_id) {
-    if (text.empty() || vocab.empty())
+VocabPhraseEncoder::encode(const std::string& text) const {
+    if (text.empty() || piece_to_id_.empty())
         return {};
 
     // Normalize whitespace to SentencePiece surface form: trim leading/trailing
@@ -270,36 +287,17 @@ encode_phrase_from_vocab(
     if (surface.empty())
         return {};
 
-    std::unordered_map<std::string_view, int> piece_to_id;
-    piece_to_id.reserve(vocab.size());
-    size_t max_piece_len = 0;
-    bool vocab_has_sp_boundary = false;
-    for (int id = 0; id < static_cast<int>(vocab.size()); ++id) {
-        if (id == blank_id)
-            continue;
-        const std::string& p = vocab[static_cast<size_t>(id)];
-        if (p.empty())
-            continue;
-        // Skip special / control / byte-fallback tokens like <unk>, <s>, </s>, <bg-BG>.
-        if (p.size() >= 2 && p.front() == '<' && p.back() == '>')
-            continue;
-        if (sp_is_word_boundary(p))
-            vocab_has_sp_boundary = true;
-        if (piece_to_id.emplace(p, id).second)
-            max_piece_len = std::max(max_piece_len, p.size());
-    }
-    if (piece_to_id.empty())
-        return {};
-
     const auto match_greedy = [&](std::string_view s) -> std::vector<int> {
         std::vector<int> ids;
+        std::string key;
         size_t pos = 0;
         while (pos < s.size()) {
-            const size_t max_len = std::min(max_piece_len, s.size() - pos);
+            const size_t max_len = std::min(max_piece_len_, s.size() - pos);
             bool matched = false;
             for (size_t len = max_len; len >= 1; --len) {
-                auto it = piece_to_id.find(s.substr(pos, len));
-                if (it != piece_to_id.end()) {
+                key.assign(s.data() + pos, len);
+                auto it = piece_to_id_.find(key);
+                if (it != piece_to_id_.end()) {
                     ids.push_back(it->second);
                     pos += len;
                     matched = true;
@@ -335,7 +333,7 @@ encode_phrase_from_vocab(
         return ids;
 
     // Edge case: vocabularies without '▁' word-boundary prefixes.
-    if (!vocab_has_sp_boundary && surface.size() > 3) {
+    if (!vocab_has_sp_boundary_ && surface.size() > 3) {
         std::string plain;
         plain.reserve(text.size());
         bool prev_ws = true;
@@ -352,6 +350,14 @@ encode_phrase_from_vocab(
         return try_surface(plain);
     }
     return {};
+}
+
+std::vector<int>
+encode_phrase_from_vocab(
+    const std::string& text, const std::vector<std::string>& vocab, int blank_id) {
+    if (text.empty() || vocab.empty())
+        return {};
+    return VocabPhraseEncoder(vocab, blank_id).encode(text);
 }
 
 }  // namespace nemo_speech::asr
