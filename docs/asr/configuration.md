@@ -130,9 +130,13 @@ caller-supplied phrases. Use `RecognitionConfig.speech_contexts` in gRPC, the
 `prompt` supplies one phrase with boost 10. Flashlight CTC and cache-aware RNNT
 support boosting; greedy CTC without an LM and Parakeet TDT ignore it.
 
-**Tokenizer (CTC and RNNT):** boosting requires the SentencePiece tokenizer
-embedded in current GGUFs. Reconvert older GGUFs with `convert_model.py`, or
-for CTC set `asr.decoder.tokenizer_path` to a matching external tokenizer.
+**Tokenizer (CTC and RNNT):** boosting prefers the SentencePiece tokenizer
+embedded in current GGUFs. Both CTC and RNNT accept
+`asr.decoder.tokenizer_path` (`--tokenizer`) to override it with a matching
+external SentencePiece model. For older GGUFs without an embedded tokenizer,
+reconvert with `convert_model.py` or pass `--tokenizer`; RNNT also falls back to
+longest-piece matching over the model's vocabulary pieces when no SentencePiece
+tokenizer is available.
 
 **CTC (flashlight, beam)** - requires the flashlight LM decoder
 (`asr.decoder.lm_path` + `asr.decoder.lexicon_path`); greedy CTC with no LM

@@ -25,9 +25,11 @@ These options can vary between requests without restarting the server.
 
 `RecognitionConfig.speech_contexts` biases recognition toward caller-supplied
 phrases (names, jargon); stock Riva clients expose `--boosted_words` +
-`--boosted_words_score`. Phrases are tokenized with the GGUF-embedded
-tokenizer - re-convert pre-embed GGUFs with `convert_model.py` (CTC also
-accepts an `asr.decoder.tokenizer_path` override).
+`--boosted_words_score`. Phrases are tokenized with the GGUF-embedded tokenizer
+when present, or with an external `asr.decoder.tokenizer_path` (`--tokenizer`)
+override (supported by both CTC and RNNT). For older GGUFs without an embedded
+tokenizer, re-convert with `convert_model.py` or pass `--tokenizer`; RNNT also
+falls back to longest-piece matching over vocabulary pieces.
 
 CTC needs the Flashlight LM decoder and typically uses scores of 8-10.
 Cache-aware RNNT requires no extra artifacts and typically uses 2-3. See
