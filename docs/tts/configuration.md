@@ -187,7 +187,7 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 
 | key | CLI alias | default | meaning |
 |---|---|---|---|
-| `tts.threads` | `--threads` | `0` | CPU threads for Magpie + codec. `0` uses the detected hardware thread count, with a minimum of one thread. A positive value sets an upper limit. Use the dotted key with HTTP, where `--threads` controls request workers. |
+| `tts.threads` | `--threads` | `8` | CPU threads for Magpie + codec, capped at the detected hardware thread count. `0` uses all detected hardware threads, with a minimum of one thread. Use the dotted key with HTTP, where `--threads` controls request workers. |
 | `tts.max-batch-size` | - | `1` | concurrent requests that share batched decoder steps. Values above 1 require patched ggml and the decoder KV cache. Use 1 on unpatched builds (see [TTS in-flight batching](../development/tts-batching.md)) |
 | `tts.codec-threads` | - | `0` | codec CPU threads; `0` = use `threads` |
 | `tts.lt-backend` | - | `auto` | local-transformer backend: `auto`/`cpu`/`cuda` |

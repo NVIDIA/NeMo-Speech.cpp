@@ -137,7 +137,7 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
     p.Register("speaker", &c.speaker, "Default baked speaker index");
     p.Register(
         "threads", &c.threads,
-        "CPU thread limit for Magpie and codec (0 = use all detected hardware threads, at least 1)",
+        "CPU thread limit for Magpie and codec (default 8, 0 = use all detected hardware threads)",
         {"--threads"});
     p.Register("codec-threads", &c.codec_threads, "Codec CPU threads; 0 uses threads");
     p.Register("seed", &c.seed, "Default RNG seed; -1 uses current time");

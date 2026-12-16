@@ -32,7 +32,7 @@ struct MagpieRuntimeConfig {
     std::string magpie_model;
     std::string codec_model;
     int speaker = 0;
-    int threads = 0;        // 0 = detected hardware threads, at least 1; positive = upper limit
+    int threads = 8;        // 0 = all detected hardware threads, positive = upper limit
     int codec_threads = 0;  // 0 = threads
     int seed = -1;
     int steps = -1;

@@ -76,7 +76,7 @@ typedef struct nemo_speech_tts_model_config {
 typedef struct nemo_speech_tts_runtime_config {
     size_t size;
     int32_t speaker;
-    int32_t threads;        // CPU threads; 0 = all hardware threads, larger values are capped there
+    int32_t threads;        // CPU thread limit (default 8, 0 = all detected hardware threads)
     int32_t codec_threads;  // 0 = threads
     int32_t seed;
     int32_t steps;

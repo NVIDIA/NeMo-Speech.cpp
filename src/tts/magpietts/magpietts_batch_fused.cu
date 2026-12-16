@@ -64,6 +64,12 @@ constexpr int BF_MAX_CROSS_DIM = BF_XATTN_BLOCKS * 2 * LTF_WARPS;
 // Cross-attention keeps one context per request. Without CFG, every lane is a request.
 constexpr int BF_SX = BF_MAX_ROWS * BF_MAX_CROSS_DIM;
 
+struct bdf_input_rows {
+    const void* emb[BF_MAX_ROWS * BF_MAX_CODEBOOKS];
+    const void* pos[BF_MAX_ROWS];
+};
+static_assert(sizeof(bdf_input_rows) <= BF_SX * sizeof(float));
+
 struct bf_gemv_smem {
     __align__(16) int s_q[BF_LANE_ALLOC * (BF_MAX_PROLOGUE_K / 4)];
     __align__(16) float s_d[BF_LANE_ALLOC * (BF_MAX_PROLOGUE_K / 32)];
@@ -71,7 +77,10 @@ struct bf_gemv_smem {
     float s_part[2 * BF_LANE_ALLOC * LTF_WARPS];  // per-lane partial sums of a reduction
     float s_mean[BF_LANE_ALLOC + 1];
     float s_rstd[BF_LANE_ALLOC + 1];
-    __align__(16) float s_x[BF_SX];
+    union {
+        __align__(16) float s_x[BF_SX];
+        bdf_input_rows input_rows;
+    };
 };
 union bf_smem_union {
     bf_gemv_smem g;
@@ -299,6 +308,7 @@ bf_chain_gemv(const bf_phase_args& a, int tile, Smem& sm) {
         }
     }
     ltf_cp_async_wait_all();
+    // The first decoder GEMV finishes reading input_rows before reusing the storage as s_x.
     __syncthreads();
 
     // Products of the active lanes go to shared memory ([lane][rows_valid], lane 0's warp sum as
@@ -797,8 +807,6 @@ bdf_kernel(const bdf_args a) {
     extern __shared__ __align__(16) unsigned char bdf_dyn_smem[];
     bf_smem<Tier>& sm = *reinterpret_cast<bf_smem<Tier>*>(bdf_dyn_smem);
     __shared__ int s_flag;
-    __shared__ const void* s_emb[BF_MAX_ROWS * BF_MAX_CODEBOOKS];
-    __shared__ const void* s_pos[BF_MAX_ROWS];
     const int tile = blockIdx.x;
     const int tid = threadIdx.x;
     const unsigned int nblocks = gridDim.x;
@@ -817,11 +825,12 @@ bdf_kernel(const bdf_args a) {
 
     for (int i = tid; i < a.B * a.n_codebooks; i += LTF_THREADS) {
         const int b = i / a.n_codebooks, c = i - b * a.n_codebooks;
-        s_emb[b * BF_MAX_CODEBOOKS + c] =
+        sm.u.g.input_rows.emb[b * BF_MAX_CODEBOOKS + c] =
             reinterpret_cast<const char*>(a.audio_emb[c]) + (size_t)a.tokens[i] * E * emb_elem;
     }
     for (int b = tid; b < a.B; b += LTF_THREADS)
-        s_pos[b] = reinterpret_cast<const char*>(a.pos_emb) + (size_t)a.positions[b] * E * pos_elem;
+        sm.u.g.input_rows.pos[b] =
+            reinterpret_cast<const char*>(a.pos_emb) + (size_t)a.positions[b] * E * pos_elem;
     if (tile == 0 && a.alignment)
         for (int j = tid; j < a.B * a.TC; j += LTF_THREADS) a.align_acc[j] = 0.f;
     __syncthreads();
@@ -846,11 +855,11 @@ bdf_kernel(const bdf_args a) {
             g.ln_eps = a.ln_eps;
             if (il == 0) {
                 g.assemble = 1;
-                g.emb_rows = s_emb;
+                g.emb_rows = sm.u.g.input_rows.emb;
                 g.n_emb = a.n_codebooks;
                 g.emb_scale = a.emb_scale;
                 g.emb_type = a.emb_type;
-                g.pos_rows = s_pos;
+                g.pos_rows = sm.u.g.input_rows.pos;
                 g.pos_type = a.pos_type;
                 g.rows = a.B;
                 g.norm_w = L.norm_self;
