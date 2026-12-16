@@ -134,7 +134,7 @@ index 0000000000000000000000000000000000000000..9a7620630606f5b94132bfe00762f53e
 +
 +void ggml_cuda_op_dflash_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1fc0a286c1c4cae76f2ba02f5d3036a64452d633..9c1cbcfe9a993cff531b2f1411645ad4e503e749 100644
+index 922bd79e34dcb3a960e8ca87e333664091f00798..02d113639f7817627d0247d99436542c80b694a6 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -60,6 +60,7 @@

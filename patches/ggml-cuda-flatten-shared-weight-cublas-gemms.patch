@@ -8,7 +8,7 @@ Upstream: candidate.
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7df30dbd16f611305909735b656888764ca4496d..df046987d452c97a214086a9fcda86657cada1c6 100644
+index 7df30dbd16f611305909735b656888764ca4496d..27bc3560af919c82361a8e013dd51e6503192a75 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2044,6 +2044,9 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
@@ -37,7 +37,7 @@ index 7df30dbd16f611305909735b656888764ca4496d..df046987d452c97a214086a9fcda8665
 +                    ne01, ne11*ne12*ne13, ne10,
 +                    alpha, src0_ptr, cu_data_type_a, s01,
 +                           src1_ptr, cu_data_type_b, s11,
-+                    beta,   dst_ptr, cu_data_type,   ne0,
++                    beta,   dst_ptr, cu_data_type,   ldc,
 +                    cu_compute_type,
 +                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
      } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {

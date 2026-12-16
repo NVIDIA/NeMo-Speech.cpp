@@ -42,7 +42,7 @@ index 6371d0a871ee64212f130604f7599ae1170e8a3e..374446f9db9e28176ab929a8fb7ceadf
              conv2d_dw_kernel<float, cwhn_layout><<<blocks, CUDA_CONV2D_DW_BLOCK_SIZE, 0, st>>>(
                  x_d, (const float *) w_d, y_d, in_w, in_h, out_w, out_h, kernel_w, kernel_h, stride_x, stride_y,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e6cb1c60cb636ec395654719f0686cacbe842129..1b670e40b8c90abee5aeeb1d12046c84da033581 100644
+index a12c159317a9d1899ecc2dbf6bfe46e192ff04f7..e9abc0ba0d0ff451822555175d0cedf480ca8605 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -6982,7 +6982,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g

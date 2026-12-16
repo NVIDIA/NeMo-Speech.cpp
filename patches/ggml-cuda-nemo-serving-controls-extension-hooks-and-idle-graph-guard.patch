@@ -211,7 +211,7 @@ index d05ec3213fb2b5fe56f976db95a2d31807ba0ef3..ee71569b4bb9e4e8958adc0a1f1b8813
          return streams[device][stream];
      }
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 2854ede8ae09d27cec9e3c7a3e505eeae860a972..1fc0a286c1c4cae76f2ba02f5d3036a64452d633 100644
+index 60fc0bb23ecbed1762a5b534cba27aba912cf6aa..922bd79e34dcb3a960e8ca87e333664091f00798 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -34,6 +34,7 @@
@@ -606,10 +606,10 @@ index 873f587ba54918006ce1d50fe7e36f9f3df0e2a1..d6bcd8b7ce57f20d0fda88bdc2c52715
          void *   node_src_data_ptrs[GGML_MAX_SRC];
 diff --git a/ggml/src/ggml-cuda/nemo-hooks.cu b/ggml/src/ggml-cuda/nemo-hooks.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..24654df1c471dc745941f22a8ec803261db9ad30
+index 0000000000000000000000000000000000000000..f22156746f294780670d5c0de5c1ab1f639f5aee
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/nemo-hooks.cu
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,250 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +#include "nemo-hooks.cuh"
@@ -819,6 +819,12 @@ index 0000000000000000000000000000000000000000..24654df1c471dc745941f22a8ec80326
 +        if (r.custom_ops[i].op_id == op_id) {
 +            const ggml_cuda_custom_op_ctx op_ctx = make_custom_op_ctx(ctx);
 +            r.custom_ops[i].compute_fn(&op_ctx, dst);
++            // the caller returns before the check that follows its switch
++            const cudaError_t err = cudaGetLastError();
++            if (err != cudaSuccess) {
++                GGML_LOG_ERROR("%s: custom op 0x%08x failed\n", __func__, op_id);
++                CUDA_CHECK(err);
++            }
 +            return;
 +        }
 +    }

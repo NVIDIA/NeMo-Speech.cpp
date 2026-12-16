@@ -223,7 +223,7 @@ index 0b8ac5d51e721b877bbddfd387dbbe2d6ae90d60..fee13664feecf3fae5614977d71bca9f
  inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {
      uint16_t t;
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index df046987d452c97a214086a9fcda86657cada1c6..e6cb1c60cb636ec395654719f0686cacbe842129 100644
+index 27bc3560af919c82361a8e013dd51e6503192a75..a12c159317a9d1899ecc2dbf6bfe46e192ff04f7 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2990,6 +2990,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg

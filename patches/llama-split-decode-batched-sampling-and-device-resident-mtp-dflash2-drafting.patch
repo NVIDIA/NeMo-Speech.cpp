@@ -1312,7 +1312,7 @@ index cded3fdacba18c53104da5307d4bc4a4401ffb30..c889df8001a71cc1057dcba43e45f4d9
                  // per-row views for the output copy (it reads view_src + view_offs), kept out of the graph: one
                  // view node per row made the node count follow the lane count, so every decode step re-planned
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 779139af5b7198a3e629cb580d86ef826e10afd5..ba8fcd98d8d4128f4cf5c26ace8cdfbaafed1722 100644
+index 779139af5b7198a3e629cb580d86ef826e10afd5..1e343d4a3f1df0ebdc0e26de577c24ac711632b3 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -139,6 +139,7 @@ public:
@@ -1398,7 +1398,15 @@ index 779139af5b7198a3e629cb580d86ef826e10afd5..ba8fcd98d8d4128f4cf5c26ace8cdfba
      // return true if the "other" params would result in a graph with the same topology as with the current params
      //   having the same topology allows us to reuse the graph in some cases
      bool allow_reuse(const llm_graph_params & other) const {
-@@ -997,6 +1034,10 @@ struct llm_graph_params {
+@@ -971,6 +1008,7 @@ struct llm_graph_params {
+             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
+             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
+             ubatch.seq_offsets.empty() == other.ubatch.seq_offsets.empty() &&
++            (!ubatch.embd_device == !other.ubatch.embd_device) &&
+             (
+                 (!ubatch.token && !other.ubatch.token) ||
+                 (!ubatch.embd  && !other.ubatch.embd)  ||
+@@ -997,6 +1035,10 @@ struct llm_graph_params {
              return false;
          }
  
@@ -1409,7 +1417,7 @@ index 779139af5b7198a3e629cb580d86ef826e10afd5..ba8fcd98d8d4128f4cf5c26ace8cdfba
          if (n_outputs != other.n_outputs) {
              return false;
          }
-@@ -1103,6 +1144,7 @@ public:
+@@ -1103,6 +1145,7 @@ public:
      ggml_tensor * t_embd        = nullptr;
      ggml_tensor * t_embd_pooled = nullptr;
      ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
@@ -1417,7 +1425,7 @@ index 779139af5b7198a3e629cb580d86ef826e10afd5..ba8fcd98d8d4128f4cf5c26ace8cdfba
  
      std::vector<ggml_tensor *> t_layer_inp;
  
-@@ -1388,6 +1430,12 @@ struct llm_graph_context {
+@@ -1388,6 +1431,12 @@ struct llm_graph_context {
  
      // same, for the lightning indexer
      ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;

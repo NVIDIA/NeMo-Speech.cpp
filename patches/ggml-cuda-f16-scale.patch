@@ -9,7 +9,7 @@ kernel accepts F32 only.
 Upstream: candidate.
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 1b670e40b8c90abee5aeeb1d12046c84da033581..929aa5294cac10affebe3d8532ef1e9a5aa0ed81 100644
+index e9abc0ba0d0ff451822555175d0cedf480ca8605..6cfa49a241aa45bdf799f3be2b306da6082bc16b 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -6916,7 +6916,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g

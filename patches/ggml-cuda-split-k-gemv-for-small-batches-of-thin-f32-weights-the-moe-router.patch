@@ -119,7 +119,7 @@ index 0000000000000000000000000000000000000000..1ddca5296b2ee84e4162b0cbe0790346
 +void ggml_cuda_thin_f32_gemv(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
 +                             ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 929aa5294cac10affebe3d8532ef1e9a5aa0ed81..2854ede8ae09d27cec9e3c7a3e505eeae860a972 100644
+index 6cfa49a241aa45bdf799f3be2b306da6082bc16b..60fc0bb23ecbed1762a5b534cba27aba912cf6aa 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -9,6 +9,7 @@
