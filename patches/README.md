@@ -144,7 +144,9 @@ scripts/llama-patches.sh status
 scripts/llama-patches.sh abort
 ```
 
-`abort` keeps a worktree that has uncommitted changes or commits that are not in
+`abort` first ends a rebase that is in progress, as `git rebase --abort` does, so
+conflict resolutions that have not been continued are discarded. After that it
+keeps a worktree that has uncommitted changes or commits that are not in
 `patches/`, as `done` does. `abort --force` discards them.
 
 Patches that upstream has absorbed become empty and are dropped automatically

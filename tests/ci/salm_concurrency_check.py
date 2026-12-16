@@ -32,8 +32,14 @@ VARIANTS = {
 }
 
 
+# Han and kana are written without spaces, so each character is a token. Other scripts
+# are split into words of letters and digits, with apostrophes kept inside a word.
+_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
+_TOKEN = re.compile(rf"[{_CJK}]|[^\W_{_CJK}]+(?:'[^\W_{_CJK}]+)*")
+
+
 def words(text: str) -> list[str]:
-    return re.sub(r"[^a-z0-9' ]+", " ", text.lower()).split()
+    return _TOKEN.findall(text.lower())
 
 
 def edit_distance(a: list[str], b: list[str]) -> int:

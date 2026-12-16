@@ -37,11 +37,20 @@ round_bf16_ref(float x) {
 bool
 check_close(
     const char* name, const std::vector<float>& got, const std::vector<float>& ref, float tol) {
+    if (got.size() != ref.size()) {
+        std::fprintf(stderr, "FAIL [%s]: %zu values, expected %zu\n", name, got.size(), ref.size());
+        return false;
+    }
     float max_err = 0.0f;
     for (size_t i = 0; i < got.size(); ++i) {
+        // std::max drops a NaN second argument, so check each value
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            std::fprintf(stderr, "FAIL [%s]: non-finite value at index %zu\n", name, i);
+            return false;
+        }
         max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
     }
-    if (!std::isfinite(max_err) || max_err > tol) {
+    if (max_err > tol) {
         std::fprintf(stderr, "FAIL [%s]: max_err=%g > tol=%g\n", name, max_err, tol);
         return false;
     }

@@ -487,8 +487,9 @@ struct conv1d_fused_scratch {
 };
 static conv1d_fused_scratch&
 conv1d_fused_get_scratch(int device, cudaStream_t stream) {
-    static std::mutex mutex;
-    static std::map<std::pair<int, cudaStream_t>, conv1d_fused_scratch> scratch;
+    // Never destroyed: at unload they would go before the registration that routes calls here.
+    static std::mutex& mutex = *new std::mutex;
+    static auto& scratch = *new std::map<std::pair<int, cudaStream_t>, conv1d_fused_scratch>;
     std::lock_guard<std::mutex> lock(mutex);
     conv1d_fused_scratch& sc = scratch[{device, stream}];
     if (!sc.partials) {
