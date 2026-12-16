@@ -149,126 +149,130 @@ test_host_vs_device_joint_parity(
             0.15f + 0.25f * std::sin(static_cast<float>(i + 1) * 0.21f);
     }
 
-    ggml_runtime::GGUFLoader loader(gguf_path);
-    JointTailTestModule mod(cfg, pred_proj);
-    ggml_runtime::Session sess(bm, &mod, &loader);
-    check(sess.setup() == 0, (std::string(label) + ": session setup").c_str());
+    {
+        ggml_runtime::GGUFLoader loader(gguf_path);
+        JointTailTestModule mod(cfg, pred_proj);
+        ggml_runtime::Session sess(bm, &mod, &loader);
+        check(sess.setup() == 0, (std::string(label) + ": session setup").c_str());
 
-    constexpr int kTotalFrames = 8;
-    constexpr int kFrameOffset = 2;
-    constexpr int kT = 6;
-    const int J = cfg.joint_dim;
+        constexpr int kTotalFrames = 8;
+        constexpr int kFrameOffset = 2;
+        constexpr int kT = 6;
+        const int J = cfg.joint_dim;
 
-    std::vector<float> full_enc(static_cast<size_t>(J) * kTotalFrames);
-    for (size_t i = 0; i < full_enc.size(); ++i) {
-        full_enc[i] = 0.4f * std::cos(static_cast<float>(i + 1) * 0.089f);
-    }
-
-    // Host slice starting at kFrameOffset
-    const float* host_slice = full_enc.data() + static_cast<size_t>(kFrameOffset) * J;
-
-    std::vector<int32_t> host_tokens, host_durations;
-    std::vector<float> host_probs;
-    auto host_outputs = build_joint_outputs(
-        static_cast<size_t>(kT), cfg.is_tdt(), host_tokens, &host_durations, host_probs);
-    sess.run({{"rnnt.joint.enc", GGML_TYPE_F32, host_slice, {J, kT}}}, host_outputs);
-
-    // Device tensor holding all kTotalFrames, sliced via byte_offset = kFrameOffset * J *
-    // sizeof(float)
-    auto bufts = bm.get_buft_list();
-    auto* buft = bufts.back().second;
-    ggml_backend_buffer_t dev_buf =
-        ggml_backend_buft_alloc_buffer(buft, full_enc.size() * sizeof(float));
-    ggml_init_params ip = {ggml_tensor_overhead() * 4, nullptr, true};
-    ggml_context* ctx = ggml_init(ip);
-    ggml_tensor* dev_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, J, kTotalFrames);
-    dev_tensor->buffer = dev_buf;
-    dev_tensor->data = ggml_backend_buffer_get_base(dev_buf);
-    ggml_backend_tensor_set(dev_tensor, full_enc.data(), 0, full_enc.size() * sizeof(float));
-
-    ggml_runtime::DeviceTensor dt;
-    dt.tensor = dev_tensor;
-    dt.buft = buft;
-    dt.byte_offset = static_cast<size_t>(kFrameOffset) * J * sizeof(float);
-
-    ggml_runtime::Session::Input dev_in{"rnnt.joint.enc", GGML_TYPE_F32, nullptr, {J, kT}};
-    dev_in.upload = false;
-    dev_in.device_tensor = &dt;
-
-    std::vector<int32_t> dev_tokens, dev_durations;
-    std::vector<float> dev_probs;
-    auto dev_outputs = build_joint_outputs(
-        static_cast<size_t>(kT), cfg.is_tdt(), dev_tokens, &dev_durations, dev_probs);
-    sess.run({dev_in}, dev_outputs);
-
-    // Exact token match
-    check(
-        host_tokens == dev_tokens,
-        (std::string(label) + ": host vs device tokens match exactly").c_str());
-
-    // Exact duration match (TDT)
-    if (cfg.is_tdt()) {
-        check(
-            host_durations == dev_durations,
-            (std::string(label) + ": host vs device durations match exactly").c_str());
-    } else {
-        check(
-            host_durations.empty() && dev_durations.empty(),
-            (std::string(label) + ": RNNT leaves durations empty").c_str());
-    }
-
-    // Probs match within tolerance and match CPU reference softmax over vocab_size
-    bool probs_match = true;
-    bool ref_match = true;
-    const int O = cfg.joint_output_size();
-    for (int t = 0; t < kT; ++t) {
-        if (std::fabs(host_probs[static_cast<size_t>(t)] - dev_probs[static_cast<size_t>(t)]) >
-            1e-5f) {
-            probs_match = false;
+        std::vector<float> full_enc(static_cast<size_t>(J) * kTotalFrames);
+        for (size_t i = 0; i < full_enc.size(); ++i) {
+            full_enc[i] = 0.4f * std::cos(static_cast<float>(i + 1) * 0.089f);
         }
-        // CPU reference: relu(enc + pred) * out_w + out_b
-        std::vector<float> act(static_cast<size_t>(J));
-        for (int j = 0; j < J; ++j) {
-            float v =
-                host_slice[static_cast<size_t>(t) * J + j] + pred_proj[static_cast<size_t>(j)];
-            act[static_cast<size_t>(j)] = v > 0.0f ? v : 0.0f;
+
+        // Host slice starting at kFrameOffset
+        const float* host_slice = full_enc.data() + static_cast<size_t>(kFrameOffset) * J;
+
+        std::vector<int32_t> host_tokens, host_durations;
+        std::vector<float> host_probs;
+        auto host_outputs = build_joint_outputs(
+            static_cast<size_t>(kT), cfg.is_tdt(), host_tokens, &host_durations, host_probs);
+        sess.run({{"rnnt.joint.enc", GGML_TYPE_F32, host_slice, {J, kT}}}, host_outputs);
+
+        // Device tensor holding all kTotalFrames, sliced via byte_offset = kFrameOffset * J *
+        // sizeof(float)
+        auto bufts = bm.get_buft_list();
+        auto* buft = bufts.back().second;
+        ggml_backend_buffer_t dev_buf =
+            ggml_backend_buft_alloc_buffer(buft, full_enc.size() * sizeof(float));
+        ggml_init_params ip = {ggml_tensor_overhead() * 4, nullptr, true};
+        ggml_context* ctx = ggml_init(ip);
+        ggml_tensor* dev_tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, J, kTotalFrames);
+        dev_tensor->buffer = dev_buf;
+        dev_tensor->data = ggml_backend_buffer_get_base(dev_buf);
+        ggml_backend_tensor_set(dev_tensor, full_enc.data(), 0, full_enc.size() * sizeof(float));
+
+        ggml_runtime::DeviceTensor dt;
+        dt.tensor = dev_tensor;
+        dt.buft = buft;
+        dt.byte_offset = static_cast<size_t>(kFrameOffset) * J * sizeof(float);
+
+        ggml_runtime::Session::Input dev_in{"rnnt.joint.enc", GGML_TYPE_F32, nullptr, {J, kT}};
+        dev_in.upload = false;
+        dev_in.device_tensor = &dt;
+
+        std::vector<int32_t> dev_tokens, dev_durations;
+        std::vector<float> dev_probs;
+        auto dev_outputs = build_joint_outputs(
+            static_cast<size_t>(kT), cfg.is_tdt(), dev_tokens, &dev_durations, dev_probs);
+        sess.run({dev_in}, dev_outputs);
+
+        // Exact token match
+        check(
+            host_tokens == dev_tokens,
+            (std::string(label) + ": host vs device tokens match exactly").c_str());
+
+        // Exact duration match (TDT)
+        if (cfg.is_tdt()) {
+            check(
+                host_durations == dev_durations,
+                (std::string(label) + ": host vs device durations match exactly").c_str());
+        } else {
+            check(
+                host_durations.empty() && dev_durations.empty(),
+                (std::string(label) + ": RNNT leaves durations empty").c_str());
         }
-        std::vector<float> logits(static_cast<size_t>(O));
-        for (int o = 0; o < O; ++o) {
-            double acc = out_b[static_cast<size_t>(o)];
-            for (int j = 0; j < J; ++j) {
-                acc += static_cast<double>(act[static_cast<size_t>(j)]) *
-                       static_cast<double>(out_w[static_cast<size_t>(o) * J + j]);
+
+        // Probs match within tolerance and match CPU reference softmax over vocab_size
+        bool probs_match = true;
+        bool ref_match = true;
+        const int O = cfg.joint_output_size();
+        for (int t = 0; t < kT; ++t) {
+            if (std::fabs(host_probs[static_cast<size_t>(t)] - dev_probs[static_cast<size_t>(t)]) >
+                1e-5f) {
+                probs_match = false;
             }
-            logits[static_cast<size_t>(o)] = static_cast<float>(acc);
+            // CPU reference: relu(enc + pred) * out_w + out_b
+            std::vector<float> act(static_cast<size_t>(J));
+            for (int j = 0; j < J; ++j) {
+                float v =
+                    host_slice[static_cast<size_t>(t) * J + j] + pred_proj[static_cast<size_t>(j)];
+                act[static_cast<size_t>(j)] = v > 0.0f ? v : 0.0f;
+            }
+            std::vector<float> logits(static_cast<size_t>(O));
+            for (int o = 0; o < O; ++o) {
+                double acc = out_b[static_cast<size_t>(o)];
+                for (int j = 0; j < J; ++j) {
+                    acc += static_cast<double>(act[static_cast<size_t>(j)]) *
+                           static_cast<double>(out_w[static_cast<size_t>(o) * J + j]);
+                }
+                logits[static_cast<size_t>(o)] = static_cast<float>(acc);
+            }
+            const int V = cfg.vocab_size;
+            int best_tok = 0;
+            for (int v = 1; v < V; ++v) {
+                if (logits[static_cast<size_t>(v)] > logits[static_cast<size_t>(best_tok)])
+                    best_tok = v;
+            }
+            const float max_l = logits[static_cast<size_t>(best_tok)];
+            double sum_exp = 0.0;
+            for (int v = 0; v < V; ++v) {
+                sum_exp += std::exp(static_cast<double>(logits[static_cast<size_t>(v)] - max_l));
+            }
+            const float ref_prob = static_cast<float>(1.0 / sum_exp);
+            if (host_tokens[static_cast<size_t>(t)] != best_tok ||
+                !(host_probs[static_cast<size_t>(t)] > 0.0f &&
+                  host_probs[static_cast<size_t>(t)] <= 1.0f) ||
+                std::fabs(host_probs[static_cast<size_t>(t)] - ref_prob) > 1e-4f) {
+                ref_match = false;
+            }
         }
-        const int V = cfg.vocab_size;
-        int best_tok = 0;
-        for (int v = 1; v < V; ++v) {
-            if (logits[static_cast<size_t>(v)] > logits[static_cast<size_t>(best_tok)])
-                best_tok = v;
-        }
-        const float max_l = logits[static_cast<size_t>(best_tok)];
-        double sum_exp = 0.0;
-        for (int v = 0; v < V; ++v) {
-            sum_exp += std::exp(static_cast<double>(logits[static_cast<size_t>(v)] - max_l));
-        }
-        const float ref_prob = static_cast<float>(1.0 / sum_exp);
-        if (host_tokens[static_cast<size_t>(t)] != best_tok ||
-            !(host_probs[static_cast<size_t>(t)] > 0.0f &&
-              host_probs[static_cast<size_t>(t)] <= 1.0f) ||
-            std::fabs(host_probs[static_cast<size_t>(t)] - ref_prob) > 1e-4f) {
-            ref_match = false;
-        }
-    }
-    check(probs_match, (std::string(label) + ": host vs device probs match within 1e-5").c_str());
-    check(
-        ref_match,
-        (std::string(label) + ": outputs match CPU reference argmax and unboosted token softmax")
-            .c_str());
+        check(
+            probs_match, (std::string(label) + ": host vs device probs match within 1e-5").c_str());
+        check(
+            ref_match,
+            (std::string(label) + ": outputs match CPU reference argmax and unboosted token softmax")
+                .c_str());
 
-    ggml_free(ctx);
-    ggml_backend_buffer_free(dev_buf);
+        ggml_free(ctx);
+        ggml_backend_buffer_free(dev_buf);
+    }
+    // Destroy Session and GGUFLoader before unlinking so Windows does not fail on an open mapping.
     std::filesystem::remove(gguf_path);
 }
 
