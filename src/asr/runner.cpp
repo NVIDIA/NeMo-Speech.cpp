@@ -774,7 +774,8 @@ OfflineRunner::finalize() {
                 std::vector<int32_t> best_ids;
                 std::vector<float> best_probs;
                 int T = 0;
-                ctc->infer_ctc_greedy(audio_.data() + seg.offset, seg.length, best_ids, best_probs, T);
+                ctc->infer_ctc_greedy(
+                    audio_.data() + seg.offset, seg.length, best_ids, best_probs, T);
                 const int T_decode =
                     seg.keep_frames > 0 ? std::min<int>(T, static_cast<int>(seg.keep_frames)) : T;
                 seg_tokens = greedy->step_compact(

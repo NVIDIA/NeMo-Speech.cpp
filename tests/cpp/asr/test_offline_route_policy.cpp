@@ -116,7 +116,7 @@ main() {
 
         // Multi-cut audio (10 cuts): verify segment tiling, alignment, and zero
         // cumulative drift on GreedyCtcDecoder vs unsegmented decoding.
-        constexpr size_t kMaxSegSamples = 160000;  // 10 s -> 125 encoder frames
+        constexpr size_t kMaxSegSamples = 160000;         // 10 s -> 125 encoder frames
         constexpr size_t kTotalSamples = 1600000 + 3700;  // >100 s, non-multiple of 1280
         std::vector<float> long_audio(kTotalSamples, 0.0f);
         const auto segs = plan_offline_segments(
@@ -157,15 +157,16 @@ main() {
         std::vector<float> full_probs(static_cast<size_t>(total_enc_frames), 0.99f);
         // Place one word near the middle of each segment.
         for (size_t i = 0; i < segs.size(); ++i) {
-            const int64_t f = segs[i].frame_offset +
-                              static_cast<int64_t>(segs[i].length / kEncFrameSamples) / 2;
+            const int64_t f =
+                segs[i].frame_offset + static_cast<int64_t>(segs[i].length / kEncFrameSamples) / 2;
             if (f >= 0 && f < total_enc_frames)
                 full_ids[static_cast<size_t>(f)] = static_cast<int32_t>(i % 2);
         }
 
         GreedyCtcDecoder unseg(ctc_cfg, vocab);
         unseg.set_compute_timestamps(true);
-        unseg.step_compact(full_ids.data(), full_probs.data(), static_cast<int>(total_enc_frames), 0);
+        unseg.step_compact(
+            full_ids.data(), full_probs.data(), static_cast<int>(total_enc_frames), 0);
         unseg.finalize();
         const auto& ref_words = unseg.word_timings();
         CHECK(ref_words.size() == segs.size());
