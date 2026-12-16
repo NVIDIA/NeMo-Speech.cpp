@@ -1004,8 +1004,7 @@ write_synthetic_silero_vad_gguf(const std::string& path, float final_bias) {
     gguf_set_val_u32(gctx, "vad.window_size", static_cast<uint32_t>(cfg.window_size));
     gguf_set_val_u32(gctx, "vad.context_size", static_cast<uint32_t>(cfg.context_size));
     gguf_set_val_u32(gctx, "vad.lstm.hidden_size", static_cast<uint32_t>(cfg.lstm_hidden));
-    gguf_set_val_u32(
-        gctx, "vad.stft.filter_length", static_cast<uint32_t>(cfg.stft_filter_length));
+    gguf_set_val_u32(gctx, "vad.stft.filter_length", static_cast<uint32_t>(cfg.stft_filter_length));
     gguf_set_val_u32(gctx, "vad.stft.n_basis", static_cast<uint32_t>(cfg.stft_n_basis));
     gguf_set_val_u32(gctx, "vad.stft.n_freqs", static_cast<uint32_t>(cfg.n_freqs));
     gguf_set_val_u32(gctx, "vad.n_encoder_layers", static_cast<uint32_t>(cfg.n_encoder_layers));
