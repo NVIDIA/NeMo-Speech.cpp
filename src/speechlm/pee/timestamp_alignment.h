@@ -215,6 +215,12 @@ struct AlignmentResult {
     std::vector<WordRow> words;
     std::vector<Segment> diarization;
     RefinementStats refinement;
+    // True when align_transcript() fell back from per-speaker alignment to global alignment
+    // because per-speaker alignment dropped streams or violated transcript order.
+    bool used_global_fallback = false;
+    // Number of per-speaker streams that failed prior to global fallback (0 if fallback was
+    // triggered solely by transcript-order violation or if no fallback occurred).
+    int fallback_failed_streams = 0;
 };
 
 // Whether `words` keep the transcript's order in time: no word ends before an earlier word of the

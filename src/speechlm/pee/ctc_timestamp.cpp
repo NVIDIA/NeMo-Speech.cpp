@@ -935,6 +935,17 @@ CtcTimestampModel::word_timestamps(
                     "word timestamps: " + std::to_string(failure.words.size()) + " words of " +
                     ts::speaker_label(failure.tag) + " not aligned (" + failure.reason + ")");
             }
+            if (result.used_global_fallback) {
+                d.warnings.push_back(
+                    result.fallback_failed_streams > 0
+                        ? "word timestamps: per-speaker alignment dropped " +
+                              std::to_string(result.fallback_failed_streams) +
+                              " stream(s); recovered all " + std::to_string(d.words.size()) +
+                              " words via global CTC alignment"
+                        : "word timestamps: per-speaker alignment violated transcript order; "
+                          "recovered all " +
+                              std::to_string(d.words.size()) + " words via global CTC alignment");
+            }
             set_diarization(i, &result.diarization);
         }
         catch (const std::exception& e) {

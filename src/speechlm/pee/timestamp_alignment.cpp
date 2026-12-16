@@ -1398,8 +1398,11 @@ align_transcript(
     // transcript-ordered CTC alignment.
     auto global = align_record_global(targets, inputs, config);
     if (global.failed_streams.empty() && transcript_order_holds(global.words) &&
-        global.words.size() == targets.words.size())
+        global.words.size() == targets.words.size()) {
+        global.used_global_fallback = true;
+        global.fallback_failed_streams = static_cast<int>(result.failed_streams.size());
         return global;
+    }
     return result;
 }
 
