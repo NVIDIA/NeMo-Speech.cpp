@@ -1829,47 +1829,57 @@ MultiTalkerStreamRunner::finalize() {
         bound_update_words(update, real_frame_limit());
         return update;
     }
-    finalizing_ = true;
-    if (diar_)
-        diar_->finish();
+    if (!tail_flushed_) {
+        finalizing_ = true;
+        if (diar_)
+            diar_->finish();
 
-    if (vad_) {
-        const size_t audio_end = audio_base_ + audio_buf_.size();
-        if (audio_end > audio_fed_to_vad_) {
-            vad_->observe_audio(
-                audio_buf_.data() + (audio_fed_to_vad_ - audio_base_),
-                audio_end - audio_fed_to_vad_);
-            audio_fed_to_vad_ = audio_end;
+        if (vad_) {
+            const size_t audio_end = audio_base_ + audio_buf_.size();
+            if (audio_end > audio_fed_to_vad_) {
+                vad_->observe_audio(
+                    audio_buf_.data() + (audio_fed_to_vad_ - audio_base_),
+                    audio_end - audio_fed_to_vad_);
+                audio_fed_to_vad_ = audio_end;
+            }
+            vad_->flush_timeline();
         }
-        vad_->flush_timeline();
+
+        auto drained = step();
+        update.new_token_ids = std::move(drained.new_token_ids);
+        update.late_punctuation = std::move(drained.late_punctuation);
+
+        const int n_mels = model_->fe_config().n_mels;
+        const int sub = enc_cfg_.subsampling_factor;
+        const int R = enc_cfg_.cache_right_ctx;
+        const int chunk_size_mel = pre_encode_cache_size_ + sub * (1 + R);
+        const int shift_size_mel = sub * (1 + R - cache_drop_size_);
+        const size_t buffered = (mel_buf_.size() - mel_offset_) / n_mels;
+        if (buffered > 0) {
+            const size_t flush_pad_frames = static_cast<size_t>(chunk_size_mel + shift_size_mel);
+            mel_buf_.resize(
+                mel_buf_.size() + flush_pad_frames * static_cast<size_t>(n_mels), 0.0f);
+            last_step_new_tokens_.clear();
+            while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >=
+                   next_chunk_mel_frames()) {
+                process_one_chunk();
+            }
+            update.new_token_ids.insert(
+                update.new_token_ids.end(), last_step_new_tokens_.begin(),
+                last_step_new_tokens_.end());
+        }
+        tail_flushed_ = true;
     }
 
-    auto drained = step();
-    update.new_token_ids = std::move(drained.new_token_ids);
-    update.late_punctuation = std::move(drained.late_punctuation);
-
-    const int n_mels = model_->fe_config().n_mels;
-    const int sub = enc_cfg_.subsampling_factor;
-    const int R = enc_cfg_.cache_right_ctx;
-    const int chunk_size_mel = pre_encode_cache_size_ + sub * (1 + R);
-    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
-    const size_t buffered = (mel_buf_.size() - mel_offset_) / n_mels;
-    if (buffered > 0) {
-        const size_t flush_pad_frames = static_cast<size_t>(chunk_size_mel + shift_size_mel);
-        mel_buf_.resize(mel_buf_.size() + flush_pad_frames * static_cast<size_t>(n_mels), 0.0f);
-        last_step_new_tokens_.clear();
-        while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >=
-               next_chunk_mel_frames()) {
-            process_one_chunk();
-        }
-        update.new_token_ids.insert(
-            update.new_token_ids.end(), last_step_new_tokens_.begin(), last_step_new_tokens_.end());
-    }
-
-    finalized_ = true;
-    for (auto& slot : slots_) {
-        if (slot.allocated && slot.head)
+    for (int s = 0; s < num_speakers_; ++s) {
+        auto& slot = slots_[static_cast<size_t>(s)];
+        if (slot.allocated && slot.head) {
+            if (fail_head_finalize_once_slot_ == s) {
+                fail_head_finalize_once_slot_ = -1;
+                throw std::bad_alloc();
+            }
             slot.head->finalize();
+        }
     }
     fill_merged_output(update, /*is_final=*/true);
     for (auto& slot : slots_) {
@@ -1879,6 +1889,7 @@ MultiTalkerStreamRunner::finalize() {
     update.audio_processed_sec = static_cast<float>(audio_base_ + audio_buf_.size()) /
                                  static_cast<float>(model_->fe_config().sample_rate);
     bound_update_words(update, real_frame_limit());
+    finalized_ = true;
     return update;
 }
 
@@ -1895,8 +1906,10 @@ MultiTalkerStreamRunner::reset() {
     total_frames_emitted_ = 0;
     finalized_ = false;
     finalizing_ = false;
+    tail_flushed_ = false;
     first_chunk_ = true;
     broken_ = false;
+    fail_head_finalize_once_slot_ = -1;
     last_step_new_tokens_.clear();
     detected_languages_.clear();
     if (vad_)

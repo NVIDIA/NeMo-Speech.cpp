@@ -1144,6 +1144,91 @@ test_vad_tail_masking_deferred(const fs::path& dir, const std::string& model_pat
     return 0;
 }
 
+int
+test_finalize_head_alloc_failure_retry(const std::string& model_path) {
+    // Regression test for review 6365012658 (arch): if head k > 0 fails to flush
+    // its trailing word (e.g. std::bad_alloc), retrying finalize() must NOT take
+    // the already-finalized fast path and silently drop head k's trailing word.
+    ggml_runtime::Params p;
+    p.use_gpu = false;
+    p.n_threads = 2;
+    p.pe_bin_path = const_cast<char*>("");
+    ggml_runtime::BackendManager bm(p);
+
+    auto loaded = AsrModel::load(bm, model_path);
+    auto* rnnt = dynamic_cast<RnntModel*>(loaded.get());
+    if (!rnnt)
+        return fail("expected RnntModel for finalize retry test");
+
+    RecognizerConfig cfg;
+    cfg.streaming.rnnt_right_context = 1;
+    AsrRequestOptions opts;
+    opts.enable_word_time_offsets = true;
+
+    std::vector<float> audio(8000);
+    for (size_t i = 0; i < audio.size(); ++i) {
+        audio[i] = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    std::vector<float> probs(40 * 4, 0.0f);
+    for (int f = 0; f < 40; ++f) {
+        probs[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+        probs[static_cast<size_t>(f) * 4 + 1] = 0.9f;
+    }
+
+    // Baseline without fault injection.
+    MultiTalkerStreamRunner base_runner(rnnt, cfg, nullptr);
+    base_runner.set_request_options(opts);
+    base_runner.set_external_diar_probs(probs, 4);
+    base_runner.feed_audio(audio.data(), audio.size());
+    (void)base_runner.step();
+    const auto base_fin = base_runner.finalize();
+    size_t base_spk2_words = 0;
+    for (const auto& w : base_fin.words) {
+        if (w.speaker_tag == 2)
+            ++base_spk2_words;
+    }
+    if (base_spk2_words == 0)
+        return fail("expected speaker 2 to emit at least one word in baseline");
+
+    // Fault-injected runner: fail allocation on head k=1 during first finalize().
+    MultiTalkerStreamRunner fault_runner(rnnt, cfg, nullptr);
+    fault_runner.set_request_options(opts);
+    fault_runner.set_external_diar_probs(probs, 4);
+    fault_runner.feed_audio(audio.data(), audio.size());
+    (void)fault_runner.step();
+    fault_runner.set_fail_head_finalize_once(1);
+
+    bool threw_bad_alloc = false;
+    try {
+        (void)fault_runner.finalize();
+    }
+    catch (const std::bad_alloc&) {
+        threw_bad_alloc = true;
+    }
+    if (!threw_bad_alloc)
+        return fail("expected injected std::bad_alloc on head 1 during first finalize()");
+
+    // Retry finalize(): must flush head 1's trailing word and match baseline.
+    const auto retry_fin = fault_runner.finalize();
+    size_t retry_spk2_words = 0;
+    for (const auto& w : retry_fin.words) {
+        if (w.speaker_tag == 2)
+            ++retry_spk2_words;
+    }
+    if (retry_spk2_words != base_spk2_words || retry_fin.words.size() != base_fin.words.size() ||
+        retry_fin.transcript_so_far != base_fin.transcript_so_far) {
+        std::fprintf(
+            stderr,
+            "[FAIL] finalize() retry silently dropped head 1 word: retry_spk2=%zu base_spk2=%zu "
+            "retry_total=%zu base_total=%zu\n",
+            retry_spk2_words, base_spk2_words, retry_fin.words.size(), base_fin.words.size());
+        return 1;
+    }
+
+    std::fprintf(stdout, "[PASS] test_finalize_head_alloc_failure_retry\n");
+    return 0;
+}
+
 }  // namespace
 
 int
@@ -1172,6 +1257,8 @@ main() {
     if (test_recognizer_and_c_abi(valid_path) != 0)
         return 1;
     if (test_vad_tail_masking_deferred(dir, valid_path) != 0)
+        return 1;
+    if (test_finalize_head_alloc_failure_retry(valid_path) != 0)
         return 1;
 
     std::fprintf(stdout, "[PASS] all multitalker tests passed\n");

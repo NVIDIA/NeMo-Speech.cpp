@@ -429,6 +429,9 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     const std::vector<float>& mel_buffer() const { return mel_buf_; }
     int64_t mel_masked_until() const { return mel_masked_until_; }
     bool is_broken() const { return broken_; }
+    // Test hook: throw std::bad_alloc once before flushing `slot`'s decoder head
+    // inside finalize() to simulate a trailing-word allocation failure.
+    void set_fail_head_finalize_once(int slot) { fail_head_finalize_once_slot_ = slot; }
     // Inject precomputed per-frame speaker probabilities [n_frames * num_speakers]
     // for deterministic unit tests without a Sortformer checkpoint.
     void set_external_diar_probs(
@@ -487,6 +490,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     int64_t vad_scan_frame_ = 0;
     int64_t vad_speech_seen_frame_ = -1;
     bool force_eou_pending_ = false;
+    int fail_head_finalize_once_slot_ = -1;
 
     std::vector<SpeakerSlot> slots_;
     std::vector<std::string> detected_languages_;
@@ -503,6 +507,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     int64_t total_frames_emitted_ = 0;
     bool finalized_ = false;
     bool finalizing_ = false;
+    bool tail_flushed_ = false;
     bool first_chunk_ = true;
     bool broken_ = false;
     std::vector<int> last_step_new_tokens_;
