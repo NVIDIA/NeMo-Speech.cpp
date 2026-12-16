@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Runs request completions (IRequest::finish / abort and the done callback) off the scheduler
-// thread. A completion may block for a while (MagpieTTS drains its codec), so a task never waits
-// for a free worker: an idle worker takes it, or a new one starts. Workers are kept for reuse, so
-// a steady load does not create a thread per request.
+// thread. A completion may block for a while (MagpieTTS drains its codec). The pool starts workers
+// on demand up to its configured limit and keeps them for reuse.
 #pragma once
 
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -19,7 +19,7 @@ namespace nemo_speech::batching {
 
 class FinisherPool {
    public:
-    FinisherPool() = default;
+    explicit FinisherPool(size_t max_workers = 0) : max_workers_(max_workers) {}
     ~FinisherPool() {
         drain();
         {
@@ -35,7 +35,8 @@ class FinisherPool {
     void post(std::function<void()> task) {
         std::lock_guard<std::mutex> lock(mutex_);
         // Start a worker before accepting the task, so a failed thread launch leaves it unqueued.
-        if (idle_ <= static_cast<int>(tasks_.size())) {
+        if (idle_ <= static_cast<int>(tasks_.size()) &&
+            (max_workers_ == 0 || workers_.size() < max_workers_)) {
             workers_.emplace_back(&FinisherPool::worker, this);
             ++idle_;  // counted idle until it takes a task
         }
@@ -77,6 +78,7 @@ class FinisherPool {
         }
     }
 
+    const size_t max_workers_;  // 0 = unlimited
     mutable std::mutex mutex_;
     std::condition_variable work_;
     std::condition_variable drained_;

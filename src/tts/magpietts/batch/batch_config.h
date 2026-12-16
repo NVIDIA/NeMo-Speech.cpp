@@ -3,6 +3,7 @@
 // Settings of the MagpieTTS in-flight batching engine (see GOAL.md).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <vector>
 
@@ -48,6 +49,8 @@ struct MagpieBatchConfig {
         c.max_slots = max_slots;
         c.max_prefills_per_iter = max_prefills_per_iter;
         c.max_decode_steps_before_prefill = max_decode_steps_before_prefill;
+        // Leave room to reuse every decoder slot while a full batch drains its codec workers.
+        c.max_live_requests = 2 * static_cast<size_t>(std::max(0, max_slots));
         c.max_queue_depth = max_queue_depth;
         return c;
     }

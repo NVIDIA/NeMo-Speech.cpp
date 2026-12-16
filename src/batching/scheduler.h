@@ -67,6 +67,9 @@ struct SchedulerConfig {
     // Keep a request's slot reserved until its finish() / abort() returned, for a backend whose
     // per-slot state outlives the decoder steps (e.g. a streaming codec on the same slot index).
     bool hold_slot_until_finished = false;
+    // Admitted requests, including those draining or running their completion callback.
+    // 0 = unlimited. A free decoder slot may be reused while there is room under this limit.
+    size_t max_live_requests = 0;
     // Requests waiting for a slot; submissions beyond it are rejected.
     size_t max_queue_depth = 256;
 };
@@ -91,7 +94,8 @@ class Scheduler {
         : backend_(backend), config_(config), pool_(config.max_slots),
           slot_owner_(static_cast<size_t>(std::max(0, config.max_slots)), 0),
           prefill_range_(std::string(Traits::name()) + "_batch_prefill"),
-          decode_range_(std::string(Traits::name()) + "_batch_decode_step") {
+          decode_range_(std::string(Traits::name()) + "_batch_decode_step"),
+          finishers_(config.max_live_requests) {
         config_.max_prefills_per_iter = std::max(1, config_.max_prefills_per_iter);
         config_.max_decode_steps_before_prefill =
             std::max(0, config_.max_decode_steps_before_prefill);
@@ -207,6 +211,12 @@ class Scheduler {
                 continue;
             }
             const bool did = runOnce();
+            if (!did && active_.empty() && waiting_for_admission_) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [&] {
+                    return admissionAvailable() || stopping_ || failed_ || cancellation_pending_;
+                });
+            }
             if (!did && waiting_.empty() && active_.empty()) {
                 finishers_.drain();  // a completion may submit more work
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -310,7 +320,9 @@ class Scheduler {
                                             window_open_ || waiting_for_output_;
                     std::unique_lock<std::mutex> lock(mutex_);
                     wake_.wait_for(lock, std::chrono::milliseconds(check_soon ? 2 : 50), [&] {
-                        return stopping_ || failed_ || !incoming_.empty() || cancellation_pending_;
+                        return stopping_ || failed_ || !incoming_.empty() ||
+                               cancellation_pending_ ||
+                               (waiting_for_admission_ && admissionAvailable());
                     });
                 }
             })) {
@@ -457,19 +469,32 @@ class Scheduler {
         }
     }
 
+    // The mutex is held.
+    bool admissionAvailable() const {
+        return config_.max_live_requests == 0 ||
+               static_cast<size_t>(stats_.active) + static_cast<size_t>(finishing_) <
+                   config_.max_live_requests;
+    }
+
     void admit() {
+        waiting_for_admission_ = false;
         if (config_.static_batching && !staticBatchReady()) {
             return;
         }
         while (!failed_ && !waiting_.empty() && pool_.available() > 0) {
-            EntryPtr e = waiting_.front();
-            active_.push_back(e);
-            waiting_.pop_front();
-            e->slot = pool_.acquire();
-            e->phase = Phase::Prefill;
+            EntryPtr e;
             {
-                // Leaves queued and joins active in one step: never both zero in between.
                 std::lock_guard<std::mutex> lock(mutex_);
+                if (!admissionAvailable()) {
+                    waiting_for_admission_ = true;
+                    break;
+                }
+                e = waiting_.front();
+                active_.push_back(e);
+                waiting_.pop_front();
+                e->slot = pool_.acquire();
+                e->phase = Phase::Prefill;
+                // Move from queued to active under the same lock.
                 --stats_.queued;
                 stats_.active = static_cast<int>(active_.size());
                 slot_owner_[static_cast<size_t>(e->slot)] = e->id;
@@ -992,6 +1017,7 @@ class Scheduler {
     std::vector<int64_t> slot_owner_;  // slot -> request id (or 0), read by slotOf
     bool window_open_ = false;         // a batched prefill gathers requests (prefill_wait_ms)
     bool waiting_for_output_ = false;
+    bool waiting_for_admission_ = false;
     std::chrono::steady_clock::time_point window_start_{};
     bool batch_forming_ = false;  // static batching: a batch gathers requests
     std::chrono::steady_clock::time_point batch_wait_start_{};

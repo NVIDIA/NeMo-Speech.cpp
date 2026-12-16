@@ -6,8 +6,10 @@
 // queue-depth rejection and failure handling.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -188,6 +190,8 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
         return true;
     }
     bool finish() override {
+        if (completion_gate.valid())
+            completion_gate.wait();
         log_.add("finish " + name_);
         if (throw_finish)
             throw std::runtime_error("finish exception");
@@ -195,6 +199,8 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
         return true;
     }
     void abort() override {
+        if (completion_gate.valid())
+            completion_gate.wait();
         log_.add("abort " + name_);
         aborted = true;
         if (throw_abort)
@@ -210,6 +216,7 @@ class FakeRequest final : public batching::IRequest<FakeTraits> {
     int chunks_begun = 0, after_iterations = 0;
     bool started = false, fail_start = false;
     bool throw_end = false, throw_finish = false, throw_abort = false;
+    std::shared_future<void> completion_gate;
     std::atomic<bool> finished{false}, aborted{false};
 };
 
@@ -312,6 +319,63 @@ done_into(Result& r) {
         r.ok = ok;
         ++r.calls;
     };
+}
+
+void
+check_admission_with_draining_requests() {
+    Log log;
+    FakeBackend backend(1);
+    batching::SchedulerConfig config;
+    config.max_slots = 1;
+    config.max_live_requests = 2;
+    std::promise<void> release_first, release_second, next_done;
+    auto next_completion = next_done.get_future();
+    Result first_result, second_result, next_result, cancelled_result;
+    auto first = std::make_shared<FakeRequest>("first", std::vector<int>{1}, log);
+    auto second = std::make_shared<FakeRequest>("second", std::vector<int>{8}, log);
+    auto next = std::make_shared<FakeRequest>("next", std::vector<int>{1}, log);
+    auto cancelled = std::make_shared<FakeRequest>("cancelled", std::vector<int>{1}, log);
+    first->completion_gate = release_first.get_future().share();
+    second->completion_gate = release_second.get_future().share();
+
+    Scheduler sched(backend, config);
+    sched.submit(first, done_into(first_result));
+    const auto second_id = sched.submit(second, done_into(second_result));
+    sched.submit(next, [&, done = done_into(next_result)](bool ok) {
+        done(ok);
+        next_done.set_value();
+    });
+    const auto cancelled_id = sched.submit(cancelled, done_into(cancelled_result));
+
+    sched.runOnce();
+    sched.runOnce();
+    expect(sched.slotOf(second_id) == 0, "the second request reuses the first request's slot");
+    expect(sched.cancel(second_id), "an active request can be cancelled while another drains");
+    sched.runOnce();
+    expect(
+        first->started && second->started && backend.released.size() == 2,
+        "draining and aborting requests release their decoder slot");
+    expect(
+        !next->started && sched.stats().queued == 2,
+        "a free decoder slot cannot admit another request at the live request limit");
+    expect(sched.cancel(cancelled_id), "queued request can be cancelled at the live request limit");
+    sched.runOnce();
+    expect(
+        !cancelled->started && cancelled_result.calls == 1 && !cancelled_result.ok,
+        "cancellation retires queued work without reserving live capacity");
+
+    sched.start();
+    release_first.set_value();
+    expect(
+        next_completion.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+            next_result.ok && second_result.calls == 0,
+        "one completion resumes admission while the other request is still aborting");
+    release_second.set_value();
+    sched.waitIdle();
+    expect(
+        first_result.calls == 1 && first_result.ok && second_result.calls == 1 &&
+            !second_result.ok && next_result.calls == 1,
+        "all admitted requests complete exactly once");
 }
 
 void
@@ -979,6 +1043,7 @@ main() {
         sched.stop();
     }
 
+    check_admission_with_draining_requests();
     check_threaded_exceptions();
     check_backend_exceptions();
     check_pipelined_exception();

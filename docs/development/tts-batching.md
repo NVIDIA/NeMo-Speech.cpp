@@ -118,7 +118,10 @@ Each scheduler iteration does four things:
 3. Decodes one stacked frame for every decoding request in one batched step.
 4. Evicts the requests that ended.
 
-NanoCodec runs per request on its own worker thread. Requests are spread over
+NanoCodec runs per request on its own worker thread. Magpie admits at most
+twice the decoder slot count, including requests still draining audio or
+running a completion callback. At that limit, requests stay in the waiting
+queue until a completion frees capacity. Requests are spread over
 four codec streams (the codec model's backend plus three more instances on the
 same GPU), so decodes on different streams overlap. Requests sharing a stream
 take turns.

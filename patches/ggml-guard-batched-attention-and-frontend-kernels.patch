@@ -502,3 +502,20 @@ index e9ff58047fffcc9aff33cca6ea50c72e796e3b74..6ccbcc6c1c216bcf379f45c52ee9c63e
      }
      CUDA_CHECK(cudaGetLastError());
  }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index ed0e3a1d494eed93448a8d0d80def3bb1c85c358..0aa5b7b5e02e13de92c0e37b6d2a47e57d13236f 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -5592,10 +5592,12 @@ static struct ggml_tensor * ggml_fused_attention_impl(
+     GGML_ASSERT(q->nb[0] == ggml_type_size(q->type));
+     GGML_ASSERT(k->nb[0] == ggml_type_size(k->type));
+     GGML_ASSERT(v->nb[0] == ggml_type_size(v->type));
++    GGML_ASSERT(k->type == v->type);
+     const bool relative = p != NULL;
+     GGML_ASSERT(relative == (bias_u != NULL));
+     GGML_ASSERT(relative == (bias_v != NULL));
+     if (relative) {
++        GGML_ASSERT(p->type == k->type);
+         GGML_ASSERT(p->nb[0] == ggml_type_size(p->type));
+         GGML_ASSERT(ggml_is_contiguous(bias_u));
+         GGML_ASSERT(ggml_is_contiguous(bias_v));
