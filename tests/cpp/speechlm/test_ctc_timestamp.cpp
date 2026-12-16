@@ -383,11 +383,47 @@ python_tag(int tag) {
 
 using TargetsOf = std::function<ts::AlignmentTargets(const std::string&, int frames)>;
 
+// The alignment inputs of one golden record. The buffers must outlive `inputs`, so they are
+// out-parameters of the caller's frame.
+void
+golden_inputs(
+    const Value& r, std::vector<float>& log_probs, std::vector<float>& speaker,
+    std::vector<float>& activity10, ts::AlignmentInputs& inputs) {
+    log_probs = floats64(r.at("log_probs"));
+    speaker =
+        r.at("speaker_probs").is_null() ? std::vector<float>{} : floats64(r.at("speaker_probs"));
+    // NeMo's 10 ms labels (runs of active frames per speaker) as activity.
+    activity10.clear();
+    if (!r.at("labels10").is_null()) {
+        const auto& rows = r.at("labels10").array();
+        activity10.assign(size_t(r.at("label_frames").number()) * rows.size(), 0.0f);
+        for (size_t c = 0; c < rows.size(); ++c)
+            for (const auto& run : rows[c].array())
+                for (int t = int(run.array()[0].number()); t < int(run.array()[1].number()); ++t)
+                    activity10[size_t(t) * rows.size() + c] = 1.0f;
+    }
+    inputs.log_probs = log_probs.data();
+    inputs.frames = int(r.at("frames").number());
+    inputs.speaker_probs = speaker.empty() ? nullptr : speaker.data();
+    inputs.speaker_frames = int(r.at("speaker_frames").number());
+    inputs.speakers = int(r.at("speakers").number());
+    inputs.activity10 = activity10.empty() ? nullptr : activity10.data();
+    inputs.label_frames = int(r.at("label_frames").number());
+    inputs.label_speakers = inputs.speakers;
+    inputs.duration = r.at("duration").number();
+}
+
+ts::AlignmentConfig
+golden_config(const Value& r) {
+    ts::AlignmentConfig config;
+    config.max_word_frames = int(r.at("max_word_frames").number());
+    return config;
+}
+
 // Every record of an aligner golden: the alignment from NeMo's prepared targets and log-probs, and,
 // with `targets_of`, the targets themselves (and NeMo's rejections).
 void
 golden_records(const Value& g, const TargetsOf& targets_of, const char* source) {
-    const int blank = int(g.at("blank").number());
     int records = 0, rejected = 0, words = 0, failed = 0, banded = 0, targets_checked = 0;
     for (const auto& r : g.at("records").array()) {
         const RecordCheck check{r.at("name").string()};
@@ -432,34 +468,11 @@ golden_records(const Value& g, const TargetsOf& targets_of, const char* source) 
             ++targets_checked;
         }
         // Alignment.
-        const auto log_probs = floats64(r.at("log_probs"));
-        const auto speaker = r.at("speaker_probs").is_null() ? std::vector<float>{}
-                                                             : floats64(r.at("speaker_probs"));
-        // NeMo's 10 ms labels (runs of active frames per speaker) as activity.
-        std::vector<float> activity10;
-        if (!r.at("labels10").is_null()) {
-            const auto& rows = r.at("labels10").array();
-            activity10.assign(size_t(r.at("label_frames").number()) * rows.size(), 0.0f);
-            for (size_t c = 0; c < rows.size(); ++c)
-                for (const auto& run : rows[c].array())
-                    for (int t = int(run.array()[0].number()); t < int(run.array()[1].number());
-                         ++t)
-                        activity10[size_t(t) * rows.size() + c] = 1.0f;
-        }
+        std::vector<float> log_probs, speaker, activity10;
         ts::AlignmentInputs inputs;
-        inputs.log_probs = log_probs.data();
-        inputs.frames = frames;
-        inputs.speaker_probs = speaker.empty() ? nullptr : speaker.data();
-        inputs.speaker_frames = int(r.at("speaker_frames").number());
-        inputs.speakers = int(r.at("speakers").number());
-        inputs.activity10 = activity10.empty() ? nullptr : activity10.data();
-        inputs.label_frames = int(r.at("label_frames").number());
-        inputs.label_speakers = inputs.speakers;
-        inputs.duration = r.at("duration").number();
-        ts::AlignmentConfig config;
-        config.max_word_frames = int(r.at("max_word_frames").number());
+        golden_inputs(r, log_probs, speaker, activity10, inputs);
         check(log_probs.size() == size_t(frames) * targets.columns.size(), "log-prob shape");
-        const auto result = ts::align_record(targets, inputs, config);
+        const auto result = ts::align_record(targets, inputs, golden_config(r));
         const auto& e = r.at("expected");
         check(result.ctc_step == e.at("ctc_step").number(), "ctc step");
         const auto& mapping = e.at("mapping").array();
@@ -576,6 +589,694 @@ golden_records(const Value& g, const TargetsOf& targets_of, const char* source) 
                    : "");
 }
 
+// ---- issue #112: the status contract for speaker-tagged word times ----
+// NeMo's aligner searches each <spk:N> stream on its own, so a transcript whose speaker tags
+// contradict the audio's speaker turns yields legal, monotonic per-speaker words that nevertheless
+// read backwards as a transcript (measured on red3: `yeah` 23.33 s tag1 -> `and` 6.08 s tag0, a
+// 17.25 s jump backwards, reported "aligned"). The published status must not claim those times.
+void
+consistency_tests(const Value& g) {
+    // The rule on its own: a later word that ends before an earlier word starts is the
+    // inconsistency; overlapping neighbours (two speakers at once) are not.
+    const auto row = [](int word, double start, double end) {
+        ts::WordRow w;
+        w.word = word;
+        w.start = start;
+        w.end = end;
+        return w;
+    };
+    require(
+        ts::transcript_order_holds({row(0, 0.5, 1.0), row(1, 1.0, 2.0)}),
+        "an in-order transcript reported inconsistent");
+    require(
+        !ts::transcript_order_holds({row(0, 0.5, 1.0), row(1, 0.1, 0.4)}),
+        "a word ending before the previous word starts reported consistent");
+    require(
+        ts::transcript_order_holds({row(0, 0.5, 1.0), row(1, 0.95, 1.5)}),
+        "overlapping neighbours (two speakers at once) reported inconsistent");
+    require(
+        !ts::transcript_order_holds({row(0, 3.0, 3.2), row(1, 0.5, 1.0)}),
+        "a later word entirely before an earlier one reported consistent");
+    // The published status follows the rule.
+    ts::AlignmentResult result;
+    result.words = {row(0, 0.5, 1.0), row(1, 1.0, 2.0)};
+    require(
+        std::string(ts::alignment_status(result)) == "aligned",
+        "a consistent alignment is not published as aligned");
+    result.words = {row(0, 3.0, 3.2), row(1, 0.5, 1.0)};
+    require(
+        std::string(ts::alignment_status(result)) != "aligned",
+        "an alignment whose transcript order is violated is published as aligned");
+
+    // Every golden record that states whether its own word times keep the transcript's order.
+    int checked = 0, flagged = 0;
+    const auto check = [&](const Value& r) {
+        if (r.find("error") || !r.at("expected").find("consistent"))
+            return;
+        const auto targets = record_targets(r);
+        std::vector<float> log_probs, speaker, activity10;
+        ts::AlignmentInputs inputs;
+        golden_inputs(r, log_probs, speaker, activity10, inputs);
+        const auto result = ts::align_record(targets, inputs, golden_config(r));
+        const bool consistent = r.at("expected").at("consistent").boolean();
+        const std::string name = r.at("name").string();
+        require(
+            ts::transcript_order_holds(result.words) == consistent,
+            ("record " + name + ": transcript order").c_str());
+        const std::string status = ts::alignment_status(result);
+        if (consistent) {
+            require(
+                status == "aligned",
+                ("record " + name + ": a consistent alignment is not published as aligned")
+                    .c_str());
+        } else {
+            require(
+                status != "aligned",
+                ("record " + name +
+                 ": a transcript whose speaker tags contradict the audio is published as aligned")
+                    .c_str());
+            ++flagged;
+        }
+        ++checked;
+    };
+    for (const auto& r : g.at("consistency_records").array()) check(r);
+    for (const auto& r : g.at("records").array()) check(r);
+    require(checked > 0, "no golden record states whether its word times are consistent");
+    require(flagged > 0, "no golden record encodes a transcript whose order is violated");
+    std::printf(
+        "word-timestamp status (#112): %d records (%d with the tag order contradicting the audio) "
+        "PASS\n",
+        checked, flagged);
+}
+
+// ---- issue #112 regression: untagged multi-speaker + reused speaker tags ----
+void
+issue_112_regression_tests(const Value& g) {
+    // Helper: build synthetic [T, C] log-probs where each (frame, col) gets peak score 0.0f
+    // and all other columns get -10.0f (blank col 0 gets -0.05f on non-peak frames).
+    auto make_log_probs = [](int frames, int cols, const std::vector<std::pair<int, int>>& peaks) {
+        std::vector<float> lp(static_cast<size_t>(frames) * cols, -10.0f);
+        for (int t = 0; t < frames; ++t) lp[static_cast<size_t>(t) * cols + 0] = -0.05f;
+        for (auto [t, c] : peaks) {
+            for (int k = 0; k < cols; ++k) lp[static_cast<size_t>(t) * cols + k] = -10.0f;
+            lp[static_cast<size_t>(t) * cols + c] = -0.01f;
+        }
+        return lp;
+    };
+
+    // 1. Untagged multi-speaker audio (Issue #112: removing speaker tags still gives wrong timing).
+    // 40 frames (1.6s), 4 words ("esto", "parece", "construir", "casas") with tokens 1, 2, 3, 4.
+    // Speaker col 0 speaks frames 0..19 ("esto" @4, "parece" @10).
+    // Speaker col 1 speaks frames 20..39 ("construir" @25, "casas" @33).
+    // Without speaker tags, align_record maps the single stream to ONE column and crams all 4 words
+    // into half the audio; align_transcript must place every word at its true acoustic frame.
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = false;
+        targets.columns = {0, 10, 20, 30, 40};
+        const std::vector<std::string> ws = {"esto", "parece", "construir", "casas"};
+        for (int i = 0; i < 4; ++i) targets.words.push_back({ws[i], 0, i});
+        ts::SpeakerStream st;
+        st.tag = 0;
+        st.words = {0, 1, 2, 3};
+        st.labels = {0, 1, 0, 2, 0, 3, 0, 4, 0};
+        st.state_to_word = {-1, 0, -1, 1, -1, 2, -1, 3, -1};
+        targets.streams.push_back(std::move(st));
+
+        const int T = 40, C = 5, S = 2;
+        auto lp = make_log_probs(T, C, {{4, 1}, {10, 2}, {25, 3}, {33, 4}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 0; t < 20; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.95f;
+        for (int t = 20; t < 40; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.95f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.duration = 1.6;
+
+        const auto res = ts::align_transcript(targets, inputs);
+        require(
+            std::string(ts::alignment_status(res)) == "aligned",
+            "untagged multi-speaker: status must be aligned");
+        require(res.words.size() == 4, "untagged multi-speaker: all 4 words aligned");
+        require(
+            res.words[0].start_frame <= 6 && res.words[1].start_frame <= 12,
+            "untagged multi-speaker: first speaker words placed in frames 0..19");
+        require(
+            res.words[2].start_frame >= 22 && res.words[3].start_frame >= 30,
+            "untagged multi-speaker: second speaker words placed in frames 20..39");
+        require(
+            res.words[0].column == -1 && res.words[3].column == -1,
+            "untagged multi-speaker: speaker_slot left unset when no tags");
+    }
+
+    // 2. Tagged audio where <spk:0> is reused across two voices in different Sortformer columns
+    // (simulating >4 speakers on FLEURS es_419).
+    // 60 frames (2.4s), 3 Sortformer columns:
+    //   col 0 active frames  0..19: <spk:0> "esto" (@4, tok 1) "parece" (@10, tok 2)
+    //   col 1 active frames 20..39: <spk:1> "construir" (@25, tok 3) "casas" (@32, tok 4)
+    //   col 2 active frames 40..59: <spk:0> "otro" (@44, tok 5) "turno" (@49, tok 6) "final" (@54,
+    //   tok 7)
+    // Because col 2 has 3 tokens of <spk:0> vs 2 in col 0, speaker_mapping assigns <spk:0> ->
+    // col 2. align_record then forces "esto parece" into frames 40..59 (after "construir casas"
+    // at 25..32), causing a backward jump. align_transcript must recover accurate, monotonic
+    // timing.
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.columns = {0, 10, 20, 30, 40, 50, 60, 70};
+        const std::vector<std::pair<std::string, int>> ws = {
+            {"esto", 0}, {"parece", 0}, {"construir", 1}, {"casas", 1},
+            {"otro", 0}, {"turno", 0},  {"final", 0}};
+        for (int i = 0; i < static_cast<int>(ws.size()); ++i)
+            targets.words.push_back({ws[i].first, ws[i].second, i});
+
+        ts::SpeakerStream s0;
+        s0.tag = 0;
+        s0.words = {0, 1, 4, 5, 6};
+        s0.labels = {0, 1, 0, 2, 0, 5, 0, 6, 0, 7, 0};
+        s0.state_to_word = {-1, 0, -1, 1, -1, 2, -1, 3, -1, 4, -1};
+        ts::SpeakerStream s1;
+        s1.tag = 1;
+        s1.words = {2, 3};
+        s1.labels = {0, 3, 0, 4, 0};
+        s1.state_to_word = {-1, 0, -1, 1, -1};
+        targets.streams = {std::move(s0), std::move(s1)};
+
+        const int T = 60, C = 8, S = 3;
+        auto lp =
+            make_log_probs(T, C, {{4, 1}, {10, 2}, {25, 3}, {32, 4}, {44, 5}, {49, 6}, {54, 7}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 0; t < 20; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.95f;
+        for (int t = 20; t < 40; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.95f;
+        for (int t = 40; t < 60; ++t) spk[static_cast<size_t>(t) * S + 2] = 0.95f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.duration = 2.4;
+
+        // Confirm raw NeMo align_record reproduces the backward jump.
+        const auto raw = ts::align_record(targets, inputs);
+        require(
+            !ts::transcript_order_holds(raw.words),
+            "reused-tag fixture must reproduce backward jump under raw align_record");
+
+        // align_transcript must fix it: aligned, monotonic, accurate frames & speaker slots.
+        const auto res = ts::align_transcript(targets, inputs);
+        require(
+            std::string(ts::alignment_status(res)) == "aligned",
+            "reused-tag: align_transcript status must be aligned");
+        require(
+            ts::transcript_order_holds(res.words),
+            "reused-tag: align_transcript must preserve transcript order");
+        require(res.words.size() == 7, "reused-tag: all 7 words aligned");
+        std::vector<ts::WordRow> by_idx = res.words;
+        std::sort(by_idx.begin(), by_idx.end(), [](const auto& a, const auto& b) {
+            return a.word < b.word;
+        });
+        require(
+            by_idx[0].start_frame <= 6 && by_idx[0].tag == 0 && by_idx[0].column == 0,
+            "reused-tag: turn 1 placed in col 0 frames 0..19");
+        require(
+            by_idx[2].start_frame >= 22 && by_idx[2].start_frame <= 28 && by_idx[2].tag == 1 &&
+                by_idx[2].column == 1,
+            "reused-tag: turn 2 placed in col 1 frames 20..39");
+        require(
+            by_idx[4].start_frame >= 42 && by_idx[4].tag == 0 && by_idx[4].column == 2,
+            "reused-tag: turn 3 placed in col 2 frames 40..59");
+    }
+
+    // 3. Consistent multi-speaker / overlapping goldens preserve exact NeMo align_record parity.
+    for (const auto& r : g.at("records").array()) {
+        const std::string name = r.at("name").string();
+        if (name != "two-speakers" && name != "overlap")
+            continue;
+        auto targets = record_targets(r);
+        targets.has_speaker_tags = true;
+        std::vector<float> log_probs, speaker, activity10;
+        ts::AlignmentInputs inputs;
+        golden_inputs(r, log_probs, speaker, activity10, inputs);
+        const auto cfg = golden_config(r);
+        const auto nemo = ts::align_record(targets, inputs, cfg);
+        const auto prod = ts::align_transcript(targets, inputs, cfg);
+        require(prod.words.size() == nemo.words.size(), "NeMo parity word count");
+        for (size_t i = 0; i < nemo.words.size(); ++i)
+            require(
+                prod.words[i].word == nemo.words[i].word &&
+                    prod.words[i].start_frame == nemo.words[i].start_frame &&
+                    prod.words[i].end_frame == nemo.words[i].end_frame &&
+                    prod.words[i].column == nemo.words[i].column,
+                ("NeMo parity preserved for " + name).c_str());
+    }
+
+    // 4. Single-speaker tagged transcript with silence pause: global path must preserve
+    // diarization-based word boundaries so words do not stretch across pauses.
+    // 40 frames over 1.6s (ctc_step = 0.04s), peaks at frames 4 (0.16s) and 25 (1.00s).
+    // Diarization intervals: [0.0, 0.4) and [1.0, 1.4). With max_word_frames = 12 (0.48s),
+    // word 0 must be refined to [0.0, 0.4], not stretched into the silence pause [0.16, 0.64].
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.columns = {0, 10, 20};
+        targets.words.push_back({"hola", 0, 0});
+        targets.words.push_back({"mundo", 0, 1});
+        ts::SpeakerStream st;
+        st.tag = 0;
+        st.words = {0, 1};
+        st.labels = {0, 1, 0, 2, 0};
+        st.state_to_word = {-1, 0, -1, 1, -1};
+        targets.streams.push_back(std::move(st));
+
+        const int T = 40, C = 3, S = 1;
+        auto lp = make_log_probs(T, C, {{4, 1}, {25, 2}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 0; t < 10; ++t) spk[t] = 0.95f;   // [0.0, 0.4)
+        for (int t = 25; t < 35; ++t) spk[t] = 0.95f;  // [1.0, 1.4)
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.activity10 = spk.data();
+        inputs.label_frames = T;
+        inputs.label_speakers = S;
+        inputs.label_seconds = 0.04;
+        inputs.duration = 1.6;
+
+        ts::AlignmentConfig cfg;
+        cfg.max_word_frames = 12;
+        const auto res = ts::align_transcript(targets, inputs, cfg);
+        require(res.words.size() == 2, "single-speaker pause: both words aligned");
+        require(
+            std::abs(res.words[0].start - 0.0) < 1e-6 && std::abs(res.words[0].end - 0.4) < 1e-6,
+            "single-speaker pause: word 0 must stop at diarization boundary 0.4s");
+        require(
+            std::abs(res.words[1].start - 1.0) < 1e-6 && std::abs(res.words[1].end - 1.4) < 1e-6,
+            "single-speaker pause: word 1 must match diarization segment [1.0, 1.4]");
+    }
+
+    // 5. Failed tagged stream (e.g. >S speaker tags where one stream is unmapped): per-speaker
+    // search leaves that stream in failed_streams, so align_transcript must not early-return
+    // partial words; it must recover all words monotonically via global fallback.
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.columns = {0, 10, 20, 30};
+        targets.words.push_back({"uno", 0, 0});
+        targets.words.push_back({"dos", 1, 1});
+        targets.words.push_back({"tres", 2, 2});
+        for (int s = 0; s < 3; ++s) {
+            ts::SpeakerStream st;
+            st.tag = s;
+            st.words = {s};
+            st.labels = {0, s + 1, 0};
+            st.state_to_word = {-1, 0, -1};
+            targets.streams.push_back(std::move(st));
+        }
+
+        // Only 2 Sortformer columns for 3 speaker tags -> stream 2 is unmapped in align_record.
+        const int T = 30, C = 4, S = 2;
+        auto lp = make_log_probs(T, C, {{4, 1}, {14, 2}, {24, 3}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 0; t < 10; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.95f;
+        for (int t = 10; t < 30; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.95f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.duration = 1.2;
+
+        const auto raw = ts::align_record(targets, inputs);
+        require(
+            !raw.failed_streams.empty(), "failed-stream fixture: align_record must drop stream");
+        const auto res = ts::align_transcript(targets, inputs);
+        require(
+            res.failed_streams.empty() && res.words.size() == 3 &&
+                ts::transcript_order_holds(res.words),
+            "failed-stream recovery: align_transcript must recover all 3 words monotonically");
+    }
+
+    // 6. >4-speaker reused-tag monotonic alignment with diarization pauses: verify per-word
+    // diarization refinement stops word ends at segment boundaries without backward jumps.
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.columns = {0, 10, 20, 30, 40, 50};
+        const std::vector<std::pair<std::string, int>> ws = {
+            {"a", 0}, {"b", 1}, {"c", 2}, {"d", 3}, {"e", 0}};
+        for (int i = 0; i < 5; ++i) targets.words.push_back({ws[i].first, ws[i].second, i});
+        ts::SpeakerStream s0;
+        s0.tag = 0;
+        s0.words = {0, 4};
+        s0.labels = {0, 1, 0, 5, 0};
+        s0.state_to_word = {-1, 0, -1, 1, -1};
+        targets.streams.push_back(std::move(s0));
+        for (int s = 1; s <= 3; ++s) {
+            ts::SpeakerStream st;
+            st.tag = s;
+            st.words = {s};
+            st.labels = {0, s + 1, 0};
+            st.state_to_word = {-1, 0, -1};
+            targets.streams.push_back(std::move(st));
+        }
+
+        // 100 frames (4.0s, 0.04s/frame), 4 diarizer cols, 5 speakers with pauses between turns.
+        // Turn 0 ("a", tag 0, col 0): active [0.0, 0.32), peak @4 (0.16s).
+        // Turn 4 ("e", tag 0 reused, col 1): active [3.2, 3.6), peak @85 (3.40s).
+        const int T = 100, C = 6, S = 4;
+        auto lp = make_log_probs(T, C, {{4, 1}, {24, 2}, {44, 3}, {64, 4}, {85, 5}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 0; t < 8; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.95f;    // [0.0, 0.32)
+        for (int t = 20; t < 28; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.95f;  // [0.8, 1.12)
+        for (int t = 40; t < 48; ++t) spk[static_cast<size_t>(t) * S + 2] = 0.95f;  // [1.6, 1.92)
+        for (int t = 60; t < 68; ++t) spk[static_cast<size_t>(t) * S + 3] = 0.95f;  // [2.4, 2.72)
+        for (int t = 80; t < 90; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.95f;  // [3.2, 3.60)
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.activity10 = spk.data();
+        inputs.label_frames = T;
+        inputs.label_speakers = S;
+        inputs.label_seconds = 0.04;
+        inputs.duration = 4.0;
+
+        ts::AlignmentConfig cfg;
+        cfg.max_word_frames = 12;
+        const auto res = ts::align_transcript(targets, inputs, cfg);
+        require(
+            res.failed_streams.empty() && res.words.size() == 5 &&
+                ts::transcript_order_holds(res.words),
+            ">4-speaker reused-tag: monotonic alignment with all 5 words");
+        std::vector<ts::WordRow> by_idx = res.words;
+        std::sort(by_idx.begin(), by_idx.end(), [](const auto& a, const auto& b) {
+            return a.word < b.word;
+        });
+        require(
+            by_idx[0].end <= 0.32 + 1e-6,
+            ">4-speaker reused-tag: word 0 must not stretch past diarization pause");
+        require(
+            by_idx[4].start >= 3.2 - 1e-6 && by_idx[4].end <= 3.6 + 1e-6,
+            ">4-speaker reused-tag: word 4 must stay within its diarization segment");
+    }
+
+    // 7. Overlapping speaker segments on the global path must not reverse word start order when
+    //    pulling each column's first word back to its segment onset.
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.words = {{"first", 0, 0}, {"second", 0, 1}};
+        targets.columns = {0, 1, 2};
+        ts::SpeakerStream st;
+        st.tag = 0;
+        st.words = {0, 1};
+        st.labels = {0, 1, 0, 2, 0};
+        st.state_to_word = {-1, 0, -1, 1, -1};
+        targets.streams.push_back(std::move(st));
+
+        // 50 frames (2.0s, 0.04s/frame): word 0 at frame 20 (0.80s), word 1 at frame 25 (1.00s).
+        // Col 0 active [0.80, 1.20), stronger at frame 20; col 1 active [0.68, 1.40), stronger at
+        // frame 25. Without clamping, word 1's onset would be pulled back to 0.68s < 0.80s.
+        const int T = 50, C = 3, S = 2;
+        auto lp = make_log_probs(T, C, {{20, 1}, {25, 2}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 20; t < 30; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.6f;
+        for (int t = 17; t < 35; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.55f;
+        spk[static_cast<size_t>(20) * S + 0] = 0.95f;
+        spk[static_cast<size_t>(25) * S + 1] = 0.95f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.activity10 = spk.data();
+        inputs.label_frames = T;
+        inputs.label_speakers = S;
+        inputs.label_seconds = 0.04;
+        inputs.duration = 2.0;
+
+        ts::AlignmentConfig cfg;
+        cfg.max_word_frames = 12;  // limit = 0.48s (> 1.00 - 0.68 = 0.32s)
+        const auto res = ts::align_transcript(targets, inputs, cfg);
+        require(
+            res.failed_streams.empty() && res.words.size() == 2 &&
+                ts::transcript_order_holds(res.words),
+            "overlapping segments: global refinement must keep transcript order");
+        require(
+            res.words[0].word == 0 && res.words[1].word == 1 &&
+                res.words[1].start >= res.words[0].start - 1e-9,
+            "overlapping segments: word 1 start must not move before word 0 start");
+        const auto pub = ts::public_words(res.words);
+        require(
+            pub.size() == 2 && pub[0].word == 0 && pub[1].word == 1,
+            "overlapping segments: public_words must publish in transcript order");
+    }
+    // 8. Tied refined starts (exact tie and sub-millisecond 3-decimal rounded tie) when word 1
+    // ends earlier than word 0: public_words() breaks start ties by end time, so global
+    // refinement must retain word 1's later acoustic onset instead of creating a tie.
+    for (const double label_sec : {0.04, 0.04002}) {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.words = {{"first", 0, 0}, {"second", 0, 1}};
+        targets.columns = {0, 1, 2};
+        ts::SpeakerStream st;
+        st.tag = 0;
+        st.words = {0, 1};
+        st.labels = {0, 1, 0, 2, 0};
+        st.state_to_word = {-1, 0, -1, 1, -1};
+        targets.streams.push_back(std::move(st));
+
+        // Col 0 active [20*label_sec, 34*label_sec) -> word 0 ends near 1.28s.
+        // Col 1 active [17*label_sec (or 20*label_sec+0.4ms via 0.04002), 28*label_sec) -> word 1
+        // ends near 1.12s (< word 0's end).
+        const int T = 50, C = 3, S = 2;
+        auto lp = make_log_probs(T, C, {{20, 1}, {25, 2}});
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 20; t < 34; ++t) spk[static_cast<size_t>(t) * S + 0] = 0.6f;
+        const int col1_start = (label_sec == 0.04) ? 17 : 20;
+        for (int t = col1_start; t < 28; ++t) spk[static_cast<size_t>(t) * S + 1] = 0.55f;
+        spk[static_cast<size_t>(20) * S + 0] = 0.95f;
+        spk[static_cast<size_t>(25) * S + 1] = 0.95f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.activity10 = spk.data();
+        inputs.label_frames = T;
+        inputs.label_speakers = S;
+        inputs.label_seconds = label_sec;
+        inputs.duration = T * label_sec;
+
+        ts::AlignmentConfig cfg;
+        cfg.max_word_frames = 12;
+        const auto res = ts::align_transcript(targets, inputs, cfg);
+        require(
+            res.words.size() == 2 && res.words[1].start > res.words[0].start &&
+                ts::round_decimals(res.words[1].start, 3) >
+                    ts::round_decimals(res.words[0].start, 3),
+            "tied-start guard: word 1 must keep a strictly later rounded start than word 0");
+        const auto pub = ts::public_words(res.words);
+        require(
+            pub.size() == 2 && pub[0].word == 0 && pub[1].word == 1,
+            "tied-start guard: public_words must not reverse words when word 1 ends earlier");
+    }
+
+    // 8. More speaker tags than Sortformer columns (10 tags, 8 columns; matches
+    // contract_model_tests): align_record() drops unmapped streams, while align_transcript()
+    // recovers all 10 words in monotonic transcript order via global fallback and records the
+    // fallback diagnostic so per-speaker failures stay visible.
+    {
+        ts::AlignmentTargets targets;
+        targets.has_speaker_tags = true;
+        targets.columns.push_back(0);
+        std::vector<std::pair<int, int>> peaks;
+        for (int k = 0; k < 10; ++k) {
+            targets.columns.push_back((k + 1) * 10);
+            targets.words.push_back({"word" + std::to_string(k), k, k});
+            ts::SpeakerStream st;
+            st.tag = k;
+            st.words = {k};
+            st.labels = {0, k + 1, 0};
+            st.state_to_word = {-1, 0, -1};
+            targets.streams.push_back(std::move(st));
+            peaks.emplace_back(5 + k * 11, k + 1);
+        }
+        const int T = 120, C = 11, S = 8;
+        auto lp = make_log_probs(T, C, peaks);
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 0; t < T; ++t) spk[static_cast<size_t>(t) * S + (t % S)] = 0.9f;
+
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+        inputs.activity10 = spk.data();
+        inputs.label_frames = T;
+        inputs.label_speakers = S;
+        inputs.label_seconds = 0.04;
+        inputs.duration = T * 0.04;
+
+        // Separate align_record() check: dropped-stream behaviour is preserved.
+        const auto raw = ts::align_record(targets, inputs);
+        require(
+            raw.words.size() < 10 && raw.failed_streams.size() >= 2 && !raw.used_global_fallback,
+            "10-tag/8-col: align_record must drop unmapped speaker streams");
+
+        // align_transcript(): recovers all 10 words monotonically with fallback diagnostic.
+        const auto res = ts::align_transcript(targets, inputs);
+        require(
+            std::string(ts::alignment_status(res)) == "aligned" && res.words.size() == 10 &&
+                res.failed_streams.empty(),
+            "10-tag/8-col: align_transcript must recover all 10 words");
+        require(
+            res.used_global_fallback &&
+                res.fallback_failed_streams == static_cast<int>(raw.failed_streams.size()),
+            "10-tag/8-col: align_transcript must report global fallback and dropped stream count");
+        const auto pub = ts::public_words(res.words);
+        require(pub.size() == 10, "10-tag/8-col: public_words must contain all 10 words");
+        for (size_t k = 0; k < pub.size(); ++k) {
+            require(
+                pub[k].word == static_cast<int>(k) && pub[k].start <= pub[k].end,
+                "10-tag/8-col: words must be in transcript order with valid intervals");
+            if (k > 0)
+                require(
+                    pub[k].start >= pub[k - 1].start && pub[k].end > pub[k - 1].start,
+                    "10-tag/8-col: recovered word timestamps must be monotonic");
+        }
+    }
+
+    // 9. Edge case: fewer CTC frames than words -> fails cleanly, never produces non-monotonic
+    // times (both global-only and multi-stream fallback paths).
+    {
+        // (a) Single untagged stream: 10 words, 5 CTC frames -> clean failure, 0 words.
+        ts::AlignmentTargets untagged;
+        untagged.has_speaker_tags = false;
+        untagged.columns.push_back(0);
+        ts::SpeakerStream all;
+        all.tag = 0;
+        all.labels.push_back(0);
+        all.state_to_word.push_back(-1);
+        for (int k = 0; k < 10; ++k) {
+            untagged.columns.push_back((k + 1) * 10);
+            untagged.words.push_back({"w" + std::to_string(k), 0, k});
+            all.words.push_back(k);
+            all.labels.push_back(k + 1);
+            all.labels.push_back(0);
+            all.state_to_word.push_back(k);
+            all.state_to_word.push_back(-1);
+        }
+        untagged.streams.push_back(std::move(all));
+        const int T = 5, C = 11;
+        auto lp = make_log_probs(T, C, {{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 5}});
+        ts::AlignmentInputs inputs;
+        inputs.log_probs = lp.data();
+        inputs.frames = T;
+        inputs.duration = T * 0.04;
+
+        const auto res_untagged = ts::align_transcript(untagged, inputs);
+        require(
+            res_untagged.words.empty() && !res_untagged.failed_streams.empty() &&
+                res_untagged.failed_streams[0].words.size() == 10 &&
+                !res_untagged.used_global_fallback,
+            "fewer frames than words (untagged): must fail cleanly with no words");
+
+        // (b) 10 tagged streams, 8 columns, 5 CTC frames: global fallback cannot fit 10 words,
+        // so align_transcript must not claim fallback success and must never publish non-monotonic
+        // times.
+        ts::AlignmentTargets tagged;
+        tagged.has_speaker_tags = true;
+        tagged.columns.push_back(0);
+        for (int k = 0; k < 10; ++k) {
+            tagged.columns.push_back((k + 1) * 10);
+            tagged.words.push_back({"w" + std::to_string(k), k, k});
+            ts::SpeakerStream st;
+            st.tag = k;
+            st.words = {k};
+            st.labels = {0, k + 1, 0};
+            st.state_to_word = {-1, 0, -1};
+            tagged.streams.push_back(std::move(st));
+        }
+        const int S = 8;
+        std::vector<float> spk(static_cast<size_t>(T) * S, 0.0f);
+        for (int t = 0; t < T; ++t) spk[static_cast<size_t>(t) * S + t] = 0.9f;
+        inputs.speaker_probs = spk.data();
+        inputs.speaker_frames = T;
+        inputs.speakers = S;
+
+        const auto res_tagged = ts::align_transcript(tagged, inputs);
+        require(
+            !res_tagged.used_global_fallback && !res_tagged.failed_streams.empty() &&
+                res_tagged.words.size() < 10,
+            "fewer frames than words (10 tags): global fallback must fail cleanly");
+        if (std::string(ts::alignment_status(res_tagged)) == "aligned") {
+            require(
+                ts::transcript_order_holds(res_tagged.words),
+                "fewer frames than words (10 tags): aligned result must stay monotonic");
+        }
+
+        // (c) Multi-stream with per-speaker order inversion and fewer frames than total words:
+        // align_record aligns stream 0 after stream 1 (non-monotonic), global fallback cannot fit
+        // 6 words in 5 frames -> alignment_status must report "unavailable" so no non-monotonic
+        // times are ever published.
+        ts::AlignmentTargets inv;
+        inv.has_speaker_tags = true;
+        inv.columns = {0, 10, 20, 30, 40, 50, 60};
+        for (int k = 0; k < 6; ++k)
+            inv.words.push_back({"w" + std::to_string(k), k < 1 ? 0 : k < 2 ? 1 : 2, k});
+        ts::SpeakerStream s0{0, {0}, {0, 1, 0}, {-1, 0, -1}};
+        ts::SpeakerStream s1{1, {1}, {0, 2, 0}, {-1, 0, -1}};
+        ts::SpeakerStream s2{
+            2, {2, 3, 4, 5}, {0, 3, 0, 4, 0, 5, 0, 6, 0}, {-1, 0, -1, 1, -1, 2, -1, 3, -1}};
+        inv.streams = {std::move(s0), std::move(s1), std::move(s2)};
+        auto lp_inv = make_log_probs(T, 7, {{4, 1}, {0, 2}});
+        std::vector<float> spk_inv(static_cast<size_t>(T) * 2, 0.0f);
+        spk_inv[0 * 2 + 1] = 0.95f;
+        spk_inv[1 * 2 + 1] = 0.95f;
+        spk_inv[3 * 2 + 0] = 0.95f;
+        spk_inv[4 * 2 + 0] = 0.95f;
+        ts::AlignmentInputs in_inv;
+        in_inv.log_probs = lp_inv.data();
+        in_inv.frames = T;
+        in_inv.speaker_probs = spk_inv.data();
+        in_inv.speaker_frames = T;
+        in_inv.speakers = 2;
+        in_inv.duration = T * 0.04;
+
+        const auto res_inv = ts::align_transcript(inv, in_inv);
+        require(
+            !res_inv.used_global_fallback &&
+                std::string(ts::alignment_status(res_inv)) == "unavailable",
+            "fewer frames than words (inverted): must report unavailable rather than "
+            "non-monotonic times");
+    }
+    std::puts(
+        "issue #112 regression (untagged multi-speaker + reused tags + pauses + failed-stream "
+        "recovery + overlapping-segment refinement + 10-tag fallback + short-frame edge case + "
+        "NeMo parity): PASS");
+}
+
 void
 transcript_tests() {
     // clean_sot_transcript keeps speaker, event and style tags and drops other special tokens.
@@ -626,6 +1327,8 @@ golden_host_tests(const sentencepiece::SentencePieceProcessor* tokenizer) {
         })
                   : TargetsOf(),
         "synthetic records");
+    consistency_tests(aligner);
+    issue_112_regression_tests(aligner);
 }
 
 // Evidence of host states (frames x dimension()) the way the encoder produces it: the states in a
@@ -855,14 +1558,31 @@ contract_model_tests(
         d.alignment_status == "aligned" && d.words.empty() && d.speaker_words.empty() &&
             !d.diarization.empty(),
         "a transcript of tags only aligns with no words");
-    // More tags than Sortformer columns: the unmapped stream is left out, the rest stay aligned.
+    // More tags than Sortformer columns: per-speaker alignment drops unmapped streams, so
+    // align_transcript() recovers all 10 words in monotonic transcript order via global fallback
+    // and emits a diagnostic warning keeping the per-speaker failure visible.
     std::string many;
     for (int k = 0; k < 10; ++k)
         many += "<spk:" + std::to_string(k) + "> word" + std::to_string(k) + " ";
-    model.word_timestamps(ev, many, d);
+    nemo_speech::asr::SpeechLmDetails many_d;
+    model.word_timestamps(ev, many, many_d);
     require(
-        d.alignment_status == "aligned" && d.words.size() < 10 && !d.warnings.empty(),
-        "unmapped speaker streams are dropped with a warning");
+        many_d.alignment_status == "aligned" && many_d.words.size() == 10 &&
+            many_d.unaligned_words == 0 && !many_d.warnings.empty(),
+        "more tags than speaker columns: global fallback recovers all 10 words with a diagnostic "
+        "warning");
+    for (size_t k = 0; k < many_d.words.size(); ++k) {
+        require(
+            many_d.words[k].word_index == static_cast<int>(k) &&
+                many_d.words[k].start <= many_d.words[k].end,
+            "more tags than speaker columns: recovered words must keep transcript order and valid "
+            "intervals");
+        if (k > 0)
+            require(
+                many_d.words[k].start >= many_d.words[k - 1].start &&
+                    many_d.words[k].end > many_d.words[k - 1].start,
+                "more tags than speaker columns: recovered word timestamps must be monotonic");
+    }
     std::puts("alignment status / failure_reason semantics: PASS");
 }
 
