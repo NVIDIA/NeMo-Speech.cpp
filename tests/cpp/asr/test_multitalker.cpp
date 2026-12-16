@@ -683,9 +683,25 @@ test_runner_masking_silence_and_overlap(const std::string& model_path) {
             st1_solo, mel.data(), n_mel_first, mask.data(), static_cast<int>(mask.size()), solo1,
             out_T1, -1, nullptr, targets_s1.data());
 
-        if (batch_outs.size() != 2 || batch_outs[0].size() != solo0.size() ||
-            batch_outs[1].size() != solo1.size()) {
-            return fail("batched vs solo encoder output size mismatch");
+        const size_t expected_elems =
+            static_cast<size_t>(T_enc) * static_cast<size_t>(rnnt->rnnt_config().joint_dim);
+        if (out_T != T_enc || out_T0 != T_enc || out_T1 != T_enc) {
+            std::fprintf(
+                stderr,
+                "[FAIL] batched/solo encoder out_T mismatch: out_T=%d out_T0=%d out_T1=%d "
+                "expected=%d\n",
+                out_T, out_T0, out_T1, T_enc);
+            return 1;
+        }
+        if (batch_outs.size() != 2 || batch_outs[0].size() != expected_elems ||
+            batch_outs[1].size() != expected_elems || solo0.size() != expected_elems ||
+            solo1.size() != expected_elems) {
+            std::fprintf(
+                stderr,
+                "[FAIL] batched/solo encoder output size mismatch: expected=%zu "
+                "(T_enc=%d * joint_dim=%d)\n",
+                expected_elems, T_enc, rnnt->rnnt_config().joint_dim);
+            return 1;
         }
         float max_diff = 0.0f;
         float cross_diff = 0.0f;
