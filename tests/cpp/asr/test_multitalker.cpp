@@ -1544,6 +1544,146 @@ test_force_eou_blocked_chunk_diarizer(const std::string& model_path) {
     return 0;
 }
 
+int
+test_ensure_slot_failure_rollback(const std::string& model_path) {
+    // Regression test for r4940930260: when ensure_slot() throws mid-chunk
+    // (state arena full), slots acquired earlier in the SAME chunk must be
+    // released (allocated=false, cache_state and head released), while slots
+    // committed by earlier successful chunks are preserved.
+    ggml_runtime::Params p;
+    p.use_gpu = false;
+    p.n_threads = 2;
+    p.pe_bin_path = const_cast<char*>("");
+    ggml_runtime::BackendManager bm(p);
+
+    // state_arena_slots=1 with num_speakers=4 yields 4 total encoder/decoder slots.
+    BatchingConfig bcfg;
+    bcfg.state_arena_slots = 1;
+    auto loaded = AsrModel::load(bm, model_path, bcfg);
+    auto* rnnt = dynamic_cast<RnntModel*>(loaded.get());
+    if (!rnnt)
+        return fail("expected RnntModel for ensure_slot rollback test");
+
+    RecognizerConfig cfg;
+    cfg.streaming.rnnt_right_context = 1;
+    std::vector<float> one_chunk(3200);
+    for (size_t i = 0; i < one_chunk.size(); ++i) {
+        one_chunk[i] =
+            0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+
+    // Subtest A: rejected chunk on runner2 must not leak slot 0 and block runner3.
+    {
+        MultiTalkerStreamRunner runner1(rnnt, cfg, nullptr);
+        std::vector<float> probs3(40 * 4, 0.0f);
+        for (int f = 0; f < 40; ++f) {
+            probs3[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+            probs3[static_cast<size_t>(f) * 4 + 1] = 0.9f;
+            probs3[static_cast<size_t>(f) * 4 + 2] = 0.9f;
+        }
+        runner1.set_external_diar_probs(probs3, 4);
+        runner1.feed_audio(one_chunk.data(), one_chunk.size());
+        (void)runner1.step();  // consumes 3 of 4 arena slots (1 free)
+        if (!runner1.slot_allocated(0) || !runner1.slot_allocated(1) || !runner1.slot_allocated(2))
+            return fail("runner1 should hold 3 allocated speaker slots");
+
+        MultiTalkerStreamRunner runner2(rnnt, cfg, nullptr);
+        std::vector<float> probs2(40 * 4, 0.0f);
+        for (int f = 0; f < 40; ++f) {
+            probs2[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+            probs2[static_cast<size_t>(f) * 4 + 1] = 0.9f;
+        }
+        runner2.set_external_diar_probs(probs2, 4);
+        runner2.feed_audio(one_chunk.data(), one_chunk.size());
+        bool threw = false;
+        try {
+            (void)runner2.step();  // slot 0 acquires 4th slot, slot 1 throws arena full
+        }
+        catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw)
+            return fail("expected runner2 to throw when arena fills on 2nd speaker");
+        if (runner2.slot_allocated(0) || runner2.slot_allocated(1)) {
+            std::fprintf(
+                stderr,
+                "[FAIL] r4940930260: rejected chunk leaked slot (slot0=%d slot1=%d)\n",
+                runner2.slot_allocated(0) ? 1 : 0, runner2.slot_allocated(1) ? 1 : 0);
+            return 1;
+        }
+
+        // A third runner needing 1 slot must succeed while runner2 is still alive.
+        MultiTalkerStreamRunner runner3(rnnt, cfg, nullptr);
+        std::vector<float> probs1(40 * 4, 0.0f);
+        for (int f = 0; f < 40; ++f) probs1[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+        runner3.set_external_diar_probs(probs1, 4);
+        runner3.feed_audio(one_chunk.data(), one_chunk.size());
+        (void)runner3.step();
+        if (!runner3.slot_allocated(0))
+            return fail("runner3 failed to acquire released arena slot");
+    }
+
+    // Subtest B: mid-chunk failure on chunk 2 preserves slot 0 committed in chunk 1
+    // while releasing slot 1 acquired in chunk 2.
+    {
+        MultiTalkerStreamRunner runner1(rnnt, cfg, nullptr);
+        std::vector<float> probs_seq(40 * 4, 0.0f);
+        // Chunk 1 (frames 0..1): speaker 0 only.
+        for (int f = 0; f < 2; ++f) probs_seq[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+        // Chunk 2 (frames 2..3): speakers 0, 1, 2.
+        for (int f = 2; f < 40; ++f) {
+            probs_seq[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+            probs_seq[static_cast<size_t>(f) * 4 + 1] = 0.9f;
+            probs_seq[static_cast<size_t>(f) * 4 + 2] = 0.9f;
+        }
+        runner1.set_external_diar_probs(probs_seq, 4);
+        runner1.feed_audio(one_chunk.data(), one_chunk.size());
+        (void)runner1.step();  // consumes 1 slot (slot 0)
+        if (!runner1.slot_allocated(0) || runner1.slot_allocated(1))
+            return fail("subtest B: expected only slot 0 allocated after chunk 1");
+
+        // Occupy 2 more slots on runner2 -> 3 of 4 used (1 free).
+        MultiTalkerStreamRunner runner2(rnnt, cfg, nullptr);
+        std::vector<float> probs2(40 * 4, 0.0f);
+        for (int f = 0; f < 40; ++f) {
+            probs2[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+            probs2[static_cast<size_t>(f) * 4 + 1] = 0.9f;
+        }
+        runner2.set_external_diar_probs(probs2, 4);
+        runner2.feed_audio(one_chunk.data(), one_chunk.size());
+        (void)runner2.step();
+
+        // Now chunk 2 on runner1 needs slots 1 and 2 -> slot 1 acquires 4th slot, slot 2 throws.
+        runner1.feed_audio(one_chunk.data(), one_chunk.size());
+        bool threw = false;
+        try {
+            (void)runner1.step();
+        }
+        catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw)
+            return fail("subtest B: expected chunk 2 to throw when arena fills on speaker 2");
+        if (!runner1.slot_allocated(0))
+            return fail("subtest B: earlier-chunk slot 0 was wrongly released");
+        if (runner1.slot_allocated(1) || runner1.slot_allocated(2))
+            return fail("subtest B: mid-chunk slot 1 was not released on failure");
+
+        // Runner3 can still claim the 1 free slot.
+        MultiTalkerStreamRunner runner3(rnnt, cfg, nullptr);
+        std::vector<float> probs1(40 * 4, 0.0f);
+        for (int f = 0; f < 40; ++f) probs1[static_cast<size_t>(f) * 4 + 0] = 0.9f;
+        runner3.set_external_diar_probs(probs1, 4);
+        runner3.feed_audio(one_chunk.data(), one_chunk.size());
+        (void)runner3.step();
+        if (!runner3.slot_allocated(0))
+            return fail("subtest B: runner3 failed to acquire released 4th slot");
+    }
+
+    std::fprintf(stdout, "[PASS] test_ensure_slot_failure_rollback\n");
+    return 0;
+}
+
 }  // namespace
 
 int
@@ -1578,6 +1718,8 @@ main() {
     if (test_vad_masking_push_size_invariance(dir, valid_path) != 0)
         return 1;
     if (test_force_eou_blocked_chunk_diarizer(valid_path) != 0)
+        return 1;
+    if (test_ensure_slot_failure_rollback(valid_path) != 0)
         return 1;
 
     std::fprintf(stdout, "[PASS] all multitalker tests passed\n");

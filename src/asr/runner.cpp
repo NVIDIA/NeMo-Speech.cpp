@@ -1516,13 +1516,16 @@ MultiTalkerStreamRunner::ensure_slot(int speaker) {
     auto& slot = slots_[static_cast<size_t>(speaker)];
     if (slot.allocated)
         return;
-    slot.cache_state = model_->make_cache_state();
-    slot.cache_filled_frames = 0;
-    slot.attn_mask.assign(
+    auto cache_state = model_->make_cache_state();
+    std::vector<float> attn_mask(
         static_cast<size_t>(enc_cfg_.cache_left_ctx + enc_cfg_.cache_chunk_frames), 0.0f);
-    slot.head = model_->make_transducer_decoder(decoder_cfg_);
-    slot.head->set_request_options(opts_);
-    slot.head->set_compute_timestamps(true);
+    auto head = model_->make_transducer_decoder(decoder_cfg_);
+    head->set_request_options(opts_);
+    head->set_compute_timestamps(true);
+    slot.cache_state = std::move(cache_state);
+    slot.cache_filled_frames = 0;
+    slot.attn_mask = std::move(attn_mask);
+    slot.head = std::move(head);
     slot.allocated = true;
 }
 
@@ -1578,9 +1581,30 @@ MultiTalkerStreamRunner::process_one_chunk() {
         batch_items.reserve(active_speakers.size());
         std::vector<std::vector<float>> spk_target_bufs(active_speakers.size());
 
+        struct SlotRollbackGuard {
+            std::vector<SpeakerSlot>& slots;
+            std::vector<int> acquired;
+            bool armed = true;
+            ~SlotRollbackGuard() {
+                if (!armed)
+                    return;
+                for (int s : acquired) {
+                    auto& slot = slots[static_cast<size_t>(s)];
+                    slot.allocated = false;
+                    slot.cache_state = CacheAwareEncoder::State{};
+                    slot.cache_filled_frames = 0;
+                    slot.attn_mask.clear();
+                    slot.head.reset();
+                }
+            }
+        } slot_rollback{slots_, {}, true};
+
         for (size_t i = 0; i < active_speakers.size(); ++i) {
             const int s = active_speakers[i];
+            const bool was_allocated = slots_[static_cast<size_t>(s)].allocated;
             ensure_slot(s);
+            if (!was_allocated)
+                slot_rollback.acquired.push_back(s);
             auto& slot = slots_[static_cast<size_t>(s)];
             const int kv_len = static_cast<int>(slot.attn_mask.size());
             const int offset = std::max(0, left_ctx - slot.cache_filled_frames);
@@ -1626,10 +1650,12 @@ MultiTalkerStreamRunner::process_one_chunk() {
         model_->encode_cache_aware_batch(
             batch_items, chunk_size_mel, attn_mask_len, enc_outs, out_T, prompt_index_);
 
-        // Device K/V ring caches for all active speakers have now advanced. If any
-        // subsequent decoder, transcript, or cursor update throws (e.g. std::bad_alloc),
-        // invalidate the stream as a unit so retries cannot replay the same chunk into
-        // diverged encoder/decoder state.
+        // Device K/V ring caches for all active speakers have now advanced. Newly
+        // allocated slots are committed to this stream; if any subsequent decoder,
+        // transcript, or cursor update throws (e.g. std::bad_alloc), invalidate the
+        // stream as a unit so retries cannot replay the same chunk into diverged
+        // encoder/decoder state.
+        slot_rollback.armed = false;
         commit_guard.armed = true;
 
         for (size_t i = 0; i < active_speakers.size(); ++i) {
