@@ -830,8 +830,8 @@ struct SalmEngine::Impl {
         auto flush = [&]() {
             tok_batch.n_tokens = static_cast<int32_t>(n);
             decode(tok_batch);
-            if (drafter)
-                drafter->process(tok_batch);  // the drafter ingests the prefix too
+            if (drafter && !drafter->process(tok_batch))  // the drafter ingests the prefix too
+                throw std::runtime_error("the drafter failed to process a batch");
             n = 0;
         };
         for (const auto& e : todo) {
@@ -1203,7 +1203,8 @@ struct SalmEngine::Impl {
             dft_pos[i] = tok_batch.pos[i] - s->dft_offset;
         }
         view.pos = dft_pos.data();
-        drafter->process(view);
+        if (!drafter->process(view))
+            throw std::runtime_error("the drafter failed to process a batch");
     }
 
     void decode(llama_batch& b) {
