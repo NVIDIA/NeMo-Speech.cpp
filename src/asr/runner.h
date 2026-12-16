@@ -426,6 +426,9 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     int chunks_skipped_silence() const { return chunks_skipped_silence_; }
     int slot_cache_filled_frames(int slot) const;
     bool slot_allocated(int slot) const;
+    const std::vector<float>& mel_buffer() const { return mel_buf_; }
+    int64_t mel_masked_until() const { return mel_masked_until_; }
+    bool is_broken() const { return broken_; }
     // Inject precomputed per-frame speaker probabilities [n_frames * num_speakers]
     // for deterministic unit tests without a Sortformer checkpoint.
     void set_external_diar_probs(
@@ -501,6 +504,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     bool finalized_ = false;
     bool finalizing_ = false;
     bool first_chunk_ = true;
+    bool broken_ = false;
     std::vector<int> last_step_new_tokens_;
 };
 

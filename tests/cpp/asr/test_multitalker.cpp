@@ -22,6 +22,7 @@
 #include "recognizer.h"
 #include "runner.h"
 #include "runtime.h"
+#include "vad/silero_vad.h"
 
 namespace fs = std::filesystem;
 using namespace nemo_speech::asr;
@@ -744,6 +745,9 @@ test_runner_masking_silence_and_overlap(const std::string& model_path) {
         auto* cold_rnnt = dynamic_cast<RnntModel*>(cold_loaded.get());
         if (!cold_rnnt)
             return fail("expected RnntModel for cold-encoder batch validation test");
+        // Pin right_ctx_ >= 0 before the invalid batch so premature ensure_session()
+        // would cause set_cache_right_ctx(13) below to throw.
+        cold_rnnt->set_cache_right_ctx(1);
         std::vector<std::vector<float>> outs;
         int out_T = 0;
         bool threw_null_state = false;
@@ -981,6 +985,166 @@ test_recognizer_and_c_abi(const std::string& model_path) {
     return 0;
 }
 
+bool
+write_synthetic_silero_vad_gguf(const std::string& path, float final_bias) {
+    const SileroVadConfig cfg;
+    const size_t mem_size = 16ull * 1024ull * 1024ull;
+    ggml_init_params params{mem_size, nullptr, false};
+    ggml_context* ctx = ggml_init(params);
+    if (!ctx)
+        return false;
+    gguf_context* gctx = gguf_init_empty();
+    if (!gctx) {
+        ggml_free(ctx);
+        return false;
+    }
+
+    gguf_set_val_str(gctx, "general.architecture", "vad");
+    gguf_set_val_u32(gctx, "vad.sample_rate", static_cast<uint32_t>(cfg.sample_rate));
+    gguf_set_val_u32(gctx, "vad.window_size", static_cast<uint32_t>(cfg.window_size));
+    gguf_set_val_u32(gctx, "vad.context_size", static_cast<uint32_t>(cfg.context_size));
+    gguf_set_val_u32(gctx, "vad.lstm.hidden_size", static_cast<uint32_t>(cfg.lstm_hidden));
+    gguf_set_val_u32(
+        gctx, "vad.stft.filter_length", static_cast<uint32_t>(cfg.stft_filter_length));
+    gguf_set_val_u32(gctx, "vad.stft.n_basis", static_cast<uint32_t>(cfg.stft_n_basis));
+    gguf_set_val_u32(gctx, "vad.stft.n_freqs", static_cast<uint32_t>(cfg.n_freqs));
+    gguf_set_val_u32(gctx, "vad.n_encoder_layers", static_cast<uint32_t>(cfg.n_encoder_layers));
+
+    auto add_zero_f32 = [&](const std::string& name, const std::vector<int64_t>& ne) {
+        ggml_tensor* t = nullptr;
+        if (ne.size() == 1)
+            t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        else if (ne.size() == 2)
+            t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+        else if (ne.size() == 3)
+            t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gctx, t);
+        return t;
+    };
+
+    add_zero_f32("stft.basis", {cfg.stft_filter_length, 1, cfg.stft_n_basis});
+    for (int i = 0; i < cfg.n_encoder_layers; ++i) {
+        add_zero_f32(
+            "encoder." + std::to_string(i) + ".conv.weight",
+            {cfg.enc_kernel, cfg.enc_in_channels[static_cast<size_t>(i)],
+             cfg.enc_out_channels[static_cast<size_t>(i)]});
+        add_zero_f32(
+            "encoder." + std::to_string(i) + ".conv.bias",
+            {cfg.enc_out_channels[static_cast<size_t>(i)]});
+    }
+    const int H = cfg.lstm_hidden;
+    add_zero_f32("lstm.ih.weight", {H, 4 * H});
+    add_zero_f32("lstm.ih.bias", {4 * H});
+    add_zero_f32("lstm.hh.weight", {H, 4 * H});
+    add_zero_f32("lstm.hh.bias", {4 * H});
+    add_zero_f32("final_conv.weight", {H, 1});
+    ggml_tensor* fc_b = add_zero_f32("final_conv.bias", {1});
+    static_cast<float*>(fc_b->data)[0] = final_bias;
+
+    const bool ok = gguf_write_to_file(gctx, path.c_str(), false);
+    gguf_free(gctx);
+    ggml_free(ctx);
+    return ok;
+}
+
+int
+test_vad_tail_masking_deferred(const fs::path& dir, const std::string& model_path) {
+    // Regression test for T28: when step() buffers mel frames past vad_->committed_frames()
+    // (a <512-sample partial Silero window) and finalize() subsequently calls
+    // vad_->flush_timeline(), those buffered frames must NOT have been prematurely
+    // overwritten with mask_value during step().
+    const std::string vad_path = (dir / "always_speech_vad.gguf").string();
+    if (!write_synthetic_silero_vad_gguf(vad_path, /*final_bias=*/10.0f))
+        return fail("failed to write synthetic always_speech_vad.gguf");
+
+    ggml_runtime::Params p;
+    p.use_gpu = false;
+    p.n_threads = 2;
+    p.pe_bin_path = const_cast<char*>("");
+    ggml_runtime::BackendManager bm(p);
+
+    auto loaded = AsrModel::load(bm, model_path);
+    auto* rnnt = dynamic_cast<RnntModel*>(loaded.get());
+    if (!rnnt)
+        return fail("expected RnntModel for VAD tail masking test");
+    auto shared_vad = std::make_shared<SileroVadModel>(bm, vad_path);
+
+    // 400 samples (< 512 Silero window) produces real mel frames into mel_buf_ while
+    // vad_->committed_frames() == 0 during step().
+    std::vector<float> short_tail(400);
+    for (size_t i = 0; i < short_tail.size(); ++i) {
+        short_tail[i] =
+            0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+
+    RecognizerConfig cfg_no_vad;
+    cfg_no_vad.streaming.rnnt_right_context = 1;
+    MultiTalkerStreamRunner runner_no_vad(rnnt, cfg_no_vad, nullptr, nullptr);
+    runner_no_vad.feed_audio(short_tail.data(), short_tail.size());
+    (void)runner_no_vad.step();
+    const std::vector<float> unmasked_mel = runner_no_vad.mel_buffer();
+    if (unmasked_mel.empty())
+        return fail("expected non-empty mel buffer after 400-sample feed + step()");
+    auto fin_no_vad = runner_no_vad.finalize();
+
+    RecognizerConfig cfg_vad;
+    cfg_vad.streaming.rnnt_right_context = 1;
+    cfg_vad.vad.model_path = vad_path;
+    cfg_vad.vad.masker.mask_enable = true;
+    cfg_vad.vad.masker.onset = 0.5f;
+    cfg_vad.vad.masker.offset = 0.35f;
+    cfg_vad.vad.masker.pad_onset_ms = 0.0f;
+    cfg_vad.vad.masker.pad_offset_ms = 0.0f;
+    cfg_vad.vad.masker.min_duration_off_ms = 0.0f;
+    cfg_vad.vad.masker.mask_value = -500.0f;
+
+    // T28 scenario: feed + step() (while committed_frames()==0) + finalize().
+    MultiTalkerStreamRunner runner_stepped(rnnt, cfg_vad, nullptr, shared_vad);
+    runner_stepped.feed_audio(short_tail.data(), short_tail.size());
+    (void)runner_stepped.step();
+    if (runner_stepped.mel_masked_until() != 0)
+        return fail("T28 regression: step() advanced mel_masked_until_ past committed_frames()==0");
+    if (runner_stepped.mel_buffer() != unmasked_mel)
+        return fail(
+            "T28 regression: step() prematurely overwrote buffered mel frames with mask_value");
+
+    auto fin_stepped = runner_stepped.finalize();
+    if (runner_stepped.mel_buffer().size() < unmasked_mel.size() ||
+        !std::equal(
+            unmasked_mel.begin(), unmasked_mel.end(), runner_stepped.mel_buffer().begin())) {
+        return fail("T28 regression: finalize() masked speech frames after vad_->flush_timeline()");
+    }
+    if (fin_stepped.new_token_ids != fin_no_vad.new_token_ids ||
+        fin_stepped.transcript_so_far != fin_no_vad.transcript_so_far) {
+        return fail("T28 regression: always-speech VAD output diverged from unmasked baseline");
+    }
+
+    // Control: always-silence VAD must mask those buffered frames on finalize() once flushed.
+    const std::string silence_vad_path = (dir / "always_silence_vad.gguf").string();
+    if (!write_synthetic_silero_vad_gguf(silence_vad_path, /*final_bias=*/-10.0f))
+        return fail("failed to write synthetic always_silence_vad.gguf");
+    auto silence_vad = std::make_shared<SileroVadModel>(bm, silence_vad_path);
+    RecognizerConfig cfg_silence_vad = cfg_vad;
+    cfg_silence_vad.vad.model_path = silence_vad_path;
+    MultiTalkerStreamRunner runner_masked(rnnt, cfg_silence_vad, nullptr, silence_vad);
+    runner_masked.feed_audio(short_tail.data(), short_tail.size());
+    (void)runner_masked.step();
+    if (runner_masked.mel_buffer() != unmasked_mel)
+        return fail("silence VAD should still defer masking until flush_timeline()");
+    (void)runner_masked.finalize();
+    if (runner_masked.mel_buffer().size() < unmasked_mel.size())
+        return fail("unexpected mel buffer shrink on finalize()");
+    for (size_t i = 0; i < unmasked_mel.size(); ++i) {
+        if (runner_masked.mel_buffer()[i] != cfg_vad.vad.masker.mask_value)
+            return fail("always-silence VAD did not mask buffered mel frames on finalize()");
+    }
+
+    std::fprintf(stdout, "[PASS] test_vad_tail_masking_deferred\n");
+    return 0;
+}
+
 }  // namespace
 
 int
@@ -1007,6 +1171,8 @@ main() {
     if (test_runner_masking_silence_and_overlap(valid_path) != 0)
         return 1;
     if (test_recognizer_and_c_abi(valid_path) != 0)
+        return 1;
+    if (test_vad_tail_masking_deferred(dir, valid_path) != 0)
         return 1;
 
     std::fprintf(stdout, "[PASS] all multitalker tests passed\n");

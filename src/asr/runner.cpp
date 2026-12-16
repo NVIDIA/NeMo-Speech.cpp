@@ -1392,6 +1392,10 @@ MultiTalkerStreamRunner::set_request_options(const AsrRequestOptions& opts) {
 
 void
 MultiTalkerStreamRunner::feed_audio(const float* samples, size_t n_samples) {
+    if (broken_) {
+        throw std::runtime_error(
+            "MultiTalkerStreamRunner: stream invalidated after partial chunk commit; call reset()");
+    }
     if (finalized_)
         return;
     audio_buf_.insert(audio_buf_.end(), samples, samples + n_samples);
@@ -1519,6 +1523,15 @@ MultiTalkerStreamRunner::process_one_chunk() {
         }
     }
 
+    struct CommitGuard {
+        bool& broken;
+        bool armed = false;
+        ~CommitGuard() {
+            if (armed)
+                broken = true;
+        }
+    } commit_guard{broken_};
+
     if (active_speakers.empty()) {
         // 0 active speakers: skip encoder/decoder step and preserve per-speaker caches.
         ++chunks_skipped_silence_;
@@ -1576,6 +1589,12 @@ MultiTalkerStreamRunner::process_one_chunk() {
         model_->encode_cache_aware_batch(
             batch_items, chunk_size_mel, attn_mask_len, enc_outs, out_T, prompt_index_);
 
+        // Device K/V ring caches for all active speakers have now advanced. If any
+        // subsequent decoder, transcript, or cursor update throws (e.g. std::bad_alloc),
+        // invalidate the stream as a unit so retries cannot replay the same chunk into
+        // diverged encoder/decoder state.
+        commit_guard.armed = true;
+
         for (size_t i = 0; i < active_speakers.size(); ++i) {
             const int s = active_speakers[i];
             auto& slot = slots_[static_cast<size_t>(s)];
@@ -1619,6 +1638,7 @@ MultiTalkerStreamRunner::process_one_chunk() {
         const size_t shift_floats = static_cast<size_t>(shift_size_mel) * n_mels;
         mel_offset_ = std::min(mel_offset_ + shift_floats, mel_buf_.size());
     }
+    commit_guard.armed = false;
 }
 
 void
@@ -1729,6 +1749,10 @@ MultiTalkerStreamRunner::mask_pending_mel(int64_t up_to_frame) {
 
 StreamingUpdate
 MultiTalkerStreamRunner::step() {
+    if (broken_) {
+        throw std::runtime_error(
+            "MultiTalkerStreamRunner: stream invalidated after partial chunk commit; call reset()");
+    }
     StreamingUpdate update;
     if (finalized_)
         return update;
@@ -1793,6 +1817,10 @@ MultiTalkerStreamRunner::step() {
 
 StreamingUpdate
 MultiTalkerStreamRunner::finalize() {
+    if (broken_) {
+        throw std::runtime_error(
+            "MultiTalkerStreamRunner: stream invalidated after partial chunk commit; call reset()");
+    }
     StreamingUpdate update;
     if (finalized_) {
         fill_merged_output(update, /*is_final=*/true);
@@ -1868,6 +1896,7 @@ MultiTalkerStreamRunner::reset() {
     finalized_ = false;
     finalizing_ = false;
     first_chunk_ = true;
+    broken_ = false;
     last_step_new_tokens_.clear();
     detected_languages_.clear();
     if (vad_)
