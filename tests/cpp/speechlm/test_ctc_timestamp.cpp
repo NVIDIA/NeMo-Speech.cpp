@@ -1243,10 +1243,12 @@ issue_112_regression_tests(const Value& g) {
         ts::AlignmentTargets inv;
         inv.has_speaker_tags = true;
         inv.columns = {0, 10, 20, 30, 40, 50, 60};
-        for (int k = 0; k < 6; ++k) inv.words.push_back({"w" + std::to_string(k), k < 1 ? 0 : k < 2 ? 1 : 2, k});
+        for (int k = 0; k < 6; ++k)
+            inv.words.push_back({"w" + std::to_string(k), k < 1 ? 0 : k < 2 ? 1 : 2, k});
         ts::SpeakerStream s0{0, {0}, {0, 1, 0}, {-1, 0, -1}};
         ts::SpeakerStream s1{1, {1}, {0, 2, 0}, {-1, 0, -1}};
-        ts::SpeakerStream s2{2, {2, 3, 4, 5}, {0, 3, 0, 4, 0, 5, 0, 6, 0}, {-1, 0, -1, 1, -1, 2, -1, 3, -1}};
+        ts::SpeakerStream s2{
+            2, {2, 3, 4, 5}, {0, 3, 0, 4, 0, 5, 0, 6, 0}, {-1, 0, -1, 1, -1, 2, -1, 3, -1}};
         inv.streams = {std::move(s0), std::move(s1), std::move(s2)};
         auto lp_inv = make_log_probs(T, 7, {{4, 1}, {0, 2}});
         std::vector<float> spk_inv(static_cast<size_t>(T) * 2, 0.0f);
