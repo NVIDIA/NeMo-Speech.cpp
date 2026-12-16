@@ -208,6 +208,23 @@ class BufferedStreamRunner final : public AsrRunner {
     bool finalizing_ = false;
 };
 
+// One audio segment in OfflineRunner's long-audio segmentation plan.
+// Non-final segments end on an encoder-frame boundary (`enc_frame_samples =
+// subsampling_factor * hop_length`) and set `keep_frames = length /
+// enc_frame_samples` so the decoder excludes the encoder's extra trailing
+// boundary frame (which is covered as frame 0 of the next segment). The final
+// segment sets `keep_frames = 0` to decode all encoder output frames.
+struct OfflineSegmentPlan {
+    size_t offset = 0;         // start sample in audio
+    size_t length = 0;         // sample count in segment
+    int64_t frame_offset = 0;  // global encoder frame index of `offset`
+    int64_t keep_frames = 0;   // exact frames to decode (0 = all encoder frames)
+};
+
+std::vector<OfflineSegmentPlan> plan_offline_segments(
+    const float* audio, size_t n_samples, size_t max_segment_samples, int sample_rate,
+    size_t enc_frame_samples);
+
 // Unary/full-utterance path. Unlike BufferedStreamRunner/CacheStreamRunner it
 // performs one non-cache-aware encoder pass over the entire recording. This is
 // the full-utterance path for every head; streaming uses the buffered CTC or
@@ -230,8 +247,7 @@ class OfflineRunner final : public AsrRunner {
    private:
     void pad_audio_to_bucket_();
     size_t max_offline_samples_() const;
-    size_t snap_to_quiet_(size_t target, size_t search_span) const;
-    std::vector<std::pair<size_t, size_t>> offline_segments_() const;
+    std::vector<OfflineSegmentPlan> offline_segments_() const;
 
     AsrModel* model_;
     DecoderConfig decoder_cfg_;

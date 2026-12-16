@@ -648,18 +648,21 @@ OfflineRunner::max_offline_samples_() const {
 
 // Center of the quietest 100 ms window in [target - search_span, target], so
 // segment boundaries land in pauses rather than mid-word.
-size_t
-OfflineRunner::snap_to_quiet_(size_t target, size_t search_span) const {
-    const size_t win = static_cast<size_t>(model_->sample_rate()) / 10;
+static size_t
+snap_to_quiet(
+    const float* audio, size_t n_samples, size_t target, size_t search_span, int sample_rate) {
+    const size_t win = static_cast<size_t>(std::max(1, sample_rate)) / 10;
     const size_t hop = win / 2;
-    if (target <= search_span || search_span < 2 * win || target > audio_.size())
+    if (!audio || win == 0 || hop == 0 || target <= search_span || search_span < 2 * win ||
+        target > n_samples) {
         return target;
+    }
     const size_t begin = target - search_span;
     size_t best = target;
     double best_energy = std::numeric_limits<double>::max();
     for (size_t off = begin; off + win <= target; off += hop) {
         double energy = 0.0;
-        for (size_t i = off; i < off + win; ++i) energy += audio_[i] * audio_[i];
+        for (size_t i = off; i < off + win; ++i) energy += audio[i] * audio[i];
         if (energy < best_energy) {
             best_energy = energy;
             best = off + win / 2;
@@ -668,19 +671,44 @@ OfflineRunner::snap_to_quiet_(size_t target, size_t search_span) const {
     return best;
 }
 
-std::vector<std::pair<size_t, size_t>>
-OfflineRunner::offline_segments_() const {
-    const size_t max_seg = max_offline_samples_();
-    std::vector<std::pair<size_t, size_t>> segments;
+std::vector<OfflineSegmentPlan>
+plan_offline_segments(
+    const float* audio, size_t n_samples, size_t max_segment_samples, int sample_rate,
+    size_t enc_frame_samples) {
+    std::vector<OfflineSegmentPlan> segments;
+    if (n_samples == 0)
+        return segments;
+    const size_t max_seg = std::max<size_t>(1, max_segment_samples);
+    const size_t frame_samples = std::max<size_t>(1, enc_frame_samples);
     size_t off = 0;
-    while (audio_.size() - off > max_seg) {
-        size_t cut = snap_to_quiet_(off + max_seg, max_seg / 10);
+    while (n_samples - off > max_seg) {
+        size_t cut = snap_to_quiet(audio, n_samples, off + max_seg, max_seg / 10, sample_rate);
         cut = std::max(cut, off + max_seg / 2);
-        segments.emplace_back(off, cut - off);
-        off = cut;
+        // Align cut down to an encoder-frame boundary so every non-final
+        // segment covers an exact integer number of encoder frames, stays
+        // <= max_seg, and its trailing boundary frame can be excluded without
+        // accumulating drift on the decoder clock.
+        const size_t aligned_len = ((cut - off) / frame_samples) * frame_samples;
+        const size_t seg_len = aligned_len > 0 ? aligned_len : (cut - off);
+        const int64_t keep_frames =
+            aligned_len > 0 ? static_cast<int64_t>(aligned_len / frame_samples) : 0;
+        segments.push_back(OfflineSegmentPlan{
+            off, seg_len, static_cast<int64_t>(off / frame_samples), keep_frames});
+        off += seg_len;
     }
-    segments.emplace_back(off, audio_.size() - off);
+    segments.push_back(OfflineSegmentPlan{
+        off, n_samples - off, static_cast<int64_t>(off / frame_samples), /*keep_frames=*/0});
     return segments;
+}
+
+std::vector<OfflineSegmentPlan>
+OfflineRunner::offline_segments_() const {
+    const size_t enc_frame_samples =
+        static_cast<size_t>(std::max(1, model_->subsampling_factor())) *
+        static_cast<size_t>(std::max(1, model_->fe().hop_length()));
+    return plan_offline_segments(
+        audio_.data(), audio_.size(), max_offline_samples_(), model_->sample_rate(),
+        enc_frame_samples);
 }
 
 void
@@ -740,25 +768,26 @@ OfflineRunner::finalize() {
         decoder = ctc_decoder_.get();
         decoder->set_compute_timestamps(opts_.enable_word_time_offsets);
         decoder->set_request_options(opts_);
-        int64_t frame_offset = 0;
-        for (const auto& [off, len] : segments) {
+        for (const auto& seg : segments) {
             std::vector<int> seg_tokens;
             if (auto* greedy = dynamic_cast<GreedyCtcDecoder*>(decoder)) {
                 std::vector<int32_t> best_ids;
                 std::vector<float> best_probs;
                 int T = 0;
-                ctc->infer_ctc_greedy(audio_.data() + off, len, best_ids, best_probs, T);
-                seg_tokens =
-                    greedy->step_compact(best_ids.data(), best_probs.data(), T, frame_offset);
-                note_real_frames(off, len, frame_offset);
-                frame_offset += T;
+                ctc->infer_ctc_greedy(audio_.data() + seg.offset, seg.length, best_ids, best_probs, T);
+                const int T_decode =
+                    seg.keep_frames > 0 ? std::min<int>(T, static_cast<int>(seg.keep_frames)) : T;
+                seg_tokens = greedy->step_compact(
+                    best_ids.data(), best_probs.data(), T_decode, seg.frame_offset);
+                note_real_frames(seg.offset, seg.length, seg.frame_offset);
             } else {
                 std::vector<float> log_probs;
                 int T = 0, C = 0;
-                ctc->infer_ctc(audio_.data() + off, len, log_probs, T, C);
-                seg_tokens = decoder->step(log_probs.data(), C, T, frame_offset);
-                note_real_frames(off, len, frame_offset);
-                frame_offset += T;
+                ctc->infer_ctc(audio_.data() + seg.offset, seg.length, log_probs, T, C);
+                const int T_decode =
+                    seg.keep_frames > 0 ? std::min<int>(T, static_cast<int>(seg.keep_frames)) : T;
+                seg_tokens = decoder->step(log_probs.data(), C, T_decode, seg.frame_offset);
+                note_real_frames(seg.offset, seg.length, seg.frame_offset);
             }
             tokens.insert(tokens.end(), seg_tokens.begin(), seg_tokens.end());
         }
@@ -769,21 +798,24 @@ OfflineRunner::finalize() {
         decoder->set_compute_timestamps(opts_.enable_word_time_offsets);
         decoder->set_request_options(opts_);
         const auto decode_begin = std::chrono::steady_clock::now();
-        int64_t frame_offset = 0;
-        for (const auto& [off, len] : segments) {
+        int64_t decoded_frames = 0;
+        for (const auto& seg : segments) {
             std::vector<float> enc;
             int T = 0;
-            transducer->infer_offline(audio_.data() + off, len, enc, T, prompt_index_);
-            auto seg_tokens =
-                decoder->step(enc.data(), transducer->rnnt_config().joint_dim, T, frame_offset);
-            note_real_frames(off, len, frame_offset);
-            frame_offset += T;
+            transducer->infer_offline(
+                audio_.data() + seg.offset, seg.length, enc, T, prompt_index_);
+            const int T_decode =
+                seg.keep_frames > 0 ? std::min<int>(T, static_cast<int>(seg.keep_frames)) : T;
+            auto seg_tokens = decoder->step(
+                enc.data(), transducer->rnnt_config().joint_dim, T_decode, seg.frame_offset);
+            note_real_frames(seg.offset, seg.length, seg.frame_offset);
+            decoded_frames += T_decode;
             tokens.insert(tokens.end(), seg_tokens.begin(), seg_tokens.end());
         }
         if (std::getenv("NEMO_SPEECH_TIMING")) {
             std::fprintf(
                 stderr, "[timing] offline-transducer decode frames=%lld segments=%zu = %.2f ms\n",
-                static_cast<long long>(frame_offset), segments.size(),
+                static_cast<long long>(decoded_frames), segments.size(),
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - decode_begin)
                     .count());
