@@ -42,6 +42,24 @@ ggml_graph_compute_helper_async(
     return ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS;
 }
 
+// Returns the backend when the schedule is a single split placed on a non-CPU
+// device, or nullptr otherwise.
+static ggml_backend_t
+single_non_cpu_backend(ggml_backend_sched_t sched, ggml_cgraph* graph) {
+    if (ggml_backend_sched_get_n_splits(sched) != 1 || ggml_graph_n_nodes(graph) <= 0) {
+        return nullptr;
+    }
+    ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched, ggml_graph_node(graph, 0));
+    if (b == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(b);
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return nullptr;
+    }
+    return b;
+}
+
 // A scheduler split can cover a graph range containing nodes that are not
 // active for the current run. Before bypassing the scheduler on a cache hit,
 // verify the backend can execute every active node in the full graph. This is
@@ -910,17 +928,10 @@ Session::run_impl(
         // ggml_graph_compute_helper, so keep it on the scheduler.
         cr.direct_ok = false;
         cr.direct_backend = nullptr;
-        if (ggml_backend_sched_get_n_splits(sched.get()) == 1 && ggml_graph_n_nodes(cr.gf) > 0) {
-            ggml_backend_t b =
-                ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(cr.gf, 0));
-            if (b != nullptr) {
-                ggml_backend_dev_t dev = ggml_backend_get_device(b);
-                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-                    backend_supports_compute_graph(b, cr.gf)) {
-                    cr.direct_ok = true;
-                    cr.direct_backend = b;
-                }
-            }
+        ggml_backend_t single_non_cpu = single_non_cpu_backend(sched.get(), cr.gf);
+        if (single_non_cpu != nullptr && backend_supports_compute_graph(single_non_cpu, cr.gf)) {
+            cr.direct_ok = true;
+            cr.direct_backend = single_non_cpu;
         }
 
         // Any pool-size change invalidates other placements; sizes can also redistribute.
@@ -965,8 +976,20 @@ Session::run_impl(
         }
 
         auto _t2 = _clk::now();
-        if (!ggml_graph_compute_helper_async(
-                sched.get(), cr.gf, backend_manager_->get_params().n_threads)) {
+        const int n_threads = backend_manager_->get_params().n_threads;
+        bool compute_ok = false;
+#if defined(NEMO_SPEECH_GGML_OPENMP)
+        if (n_threads > 1 && single_non_cpu == nullptr) {
+            backend_manager_->run_on_cpu_compute_thread([&]() {
+                compute_ok = ggml_graph_compute_helper_async(sched.get(), cr.gf, n_threads);
+            });
+        } else {
+            compute_ok = ggml_graph_compute_helper_async(sched.get(), cr.gf, n_threads);
+        }
+#else
+        compute_ok = ggml_graph_compute_helper_async(sched.get(), cr.gf, n_threads);
+#endif
+        if (!compute_ok) {
             GGMLF_LOG_ERROR("Failed to compute graph\n");
             throw std::runtime_error("failed to compute graph");
         }

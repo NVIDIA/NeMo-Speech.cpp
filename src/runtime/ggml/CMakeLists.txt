@@ -39,6 +39,13 @@ if(NEMO_SPEECH_GGML_PATCHED)
     target_compile_definitions(nemo_speech_runtime_ggml PUBLIC NEMO_SPEECH_GGML_PATCHED=1)
 endif()
 
+# Propagate whether ggml-cpu was built with OpenMP so Session only serializes
+# multi-threaded CPU graph compute onto a persistent worker thread when OpenMP
+# per-caller thread pools exist.
+if(GGML_OPENMP_ENABLED)
+    target_compile_definitions(nemo_speech_runtime_ggml PRIVATE NEMO_SPEECH_GGML_OPENMP=1)
+endif()
+
 # ggml-cuda links CUDA::cuda_driver PRIVATE, so the stub libcuda.so on the
 # link line doesn't propagate to downstream executables. Re-link it PUBLIC
 # here so tests/ and riva_server inherit it and ld can resolve libggml-cuda's
