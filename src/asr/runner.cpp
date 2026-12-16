@@ -1951,8 +1951,7 @@ MultiTalkerStreamRunner::finalize() {
         const size_t buffered = (mel_buf_.size() - mel_offset_) / n_mels;
         if (buffered > 0) {
             const size_t flush_pad_frames = static_cast<size_t>(chunk_size_mel + shift_size_mel);
-            mel_buf_.resize(
-                mel_buf_.size() + flush_pad_frames * static_cast<size_t>(n_mels), 0.0f);
+            mel_buf_.resize(mel_buf_.size() + flush_pad_frames * static_cast<size_t>(n_mels), 0.0f);
             last_step_new_tokens_.clear();
             while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >=
                    next_chunk_mel_frames()) {

@@ -1311,7 +1311,8 @@ write_energy_sensitive_silero_vad_gguf(const std::string& path) {
     add_zero_f32("lstm.hh.weight", {H, 4 * H});
     add_zero_f32("lstm.hh.bias", {4 * H});
     // PyTorch LSTM gate order: [i, f, g, o] of size H each.
-    // Input gate i = +10, forget gate f = -10 (memoryless), cell gate g driven by x[0], output o = +10.
+    // Input gate i = +10, forget gate f = -10 (memoryless), cell gate g driven by x[0], output o =
+    // +10.
     static_cast<float*>(ih_b->data)[0 * H + 0] = 10.0f;
     static_cast<float*>(ih_b->data)[1 * H + 0] = -10.0f;
     static_cast<float*>(ih_b->data)[3 * H + 0] = 10.0f;
@@ -1354,12 +1355,12 @@ test_vad_masking_push_size_invariance(const fs::path& dir, const std::string& mo
     // across the silence->speech boundary and across the short interior silence gap.
     std::vector<float> audio(16000, 0.0f);
     for (size_t i = 4800; i < 8800; ++i) {
-        audio[i] = 0.5f * std::sin(2.0f * 3.14159265f * 100.0f * static_cast<float>(i) / 16000.0f) +
-                   0.5f;
+        audio[i] =
+            0.5f * std::sin(2.0f * 3.14159265f * 100.0f * static_cast<float>(i) / 16000.0f) + 0.5f;
     }
     for (size_t i = 11200; i < 16000; ++i) {
-        audio[i] = 0.5f * std::sin(2.0f * 3.14159265f * 100.0f * static_cast<float>(i) / 16000.0f) +
-                   0.5f;
+        audio[i] =
+            0.5f * std::sin(2.0f * 3.14159265f * 100.0f * static_cast<float>(i) / 16000.0f) + 0.5f;
     }
 
     RecognizerConfig cfg;
@@ -1392,7 +1393,8 @@ test_vad_masking_push_size_invariance(const fs::path& dir, const std::string& mo
             (void)runner.step();
         }
         auto fin = runner.finalize();
-        return {runner.captured_masked_mel(), std::move(fin.words), std::move(fin.transcript_so_far)};
+        return {
+            runner.captured_masked_mel(), std::move(fin.words), std::move(fin.transcript_so_far)};
     };
 
     const RunResult res_160 = run_with_push(160);
@@ -1426,8 +1428,8 @@ test_vad_masking_push_size_invariance(const fs::path& dir, const std::string& mo
     if (res_160.masked_mel != res_whole.masked_mel ||
         res_chunk.masked_mel != res_whole.masked_mel) {
         size_t diff_160 = 0, diff_chunk = 0;
-        const size_t n = std::min({res_160.masked_mel.size(), res_chunk.masked_mel.size(),
-                                   res_whole.masked_mel.size()});
+        const size_t n = std::min(
+            {res_160.masked_mel.size(), res_chunk.masked_mel.size(), res_whole.masked_mel.size()});
         for (size_t i = 0; i < n; ++i) {
             if (res_160.masked_mel[i] != res_whole.masked_mel[i])
                 ++diff_160;
@@ -1625,8 +1627,7 @@ test_ensure_slot_failure_rollback(const std::string& model_path) {
             return fail("expected runner2 to throw when arena fills on 2nd speaker");
         if (runner2.slot_allocated(0) || runner2.slot_allocated(1)) {
             std::fprintf(
-                stderr,
-                "[FAIL] r4940930260: rejected chunk leaked slot (slot0=%d slot1=%d)\n",
+                stderr, "[FAIL] r4940930260: rejected chunk leaked slot (slot0=%d slot1=%d)\n",
                 runner2.slot_allocated(0) ? 1 : 0, runner2.slot_allocated(1) ? 1 : 0);
             return 1;
         }
