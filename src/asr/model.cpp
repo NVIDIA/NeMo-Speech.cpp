@@ -832,31 +832,12 @@ class RnntModel::DecoderBatchers {
             {"rnnt.slot_ids", GGML_TYPE_I32, slots.data(), {B}}};
         if (key.has_bias)
             inputs.push_back({"rnnt.joint.bias", GGML_TYPE_F32, bias.data(), {V, 1, B}});
-        std::vector<int32_t> packed_tokens(static_cast<size_t>(key.T) * B);
+        std::vector<int32_t> packed_tokens;
         std::vector<int32_t> packed_durations;
-        std::vector<float> packed_probs(static_cast<size_t>(key.T) * B);
-        std::vector<ggml_runtime::Session::Output> outputs;
-        if (owner_->rnnt_cfg_.is_tdt()) {
-            packed_durations.resize(static_cast<size_t>(key.T) * B);
-            outputs.resize(3);
-            outputs[0].index = 0;
-            outputs[0].host_buffer = packed_tokens.data();
-            outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
-            outputs[1].index = 1;
-            outputs[1].host_buffer = packed_durations.data();
-            outputs[1].nbytes = packed_durations.size() * sizeof(int32_t);
-            outputs[2].index = 2;
-            outputs[2].host_buffer = packed_probs.data();
-            outputs[2].nbytes = packed_probs.size() * sizeof(float);
-        } else {
-            outputs.resize(2);
-            outputs[0].index = 0;
-            outputs[0].host_buffer = packed_tokens.data();
-            outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
-            outputs[1].index = 1;
-            outputs[1].host_buffer = packed_probs.data();
-            outputs[1].nbytes = packed_probs.size() * sizeof(float);
-        }
+        std::vector<float> packed_probs;
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(key.T) * B, owner_->rnnt_cfg_.is_tdt(), packed_tokens,
+            &packed_durations, packed_probs);
         owner_->decoder_session_->run(inputs, outputs);
         std::vector<JointResult> result(static_cast<size_t>(B));
         for (int b = 0; b < B; ++b) {
@@ -892,30 +873,9 @@ class RnntModel::DecoderBatchers {
             inputs.push_back({"rnnt.joint.bias", GGML_TYPE_F32, bias, {vocab_size, 1, 1}});
 
         JointResult result;
-        result.tokens.resize(static_cast<size_t>(T));
-        result.probs.resize(static_cast<size_t>(T));
-        std::vector<ggml_runtime::Session::Output> outputs;
-        if (owner_->rnnt_cfg_.is_tdt()) {
-            result.durations.resize(static_cast<size_t>(T));
-            outputs.resize(3);
-            outputs[0].index = 0;
-            outputs[0].host_buffer = result.tokens.data();
-            outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
-            outputs[1].index = 1;
-            outputs[1].host_buffer = result.durations.data();
-            outputs[1].nbytes = result.durations.size() * sizeof(int32_t);
-            outputs[2].index = 2;
-            outputs[2].host_buffer = result.probs.data();
-            outputs[2].nbytes = result.probs.size() * sizeof(float);
-        } else {
-            outputs.resize(2);
-            outputs[0].index = 0;
-            outputs[0].host_buffer = result.tokens.data();
-            outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
-            outputs[1].index = 1;
-            outputs[1].host_buffer = result.probs.data();
-            outputs[1].nbytes = result.probs.size() * sizeof(float);
-        }
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(T), owner_->rnnt_cfg_.is_tdt(), result.tokens, &result.durations,
+            result.probs);
         owner_->decoder_session_->run(inputs, outputs);
         return result;
     }
@@ -941,15 +901,9 @@ class RnntModel::DecoderBatchers {
             inputs.push_back({"rnnt.joint.bias", GGML_TYPE_F32, bias, {vocab_size, 1, 1}});
 
         JointResult result;
-        result.tokens.resize(static_cast<size_t>(T));
-        result.probs.resize(static_cast<size_t>(T));
-        std::vector<ggml_runtime::Session::Output> outputs(2);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = result.tokens.data();
-        outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
-        outputs[1].index = 1;
-        outputs[1].host_buffer = result.probs.data();
-        outputs[1].nbytes = result.probs.size() * sizeof(float);
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(T), /*include_durations=*/false, result.tokens, nullptr,
+            result.probs);
         owner_->decoder_session_->run(inputs, outputs);
         return result;
     }
@@ -976,19 +930,12 @@ class RnntModel::DecoderBatchers {
             {"rnnt.predict_joint." + std::to_string(bank), GGML_TYPE_I32, tokens.data(), {B}},
             {"rnnt.slot_ids", GGML_TYPE_I32, slots.data(), {B}},
             {"rnnt.joint.enc", GGML_TYPE_F32, enc.data(), {J, B}}};
-        std::vector<int32_t> packed_tokens(static_cast<size_t>(B));
-        std::vector<int32_t> packed_durations(static_cast<size_t>(B));
-        std::vector<float> packed_probs(static_cast<size_t>(B));
-        std::vector<ggml_runtime::Session::Output> outputs(3);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = packed_tokens.data();
-        outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
-        outputs[1].index = 1;
-        outputs[1].host_buffer = packed_durations.data();
-        outputs[1].nbytes = packed_durations.size() * sizeof(int32_t);
-        outputs[2].index = 2;
-        outputs[2].host_buffer = packed_probs.data();
-        outputs[2].nbytes = packed_probs.size() * sizeof(float);
+        std::vector<int32_t> packed_tokens;
+        std::vector<int32_t> packed_durations;
+        std::vector<float> packed_probs;
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(B), /*include_durations=*/true, packed_tokens, &packed_durations,
+            packed_probs);
         owner_->decoder_session_->run(inputs, outputs);
         std::vector<JointResult> result(static_cast<size_t>(B));
         for (int b = 0; b < B; ++b) {

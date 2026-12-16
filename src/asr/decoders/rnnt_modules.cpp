@@ -341,6 +341,34 @@ RnntJointModule::set_decoder_data(ggml_runtime::Session* session) {
     out_proj_->set_data(session);
 }
 
+std::vector<ggml_runtime::Session::Output>
+build_joint_outputs(
+    size_t count, bool include_durations, std::vector<int32_t>& tokens,
+    std::vector<int32_t>* durations, std::vector<float>& probs) {
+    if (include_durations && durations == nullptr)
+        throw std::invalid_argument("build_joint_outputs requires durations buffer for TDT");
+    tokens.resize(count);
+    probs.resize(count);
+    std::vector<ggml_runtime::Session::Output> outputs;
+    outputs.reserve(include_durations ? 3 : 2);
+    auto push = [&](int index, void* buf, size_t nbytes) {
+        ggml_runtime::Session::Output out;
+        out.index = index;
+        out.host_buffer = buf;
+        out.nbytes = nbytes;
+        outputs.push_back(out);
+    };
+    push(0, tokens.data(), tokens.size() * sizeof(int32_t));
+    if (include_durations) {
+        durations->resize(count);
+        push(1, durations->data(), durations->size() * sizeof(int32_t));
+        push(2, probs.data(), probs.size() * sizeof(float));
+    } else {
+        push(1, probs.data(), probs.size() * sizeof(float));
+    }
+    return outputs;
+}
+
 PromptFusionModule::PromptFusionModule(int d_model, int num_prompts) {
     const int proj_in = d_model + num_prompts;
     const int proj_hidden = 2 * d_model;
