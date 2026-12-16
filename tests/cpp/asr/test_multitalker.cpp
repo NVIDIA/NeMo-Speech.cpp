@@ -7,11 +7,14 @@
 //      and 2-speaker overlap isolation (zero crosstalk between speaker slots).
 //   4. Recognizer + C ABI error handling (enable_speaker_diarization=true without
 //      DiarModel -> INVALID_ARGUMENT) and default R=13 resolution.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1700,12 +1703,31 @@ test_ensure_slot_failure_rollback(const std::string& model_path) {
     return 0;
 }
 
+fs::path
+make_unique_temp_dir(const char* prefix) {
+    const fs::path base = fs::temp_directory_path();
+    std::random_device rd;
+    std::mt19937_64 rng(
+        (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        std::ostringstream oss;
+        oss << prefix << "_" << std::hex << rng();
+        const fs::path candidate = base / oss.str();
+        std::error_code ec;
+        if (fs::create_directory(candidate, ec))
+            return candidate;
+        if (ec && ec != std::errc::file_exists)
+            throw std::runtime_error("failed to create temp directory: " + ec.message());
+    }
+    throw std::runtime_error("failed to allocate unique temp directory");
+}
+
 }  // namespace
 
 int
 main() {
-    const fs::path dir = fs::temp_directory_path() / "nemo_speech_test_multitalker";
-    fs::create_directories(dir);
+    const fs::path dir = make_unique_temp_dir("nemo_speech_test_multitalker");
     struct Cleanup {
         fs::path d;
         ~Cleanup() {
