@@ -52,8 +52,8 @@ uses the `/v1/audio/transcriptions/realtime` WebSocket described below.
 | `timestamp_granularities[]` | string, repeatable | none | `word` or `segment` (requires `verbose_json`); accepted for OpenAI clients, both return `words` (there are no segment-level times) |
 | `diarization` | bool | `false` | tag words with speakers (requires `verbose_json` and a diarizer model) |
 | `max_speaker_count` | int | ignored | deprecated compatibility field; capacity comes from the loaded Sortformer model |
-| `speech_contexts` | JSON array | none | word boosting, `[{"phrases": ["..."], "boost": N}]` - same shape as gRPC; scoring: [word boosting](asr/configuration.md#word-boosting) |
-| `prompt` | string | none | OpenAI-compat: one boosted phrase at boost 10 |
+| `speech_contexts` | JSON array | none | word boosting, `[{"phrases": ["..."], "boost": N}]` - same shape as gRPC; scoring: [word boosting](asr/configuration.md#word-boosting). Ignored by Canary, which has no word boosting |
+| `prompt` | string | none | OpenAI-compat: one boosted phrase at boost 10. Ignored by Canary |
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/audio/transcriptions \
@@ -323,7 +323,10 @@ Response (`json`): `{"text": "..."}` (the translation); `verbose_json` adds
 With a Canary model loaded as the ASR model, the server translates natively when
 Canary supports the language pair: source and target are the same language or
 one of them is English, and both are among the model's languages. Other pairs
-go through the NMT model when one is loaded and are a 400 otherwise. Canary
+go through the NMT model when one is loaded: Canary transcribes the source, so
+it must be one of Canary's languages, and the NMT model must support the pair
+(every NMT pair has English on one side, so `de` to `fr` is a 400). Without an
+NMT model, other pairs are a 400. Canary
 needs an explicit source `language` (a blank or `auto` source is a 400) and
 does not accept `prompt` or `speech_contexts`.
 

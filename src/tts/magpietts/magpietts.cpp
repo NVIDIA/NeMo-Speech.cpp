@@ -1222,8 +1222,7 @@ class MagpieRequestRunner {
         if (!params_.use_local_transformer) {
             return fail("the batching engine needs the local transformer");
         }
-        const int positions =
-            (h.max_decoder_steps + h.frame_stacking_factor - 1) / h.frame_stacking_factor;
+        const int positions = magpietts_max_decoder_positions(h);
         if (positions > limits.max_decoder_positions) {
             return fail(
                 "requested decoder steps exceed the batching engine budget (" +
@@ -1821,8 +1820,7 @@ class MagpieRequestRunner {
         }
         metrics_.encoder_ms += (double)(ggml_time_us() - encoder_start_us) / 1000.0;
 
-        chunk.max_decoder_positions =
-            (h.max_decoder_steps + h.frame_stacking_factor - 1) / h.frame_stacking_factor;
+        chunk.max_decoder_positions = magpietts_max_decoder_positions(h);
         return true;
     }
 

@@ -2,11 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "batch_engine.h"
 
-#include <condition_variable>
-#include <mutex>
-
 #include "batch_backend.h"
 #include "batch_request.h"
+#include "batching/blocking.h"
 
 namespace nemo_speech::tts {
 
@@ -108,25 +106,10 @@ MagpieBatchEngine::synthesize(
     const magpie_stream_params& params, const std::vector<std::vector<int32_t>>& token_chunks,
     const magpie_pcm_callback& pcm_callback, stream_run_metrics& metrics,
     const std::string& run_label, std::string* error) {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool finished = false;
-    bool result = false;
-    const int64_t id = submit(
-        params, token_chunks, pcm_callback, &metrics, run_label,
-        [&](bool ok) {
-            std::lock_guard<std::mutex> lock(mutex);
-            result = ok;
-            finished = true;
-            cv.notify_all();
-        },
-        error);
-    if (id < 0) {
-        return false;
-    }
-    std::unique_lock<std::mutex> lock(mutex);
-    cv.wait(lock, [&] { return finished; });
-    return result;
+    return batching::submit_and_wait([&](std::function<void(bool)> done) {
+        return submit(
+            params, token_chunks, pcm_callback, &metrics, run_label, std::move(done), error);
+    });
 }
 
 bool

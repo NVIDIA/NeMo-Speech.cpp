@@ -198,7 +198,8 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
             c.sampling_backend = runtime_backend_from_string("tts.sampling-backend", value);
         },
         "Sampling backend: auto follows the local transformer, cpu uses CPU, and cuda uses CUDA "
-        "when the local transformer runs on CUDA");
+        "when the local transformer runs on CUDA (a CPU local transformer keeps CPU sampling and "
+        "prints a notice)");
     p.Register(
         "uma-mode",
         [&c](const std::string& value) {
@@ -292,7 +293,8 @@ register_stream_params(common::ParameterParser& p, magpie_stream_params& c) {
             c.sampling_backend = stream_backend_from_string("tts.sampling-backend", value);
         },
         "Sampling backend: auto follows the local transformer, cpu uses CPU, and cuda uses CUDA "
-        "when the local transformer runs on CUDA");
+        "when the local transformer runs on CUDA (a CPU local transformer keeps CPU sampling and "
+        "prints a notice)");
     p.Register(
         "uma-mode",
         [&c](const std::string& value) {

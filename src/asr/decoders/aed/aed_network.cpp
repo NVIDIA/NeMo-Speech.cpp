@@ -202,7 +202,7 @@ class AedNetwork::Root final : public ggml_runtime::Module {
             if (!n || !seen.insert(n).second)
                 continue;
             if (n->op == GGML_OP_MUL_MAT && n->src[0] && n->src[0]->type == GGML_TYPE_F32)
-                ggml_mul_mat_set_prec(n, GGML_PREC_F32);
+                ggml_prec_set_acc(n, GGML_PREC_F32);
             for (ggml_tensor* src : n->src) stack.push_back(src);
         }
     }

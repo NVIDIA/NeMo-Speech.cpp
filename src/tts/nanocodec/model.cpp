@@ -1532,7 +1532,12 @@ decode_eval(
     }
     {
         const ggml_nvtx::range nvtx_alloc("nanocodec_graph_alloc");
-        ggml_gallocr_alloc_graph(allocr, gf);
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            fprintf(stderr, "failed to allocate nanocodec graph\n");
+            ggml_gallocr_free(allocr);
+            ggml_free(ctx);
+            return false;
+        }
     }
     {
         const ggml_nvtx::range nvtx_inputs("nanocodec_graph_set_inputs");

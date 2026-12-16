@@ -43,6 +43,11 @@ Requirements and limits:
 - Memory: each slot holds an F32 self-attention cache per lane (about 45 MB per
   lane for the 357M model, twice that with CFG) and its text's cross-attention
   rows.
+- Failure isolation: requests that share a decoder step share its outcome. If a
+  step fails (a kernel or graph error, or running out of device memory), every
+  request in that step fails, not only the one that triggered it; the serial
+  runtime fails one request at a time. Keep `tts.max-batch-size` at 1 where one
+  request must not be able to fail others.
 
 ## Fast path and fallback
 
@@ -54,7 +59,11 @@ kernels for the whole batch (`src/tts/magpietts/magpietts_batch_fused.cu`):
 Each lane runs exactly the arithmetic of the single-request kernels. A request's
 codes are therefore the same whether it decodes alone or with 15 others, and the
 same as the serial runtime's (`test_magpietts_batch_fused`,
-`test_magpietts_batch_longform`).
+`test_magpietts_batch_longform`), as long as both see the same text window. The
+engine caps each window at its text capacity (512 tokens), while serial
+decoding caps it at the model context (`n_ctx`, 2048). When the attention prior
+asks for more history than fits under the engine cap, the batched window keeps
+less history than the serial one and the codes can differ from serial.
 
 When the fused kernels are enabled, requests with an effective top-k above 256
 use ggml graphs for prefill and decode. Other requests in the same batch can

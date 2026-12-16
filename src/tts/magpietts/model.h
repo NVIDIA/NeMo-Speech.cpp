@@ -93,6 +93,15 @@ struct magpietts_hparams {
     std::vector<int32_t> apply_prior_to_layers;
 };
 
+// Decoder positions needed for max_decoder_steps frames (partial stacks round up). Divides
+// instead of adding factor - 1, which overflows for steps near INT_MAX.
+inline int
+magpietts_max_decoder_positions(const magpietts_hparams& h) {
+    const int factor = h.frame_stacking_factor > 0 ? h.frame_stacking_factor : 1;
+    const int steps = h.max_decoder_steps > 0 ? h.max_decoder_steps : 0;
+    return steps / factor + (steps % factor != 0 ? 1 : 0);
+}
+
 inline std::string
 magpietts_infer_tokenizer_profile(const magpietts_hparams& h) {
     if (h.text_vocab_size == 2362 && h.frame_stacking_factor == 1) {

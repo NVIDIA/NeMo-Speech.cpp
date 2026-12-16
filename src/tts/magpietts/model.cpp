@@ -3,6 +3,7 @@
 #include "model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -1463,7 +1464,15 @@ compute_graph(
 
     {
         const ggml_nvtx::range nvtx_alloc("magpietts_graph_alloc");
-        ggml_gallocr_alloc_graph(allocr, gf);
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            // Out of device memory: fail this graph instead of uploading into unallocated
+            // tensors, which aborts the process.
+            fprintf(stderr, "failed to allocate magpietts graph\n");
+            if (owned) {
+                ggml_gallocr_free(allocr);
+            }
+            return false;
+        }
     }
 
     {
@@ -1959,6 +1968,18 @@ magpietts_resolve_sampling_backend(
     const magpietts_model& model, magpietts_backend_preference requested,
     bool cpu_local_transformer, bool& use_cuda_sampling) {
     use_cuda_sampling = false;
+    if (cpu_local_transformer && requested == MAGPIETTS_BACKEND_CUDA) {
+        // Sampling reads the local transformer's logits, so a CPU local transformer keeps
+        // sampling on the CPU. Say so once instead of silently ignoring the request.
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            fprintf(
+                stderr,
+                "--sampling-backend cuda: the local transformer runs on CPU, so sampling uses "
+                "CPU\n");
+        }
+        return true;
+    }
     if (cpu_local_transformer || requested == MAGPIETTS_BACKEND_CPU) {
         return true;
     }
@@ -2111,8 +2132,7 @@ MagpieCodeGenerator::generate(
     const int64_t generation_start_us = ggml_time_us();
     {
         const ggml_nvtx::range nvtx_loop("magpietts_generate_loop");
-        const int max_decoder_positions =
-            (h.max_decoder_steps + h.frame_stacking_factor - 1) / h.frame_stacking_factor;
+        const int max_decoder_positions = magpietts_max_decoder_positions(h);
         for (int step = 0; step < max_decoder_positions; ++step) {
             const ggml_nvtx::range nvtx_step("magpietts_generate_step");
             const int64_t frame_start_us = ggml_time_us();

@@ -192,7 +192,7 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 | `tts.codec-threads` | - | `0` | codec CPU threads; `0` = use `threads` |
 | `tts.lt-backend` | - | `auto` | local-transformer backend: `auto`/`cpu`/`cuda` |
 | `tts.lt-fp32` | `--tts.local-transformer-fp32` | `false` | run the local transformer in FP32 |
-| `tts.sampling-backend` | - | `auto` | `auto` follows the local transformer's backend in serial and batching modes. `cpu` forces CPU sampling. A CPU local transformer always uses CPU sampling, even with `cuda`. |
+| `tts.sampling-backend` | - | `auto` | `auto` follows the local transformer's backend in serial and batching modes. `cpu` forces CPU sampling. A CPU local transformer always uses CPU sampling, even with `cuda`; a `cuda` request then prints a notice. |
 | `tts.uma-mode` | - | `auto` | CUDA managed memory: `auto`/`off`/`on` |
 | `tts.longform` | - | `auto` | sentence-chunk longform mode: `auto`/`off`/`on` |
 
