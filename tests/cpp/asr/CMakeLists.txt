@@ -134,6 +134,11 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
         test_cuda_fusion_passes PRIVATE ggml nemo_speech_cuda_kernels CUDA::cuda_driver)
     add_test(NAME cuda_fusion_passes COMMAND test_cuda_fusion_passes)
     set_tests_properties(cuda_fusion_passes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+    add_executable(test_cuda_top_k test_cuda_top_k.cpp)
+    target_link_libraries(test_cuda_top_k PRIVATE ggml CUDA::cuda_driver)
+    add_test(NAME cuda_top_k COMMAND test_cuda_top_k)
+    set_tests_properties(cuda_top_k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 # Canary (AED) requests on the shared batching library, with a scripted backend (no model).

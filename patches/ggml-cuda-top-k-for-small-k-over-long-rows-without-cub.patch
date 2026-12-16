@@ -11,10 +11,10 @@ paths.
 Upstream: candidate (needs test-backend-ops top-k cases with long rows).
 
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index 2639a664d034c1cc3250426e4799b38c8b721378..c621291d3d9c63c4e194f35eccde141a37d14037 100644
+index 2639a664d034c1cc3250426e4799b38c8b721378..db66b6132f56b5dbddd9682b72f45c37ce5364cf 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
-@@ -317,6 +317,110 @@ static void top_k_argsort_cuda(
+@@ -317,6 +317,134 @@ static void top_k_argsort_cuda(
      }
  }
  
@@ -53,6 +53,30 @@ index 2639a664d034c1cc3250426e4799b38c8b721378..c621291d3d9c63c4e194f35eccde141a
 +        insert(q.y, 4*j + 1);
 +        insert(q.z, 4*j + 2);
 +        insert(q.w, 4*j + 3);
++    }
++    // -INFINITY and NaN never pass the test in insert(). A list with room takes them last, lowest column first,
++    // so that a row with fewer than K larger values still yields K different columns.
++    if (c[K - 1] == INT_MAX) {
++        auto append = [&](float val, int col) {
++            if (val > -INFINITY) {
++                return;
++            }
++            bool placed = false;
++#pragma unroll
++            for (int i = 0; i < K; ++i) {
++                if (!placed && c[i] == INT_MAX) {
++                    c[i]   = col;
++                    placed = true;
++                }
++            }
++        };
++        for (int j = threadIdx.x; j < ncols/4; j += blockDim.x) {
++            const float4 q = x[j];
++            append(q.x, 4*j + 0);
++            append(q.y, 4*j + 1);
++            append(q.z, 4*j + 2);
++            append(q.w, 4*j + 3);
++        }
 +    }
 +
 +    __shared__ float s_v[32];
@@ -125,7 +149,7 @@ index 2639a664d034c1cc3250426e4799b38c8b721378..c621291d3d9c63c4e194f35eccde141a
  void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * src0   = dst->src[0];
      const float *       src0_d = (const float *) src0->data;
-@@ -332,9 +436,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -332,9 +460,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const int64_t    nrows = ggml_nrows(src0);
      const int64_t    k     = dst->ne[0];
      ggml_cuda_pool & pool  = ctx.pool();
