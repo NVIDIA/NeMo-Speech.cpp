@@ -368,7 +368,14 @@ try_fuse_scale_add(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgraph
                           ggml_are_same_shape(scale_node->src[0], add_node) &&
                           ggml_is_contiguous(scale_node->src[0]) && ggml_is_contiguous(residual) &&
                           ggml_is_contiguous(add_node);
-    if (!eligible) {
+    // The kernel reads element i of both inputs before it writes element i, so the output may be
+    // one of the inputs (an in-place add) but must not overlap an input in any other way.
+    const auto overlap_ok = [add_node](const ggml_tensor* in) {
+        const char* out0 = static_cast<const char*>(add_node->data);
+        const char* in0 = static_cast<const char*>(in->data);
+        return out0 == in0 || out0 + ggml_nbytes(add_node) <= in0 || in0 + ggml_nbytes(in) <= out0;
+    };
+    if (!eligible || !overlap_ok(scale_node->src[0]) || !overlap_ok(residual)) {
         return 0;
     }
 
@@ -401,7 +408,8 @@ try_fuse_silu_to_16(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgrap
         cast_node->src[0] == silu_node && silu_node->src[0]->type == GGML_TYPE_F32 &&
         silu_node->type == GGML_TYPE_F32 && ggml_are_same_shape(silu_node->src[0], cast_node) &&
         ggml_is_contiguous(silu_node->src[0]) && ggml_is_contiguous(cast_node);
-    if (!eligible) {
+    const int out_node = i + 1;
+    if (!eligible || !ctx->check_fusion_memory_ranges(cgraph, i, 2, &out_node, 1)) {
         return 0;
     }
 
@@ -454,7 +462,8 @@ try_fuse_norm_mul_add_cast(
             ggml_nelements(gamma) == norm->ne[0] && ggml_nelements(beta) == norm->ne[0] &&
             ggml_is_contiguous(gamma) && ggml_is_contiguous(beta) && ggml_is_contiguous(mul) &&
             ggml_is_contiguous(add) && ggml_is_contiguous(cast) && ggml_are_same_shape(norm, cast);
-        if (eligible) {
+        const int out_node = i + 3;
+        if (eligible && ctx->check_fusion_memory_ranges(cgraph, i, 4, &out_node, 1)) {
             const ggml_tensor* norm_src = norm->src[0];
             float eps = 0.0f;
             std::memcpy(&eps, norm->op_params, sizeof(float));
@@ -503,7 +512,8 @@ try_fuse_norm_mul_add_cast(
                               ggml_nelements(beta) == ncols && ggml_is_contiguous(gamma) &&
                               ggml_is_contiguous(beta) && ggml_is_contiguous(mul) &&
                               ggml_is_contiguous(add) && ggml_are_same_shape(norm, add);
-        if (eligible) {
+        const int out_node = i + 2;
+        if (eligible && ctx->check_fusion_memory_ranges(cgraph, i, 3, &out_node, 1)) {
             const ggml_tensor* norm_src = norm->src[0];
             float eps = 0.0f;
             std::memcpy(&eps, norm->op_params, sizeof(float));
