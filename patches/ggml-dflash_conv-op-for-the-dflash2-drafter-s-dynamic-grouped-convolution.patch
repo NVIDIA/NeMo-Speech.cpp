@@ -134,7 +134,7 @@ index 0000000000000000000000000000000000000000..9a7620630606f5b94132bfe00762f53e
 +
 +void ggml_cuda_op_dflash_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 47bad25187a81909822cb38f4b8f555dde08a0c2..a06d3560dc1fc68f2791e9d38bd28bb1ef97a574 100644
+index 1fc0a286c1c4cae76f2ba02f5d3036a64452d633..9c1cbcfe9a993cff531b2f1411645ad4e503e749 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -60,6 +60,7 @@
@@ -155,7 +155,7 @@ index 47bad25187a81909822cb38f4b8f555dde08a0c2..a06d3560dc1fc68f2791e9d38bd28bb1
          case GGML_OP_SSM_CONV:
              ggml_cuda_op_ssm_conv(ctx, dst);
              break;
-@@ -7132,6 +7136,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -7175,6 +7179,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                  return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
              }
          }
