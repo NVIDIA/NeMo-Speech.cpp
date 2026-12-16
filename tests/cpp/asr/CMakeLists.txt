@@ -52,6 +52,10 @@ add_executable(test_decoders test_decoders.cpp)
 target_link_libraries(test_decoders PRIVATE nemo_speech_asr)
 add_test(NAME decoders COMMAND test_decoders)
 
+add_executable(test_joint_parity test_joint_parity.cpp)
+target_link_libraries(test_joint_parity PRIVATE nemo_speech_asr)
+add_test(NAME joint_parity COMMAND test_joint_parity)
+
 # Do not link sentencepiece directly; it is provided by nemo_speech_asr.
 add_executable(test_oov_boost test_oov_boost.cpp)
 target_link_libraries(test_oov_boost PRIVATE nemo_speech_asr)
@@ -111,3 +115,18 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_test(NAME skinny_q8_dispatch COMMAND test_skinny_q8_dispatch)
     set_tests_properties(skinny_q8_dispatch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+# A failed lazy offline-ASR init must leave the model retryable. The test interposes
+# ggml_backend_buft_alloc_buffer (the allocation entry point Session::setup() reaches)
+# to fail one device allocation, then requires the next offline request to work instead
+# of dereferencing the half-built path. Needs a transducer GGUF and, for interposition,
+# ELF; skips (77) without either.
+add_executable(test_offline_init_retry test_offline_init_retry.cpp)
+target_link_libraries(test_offline_init_retry PRIVATE nemo_speech_asr)
+if(NOT WIN32 AND NOT APPLE)
+    # Let the executable define ggml_backend_buft_alloc_buffer for the shared ggml libs.
+    target_link_options(test_offline_init_retry PRIVATE -Wl,--export-dynamic)
+endif()
+add_test(NAME offline_init_retry
+    COMMAND test_offline_init_retry $ENV{NEMO_SPEECH_TEST_RNNT_OFFLINE_MODEL})
+set_tests_properties(offline_init_retry PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)

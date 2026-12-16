@@ -249,26 +249,30 @@ CacheAwareEncoder::ensure_session() {
     // Called under mu_.
     if (session_)
         return;
+
+    // Build into locals and publish only once setup() and precompute have
+    // succeeded: a failed allocation must leave session_ null (and cfg_ /
+    // slots_used_ untouched) so the next request retries cleanly instead of
+    // skipping init and indexing an empty slots_used_ vector.
     // Same derivation CacheStreamRunner uses, so the geometry can't drift.
-    cfg_ = make_cache_aware_config(cfg_, right_ctx_);
-    cfg_.cache_state_slots = arena_slots_;
-    encoder_ = std::make_unique<FastConformerEncoder>("encoder", cfg_);
-    root_ = std::make_unique<EncoderRoot>(encoder_.get(), output_tail_);
-    session_ = std::make_unique<ggml_runtime::Session>(*bm_, root_.get(), loader_);
+    EncoderConfig cfg = make_cache_aware_config(cfg_, right_ctx_);
+    cfg.cache_state_slots = arena_slots_;
+    auto encoder = std::make_unique<FastConformerEncoder>("encoder", cfg);
+    auto root = std::make_unique<EncoderRoot>(encoder.get(), output_tail_);
+    auto session = std::make_unique<ggml_runtime::Session>(*bm_, root.get(), loader_);
     // Serialized tensor-planar Q8 weights are flagged at load (and rejected
     // off-CUDA) by this hook; the runtime itself stays model-agnostic.
-    session_->set_weight_load_hook(planar_q8_weight_load_hook());
+    session->set_weight_load_hook(planar_q8_weight_load_hook());
     // Retain common partial-batch graph shapes without letting cache residency
     // grow with an arbitrarily large configured maximum.
-    session_->set_run_cache_capacity(
+    session->set_run_cache_capacity(
         static_cast<size_t>(std::max(16, std::min(32, batching_.max_batch_size))));
-    session_->setup();  // declares the indexed K/V/conv cache arenas
-    slots_used_.assign(static_cast<size_t>(arena_slots_), false);
-    slots_need_reset_.assign(static_cast<size_t>(arena_slots_), true);
+    session->setup();  // declares the indexed K/V/conv cache arenas
+    bool ring_cache_enabled = false;
 #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
-    const int d_k = cfg_.d_model / cfg_.n_heads;
-    ring_cache_enabled_ = session_->params.use_gpu && cfg_.cache_left_ctx > 0 &&
-                          cfg_.cache_chunk_frames > 0 && (d_k & (d_k - 1)) == 0;
+    const int d_k = cfg.d_model / cfg.n_heads;
+    ring_cache_enabled = session->params.use_gpu && cfg.cache_left_ctx > 0 &&
+                         cfg.cache_chunk_frames > 0 && (d_k & (d_k - 1)) == 0;
 #endif
 
     // Fill the chunk-invariant per-layer tensors once: positional
@@ -281,7 +285,18 @@ CacheAwareEncoder::ensure_session() {
     std::vector<ggml_runtime::Session::Input> inputs = {
         {FastConformerEncoder::kPrecomputeTrigger, GGML_TYPE_F32, &trigger, {1}}};
     std::vector<ggml_runtime::Session::Output> outputs;
-    session_->run(inputs, outputs);
+    session->run(inputs, outputs);
+
+    {
+        std::lock_guard<std::mutex> lock(slots_mu_);
+        slots_used_.assign(static_cast<size_t>(arena_slots_), false);
+        slots_need_reset_.assign(static_cast<size_t>(arena_slots_), true);
+    }
+    cfg_ = cfg;
+    ring_cache_enabled_ = ring_cache_enabled;
+    session_ = std::move(session);
+    root_ = std::move(root);
+    encoder_ = std::move(encoder);
 }
 
 CacheAwareEncoder::State

@@ -60,7 +60,7 @@ struct StreamingUpdate {
     std::vector<Hypothesis> extra_alternatives;
     bool is_final = false;
     // Mean token posterior for greedy CTC; 1.0 when the decoder has no posterior.
-    float confidence = 1.0f;
+    float confidence = 0.0f;
     // Decoded progress in seconds: audio whose output this or an earlier call
     // returned, excluding unconsumed lookahead. finalize() reports all audio fed.
     float audio_processed_sec = 0.0f;
@@ -104,6 +104,15 @@ class AsrRunner {
     // Finalize the current utterance on the next step, then continue the stream.
     // This works even when endpointing is disabled. Default no-op.
     virtual void force_eou() {}
+
+    // Endpointing observability - so "enabled but silently doing nothing" is
+    // reported rather than inferred from a single final. Both count threshold
+    // fires only (a client force_eou is not evidence the policy worked).
+    // `endpointing_ineffective()` is true when a generous window of decoded
+    // audio containing speech produced no EOU at all; it is a pure query over
+    // the stream's counters, so it can never coexist with a non-zero fire count.
+    virtual int endpointing_fires() const { return 0; }
+    virtual bool endpointing_ineffective() const { return false; }
 };
 
 // Buffered streaming over a non-cache-aware encoder.
@@ -128,6 +137,10 @@ class BufferedStreamRunner final : public AsrRunner {
     void reset() override;
     void set_request_options(const AsrRequestOptions& opts) override;
     void force_eou() override;
+    int endpointing_fires() const override { return endpointer_ ? endpointer_->eou_fires() : 0; }
+    bool endpointing_ineffective() const override {
+        return endpointer_ && endpointer_->ineffective();
+    }
 
    private:
     StreamingUpdate process_window(size_t win_start, size_t win_end, bool is_last);
@@ -206,6 +219,8 @@ class BufferedStreamRunner final : public AsrRunner {
     bool finalized_;
     // True once finalize() begins, so its internal drain step() doesn't fire EOU.
     bool finalizing_ = false;
+    // One-shot guard for the "endpointing enabled but inert" diagnostic.
+    bool warned_inert_ = false;
 };
 
 // Unary/full-utterance path. Unlike BufferedStreamRunner/CacheStreamRunner it
@@ -271,6 +286,10 @@ class CacheStreamRunner final : public AsrRunner {
     std::vector<std::string> detected_languages() const override { return detected_languages_; }
     void set_request_options(const AsrRequestOptions& opts) override;
     void force_eou() override;
+    int endpointing_fires() const override { return endpointer_ ? endpointer_->eou_fires() : 0; }
+    bool endpointing_ineffective() const override {
+        return endpointer_ && endpointer_->ineffective();
+    }
 
     // Diagnostic accessor: copy out the prompt-conditioned joint encoder
     // projection from the most recent chunk. Returns the number of frames.
@@ -366,6 +385,8 @@ class CacheStreamRunner final : public AsrRunner {
     bool finalized_ = false;
     // True once finalize() begins, so its internal drain step() doesn't fire EOU.
     bool finalizing_ = false;
+    // One-shot guard for the "endpointing enabled but inert" diagnostic.
+    bool warned_inert_ = false;
     // Reset at an encoder-state boundary, independently of the absolute stream
     // frame clock. The first chunk has no pre-encoder overlap to discard.
     bool first_chunk_ = true;

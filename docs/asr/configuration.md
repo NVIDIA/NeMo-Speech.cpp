@@ -285,6 +285,8 @@ The Riva-compatible gRPC adapter has these limitations:
 - **N-best output is not implemented.** `max_alternatives` is accepted, but
   current decoders return one alternative per result.
 - **No utterance-onset gating** and no `min_duration_on` short-speech deletion.
-- **Confidence:** interim alternatives report 0.0. Final greedy CTC alternatives
-  report mean token posterior (with per-word minima when timestamps are
-  requested); RNNT and beam-decoded results currently report 1.0.
+- **Confidence:** interim alternatives report 0.0. Final greedy CTC, RNNT, and
+  TDT alternatives report the mean emitted-token softmax probability (`0.0` when
+  no tokens were emitted), with per-word minima over constituent subword tokens
+  when timestamps are requested (RNNT word boosting computes probabilities from
+  the unboosted distribution). Beam-decoded CTC results currently report 1.0.

@@ -473,6 +473,7 @@ class RnntModel::DecoderBatchers {
     struct JointResult {
         std::vector<int32_t> tokens;
         std::vector<int32_t> durations;
+        std::vector<float> probs;
     };
 
     DecoderBatchers(RnntModel* owner, const BatchingConfig& cfg)
@@ -831,24 +832,19 @@ class RnntModel::DecoderBatchers {
             {"rnnt.slot_ids", GGML_TYPE_I32, slots.data(), {B}}};
         if (key.has_bias)
             inputs.push_back({"rnnt.joint.bias", GGML_TYPE_F32, bias.data(), {V, 1, B}});
-        std::vector<int32_t> packed_tokens(static_cast<size_t>(key.T) * B);
+        std::vector<int32_t> packed_tokens;
         std::vector<int32_t> packed_durations;
-        std::vector<ggml_runtime::Session::Output> outputs(1);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = packed_tokens.data();
-        outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
-        if (owner_->rnnt_cfg_.is_tdt()) {
-            packed_durations.resize(static_cast<size_t>(key.T) * B);
-            outputs.resize(2);
-            outputs[1].index = 1;
-            outputs[1].host_buffer = packed_durations.data();
-            outputs[1].nbytes = packed_durations.size() * sizeof(int32_t);
-        }
+        std::vector<float> packed_probs;
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(key.T) * B, owner_->rnnt_cfg_.is_tdt(), packed_tokens,
+            &packed_durations, packed_probs);
         owner_->decoder_session_->run(inputs, outputs);
         std::vector<JointResult> result(static_cast<size_t>(B));
         for (int b = 0; b < B; ++b) {
             const auto token_begin = packed_tokens.begin() + static_cast<size_t>(b) * key.T;
             result[b].tokens.assign(token_begin, token_begin + key.T);
+            const auto prob_begin = packed_probs.begin() + static_cast<size_t>(b) * key.T;
+            result[b].probs.assign(prob_begin, prob_begin + key.T);
             if (owner_->rnnt_cfg_.is_tdt()) {
                 const auto duration_begin =
                     packed_durations.begin() + static_cast<size_t>(b) * key.T;
@@ -877,18 +873,9 @@ class RnntModel::DecoderBatchers {
             inputs.push_back({"rnnt.joint.bias", GGML_TYPE_F32, bias, {vocab_size, 1, 1}});
 
         JointResult result;
-        result.tokens.resize(static_cast<size_t>(T));
-        std::vector<ggml_runtime::Session::Output> outputs(1);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = result.tokens.data();
-        outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
-        if (owner_->rnnt_cfg_.is_tdt()) {
-            result.durations.resize(static_cast<size_t>(T));
-            outputs.resize(2);
-            outputs[1].index = 1;
-            outputs[1].host_buffer = result.durations.data();
-            outputs[1].nbytes = result.durations.size() * sizeof(int32_t);
-        }
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(T), owner_->rnnt_cfg_.is_tdt(), result.tokens, &result.durations,
+            result.probs);
         owner_->decoder_session_->run(inputs, outputs);
         return result;
     }
@@ -914,11 +901,9 @@ class RnntModel::DecoderBatchers {
             inputs.push_back({"rnnt.joint.bias", GGML_TYPE_F32, bias, {vocab_size, 1, 1}});
 
         JointResult result;
-        result.tokens.resize(static_cast<size_t>(T));
-        std::vector<ggml_runtime::Session::Output> outputs(1);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = result.tokens.data();
-        outputs[0].nbytes = result.tokens.size() * sizeof(int32_t);
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(T), /*include_durations=*/false, result.tokens, nullptr,
+            result.probs);
         owner_->decoder_session_->run(inputs, outputs);
         return result;
     }
@@ -945,20 +930,18 @@ class RnntModel::DecoderBatchers {
             {"rnnt.predict_joint." + std::to_string(bank), GGML_TYPE_I32, tokens.data(), {B}},
             {"rnnt.slot_ids", GGML_TYPE_I32, slots.data(), {B}},
             {"rnnt.joint.enc", GGML_TYPE_F32, enc.data(), {J, B}}};
-        std::vector<int32_t> packed_tokens(static_cast<size_t>(B));
-        std::vector<int32_t> packed_durations(static_cast<size_t>(B));
-        std::vector<ggml_runtime::Session::Output> outputs(2);
-        outputs[0].index = 0;
-        outputs[0].host_buffer = packed_tokens.data();
-        outputs[0].nbytes = packed_tokens.size() * sizeof(int32_t);
-        outputs[1].index = 1;
-        outputs[1].host_buffer = packed_durations.data();
-        outputs[1].nbytes = packed_durations.size() * sizeof(int32_t);
+        std::vector<int32_t> packed_tokens;
+        std::vector<int32_t> packed_durations;
+        std::vector<float> packed_probs;
+        auto outputs = build_joint_outputs(
+            static_cast<size_t>(B), /*include_durations=*/true, packed_tokens, &packed_durations,
+            packed_probs);
         owner_->decoder_session_->run(inputs, outputs);
         std::vector<JointResult> result(static_cast<size_t>(B));
         for (int b = 0; b < B; ++b) {
             result[b].tokens = {packed_tokens[static_cast<size_t>(b)]};
             result[b].durations = {packed_durations[static_cast<size_t>(b)]};
+            result[b].probs = {packed_probs[static_cast<size_t>(b)]};
         }
         return result;
     }
@@ -1715,23 +1698,35 @@ RnntModel::~RnntModel() = default;
 
 std::vector<int>
 RnntModel::encode_phrase(const std::string& text) const {
-    if (!spm_)
-        return {};
-    std::vector<int> ids;
-    if (!spm_->Encode(text, &ids).ok())
-        return {};
-    return ids;
+    if (spm_) {
+        std::vector<int> ids;
+        if (!spm_->Encode(text, &ids).ok())
+            return {};
+        return ids;
+    }
+    if (!vocab_.empty())
+        return encode_phrase_from_vocab(text, vocab_, rnnt_cfg_.blank_id);
+    return {};
 }
 
 void
 RnntModel::ensure_offline_path() {
     std::lock_guard<std::mutex> lock(offline_init_mu_);
-    if (offline_encoder_session_)
+    // Readiness is the whole path, not just the Session: every caller dereferences the
+    // batcher immediately after this returns. Checking one member would let a
+    // half-built path (Session constructed, setup() not finished) be reported as ready.
+    if (offline_encoder_session_ && offline_encoder_batcher_)
         return;
 
-    offline_fe_ =
-        std::make_unique<MelSpectrogramExtractor>(fe_cfg_, &backend_manager(), batching_cfg_);
-    apply_model_mel_basis(*offline_fe_);
+    // Build into locals and publish only at the end. setup() loads every encoder weight
+    // and throws when a device allocation fails, so assigning the Session into the
+    // member before it runs would leave a non-null member that the next request trusts:
+    // it would skip setup and dereference a still-null batcher. With locals, any throw
+    // unwinds the pieces built so far and the members keep their previous value, so the
+    // next request retries the whole path from a clean slate (and keeps failing cleanly
+    // for as long as the allocation does).
+    auto fe = std::make_unique<MelSpectrogramExtractor>(fe_cfg_, &backend_manager(), batching_cfg_);
+    apply_model_mel_basis(*fe);
 
     EncoderConfig offline_cfg = enc_cfg_;
     offline_cfg.cache_mode = CacheMode::Disabled;
@@ -1744,15 +1739,24 @@ RnntModel::ensure_offline_path() {
         if (offline_cfg.offline_right_ctx < 0)
             offline_cfg.offline_right_ctx = offline_cfg.cache_right_ctx;
     }
-    offline_encoder_ = std::make_unique<FastConformerEncoder>("encoder", offline_cfg);
-    offline_encoder_root_ = std::make_unique<OfflineEncoderRoot>(
-        offline_encoder_.get(), rnnt_encoder_tail_.get(), s2s_projection_.get());
-    offline_encoder_session_ = std::make_unique<ggml_runtime::Session>(
-        backend_manager(), offline_encoder_root_.get(), loader());
-    offline_encoder_session_->set_weight_load_hook(planar_q8_weight_load_hook());
-    offline_encoder_session_->set_run_cache_capacity(16);
-    offline_encoder_session_->setup();
-    offline_encoder_batcher_ = std::make_unique<OfflineEncoderBatcher>(this, batching_cfg_);
+    auto encoder = std::make_unique<FastConformerEncoder>("encoder", offline_cfg);
+    auto root = std::make_unique<OfflineEncoderRoot>(
+        encoder.get(), rnnt_encoder_tail_.get(), s2s_projection_.get());
+    auto session = std::make_unique<ggml_runtime::Session>(backend_manager(), root.get(), loader());
+    session->set_weight_load_hook(planar_q8_weight_load_hook());
+    session->set_run_cache_capacity(16);
+    session->setup();
+    auto batcher = std::make_unique<OfflineEncoderBatcher>(this, batching_cfg_);
+
+    // Publish in reverse dependency order so that replacing an already-built path tears
+    // the old one down leaves-first too: batcher, then the Session, then the root and
+    // encoder it points at. The locals that are moved out here are destroyed in the same
+    // order at function exit, so the throw path is equally ordered.
+    offline_encoder_batcher_ = std::move(batcher);
+    offline_encoder_session_ = std::move(session);
+    offline_encoder_root_ = std::move(root);
+    offline_encoder_ = std::move(encoder);
+    offline_fe_ = std::move(fe);
 }
 
 void
@@ -1814,16 +1818,19 @@ RnntModel::infer_s2s_from_mel(
 
 BatchMetrics
 RnntModel::offline_encoder_batch_metrics() const {
+    std::lock_guard<std::mutex> lock(offline_init_mu_);
     return offline_encoder_batcher_ ? offline_encoder_batcher_->metrics() : BatchMetrics{};
 }
 
 BatchMetrics
 RnntModel::offline_frontend_batch_metrics() const {
+    std::lock_guard<std::mutex> lock(offline_init_mu_);
     return offline_fe_ ? offline_fe_->batch_metrics() : BatchMetrics{};
 }
 
 bool
 RnntModel::offline_frontend_uses_gpu() const {
+    std::lock_guard<std::mutex> lock(offline_init_mu_);
     return offline_fe_ && offline_fe_->uses_gpu();
 }
 
@@ -1915,7 +1922,7 @@ RnntModel::predict_rnnt(RnntStreamState& stream_state, int prev_token, int activ
 void
 RnntModel::joint_argmax(
     RnntStreamState& stream_state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-    const float* logit_bias) {
+    const float* logit_bias, float* token_probs) {
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
     if (!state || state->owner != this || state->slot < 0)
         throw std::invalid_argument("joint_argmax: stream state belongs to another engine");
@@ -1926,12 +1933,14 @@ RnntModel::joint_argmax(
         state->slot, enc_proj, T, logit_bias, rnnt_cfg_.vocab_size,
         admitted_decode_steps_.load(std::memory_order_acquire));
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::joint_argmax_device(
     RnntStreamState& stream_state, const ggml_runtime::DeviceTensor& enc_proj, int frame_offset,
-    int joint_dim, int T, int32_t* token_ids, const float* logit_bias) {
+    int joint_dim, int T, int32_t* token_ids, const float* logit_bias, float* token_probs) {
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
     if (!state || state->owner != this || state->slot < 0)
         throw std::invalid_argument("joint_argmax_device: stream state belongs to another engine");
@@ -1940,13 +1949,15 @@ RnntModel::joint_argmax_device(
     auto result = decoder_batchers_->joint_device(
         state->slot, enc_proj, frame_offset, T, logit_bias, rnnt_cfg_.vocab_size);
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::predict_and_joint_rnnt_argmax_device(
     RnntStreamState& stream_state, int prev_token, int active_bank,
     const ggml_runtime::DeviceTensor& enc_proj, int frame_offset, int joint_dim, int T,
-    int32_t* token_ids, const float* logit_bias) {
+    int32_t* token_ids, const float* logit_bias, float* token_probs) {
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
     if (!state || state->owner != this || state->slot < 0)
         throw std::invalid_argument(
@@ -1962,12 +1973,14 @@ RnntModel::predict_and_joint_rnnt_argmax_device(
         logit_bias, rnnt_cfg_.vocab_size, state->needs_reset);
     state->needs_reset = false;
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::joint_tdt_argmax(
     RnntStreamState& stream_state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-    int32_t* duration_ids) {
+    int32_t* duration_ids, float* token_probs) {
     if (!rnnt_cfg_.is_tdt())
         throw std::runtime_error("joint_tdt_argmax called for a non-TDT model");
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
@@ -1982,12 +1995,14 @@ RnntModel::joint_tdt_argmax(
         throw std::runtime_error("TDT joint did not return duration argmax values");
     std::copy(result.tokens.begin(), result.tokens.end(), token_ids);
     std::copy(result.durations.begin(), result.durations.end(), duration_ids);
+    if (token_probs != nullptr)
+        std::copy(result.probs.begin(), result.probs.end(), token_probs);
 }
 
 void
 RnntModel::predict_and_joint_tdt_argmax(
     RnntStreamState& stream_state, int prev_token, int active_bank, const float* enc_proj,
-    int joint_dim, int32_t* token_id, int32_t* duration_id) {
+    int joint_dim, int32_t* token_id, int32_t* duration_id, float* token_prob) {
     if (!rnnt_cfg_.is_tdt())
         throw std::runtime_error("fused TDT decoder stage called for a non-TDT model");
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
@@ -2003,6 +2018,8 @@ RnntModel::predict_and_joint_tdt_argmax(
     state->needs_reset = false;
     *token_id = result.tokens.front();
     *duration_id = result.durations.front();
+    if (token_prob != nullptr)
+        *token_prob = result.probs.front();
 }
 
 std::unique_ptr<Decoder>
@@ -2127,10 +2144,13 @@ RnntModel::diagnostic_sessions() const {
          decoder_session_.get()});
     if (cache_encoder_)
         out.push_back({"cache-aware encoder", cache_encoder_->session()});
-    if (offline_fe_ && offline_fe_->diagnostic_session())
-        out.push_back({"offline frontend", offline_fe_->diagnostic_session()});
-    if (offline_encoder_session_)
-        out.push_back({"offline transducer encoder", offline_encoder_session_.get()});
+    {
+        std::lock_guard<std::mutex> lock(offline_init_mu_);
+        if (offline_fe_ && offline_fe_->diagnostic_session())
+            out.push_back({"offline frontend", offline_fe_->diagnostic_session()});
+        if (offline_encoder_session_)
+            out.push_back({"offline transducer encoder", offline_encoder_session_.get()});
+    }
     return out;
 }
 

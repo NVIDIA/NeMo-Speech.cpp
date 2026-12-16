@@ -74,6 +74,17 @@ build_lstm_cell_graph(
     return h_new;
 }
 
+// Gather flat_probs[flat_ids[n], n] for flat_probs [V, N] and flat_ids [N].
+ggml_tensor*
+gather_winning_probs(ggml_context* ctx, ggml_tensor* flat_probs, ggml_tensor* flat_ids) {
+    const int64_t V = flat_probs->ne[0];
+    const int64_t N = flat_probs->ne[1];
+    auto probs_3d = ggml_reshape_3d(ctx, flat_probs, 1, V, N);
+    auto ids_2d = ggml_reshape_2d(ctx, flat_ids, 1, N);
+    auto picked = ggml_get_rows(ctx, probs_3d, ids_2d);
+    return ggml_reshape_1d(ctx, picked, N);
+}
+
 }  // namespace
 
 RnntPredictorModule::RnntPredictorModule(const std::string& name, const RnntConfig& cfg)
@@ -254,25 +265,33 @@ RnntJointModule::build_joint_tail(
         const int64_t T = l.tensor->ne[1];
         const int64_t B = l.tensor->ne[2];
         ggml_runtime::TensorBag out;
-        if (logit_bias != nullptr) {
-            if (cfg_.is_tdt())
-                throw std::runtime_error("TDT joint logit bias is not supported");
-            // Bias is [V,1,B] and broadcasts over the T axis of [V,T,B].
-            l.tensor = ggml_add(bf_ctx.ctx, l.tensor, logit_bias->tensor);
-        }
+        if (logit_bias != nullptr && cfg_.is_tdt())
+            throw std::runtime_error("TDT joint logit bias is not supported");
 
         if (!cfg_.is_tdt()) {
             // GGML ARGMAX reduces rows of a matrix. Flatten T and B together so
             // one compact [T*B] result covers the entire batch and requires one
             // device-to-host transfer rather than one transfer per stream.
-            auto flat_logits = ggml_reshape_2d(bf_ctx.ctx, l.tensor, V, T * B);
-            auto flat_ids = ggml_argmax(bf_ctx.ctx, flat_logits);
+            // Compute confidence from the unboosted distribution so word
+            // boosting does not artificially pin probabilities to 1.0.
+            auto unboosted_flat = ggml_reshape_2d(bf_ctx.ctx, l.tensor, V, T * B);
+            auto flat_probs = ggml_soft_max(bf_ctx.ctx, unboosted_flat);
+            ggml_tensor* argmax_logits = unboosted_flat;
+            if (logit_bias != nullptr) {
+                // Bias is [V,1,B] and broadcasts over the T axis of [V,T,B].
+                auto biased = ggml_add(bf_ctx.ctx, l.tensor, logit_bias->tensor);
+                argmax_logits = ggml_reshape_2d(bf_ctx.ctx, biased, V, T * B);
+            }
+            auto flat_ids = ggml_argmax(bf_ctx.ctx, argmax_logits);
+            auto winning_probs = gather_winning_probs(bf_ctx.ctx, flat_probs, flat_ids);
             out.add_tensor(ggml_runtime::ggml_bf_tensor(flat_ids, bf_ctx.buft));
+            out.add_tensor(ggml_runtime::ggml_bf_tensor(winning_probs, bf_ctx.buft));
             return out;
         }
 
         // TDT has two independently decoded slices in the joint vector. Pack
-        // each slice across the batch, reducing 2*B result transfers to two.
+        // each slice across the batch, keeping duration logits out of the token
+        // softmax so they do not contaminate token probabilities.
         const int64_t token_count = cfg_.vocab_size;
         const int64_t duration_count = static_cast<int64_t>(cfg_.durations.size());
         auto token_logits = ggml_view_3d(
@@ -284,10 +303,13 @@ RnntJointModule::build_joint_tail(
             ggml_reshape_2d(bf_ctx.ctx, ggml_cont(bf_ctx.ctx, token_logits), token_count, T * B);
         duration_logits = ggml_reshape_2d(
             bf_ctx.ctx, ggml_cont(bf_ctx.ctx, duration_logits), duration_count, T * B);
-        out.add_tensor(
-            ggml_runtime::ggml_bf_tensor(ggml_argmax(bf_ctx.ctx, token_logits), bf_ctx.buft));
-        out.add_tensor(
-            ggml_runtime::ggml_bf_tensor(ggml_argmax(bf_ctx.ctx, duration_logits), bf_ctx.buft));
+        auto token_ids = ggml_argmax(bf_ctx.ctx, token_logits);
+        auto duration_ids = ggml_argmax(bf_ctx.ctx, duration_logits);
+        auto token_probs = ggml_soft_max(bf_ctx.ctx, token_logits);
+        auto winning_probs = gather_winning_probs(bf_ctx.ctx, token_probs, token_ids);
+        out.add_tensor(ggml_runtime::ggml_bf_tensor(token_ids, bf_ctx.buft));
+        out.add_tensor(ggml_runtime::ggml_bf_tensor(duration_ids, bf_ctx.buft));
+        out.add_tensor(ggml_runtime::ggml_bf_tensor(winning_probs, bf_ctx.buft));
         return out;
     }
     return logits;
@@ -317,6 +339,34 @@ void
 RnntJointModule::set_decoder_data(ggml_runtime::Session* session) {
     pred_proj_->set_data(session);
     out_proj_->set_data(session);
+}
+
+std::vector<ggml_runtime::Session::Output>
+build_joint_outputs(
+    size_t count, bool include_durations, std::vector<int32_t>& tokens,
+    std::vector<int32_t>* durations, std::vector<float>& probs) {
+    if (include_durations && durations == nullptr)
+        throw std::invalid_argument("build_joint_outputs requires durations buffer for TDT");
+    tokens.resize(count);
+    probs.resize(count);
+    std::vector<ggml_runtime::Session::Output> outputs;
+    outputs.reserve(include_durations ? 3 : 2);
+    auto push = [&](int index, void* buf, size_t nbytes) {
+        ggml_runtime::Session::Output out;
+        out.index = index;
+        out.host_buffer = buf;
+        out.nbytes = nbytes;
+        outputs.push_back(out);
+    };
+    push(0, tokens.data(), tokens.size() * sizeof(int32_t));
+    if (include_durations) {
+        durations->resize(count);
+        push(1, durations->data(), durations->size() * sizeof(int32_t));
+        push(2, probs.data(), probs.size() * sizeof(float));
+    } else {
+        push(1, probs.data(), probs.size() * sizeof(float));
+    }
+    return outputs;
 }
 
 PromptFusionModule::PromptFusionModule(int d_model, int num_prompts) {

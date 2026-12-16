@@ -200,25 +200,29 @@ class RnntModel final : public AsrModel, public RnntEngine {
     void predict_rnnt(RnntStreamState& state, int prev_token, int active_bank) override;
     void joint_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        const float* logit_bias = nullptr) override;
+        const float* logit_bias = nullptr, float* token_probs = nullptr) override;
     void joint_argmax_device(
         RnntStreamState& state, const ggml_runtime::DeviceTensor& enc_proj, int frame_offset,
-        int joint_dim, int T, int32_t* token_ids, const float* logit_bias = nullptr) override;
+        int joint_dim, int T, int32_t* token_ids, const float* logit_bias = nullptr,
+        float* token_probs = nullptr) override;
     void predict_and_joint_rnnt_argmax_device(
         RnntStreamState& state, int prev_token, int active_bank,
         const ggml_runtime::DeviceTensor& enc_proj, int frame_offset, int joint_dim, int T,
-        int32_t* token_ids, const float* logit_bias = nullptr) override;
+        int32_t* token_ids, const float* logit_bias = nullptr,
+        float* token_probs = nullptr) override;
     void joint_tdt_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        int32_t* duration_ids) override;
+        int32_t* duration_ids, float* token_probs = nullptr) override;
     void predict_and_joint_tdt_argmax(
         RnntStreamState& state, int prev_token, int active_bank, const float* enc_proj,
-        int joint_dim, int32_t* token_id, int32_t* duration_id) override;
+        int joint_dim, int32_t* token_id, int32_t* duration_id,
+        float* token_prob = nullptr) override;
 
     std::unique_ptr<Decoder> make_transducer_decoder(const DecoderConfig& cfg = {});
 
-    // Tokenize a word-boosting phrase with the embedded SentencePiece model.
-    // Empty when the GGUF carries no tokenizer model (boosting then no-ops).
+    // Tokenize a word-boosting phrase with the embedded SentencePiece model,
+    // falling back to longest-piece matching over `vocab_` when no tokenizer
+    // proto is embedded in the GGUF.
     std::vector<int> encode_phrase(const std::string& text) const override;
 
     // Full-utterance frontend + non-cache-aware encoder + joint encoder
@@ -325,6 +329,12 @@ class RnntModel final : public AsrModel, public RnntEngine {
     // Lazily initialized so streaming-only deployments do not duplicate all
     // encoder weights. Once used, full-utterance calls share one batched
     // frontend and one offline encoder Session.
+    //
+    // Populated by ensure_offline_path(), which builds everything into locals and
+    // publishes only once setup() has returned: a failed setup (device OOM) leaves
+    // these untouched, so the next request retries instead of trusting a half-built
+    // path. While populated, offline_encoder_session_ and offline_encoder_batcher_
+    // are non-null together - callers dereference the batcher unconditionally.
     std::unique_ptr<MelSpectrogramExtractor> offline_fe_;
     std::unique_ptr<FastConformerEncoder> offline_encoder_;
     std::unique_ptr<S2SProjectionTail> s2s_projection_;

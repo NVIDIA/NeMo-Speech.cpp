@@ -100,6 +100,14 @@ class RnntJointModule : public ggml_runtime::Module {
     ggml_runtime::Linear* out_proj_;
 };
 
+// Resize host output buffers and build Session::Output descriptors matching
+// RnntJointModule::build_joint_tail(..., argmax_only=true):
+//   RNNT (include_durations=false): [0]=tokens, [1]=probs
+//   TDT  (include_durations=true):  [0]=tokens, [1]=durations, [2]=probs
+std::vector<ggml_runtime::Session::Output> build_joint_outputs(
+    size_t count, bool include_durations, std::vector<int32_t>& tokens,
+    std::vector<int32_t>* durations, std::vector<float>& probs);
+
 // Language-ID prompt fusion for prompt-conditioned multilingual RNNT
 // (nemotron-3.5 EncDecRNNTBPEModelWithPrompt). Fuses a one-hot language vector
 // into the encoder output via the prompt_kernel MLP before the joint. Mirrors

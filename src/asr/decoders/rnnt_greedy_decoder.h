@@ -29,6 +29,10 @@
 #include "context_biasing.h"  // ContextBiasingTree (RNNT word boosting)
 #include "decoder.h"          // Decoder, WordTiming, DecoderConfig (and runtime.h transitively)
 
+namespace sentencepiece {
+class SentencePieceProcessor;
+}
+
 namespace nemo_speech::asr {
 
 struct RnntConfig {
@@ -95,38 +99,41 @@ class RnntEngine {
 
     // Evaluate the joint tail for T already-projected encoder frames using one
     // cached predictor projection. enc_proj is [joint_dim, T], column-major;
-    // token_ids receives the device-side argmax for each frame. The caller uses
-    // results only up to the first non-blank (later results are speculative).
+    // token_ids receives the device-side argmax for each frame. When
+    // token_probs is non-null, it receives the winning token's unboosted
+    // softmax probability for each frame. The caller uses results only up to
+    // the first non-blank (later results are speculative).
     virtual void joint_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        const float* logit_bias = nullptr) = 0;
+        const float* logit_bias = nullptr, float* token_probs = nullptr) = 0;
 
     virtual void joint_argmax_device(
         RnntStreamState&, const ggml_runtime::DeviceTensor&, int, int, int, int32_t*,
-        const float* = nullptr) {
+        const float* = nullptr, float* = nullptr) {
         throw std::runtime_error("device RNNT joint is not supported by this engine");
     }
 
     virtual void predict_and_joint_rnnt_argmax_device(
         RnntStreamState& state, int prev_token, int active_bank,
         const ggml_runtime::DeviceTensor& enc_proj, int frame_offset, int joint_dim, int T,
-        int32_t* token_ids, const float* logit_bias = nullptr) {
+        int32_t* token_ids, const float* logit_bias = nullptr, float* token_probs = nullptr) {
         predict_rnnt(state, prev_token, active_bank);
-        joint_argmax_device(state, enc_proj, frame_offset, joint_dim, T, token_ids, logit_bias);
+        joint_argmax_device(
+            state, enc_proj, frame_offset, joint_dim, T, token_ids, logit_bias, token_probs);
     }
 
     // TDT splits the joint output into independent token and duration slices.
     virtual void joint_tdt_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        int32_t* duration_ids) = 0;
+        int32_t* duration_ids, float* token_probs = nullptr) = 0;
 
     // Implementations may fuse this common predictor-plus-scalar-joint path;
     // the default composes the two operations.
     virtual void predict_and_joint_tdt_argmax(
         RnntStreamState& state, int prev_token, int active_bank, const float* enc_proj,
-        int joint_dim, int32_t* token_id, int32_t* duration_id) {
+        int joint_dim, int32_t* token_id, int32_t* duration_id, float* token_prob = nullptr) {
         predict_rnnt(state, prev_token, active_bank);
-        joint_tdt_argmax(state, enc_proj, joint_dim, 1, token_id, duration_id);
+        joint_tdt_argmax(state, enc_proj, joint_dim, 1, token_id, duration_id, token_prob);
     }
 
     // Encode a word-boosting phrase into subword token ids using the model's
@@ -139,6 +146,7 @@ class RnntEngine {
 class RnntGreedyDecoder : public Decoder {
    public:
     RnntGreedyDecoder(RnntEngine* engine, const DecoderConfig& cfg = DecoderConfig{});
+    ~RnntGreedyDecoder() override;
 
     void reset() override;
     // Soft utterance reset for callers that intentionally preserve predictor
@@ -151,6 +159,8 @@ class RnntGreedyDecoder : public Decoder {
         words_.clear();
         cur_ = WordTiming{};
         cur_open_ = false;
+        conf_sum_ = 0.0;
+        conf_n_ = 0;
         utterance_has_content_ = false;
         last_presented_punctuation_ = false;
         pending_word_boundary_ = false;
@@ -172,6 +182,9 @@ class RnntGreedyDecoder : public Decoder {
     void finalize() override;  // flush the trailing in-progress word
     int64_t last_emit_frame() const override { return last_emit_frame_; }
     int64_t last_speech_frame() const override { return last_speech_frame_; }
+    float confidence() const override {
+        return conf_n_ > 0 ? static_cast<float>(conf_sum_ / conf_n_) : 0.0f;
+    }
     std::string take_late_punctuation(bool end_of_stream = false) override {
         if (end_of_stream && !late_punctuation_pending_.empty())
             late_punctuation_ = std::exchange(late_punctuation_pending_, {});
@@ -184,7 +197,7 @@ class RnntGreedyDecoder : public Decoder {
         const float* enc_out, const ggml_runtime::DeviceTensor* device_enc_out, int d_model, int T,
         int64_t frame_offset);
     void flush_word();
-    bool present_token(int token, int64_t frame);
+    bool present_token(int token, int64_t frame, float prob);
 
     RnntEngine* engine_;
     std::unique_ptr<RnntStreamState> stream_state_;
@@ -197,10 +210,14 @@ class RnntGreedyDecoder : public Decoder {
     // prev_token. Kept across step() calls and soft reset_utterance() calls.
     bool predictor_valid_ = false;
     std::vector<int32_t> token_ids_;
+    std::vector<float> token_probs_;
     RnntDecodeStats stats_;
     // Raw model emission and lexical speech clocks; punctuation is not speech.
     int64_t last_emit_frame_ = -1;
     int64_t last_speech_frame_ = -1;
+    // Utterance confidence: running mean of emitted tokens' softmax prob.
+    double conf_sum_ = 0.0;
+    int64_t conf_n_ = 0;
 
     bool utterance_has_content_ = false;
     bool last_presented_punctuation_ = false;
@@ -230,9 +247,13 @@ class RnntGreedyDecoder : public Decoder {
     float bias_alpha_cfg_ = 1.0f;
     float bias_eff_alpha_ = 1.0f;  // effective alpha for the current request
     float bias_depth_scaling_ = 2.0f;
-    double bias_max_boost_ = 5.0;           // greedy-safe upper clamp on the request boost
+    double bias_max_boost_ = 5.0;  // greedy-safe upper clamp on the request boost
+    std::string tokenizer_path_;   // optional --tokenizer SentencePiece override
+    std::unique_ptr<sentencepiece::SentencePieceProcessor> override_spm_;
+    bool override_spm_attempted_ = false;
     std::vector<float> bias_scratch_;       // dense per-round joint-logit bias
     std::vector<int32_t> boost_token_ids_;  // blank-excluded re-rank pass output
+    std::vector<float> boost_token_probs_;  // unboosted probs for re-ranked tokens
 };
 
 // Token-and-Duration Transducer greedy decoder. Predictor state commits only
@@ -251,6 +272,9 @@ class TdtGreedyDecoder : public Decoder {
     const std::vector<WordTiming>& word_timings() const override { return words_; }
     void finalize() override;
     int64_t last_emit_frame() const override { return last_emit_frame_; }
+    float confidence() const override {
+        return conf_n_ > 0 ? static_cast<float>(conf_sum_ / conf_n_) : 0.0f;
+    }
     const RnntDecodeStats& stats() const { return stats_; }
 
    private:
@@ -267,6 +291,8 @@ class TdtGreedyDecoder : public Decoder {
     int pending_skip_ = 0;
     RnntDecodeStats stats_;
     int64_t last_emit_frame_ = -1;
+    double conf_sum_ = 0.0;
+    int64_t conf_n_ = 0;
     bool compute_ts_ = false;
     std::vector<WordTiming> words_;
     bool cur_open_ = false;

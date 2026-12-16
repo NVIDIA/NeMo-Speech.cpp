@@ -3,8 +3,9 @@
 // Host-side RNNT/TDT greedy decoding over the staged predictor and joint graphs.
 #include "rnnt_greedy_decoder.h"
 
+#include <sentencepiece_processor.h>
+
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -50,9 +51,11 @@ is_class_hint(const std::string& s) {
 RnntGreedyDecoder::RnntGreedyDecoder(RnntEngine* engine, const DecoderConfig& cfg)
     : engine_(engine), bias_alpha_cfg_(static_cast<float>(cfg.boosting_tree_alpha)),
       bias_depth_scaling_(static_cast<float>(cfg.boosting_depth_scaling)),
-      bias_max_boost_(cfg.boosting_max_boost) {
+      bias_max_boost_(cfg.boosting_max_boost), tokenizer_path_(cfg.tokenizer_path) {
     reset();
 }
+
+RnntGreedyDecoder::~RnntGreedyDecoder() = default;
 
 void
 RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
@@ -63,6 +66,37 @@ RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
     bias_tree_.clear();
     if (opts.speech_contexts.empty() || bias_alpha_cfg_ <= 0.0f)
         return;
+
+    if (!tokenizer_path_.empty() && !override_spm_attempted_) {
+        override_spm_attempted_ = true;
+        auto sp = std::make_unique<sentencepiece::SentencePieceProcessor>();
+        const auto st = sp->Load(tokenizer_path_);
+        if (st.ok()) {
+            override_spm_ = std::move(sp);
+        } else {
+            std::fprintf(
+                stderr, "[asr] failed to load --tokenizer '%s': %s\n", tokenizer_path_.c_str(),
+                st.ToString().c_str());
+        }
+    }
+
+    const auto& cfg = engine_->rnnt_config();
+    auto encode_phrase = [&](const std::string& phrase) -> std::vector<int> {
+        if (override_spm_) {
+            std::vector<int> ids;
+            if (!override_spm_->Encode(phrase, &ids).ok())
+                return {};
+            for (int id : ids) {
+                if (id < 0 || id >= cfg.vocab_size || id == cfg.blank_id)
+                    return {};
+            }
+            return ids;
+        }
+        std::vector<int> ids = engine_->encode_phrase(phrase);
+        if (ids.empty() && !engine_->vocab().empty())
+            ids = encode_phrase_from_vocab(phrase, engine_->vocab(), cfg.blank_id);
+        return ids;
+    };
 
     // Mirror riva's parse_riva_speech_contexts: collect every phrase (skipping
     // class hints like "$NAME"), tokenize with the model's tokenizer, build the
@@ -77,19 +111,18 @@ RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
         for (const auto& phrase : sc.phrases) {
             if (is_class_hint(phrase))
                 continue;
-            std::vector<int> ids = engine_->encode_phrase(phrase);
+            std::vector<int> ids = encode_phrase(phrase);
             if (ids.empty())
                 continue;
             phrases.push_back(std::move(ids));
         }
     }
     if (phrases.empty()) {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true))
-            std::fprintf(
-                stderr,
-                "[asr] RNNT word boosting requested but no phrases could be tokenized "
-                "(no embedded SentencePiece tokenizer in the GGUF?); boosting disabled.\n");
+        std::fprintf(
+            stderr,
+            "[asr] RNNT word boosting requested but no phrases could be tokenized "
+            "(no embedded SentencePiece tokenizer or matching vocab pieces); "
+            "boosting disabled.\n");
         return;
     }
 
@@ -117,9 +150,13 @@ RnntGreedyDecoder::reset() {
     active_bank_ = 0;
     predictor_valid_ = false;
     token_ids_.clear();
+    token_probs_.clear();
+    boost_token_probs_.clear();
     stats_ = {};
     last_emit_frame_ = -1;
     last_speech_frame_ = -1;
+    conf_sum_ = 0.0;
+    conf_n_ = 0;
     words_.clear();
     cur_open_ = false;
     cur_ = WordTiming{};
@@ -146,7 +183,7 @@ RnntGreedyDecoder::finalize() {
 }
 
 bool
-RnntGreedyDecoder::present_token(int token, int64_t frame) {
+RnntGreedyDecoder::present_token(int token, int64_t frame, float prob) {
     const auto& vocab = engine_->vocab();
     const bool valid = token >= 0 && token < static_cast<int>(vocab.size());
     const std::string piece = valid ? vocab[token] : std::string();
@@ -194,6 +231,7 @@ RnntGreedyDecoder::present_token(int token, int64_t frame) {
             cur_.confidence = 1.0f;
         }
         cur_.word += text;
+        cur_.confidence = std::min(cur_.confidence, prob);
         // Punctuation attaches to a word without extending its speech duration.
         if (!punctuation) {
             cur_.end_frame = frame + 1;
@@ -240,6 +278,7 @@ RnntGreedyDecoder::step_impl(
     // committing that token changes the predictor and requires a fresh round
     // beginning at the same frame.
     token_ids_.resize(static_cast<size_t>(T));
+    token_probs_.assign(static_cast<size_t>(T), 1.0f);
     int t = 0;
     int symbols_at_frame = 0;
     while (t < T) {
@@ -268,7 +307,7 @@ RnntGreedyDecoder::step_impl(
         if (!predictor_valid_ && device_enc_out != nullptr && boost_bias == nullptr) {
             engine_->predict_and_joint_rnnt_argmax_device(
                 *stream_state_, prev_token_, active_bank_, *device_enc_out, t, d_model, remaining,
-                token_ids_.data());
+                token_ids_.data(), nullptr, token_probs_.data());
             ++stats_.predictor_calls;
             ++stats_.joint_calls;
             stats_.joint_frames += static_cast<uint64_t>(remaining);
@@ -285,31 +324,36 @@ RnntGreedyDecoder::step_impl(
         if (!joint_complete) {
             if (device_enc_out != nullptr) {
                 engine_->joint_argmax_device(
-                    *stream_state_, *device_enc_out, t, d_model, remaining, token_ids_.data());
+                    *stream_state_, *device_enc_out, t, d_model, remaining, token_ids_.data(),
+                    nullptr, token_probs_.data());
             } else {
                 engine_->joint_argmax(
                     *stream_state_, enc_out + static_cast<size_t>(t) * d_model, d_model, remaining,
-                    token_ids_.data());
+                    token_ids_.data(), nullptr, token_probs_.data());
             }
             ++stats_.joint_calls;
             stats_.joint_frames += static_cast<uint64_t>(remaining);
         }
         if (boost_bias != nullptr) {
             boost_token_ids_.resize(static_cast<size_t>(remaining));
+            boost_token_probs_.assign(static_cast<size_t>(remaining), 1.0f);
             if (device_enc_out != nullptr) {
                 engine_->joint_argmax_device(
                     *stream_state_, *device_enc_out, t, d_model, remaining, boost_token_ids_.data(),
-                    boost_bias);
+                    boost_bias, boost_token_probs_.data());
             } else {
                 engine_->joint_argmax(
                     *stream_state_, enc_out + static_cast<size_t>(t) * d_model, d_model, remaining,
-                    boost_token_ids_.data(), boost_bias);
+                    boost_token_ids_.data(), boost_bias, boost_token_probs_.data());
             }
             ++stats_.joint_calls;
             stats_.joint_frames += static_cast<uint64_t>(remaining);
             for (int i = 0; i < remaining; ++i) {
-                if (token_ids_[static_cast<size_t>(i)] != blank_id)
+                if (token_ids_[static_cast<size_t>(i)] != blank_id) {
                     token_ids_[static_cast<size_t>(i)] = boost_token_ids_[static_cast<size_t>(i)];
+                    token_probs_[static_cast<size_t>(i)] =
+                        boost_token_probs_[static_cast<size_t>(i)];
+                }
             }
         }
 
@@ -331,11 +375,15 @@ RnntGreedyDecoder::step_impl(
             symbols_at_frame = 0;
         t += first_emit;
         const int token = token_ids_[static_cast<size_t>(first_emit)];
+        const float prob = token_probs_[static_cast<size_t>(first_emit)];
 
         ++stats_.emitted_tokens;
         last_emit_frame_ = frame_offset + t;
-        if (present_token(token, frame_offset + t))
+        if (present_token(token, frame_offset + t, prob)) {
             emitted.push_back(token);
+            conf_sum_ += prob;
+            conf_n_++;
+        }
 
         // A non-blank commits the candidate prediction state. The newly
         // emitted token becomes the next predictor input, invalidating every
@@ -376,6 +424,8 @@ TdtGreedyDecoder::reset() {
     pending_skip_ = 0;
     stats_ = {};
     last_emit_frame_ = -1;
+    conf_sum_ = 0.0;
+    conf_n_ = 0;
     words_.clear();
     cur_open_ = false;
     cur_ = WordTiming{};
@@ -384,6 +434,8 @@ TdtGreedyDecoder::reset() {
 void
 TdtGreedyDecoder::reset_utterance() {
     pending_skip_ = 0;
+    conf_sum_ = 0.0;
+    conf_n_ = 0;
     words_.clear();
     cur_open_ = false;
     cur_ = WordTiming{};
@@ -423,10 +475,12 @@ TdtGreedyDecoder::step(const float* enc_out, int d_model, int T, int64_t frame_o
         while (need_loop && symbols_added < cfg.max_symbols_per_step) {
             int32_t token = cfg.blank_id;
             int32_t duration_index = 0;
+            float token_prob = 1.0f;
             if (!predictor_valid_) {
                 engine_->predict_and_joint_tdt_argmax(
                     *stream_state_, prev_token_, active_bank_,
-                    enc_out + static_cast<size_t>(t) * d_model, d_model, &token, &duration_index);
+                    enc_out + static_cast<size_t>(t) * d_model, d_model, &token, &duration_index,
+                    &token_prob);
                 ++stats_.predictor_calls;
                 ++stats_.joint_calls;
                 ++stats_.joint_frames;
@@ -434,7 +488,7 @@ TdtGreedyDecoder::step(const float* enc_out, int d_model, int T, int64_t frame_o
             } else {
                 engine_->joint_tdt_argmax(
                     *stream_state_, enc_out + static_cast<size_t>(t) * d_model, d_model, 1, &token,
-                    &duration_index);
+                    &duration_index, &token_prob);
                 ++stats_.joint_calls;
                 ++stats_.joint_frames;
             }
@@ -454,6 +508,8 @@ TdtGreedyDecoder::step(const float* enc_out, int d_model, int T, int64_t frame_o
                 emitted.push_back(token);
                 ++stats_.emitted_tokens;
                 last_emit_frame_ = frame_offset + t;
+                conf_sum_ += token_prob;
+                conf_n_++;
                 if (compute_ts_ && token >= 0 &&
                     token < static_cast<int>(engine_->vocab().size())) {
                     const int64_t f = frame_offset + t;
@@ -466,6 +522,7 @@ TdtGreedyDecoder::step(const float* enc_out, int d_model, int T, int64_t frame_o
                     }
                     cur_.word += sp_piece_text(piece);
                     cur_.end_frame = f + std::max(1, skip);
+                    cur_.confidence = std::min(cur_.confidence, token_prob);
                 }
                 prev_token_ = token;
                 active_bank_ ^= 1;

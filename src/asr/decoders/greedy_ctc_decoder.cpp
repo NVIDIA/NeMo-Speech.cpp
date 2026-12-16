@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 #include "runtime.h"
 
@@ -237,6 +239,119 @@ detokenize_sentencepiece(const std::vector<int>& ids, const std::vector<std::str
     std::string out;
     append_sentencepiece_tokens(out, ids, vocab);
     return out;
+}
+
+std::vector<int>
+encode_phrase_from_vocab(
+    const std::string& text, const std::vector<std::string>& vocab, int blank_id) {
+    if (text.empty() || vocab.empty())
+        return {};
+
+    // Normalize whitespace to SentencePiece surface form: trim leading/trailing
+    // ASCII whitespace, collapse internal whitespace runs to '▁' (U+2581), and
+    // prepend '▁' as the word-start boundary.
+    static constexpr const char* kSpSpace = "\xE2\x96\x81";
+    const auto is_ascii_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+
+    std::string surface;
+    surface.reserve(text.size() + 16);
+    bool in_ws = true;
+    for (char c : text) {
+        if (is_ascii_ws(c)) {
+            in_ws = true;
+        } else {
+            if (in_ws) {
+                surface.append(kSpSpace);
+                in_ws = false;
+            }
+            surface.push_back(c);
+        }
+    }
+    if (surface.empty())
+        return {};
+
+    std::unordered_map<std::string_view, int> piece_to_id;
+    piece_to_id.reserve(vocab.size());
+    size_t max_piece_len = 0;
+    bool vocab_has_sp_boundary = false;
+    for (int id = 0; id < static_cast<int>(vocab.size()); ++id) {
+        if (id == blank_id)
+            continue;
+        const std::string& p = vocab[static_cast<size_t>(id)];
+        if (p.empty())
+            continue;
+        // Skip special / control / byte-fallback tokens like <unk>, <s>, </s>, <bg-BG>.
+        if (p.size() >= 2 && p.front() == '<' && p.back() == '>')
+            continue;
+        if (sp_is_word_boundary(p))
+            vocab_has_sp_boundary = true;
+        if (piece_to_id.emplace(p, id).second)
+            max_piece_len = std::max(max_piece_len, p.size());
+    }
+    if (piece_to_id.empty())
+        return {};
+
+    const auto match_greedy = [&](std::string_view s) -> std::vector<int> {
+        std::vector<int> ids;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            const size_t max_len = std::min(max_piece_len, s.size() - pos);
+            bool matched = false;
+            for (size_t len = max_len; len >= 1; --len) {
+                auto it = piece_to_id.find(s.substr(pos, len));
+                if (it != piece_to_id.end()) {
+                    ids.push_back(it->second);
+                    pos += len;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched)
+                return {};
+        }
+        return ids;
+    };
+
+    const auto try_surface = [&](const std::string& s) -> std::vector<int> {
+        auto ids = match_greedy(s);
+        if (!ids.empty())
+            return ids;
+        // Retry with ASCII-lowercased text for lowercase-only vocabularies.
+        std::string lower = s;
+        bool changed = false;
+        for (char& c : lower) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+                changed = true;
+            }
+        }
+        if (changed)
+            return match_greedy(lower);
+        return {};
+    };
+
+    auto ids = try_surface(surface);
+    if (!ids.empty())
+        return ids;
+
+    // Edge case: vocabularies without '▁' word-boundary prefixes.
+    if (!vocab_has_sp_boundary && surface.size() > 3) {
+        std::string plain;
+        plain.reserve(text.size());
+        bool prev_ws = true;
+        for (char c : text) {
+            if (is_ascii_ws(c)) {
+                prev_ws = true;
+            } else {
+                if (prev_ws && !plain.empty())
+                    plain.push_back(' ');
+                prev_ws = false;
+                plain.push_back(c);
+            }
+        }
+        return try_surface(plain);
+    }
+    return {};
 }
 
 }  // namespace nemo_speech::asr

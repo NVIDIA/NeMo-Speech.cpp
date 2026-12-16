@@ -245,8 +245,9 @@ class Decoder {
     // A mark still waiting for the next word is released only at end of stream.
     virtual std::string take_late_punctuation(bool /*end_of_stream*/ = false) { return {}; }
 
-    // Utterance confidence. Greedy CTC returns the mean emitted-token posterior;
-    // heads without a usable posterior return 1.0.
+    // Utterance confidence. Greedy CTC, RNNT, and TDT return the mean
+    // emitted-token posterior (0.0 when no tokens were emitted); heads without
+    // a usable posterior return 1.0.
     virtual float confidence() const { return 1.0f; }
 
     // Word-level time spans accumulated so far (global encoder-frame indices),
@@ -291,5 +292,11 @@ std::string detokenize_sentencepiece(
     const std::vector<int>& ids, const std::vector<std::string>& vocab);
 void append_sentencepiece_tokens(
     std::string& text, const std::vector<int>& ids, const std::vector<std::string>& vocab);
+
+// Fallback phrase tokenization when no SentencePiece model proto is embedded in
+// the GGUF: deterministic longest-piece greedy match over `vocab`, handling
+// U+2581 ('▁') word boundaries and skipping `blank_id` and `<...>` control tokens.
+std::vector<int> encode_phrase_from_vocab(
+    const std::string& text, const std::vector<std::string>& vocab, int blank_id = -1);
 
 }  // namespace nemo_speech::asr
