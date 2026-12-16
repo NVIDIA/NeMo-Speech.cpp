@@ -60,13 +60,64 @@ backend_supports_compute_graph(ggml_backend_t backend, ggml_cgraph* graph) {
     return true;
 }
 
-// Cache-aware encoder graphs grow with the true batch dimension. Keep enough
-// scheduler capacity for large batches while bounding its proportional hash,
-// backend-ID, and graph-copy allocations. Near-capacity graphs fail explicitly.
-static constexpr size_t kSchedGraphSize = 65536;
-// Leave headroom for scheduler-inserted nodes.
+// Scheduler capacity is derived from the graph a Session actually builds, not from a
+// worst-case constant (issue #103). ggml_backend_sched_new() reserves, per unit of
+// graph_size, GGML_SCHED_MAX_SPLIT_INPUTS*2 tensor slots for its split context plus four
+// backend-id arrays of the same extent — roughly 20 KB of private commit per node of
+// capacity. A fixed 65536 therefore held ~1.26 GB per Session for graphs of a few
+// thousand tensors. ensure_sched_capacity() sizes it from a measured tensor count instead.
+//
+// The ceiling below is now only the hard limit on how large a single graph may be: a
+// graph above it is rejected before any scheduler sized for it would be built.
+static constexpr size_t kSchedGraphCeilingDefault = 65536;
+// Leave headroom against the ceiling above.
 static constexpr double kSchedGraphWarnFrac = 0.80;
 static constexpr double kSchedGraphErrorFrac = 0.95;
+
+// The largest graph this process will schedule. NEMO_SPEECH_SCHED_GRAPH_SIZE raises the
+// default so a model whose graph outgrows it needs a setting rather than a rebuild.
+static size_t
+sched_graph_ceiling() {
+    static const size_t ceiling = []() -> size_t {
+        const char* env = std::getenv("NEMO_SPEECH_SCHED_GRAPH_SIZE");
+        if (env == nullptr || *env == '\0')
+            return kSchedGraphCeilingDefault;
+        char* end = nullptr;
+        // Require a plain decimal integer: strtoull would otherwise skip leading whitespace
+        // and accept a '-' (wrapping it around), turning a typo into an absurd ceiling.
+        const bool plain = *env >= '0' && *env <= '9';
+        const unsigned long long value = plain ? std::strtoull(env, &end, 10) : 0;
+        if (value == 0 || end == env || *end != '\0') {
+            GGMLF_LOG_WARN(
+                "ignoring NEMO_SPEECH_SCHED_GRAPH_SIZE='%s' (expected a positive integer); "
+                "using %zu\n",
+                env, kSchedGraphCeilingDefault);
+            return kSchedGraphCeilingDefault;
+        }
+        return static_cast<size_t>(value);
+    }();
+    return ceiling;
+}
+
+// Bytes ggml_backend_sched_new() reserves at `capacity` for its own bookkeeping. Mirrors
+// the allocations in llama.cpp/ggml/src/ggml-backend.cpp:
+//
+//   ggml_sched_max_splits  = graph_size
+//   nodes_size             = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2
+//   context_buffer_size    = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2
+//                            * sizeof(ggml_tensor) + ggml_graph_overhead_custom(graph_size, false)
+//   -> 4 * calloc(nodes_size, sizeof(int))   plus the context buffer
+//
+// Reported under NEMO_SPEECH_MEMSTATS so the footprint is observable without a rebuild.
+static size_t
+sched_bookkeeping_bytes(size_t capacity) {
+    // GGML_SCHED_MAX_SPLIT_INPUTS is private to ggml-backend.cpp; mirror it here.
+    static constexpr size_t kMaxSplitInputs = 30;
+    const size_t split_slots = capacity * kMaxSplitInputs * 2;
+    const size_t nodes_size = capacity + split_slots;
+    return split_slots * sizeof(ggml_tensor) + ggml_graph_overhead_custom(capacity, false) +
+           4 * nodes_size * sizeof(int);
+}
 
 static bool
 memstats_enabled() {
@@ -76,8 +127,11 @@ memstats_enabled() {
 
 void
 Session::init_schedule() {
-    sched.reset(ggml_backend_sched_new(
-        backends.data(), nullptr, backends.size(), kSchedGraphSize, false, false));
+    // The scheduler itself is created by ensure_sched_capacity() from the first graph this
+    // Session builds: sizing it needs a measured tensor count, and a Session that is set up
+    // but never run has no graph to size against.
+    sched.reset();
+    sched_capacity_ = 0;
     // A re-setup() replaces the scheduler and model tensors; cached runs
     // reference the old ones, and the fresh sched's pools start at 0 so the
     // size tracker would never flag a change.
@@ -87,7 +141,54 @@ Session::init_schedule() {
     sched_pool_generation_ = 0;
     // Graph-sizing scratch is allocated on demand.
     if (memstats_enabled()) {
-        fprintf(stderr, "[memstats] session-init sched_graph_size=%zu\n", kSchedGraphSize);
+        fprintf(stderr, "[memstats] session-init sched=lazy ceiling=%zu\n", sched_graph_ceiling());
+    }
+}
+
+void
+Session::ensure_sched_capacity(size_t graph_tensors) {
+    // `graph_tensors` is the exact number of tensors ggml registers for this graph — every
+    // node plus every leaf, see count_graph_tensors — and ggml_backend_sched_new() hashes
+    // precisely those, into a hash set that cannot grow. So graph_size >= graph_tensors is
+    // a hard requirement, met with headroom by `needed` below.
+    //
+    // The other arrays ggml_backend_sched_split_graph() fills are sized
+    // graph_size + graph_size*GGML_SCHED_MAX_SPLIT_INPUTS*2 = 61 * graph_size entries — 61
+    // slots per unit of capacity, unchanged by this fix; only the capacity now tracks the
+    // graph. What fills them is the copied graph (at most graph_tensors nodes+leaves) plus 2
+    // entries per split input, and split inputs are bounded by the GGML_MAX_SRC (10) sources
+    // of each node, so at most
+    //     graph_tensors + 2 * 10 * graph_tensors = 21 * graph_tensors
+    // entries against 61 * 1.125 = 68.6 slots per tensor here. The rest is left for the
+    // dependency nodes CUDA's graph_optimize inserts. Same ratio the fixed constant applied,
+    // at the right scale instead of 24x the graph.
+    const size_t needed = graph_tensors + std::max<size_t>(64, graph_tensors / 8);
+    if (sched && sched_capacity_ >= needed)
+        return;
+    // Round up in coarse steps rather than doubling. A batch sweep asks for shapes whose
+    // graphs differ by a handful of tensors, and a doubling overshoot (76 MB between two
+    // graphs one tensor apart) for no benefit. Rounding to 512-node multiples with one step
+    // of slack (~10 MB) reuses the capacity for every graph up to 512 tensors larger.
+    // Never shrinks: a capacity already paid for is reused.
+    constexpr size_t kGrowthStep = 512;
+    const size_t capacity = (needed + 2 * kGrowthStep - 1) / kGrowthStep * kGrowthStep;
+    sched.reset(
+        ggml_backend_sched_new(backends.data(), nullptr, backends.size(), capacity, false, false));
+    if (!sched) {
+        sched_capacity_ = 0;
+        throw std::runtime_error("failed to create backend scheduler");
+    }
+    sched_capacity_ = capacity;
+    // The old scheduler owned the allocator pools that cached graphs' intermediates were
+    // placed in; freeing it leaves those pointers dangling, so every cached placement is
+    // rebuilt before it can run again (the generation check in run_impl).
+    sched_pool_sizes_.clear();
+    ++sched_pool_generation_;
+    if (memstats_enabled()) {
+        fprintf(
+            stderr,
+            "[memstats] session-sched graph_size=%zu (graph tensors=%zu) bookkeeping=%.2f MB\n",
+            sched_capacity_, graph_tensors, sched_bookkeeping_bytes(sched_capacity_) / 1048576.0);
     }
 }
 
@@ -127,11 +228,48 @@ static ggml_cgraph*
 build_graph_into(
     Module* /*root_module*/, TensorBag input_tensors, TensorBag output_tensors,
     std::vector<uint8_t>& scratch, std::vector<uint8_t>& dest_meta) {
+    // The probe needs room for the whole graph, so it tracks the ceiling (and keeps the old
+    // floor) rather than being lowered with it: NEMO_SPEECH_SCHED_GRAPH_SIZE is a limit on
+    // what we will *schedule*, and lowering it should surface the guard's diagnostic — not a
+    // ggml assert inside the probe. This storage is transient graph metadata (~4 MB at the
+    // default), freed before the fitted rebuild.
+    const size_t probe_capacity = std::max(kSchedGraphCeilingDefault, sched_graph_ceiling());
     ggml_cgraph* probe_gf =
-        expand_graph_into(input_tensors, output_tensors, kSchedGraphSize, scratch);
+        expand_graph_into(input_tensors, output_tensors, probe_capacity, scratch);
     const size_t n_nodes = (size_t)ggml_graph_n_nodes(probe_gf);
-    const size_t fitted = std::min(kSchedGraphSize, 2 * n_nodes + 2048);
+    const size_t fitted = std::min(probe_capacity, 2 * n_nodes + 2048);
     return expand_graph_into(input_tensors, output_tensors, fitted, dest_meta);
+}
+
+// Upper bound on the number of distinct tensors the graph rooted at `output_tensors`
+// contains. ggml's own ggml_visit_parents_graph() walks src[] from those same roots and
+// registers each tensor it reaches as a node or a leaf, so the src[]-only closure is
+// exactly n_nodes + n_leafs. Also following view_src can only add tensors, so this is a
+// safe superset. That matters because this is the graph_size the scheduler is created
+// with — it hashes every node and leaf into a hash set that cannot grow — so an overcount
+// costs a little capacity while an undercount would trip a ggml assert at run time.
+static size_t
+count_graph_tensors(const TensorBag& output_tensors) {
+    std::vector<const ggml_tensor*> pending;
+    std::unordered_set<const ggml_tensor*> seen;
+    for (size_t i = 0; i < output_tensors.tensor_count(); ++i) {
+        const ggml_tensor* t = output_tensors.get_tensor(i).tensor;
+        if (t != nullptr)
+            pending.push_back(t);
+    }
+    while (!pending.empty()) {
+        const ggml_tensor* t = pending.back();
+        pending.pop_back();
+        if (t == nullptr || !seen.insert(t).second)
+            continue;
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (t->src[i] != nullptr)
+                pending.push_back(t->src[i]);
+        }
+        if (t->view_src != nullptr)
+            pending.push_back(t->view_src);
+    }
+    return seen.size();
 }
 
 // Tensor- and Input-based cache keys must use the same signature.
@@ -372,6 +510,7 @@ Session::setup() {
     if (gguf_loader != nullptr) {
         gguf_loader->release_file_resources();
     }
+    trim_process_working_set();
     if (memstats_enabled()) {
         fprintf(
             stderr, "[memstats] model-container device=%.2f MB\n",
@@ -796,19 +935,44 @@ Session::run_impl(
             root_module, cr.input_tensors, cr.output_tensors, sched_meta, cr.sched_meta);
         collect_state_views(cr.gf, cr.state_views);
 
+        // Snapshot the source pointers of the freshly built graph. The scheduler
+        // overwrites node->src[] with copies it owns, so the cached graph cannot be
+        // reused without restoring these first. Record the node pointer with its
+        // sources: the scheduler also inserts nodes into the graph, so a positional
+        // index does not identify the same node after a run.
+        {
+            const int nn = ggml_graph_n_nodes(cr.gf);
+            cr.src_snapshot.resize(static_cast<size_t>(nn));
+            for (int i = 0; i < nn; ++i) {
+                ggml_tensor* node = ggml_graph_node(cr.gf, i);
+                cr.src_snapshot[static_cast<size_t>(i)].node = node;
+                std::copy(
+                    node->src, node->src + GGML_MAX_SRC,
+                    cr.src_snapshot[static_cast<size_t>(i)].src.begin());
+            }
+        }
+
         const int actual_nodes = ggml_graph_n_nodes(cr.gf);
-        if (actual_nodes > static_cast<int>(kSchedGraphErrorFrac * kSchedGraphSize)) {
+        // Check the ceiling *before* sizing a scheduler for this graph and before the graph
+        // can be handed to one: the scheduler hashes every node and leaf, so a graph above
+        // the ceiling would need a scheduler this build refuses to reserve.
+        const size_t ceiling = sched_graph_ceiling();
+        if (actual_nodes > static_cast<int>(kSchedGraphErrorFrac * ceiling)) {
             throw std::runtime_error(format(
-                "graph has %d nodes, above %.0f%% of scheduler cap %zu — bump "
-                "kSchedGraphSize in session.cpp",
-                actual_nodes, 100.0 * kSchedGraphErrorFrac, kSchedGraphSize));
+                "graph has %d nodes, above %.0f%% of the scheduler graph ceiling %zu — raise "
+                "NEMO_SPEECH_SCHED_GRAPH_SIZE to schedule graphs this large",
+                actual_nodes, 100.0 * kSchedGraphErrorFrac, ceiling));
         }
-        if (actual_nodes > static_cast<int>(kSchedGraphWarnFrac * kSchedGraphSize)) {
+        if (actual_nodes > static_cast<int>(kSchedGraphWarnFrac * ceiling)) {
             GGMLF_LOG_WARN(
-                "graph has %d nodes, above %.0f%% of scheduler cap %zu — "
-                "consider bumping kSchedGraphSize\n",
-                actual_nodes, 100.0 * kSchedGraphWarnFrac, kSchedGraphSize);
+                "graph has %d nodes, above %.0f%% of the scheduler graph ceiling %zu — "
+                "consider raising NEMO_SPEECH_SCHED_GRAPH_SIZE\n",
+                actual_nodes, 100.0 * kSchedGraphWarnFrac, ceiling);
         }
+        // Size (or grow) the scheduler from what this graph actually contains. Runs under
+        // the compute lock taken above and before alloc_graph, so every graph meets a
+        // scheduler sized for at least itself.
+        ensure_sched_capacity(count_graph_tensors(cr.output_tensors));
 
         if (memstats_enabled()) {
             const char* out0 =
@@ -854,6 +1018,16 @@ Session::run_impl(
     // failure rather than retried as a cache hit; a deterministic failure
     // (bad graph, undersized output) would otherwise never rebuild.
     try {
+        // Undo any source rewrite left behind by a previous run of this cached graph
+        // (or by the split of another shape that reused the same split context). Written
+        // through the snapshotted node pointer, not a graph index: the scheduler inserts
+        // nodes during a run, so indices no longer identify the same nodes.
+        for (const auto& snap : cr.src_snapshot) {
+            if (snap.node != nullptr) {
+                std::copy(snap.src.begin(), snap.src.end(), snap.node->src);
+            }
+        }
+
         const bool host_input_pending = set_input_data(this, cr.container.get());
         auto _t1 = _clk::now();
 
@@ -901,6 +1075,13 @@ Session::run_impl(
         sched_guard.s = sched.get();
         if (!ggml_backend_sched_alloc_graph(sched.get(), cr.gf)) {
             GGMLF_LOG_ERROR("Failed to allocate graph\n");
+            // A failed alloc_graph can leave sched->galloc partially torn down;
+            // ggml_backend_sched_reset does not repair it, so the next run would
+            // SIGSEGV inside ggml_gallocr_alloc_graph. Disarm the reset guard,
+            // drop the scheduler, and clear cached placements (which pointed into
+            // its buffers) so the next run rebuilds cleanly via ensure_sched_capacity().
+            sched_guard.s = nullptr;
+            init_schedule();
             throw std::runtime_error("failed to allocate graph");
         }
 

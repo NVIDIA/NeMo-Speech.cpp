@@ -293,6 +293,173 @@ verify_encoder_batch(RnntModel& model, int right_context) {
            repeat_relative_rmse <= kMaxRelativeRmse;
 }
 
+// One Session caches a graph per input shape. The backend scheduler rewrites a
+// node's src[] in place with copies it owns, and places those copies in split
+// context storage that the next split frees and reuses. A cached graph reused
+// after another shape has been split therefore keeps src[] pointers into recycled
+// memory, which now holds a tensor of a different shape.
+//
+// The sub-sampling convolutions are where this bites: the pre-encode conv's im2col
+// extents follow the mel length (9 frames -> 99 positions, 25 frames -> 231), so a
+// source recycled from the other geometry trips GGML_ASSERT(ne1 == ne11) in the
+// sub-sampling MUL_MAT, or quietly yields zero deltas. A realtime batch alternates
+// the first-chunk geometry with the steady-state geometry exactly like this.
+//
+// Every row of a poisoned batch is wrong in the *same* way, so rows still agree
+// with each other when the batch as a whole is wrong. The comparison that detects
+// the defect is batched against the single-stream reference.
+bool
+verify_geometry_reuse(RnntModel& model, int right_context) {
+    const auto cfg = make_cache_aware_config(model.encoder_config(), right_context);
+    const int M = model.fe_config().n_mels;
+    const int first_frames = cfg.cache_first_chunk_mel_frames();
+    const int steady_frames = 9 + cfg.subsampling_factor * cfg.cache_chunk_frames;
+    const int mask_len = cfg.cache_left_ctx + cfg.cache_chunk_frames;
+    // A wide batch makes the scheduler split the graph and materialise backend
+    // copies of the inputs, which is when a cached graph's sources get recycled.
+    // 16 is the streaming warmup batch a server takes at startup.
+    constexpr int kBatch = 16;
+    // Batching changes accumulation order; bound that as the encoder parity check
+    // does. The defect guarded against here is an order of magnitude larger.
+    constexpr float kMaxAbsError = 7.5e-2f;
+
+    auto make_mel = [&](int mel_frames) {
+        std::vector<float> mel(static_cast<size_t>(M) * mel_frames);
+        for (size_t i = 0; i < mel.size(); ++i)
+            mel[i] = 0.35f * std::sin(0.013f * static_cast<float>(i));
+        return mel;
+    };
+    const std::vector<float> first_mel = make_mel(first_frames);
+    const std::vector<float> steady_mel = make_mel(steady_frames);
+    const std::vector<float> mask(static_cast<size_t>(mask_len), 0.0f);
+
+    // Single-stream reference for the first-chunk geometry.
+    std::vector<float> reference;
+    int reference_T = 0;
+    {
+        auto state = model.make_cache_state();
+        model.encode_cache_aware(
+            state, first_mel.data(), first_frames, mask.data(), mask_len, reference, reference_T);
+    }
+
+    struct Batched {
+        bool shape_ok = false;
+        float vs_reference = 0.0f;  // worst deviation from the single-stream reference
+        float row_spread = 0.0f;    // worst row-to-row deviation (a permuted batch row)
+        int T = 0;
+    };
+
+    // Run `mel_frames` as one batched graph of kBatch identical streams.
+    auto run_batched = [&](int mel_frames, const std::vector<float>& mel) {
+        Batched result;
+        std::vector<std::vector<float>> outs(kBatch);
+        std::vector<int> Ts(kBatch, 0);
+        std::vector<CacheAwareEncoder::State> states;
+        for (int b = 0; b < kBatch; ++b) states.push_back(model.make_cache_state());
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> pool;
+        for (int b = 0; b < kBatch; ++b) {
+            pool.emplace_back([&, b]() {
+                ready.fetch_add(1);
+                while (!go.load()) std::this_thread::yield();
+                model.encode_cache_aware(
+                    states[static_cast<size_t>(b)], mel.data(), mel_frames, mask.data(), mask_len,
+                    outs[static_cast<size_t>(b)], Ts[static_cast<size_t>(b)]);
+            });
+        }
+        while (ready.load() != kBatch) std::this_thread::yield();
+        go.store(true);
+        for (auto& t : pool) t.join();
+
+        result.T = Ts[0];
+        for (int b = 0; b < kBatch; ++b) {
+            const auto& row = outs[static_cast<size_t>(b)];
+            if (Ts[static_cast<size_t>(b)] != reference_T || row.size() != reference.size())
+                return result;
+            for (size_t i = 0; i < row.size(); ++i) {
+                if (!std::isfinite(row[i]))
+                    return result;
+                result.vs_reference =
+                    std::max(result.vs_reference, std::abs(row[i] - reference[i]));
+                if (b > 0)
+                    result.row_spread = std::max(result.row_spread, std::abs(row[i] - outs[0][i]));
+            }
+        }
+        result.shape_ok = true;
+        return result;
+    };
+
+    bool ok = true;
+    // Run the first-chunk geometry, then the steady-state geometry (which splits a
+    // second cached graph and recycles the split storage), then the first again.
+    for (int round = 0; round < 2; ++round) {
+        const Batched batched = run_batched(first_frames, first_mel);
+        if (!batched.shape_ok) {
+            std::fprintf(
+                stderr,
+                "[geometry reuse] round %d FAIL: batched B=%d frame count differs from B=1\n",
+                round, kBatch);
+            ok = false;
+        } else {
+            std::fprintf(
+                stderr,
+                "[geometry reuse] round %d: first-chunk B=%d vs single-stream max abs=%.6g "
+                "row spread=%.6g\n",
+                round, kBatch, batched.vs_reference, batched.row_spread);
+            if (batched.vs_reference > kMaxAbsError) {
+                std::fprintf(
+                    stderr,
+                    "[geometry reuse] round %d FAIL: batched B=%d diverges from the "
+                    "single-stream reference; the cached pre-encode conv reused a source of the "
+                    "wrong shape\n",
+                    round, kBatch);
+                ok = false;
+            }
+        }
+        // Split the other cached geometry so the next round reuses the first-chunk
+        // graph after its split storage has been recycled.
+        (void)run_batched(steady_frames, steady_mel);
+    }
+
+    // Finally the B==1 control: a single stream must still reproduce its original
+    // output exactly after the batched runs recycled the split storage. This is the
+    // case a server hits on its first single-stream request, and it is where a
+    // stale cached graph turns into either a hard assert or blank output.
+    std::vector<float> single_again;
+    int single_again_T = 0;
+    {
+        auto state = model.make_cache_state();
+        model.encode_cache_aware(
+            state, first_mel.data(), first_frames, mask.data(), mask_len, single_again,
+            single_again_T);
+    }
+    if (single_again_T != reference_T || single_again.size() != reference.size()) {
+        std::fprintf(
+            stderr, "[geometry reuse] FAIL B=1 after batching: shape T=%d/%d values=%zu/%zu\n",
+            single_again_T, reference_T, single_again.size(), reference.size());
+        return false;
+    }
+    float single_error = 0.0f;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        if (!std::isfinite(single_again[i])) {
+            std::fprintf(stderr, "[geometry reuse] FAIL B=1 after batching: non-finite value\n");
+            return false;
+        }
+        single_error = std::max(single_error, std::abs(single_again[i] - reference[i]));
+    }
+    std::fprintf(
+        stderr, "[geometry reuse] B=1 after batching vs B=1 before: max abs=%.6g\n", single_error);
+    if (single_error != 0.0f) {
+        std::fprintf(
+            stderr,
+            "[geometry reuse] FAIL: a single stream changed after batched runs reused its cached "
+            "graph\n");
+        ok = false;
+    }
+    return ok;
+}
+
 // Run one full streaming utterance on a fresh runner and return the final
 // transcript. Mirrors test_rnnt_streaming's drive loop (no diagnostics).
 std::string
@@ -319,7 +486,7 @@ main(int argc, char** argv) {
             stderr,
             "Usage: %s <model.gguf> <a.wav> [b.wav ...] "
             "[--gpu N] [--threads N] [--iters N] [--chunk-ms N] "
-            "[--right-context N] [--language CODE]\n",
+            "[--right-context N] [--language CODE] [--same-audio]\n",
             argv[0]);
         return 1;
     }
@@ -327,6 +494,9 @@ main(int argc, char** argv) {
     std::vector<std::string> wavs;
     std::string language;
     int gpu = 0, threads = 8, iters = 4, chunk_ms = 160, right_context = 1, deadline_s = 120;
+    // Drives every stream with the same audio, so identical input must yield
+    // identical output and any divergence is a batch-row/shape defect.
+    bool same_audio = false;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--gpu" && i + 1 < argc)
@@ -343,6 +513,8 @@ main(int argc, char** argv) {
             deadline_s = std::atoi(argv[++i]);  // watchdog; raise under compute-sanitizer
         else if (a == "--language" && i + 1 < argc)
             language = argv[++i];
+        else if (a == "--same-audio")
+            same_audio = true;
         else
             wavs.push_back(a);
     }
@@ -358,7 +530,7 @@ main(int argc, char** argv) {
     ggml_runtime::BackendManager bm(bm_params);
     BatchingConfig batching;
     batching.enabled = true;
-    batching.max_batch_size = 4;
+    batching.max_batch_size = 16;
     batching.max_queue_delay_us = 20000;
     auto model = AsrModel::load(bm, model_path, batching);
     auto* rnnt = dynamic_cast<RnntModel*>(model.get());
@@ -390,6 +562,11 @@ main(int argc, char** argv) {
     RecognizerConfig cfg;
     cfg.streaming.rnnt_right_context = right_context;
     rnnt->set_cache_right_ctx(cfg.streaming.rnnt_right_context);
+    // The targeted seam for the batched pre-encode conv: two chunk geometries
+    // sharing one cached graph. Runs before the tolerance-based encoder checks so
+    // its verdict is not masked by them.
+    if (!verify_geometry_reuse(*rnnt, right_context))
+        return 5;
     if (!verify_fresh_encoder_slots(*rnnt, right_context))
         return 5;
     if (!verify_encoder_batch(*rnnt, right_context))
@@ -435,8 +612,9 @@ main(int argc, char** argv) {
     auto worker = [&](int tid) {
         for (int k = 0; k < iters; k++) {
             // Mix audios across threads and iterations so different streams with
-            // different state run truly concurrently.
-            const size_t aidx = static_cast<size_t>(tid + k) % audios.size();
+            // different state run truly concurrently. With --same-audio every
+            // stream sees audio 0: identical input must give identical output.
+            const size_t aidx = same_audio ? 0 : static_cast<size_t>(tid + k) % audios.size();
             const std::string got =
                 run_stream(*rnnt, cfg, audios[aidx], sr, chunk_ms, prompt_index);
             completed.fetch_add(1);
@@ -465,6 +643,12 @@ main(int argc, char** argv) {
     }
     wd_cv.notify_all();
     watchdog.join();
+
+    if (same_audio && threads > 1) {
+        std::fprintf(
+            stderr, "[same-audio] %d streams over identical audio, reference \"%s\"\n", threads,
+            refs[0].c_str());
+    }
 
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     std::fprintf(

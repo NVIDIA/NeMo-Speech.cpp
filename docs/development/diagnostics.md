@@ -37,9 +37,12 @@ Upstream switches that are useful for bisecting a CUDA problem:
 
 - `NEMO_SPEECH_MODEL_DIR`, `NEMO_SPEECH_MODEL_INDEX`, `NEMO_SPEECH_HF_BASE_URL`: the CLI model store.
 - `NEMO_SPEECH_<CONFIG_KEY>`: overrides one configuration key.
+- `NEMO_SPEECH_SCHED_GRAPH_SIZE`: the hard ceiling on how large a single graph may be scheduled, in nodes. Default `65536`. Accepts a plain positive decimal integer only; `abc`, `0`, `-5`, `+5`, `12abc` and `" 5000"` are rejected with a warning and the default is used. Raise it when a model's graph lands above 95% of the ceiling and scheduling fails with `above 95% of the scheduler graph ceiling`; graphs above 80% log a warning. Read once per process.
+- `NEMO_SPEECH_MEMSTATS`: set to any value to print the scheduler footprint on `stderr` — the ceiling at Session init, then the graph size, tensor count and bookkeeping bytes each time the scheduler is sized.
 - `S2S_*`: VoiceChat tuning; see [VoiceChat configuration](../s2s/configuration.md).
 - `MAGPIETTS_LOGIT_DUMP` and `MAGPIETTS_FORCE_CODES`: file paths used for MagpieTTS parity testing.
 - `EDGE_SHIM_TRACE_SHAPES`: logs every call in the cuBLAS shim.
+- `NEMO_SPEECH_TRIM_WORKING_SET=1`: opt-in (default off) post-load working-set trim on Windows (`SetProcessWorkingSetSizeEx(GetCurrentProcess(), -1, -1, 0)` after `Session::setup()` releases GGUF file resources); no-op on non-Windows platforms.
 
 ## Backend coverage
 

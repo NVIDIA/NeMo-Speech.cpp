@@ -7,6 +7,7 @@
 // model is also compared against the buffered-fread path.
 // Usage: ./test_gguf_mmap_loader [model.gguf]
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -101,6 +102,120 @@ test_synthetic(const fs::path& dir) {
 }
 
 int
+test_release_file_resources(const fs::path& dir) {
+    const std::string path = (dir / "release.gguf").string();
+    if (!write_synthetic_gguf(path)) {
+        return fail("could not write synthetic GGUF for release test");
+    }
+
+    // (a) No TensorContainer holds mapping_handle() (simulating GPU-only upload):
+    // release_file_resources() must drop the unused mmap mapping.
+    {
+        ggml_runtime::GGUFLoader loader(path);
+        if (!loader.is_mmapped()) {
+            std::fprintf(stdout, "[SKIP] mmap unavailable on this platform/filesystem\n");
+            return kSkip;
+        }
+        loader.release_file_resources();
+        if (loader.is_mmapped() || loader.mapping_handle() != nullptr ||
+            loader.mapped_base() != nullptr) {
+            return fail(
+                "release_file_resources() kept m_mapping alive when no caller held "
+                "mapping_handle()");
+        }
+        // Buffered reads must still reopen on demand after release_file_resources().
+        const char* data_a = loader.get_tensor_file_data("a", kBytesA);
+        if (data_a == nullptr || static_cast<unsigned char>(data_a[0]) != 1) {
+            return fail("get_tensor_file_data() failed after release_file_resources()");
+        }
+    }
+
+    // (b) A caller/container holds mapping_handle() (simulating CPU zero-copy tensors):
+    // release_file_resources() must keep the underlying mapping alive and readable.
+    {
+        ggml_runtime::GGUFLoader loader(path);
+        if (!loader.is_mmapped()) {
+            std::fprintf(stdout, "[SKIP] mmap unavailable on this platform/filesystem\n");
+            return kSkip;
+        }
+        const void* mapped_a = loader.mapped_tensor_ptr("a", kBytesA);
+        std::shared_ptr<void> keepalive = loader.mapping_handle();
+        if (!keepalive) {
+            return fail("mapping_handle() returned null while mmapped");
+        }
+        loader.release_file_resources();
+        for (size_t i = 0; i < kBytesA; ++i) {
+            if (static_cast<const unsigned char*>(mapped_a)[i] !=
+                static_cast<unsigned char>(i * 7 + 1)) {
+                return fail("zero-copy mapped data corrupted after release_file_resources()");
+            }
+        }
+    }
+
+    return 0;
+}
+
+void
+set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+int
+test_trim_process_working_set() {
+    constexpr const char* kEnv = "NEMO_SPEECH_TRIM_WORKING_SET";
+    const char* orig = std::getenv(kEnv);
+    const bool had_orig = orig != nullptr;
+    const std::string saved = had_orig ? std::string(orig) : std::string();
+    struct EnvRestore {
+        const char* name;
+        bool had;
+        std::string val;
+        ~EnvRestore() { set_env_var(name, had ? val.c_str() : nullptr); }
+    } restore{kEnv, had_orig, saved};
+
+    // Default-off when unset.
+    set_env_var(kEnv, nullptr);
+    if (ggml_runtime::trim_process_working_set_enabled()) {
+        return fail("trim_process_working_set_enabled() must be false when unset");
+    }
+    if (ggml_runtime::trim_process_working_set()) {
+        return fail("trim_process_working_set() must return false when unset");
+    }
+
+    // Explicitly disabled ("0").
+    set_env_var(kEnv, "0");
+    if (ggml_runtime::trim_process_working_set_enabled()) {
+        return fail("trim_process_working_set_enabled() must be false when set to 0");
+    }
+    if (ggml_runtime::trim_process_working_set()) {
+        return fail("trim_process_working_set() must return false when set to 0");
+    }
+
+    // Opted in ("1"): enabled and returns cleanly (no-op returning false on non-Windows).
+    set_env_var(kEnv, "1");
+    if (!ggml_runtime::trim_process_working_set_enabled()) {
+        return fail("trim_process_working_set_enabled() must be true when set to 1");
+    }
+    const bool trimmed = ggml_runtime::trim_process_working_set();
+#ifndef _WIN32
+    if (trimmed) {
+        return fail("trim_process_working_set() must be a no-op returning false on non-Windows");
+    }
+#else
+    (void)trimmed;
+#endif
+    return 0;
+}
+
+int
 test_model(const std::string& model_path) {
     ggml_runtime::GGUFLoader loader(model_path);
 
@@ -173,12 +288,24 @@ int
 main(int argc, char** argv) {
     const fs::path dir = fs::temp_directory_path() / "nemo_speech_gguf_mmap_test";
     fs::create_directories(dir);
-    const int rc = test_synthetic(dir);
+    int rc = test_synthetic(dir);
+    if (rc == 0) {
+        std::fprintf(stdout, "[PASS] synthetic GGUF: bytes, range check, mapping lifetime\n");
+        rc = test_release_file_resources(dir);
+        if (rc == 0) {
+            std::fprintf(
+                stdout, "[PASS] release_file_resources: unshared drop & shared keepalive\n");
+            rc = test_trim_process_working_set();
+            if (rc == 0) {
+                std::fprintf(
+                    stdout, "[PASS] trim_process_working_set: gating & portable behavior\n");
+            }
+        }
+    }
     std::error_code ec;
     fs::remove_all(dir, ec);
     if (rc != 0)
         return rc;
-    std::fprintf(stdout, "[PASS] synthetic GGUF: bytes, range check, mapping lifetime\n");
     if (argc >= 2)
         return test_model(argv[1]);
     return 0;

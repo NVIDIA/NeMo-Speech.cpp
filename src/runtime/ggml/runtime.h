@@ -16,6 +16,7 @@
 #define NEMO_SPEECH_CUDA_FAST_PATHS 1
 #endif
 
+#include <array>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -172,8 +173,8 @@ class GGUFLoader {
     std::string m_path;
     gguf_context_ptr m_context;
     std::unique_ptr<llama_file> m_file;
-    // Out-of-line dtor sees the complete llama_mmap type; never released by
-    // release_file_resources() — see loader.cpp for why.
+    // Out-of-line dtor sees the complete llama_mmap type; released by
+    // release_file_resources() when unshared (no zero-copy container holds it).
     std::shared_ptr<llama_mmap> m_mapping;
     std::map<std::string, std::tuple<ggml_type, uint64_t>> m_tensor_infos;
     // Per-tensor on-disk dimensionality.
@@ -264,6 +265,14 @@ void keep_cuda_graphs_resident();
 // Repack skinny-Q8 encoder weights into a separate buffer instead of in place. The
 // in-place copy races with llama.cpp's multi-stream scheduler in the same process.
 void keep_skinny_q8_weights_separate();
+
+// Whether NEMO_SPEECH_TRIM_WORKING_SET=1 is set in the environment (default off).
+bool trim_process_working_set_enabled();
+// On Windows, asks the OS to trim clean/unused pages from the process working
+// set when NEMO_SPEECH_TRIM_WORKING_SET=1 is set (via kernel32
+// SetProcessWorkingSetSizeEx, requiring no extra psapi.lib link). Returns false
+// when disabled or on non-Windows platforms.
+bool trim_process_working_set();
 
 struct Params {
     bool use_gpu = false;
@@ -519,6 +528,13 @@ class Session {
    private:
     void init_schedule();
 
+    // Creates the scheduler sized for a graph of `graph_tensors` tensors, or replaces an
+    // existing one whose capacity is too small. Called from the graph-build path with the
+    // measured tensor count of the graph about to be run, so capacity tracks real graphs
+    // instead of a worst-case constant (issue #103). Never shrinks: the pools of a larger
+    // scheduler are already paid for.
+    void ensure_sched_capacity(size_t graph_tensors);
+
     WeightLoadHook weight_load_hook_;
 
     // Called under the compute mutex before graph allocation.
@@ -548,6 +564,9 @@ class Session {
     std::vector<ggml_backend_t> backends;
 
     ggml_backend_sched_ptr sched;
+    // Node capacity of `sched`. Zero until the first graph build creates it; see
+    // ensure_sched_capacity().
+    size_t sched_capacity_ = 0;
     std::vector<uint8_t> sched_meta;
 
     // Captured when a graph is built and reused by dump_schedule().
@@ -567,6 +586,21 @@ class Session {
         std::vector<NodeAssignment> schedule;
         // Cleared before allocation so views bind to the current SessionState.
         std::vector<ggml_tensor*> state_views;
+        // The backend scheduler rewrites a node's src[] pointers in the graph it
+        // is handed, and allocates the replacement tensors in per-split context
+        // storage that is torn down and rebuilt on the next split. A cached graph
+        // reused after a different input shape has been split would therefore keep
+        // pointing at recycled tensors of the wrong shape. Snapshot the pristine
+        // sources at build time and restore them before every run.
+        //
+        // Keyed by the node pointer, not by graph index: the scheduler also *inserts*
+        // nodes (cross-backend copies) into the graph it is given, so index i does not
+        // denote the same node after a run. The node pointers themselves are stable.
+        struct SrcSnapshot {
+            ggml_tensor* node = nullptr;
+            std::array<ggml_tensor*, GGML_MAX_SRC> src{};
+        };
+        std::vector<SrcSnapshot> src_snapshot;
         // Entries with stale scheduler-pool placements are rebuilt.
         uint64_t pool_generation = 0;
         // Single-backend graphs without state views can bypass the scheduler.
