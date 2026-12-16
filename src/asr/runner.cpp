@@ -1727,6 +1727,13 @@ MultiTalkerStreamRunner::poll_endpoint(StreamingUpdate& update) {
     return true;
 }
 
+int64_t
+MultiTalkerStreamRunner::mask_ready_mel_frames() const {
+    if (!masker_ || !vad_ || finalizing_)
+        return total_mel_frames_produced_;
+    return std::max<int64_t>(0, vad_->committed_frames() - masker_->max_scan());
+}
+
 void
 MultiTalkerStreamRunner::mask_pending_mel(int64_t up_to_frame) {
     if (!masker_)
@@ -1740,9 +1747,14 @@ MultiTalkerStreamRunner::mask_pending_mel(int64_t up_to_frame) {
     const int64_t start_g = std::max(mel_masked_until_, buf_start_frame);
     if (start_g < target) {
         const size_t frame_offset = static_cast<size_t>(start_g - buf_start_frame);
-        masker_->apply(
-            mel_buf_.data() + frame_offset * static_cast<size_t>(n_mels),
-            static_cast<int>(target - start_g), start_g);
+        float* ptr = mel_buf_.data() + frame_offset * static_cast<size_t>(n_mels);
+        const int count = static_cast<int>(target - start_g);
+        masker_->apply(ptr, count, start_g);
+        if (capture_masked_mel_) {
+            captured_masked_mel_.insert(
+                captured_masked_mel_.end(), ptr,
+                ptr + static_cast<size_t>(count) * static_cast<size_t>(n_mels));
+        }
     }
     mel_masked_until_ = target;
 }
@@ -1773,24 +1785,25 @@ MultiTalkerStreamRunner::step() {
             vad_->observe_audio(new_audio, n_new);
             audio_fed_to_vad_ = audio_end;
         }
-        // Defer masking of trailing real frames past vad_->committed_frames() until either
-        // more audio commits their Silero window, a full chunk consumes them, or finalize()
-        // flushes the final partial VAD window.
-        mask_pending_mel(finalizing_ ? total_mel_frames_produced_ : vad_->committed_frames());
+        // Mask only frames whose VadMasker::decide_masked() forward neighbourhood
+        // [g, g + max_scan()] is already committed in SileroVad (or all real frames
+        // once finalize() has flushed the final partial VAD window).
+        mask_pending_mel(mask_ready_mel_frames());
     }
 
     last_step_new_tokens_.clear();
     const int T_enc = enc_cfg_.cache_chunk_frames;
     while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >= next_chunk_mel_frames() &&
            diar_ready_for_frame(total_frames_emitted_ + T_enc)) {
-        if (masker_) {
+        if (masker_ && !finalizing_) {
             const int64_t buf_frames =
                 static_cast<int64_t>(mel_buf_.size() / static_cast<size_t>(n_mels));
             const int64_t buf_start_frame = total_mel_frames_produced_ - buf_frames;
             const int64_t chunk_end_frame =
                 buf_start_frame + static_cast<int64_t>(mel_offset_ / static_cast<size_t>(n_mels)) +
                 next_chunk_mel_frames();
-            mask_pending_mel(chunk_end_frame);
+            if (chunk_end_frame > mask_ready_mel_frames())
+                break;
         }
         process_one_chunk();
         if (!force_eou_pending_ && poll_endpoint(update))
@@ -1910,6 +1923,7 @@ MultiTalkerStreamRunner::reset() {
     first_chunk_ = true;
     broken_ = false;
     fail_head_finalize_once_slot_ = -1;
+    captured_masked_mel_.clear();
     last_step_new_tokens_.clear();
     detected_languages_.clear();
     if (vad_)

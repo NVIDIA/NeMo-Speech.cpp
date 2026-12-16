@@ -1229,6 +1229,216 @@ test_finalize_head_alloc_failure_retry(const std::string& model_path) {
     return 0;
 }
 
+bool
+write_energy_sensitive_silero_vad_gguf(const std::string& path) {
+    // Synthetic Silero VAD that outputs silence (p < 0.2) for zero audio and
+    // speech (p > 0.9) for non-zero audio, so onset/offset transitions occur
+    // mid-stream and exercise VadMasker::decide_masked() forward look-ahead.
+    const SileroVadConfig cfg;
+    const size_t mem_size = 16ull * 1024ull * 1024ull;
+    ggml_init_params params{mem_size, nullptr, false};
+    ggml_context* ctx = ggml_init(params);
+    if (!ctx)
+        return false;
+    gguf_context* gctx = gguf_init_empty();
+    if (!gctx) {
+        ggml_free(ctx);
+        return false;
+    }
+
+    gguf_set_val_str(gctx, "general.architecture", "vad");
+    gguf_set_val_u32(gctx, "vad.sample_rate", static_cast<uint32_t>(cfg.sample_rate));
+    gguf_set_val_u32(gctx, "vad.window_size", static_cast<uint32_t>(cfg.window_size));
+    gguf_set_val_u32(gctx, "vad.context_size", static_cast<uint32_t>(cfg.context_size));
+    gguf_set_val_u32(gctx, "vad.lstm.hidden_size", static_cast<uint32_t>(cfg.lstm_hidden));
+    gguf_set_val_u32(gctx, "vad.stft.filter_length", static_cast<uint32_t>(cfg.stft_filter_length));
+    gguf_set_val_u32(gctx, "vad.stft.n_basis", static_cast<uint32_t>(cfg.stft_n_basis));
+    gguf_set_val_u32(gctx, "vad.stft.n_freqs", static_cast<uint32_t>(cfg.n_freqs));
+    gguf_set_val_u32(gctx, "vad.n_encoder_layers", static_cast<uint32_t>(cfg.n_encoder_layers));
+
+    auto add_zero_f32 = [&](const std::string& name, const std::vector<int64_t>& ne) {
+        ggml_tensor* t = nullptr;
+        if (ne.size() == 1)
+            t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        else if (ne.size() == 2)
+            t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+        else if (ne.size() == 3)
+            t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(t, name.c_str());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        gguf_add_tensor(gctx, t);
+        return t;
+    };
+
+    // STFT basis: pass sample energy into real freq bin 0.
+    ggml_tensor* stft = add_zero_f32("stft.basis", {cfg.stft_filter_length, 1, cfg.stft_n_basis});
+    for (int k = 0; k < cfg.stft_filter_length; ++k) {
+        static_cast<float*>(stft->data)[k] = 1.0f;
+    }
+    // 4 Conv1D layers: propagate channel 0 through center kernel tap.
+    for (int i = 0; i < cfg.n_encoder_layers; ++i) {
+        ggml_tensor* w = add_zero_f32(
+            "encoder." + std::to_string(i) + ".conv.weight",
+            {cfg.enc_kernel, cfg.enc_in_channels[static_cast<size_t>(i)],
+             cfg.enc_out_channels[static_cast<size_t>(i)]});
+        static_cast<float*>(w->data)[1] = 1.0f;  // center tap, in_ch=0, out_ch=0
+        add_zero_f32(
+            "encoder." + std::to_string(i) + ".conv.bias",
+            {cfg.enc_out_channels[static_cast<size_t>(i)]});
+    }
+    const int H = cfg.lstm_hidden;
+    ggml_tensor* ih_w = add_zero_f32("lstm.ih.weight", {H, 4 * H});
+    ggml_tensor* ih_b = add_zero_f32("lstm.ih.bias", {4 * H});
+    add_zero_f32("lstm.hh.weight", {H, 4 * H});
+    add_zero_f32("lstm.hh.bias", {4 * H});
+    // PyTorch LSTM gate order: [i, f, g, o] of size H each.
+    // Input gate i = +10, forget gate f = -10 (memoryless), cell gate g driven by x[0], output o = +10.
+    static_cast<float*>(ih_b->data)[0 * H + 0] = 10.0f;
+    static_cast<float*>(ih_b->data)[1 * H + 0] = -10.0f;
+    static_cast<float*>(ih_b->data)[3 * H + 0] = 10.0f;
+    static_cast<float*>(ih_w->data)[(2 * H + 0) * H + 0] = 10.0f;
+
+    ggml_tensor* fc_w = add_zero_f32("final_conv.weight", {H, 1});
+    static_cast<float*>(fc_w->data)[0] = 10.0f;
+    ggml_tensor* fc_b = add_zero_f32("final_conv.bias", {1});
+    static_cast<float*>(fc_b->data)[0] = -2.0f;
+
+    const bool ok = gguf_write_to_file(gctx, path.c_str(), false);
+    gguf_free(gctx);
+    ggml_free(ctx);
+    return ok;
+}
+
+int
+test_vad_masking_push_size_invariance(const fs::path& dir, const std::string& model_path) {
+    // Regression test for r4940930276: masking frames before vad_->committed_frames()
+    // covers VadMasker::decide_masked()'s forward look-ahead makes both the masked
+    // mel features and the decoded words depend on audio push size.
+    const std::string vad_path = (dir / "energy_vad.gguf").string();
+    if (!write_energy_sensitive_silero_vad_gguf(vad_path))
+        return fail("failed to write energy_vad.gguf");
+
+    ggml_runtime::Params p;
+    p.use_gpu = false;
+    p.n_threads = 2;
+    p.pe_bin_path = const_cast<char*>("");
+    ggml_runtime::BackendManager bm(p);
+
+    auto loaded = AsrModel::load(bm, model_path);
+    auto* rnnt = dynamic_cast<RnntModel*>(loaded.get());
+    if (!rnnt)
+        return fail("expected RnntModel for VAD push-size invariance test");
+    auto shared_vad = std::make_shared<SileroVadModel>(bm, vad_path);
+
+    // 1.0 s audio: 0.30 s silence, 0.25 s speech, 0.15 s short silence, 0.30 s speech.
+    // With pad_onset_ms=200 and min_duration_off_ms=250, decide_masked() looks ahead
+    // across the silence->speech boundary and across the short interior silence gap.
+    std::vector<float> audio(16000, 0.0f);
+    for (size_t i = 4800; i < 8800; ++i) {
+        audio[i] = 0.5f * std::sin(2.0f * 3.14159265f * 100.0f * static_cast<float>(i) / 16000.0f) +
+                   0.5f;
+    }
+    for (size_t i = 11200; i < 16000; ++i) {
+        audio[i] = 0.5f * std::sin(2.0f * 3.14159265f * 100.0f * static_cast<float>(i) / 16000.0f) +
+                   0.5f;
+    }
+
+    RecognizerConfig cfg;
+    cfg.streaming.rnnt_right_context = 1;
+    cfg.vad.model_path = vad_path;
+    cfg.vad.masker.mask_enable = true;
+    cfg.vad.masker.onset = 0.5f;
+    cfg.vad.masker.offset = 0.35f;
+    cfg.vad.masker.pad_onset_ms = 200.0f;
+    cfg.vad.masker.pad_offset_ms = 100.0f;
+    cfg.vad.masker.min_duration_off_ms = 250.0f;
+    cfg.vad.masker.mask_value = -500.0f;
+
+    AsrRequestOptions opts;
+    opts.enable_word_time_offsets = true;
+
+    struct RunResult {
+        std::vector<float> masked_mel;
+        std::vector<WordTiming> words;
+        std::string transcript;
+    };
+
+    auto run_with_push = [&](size_t push_samples) -> RunResult {
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr, shared_vad);
+        runner.set_request_options(opts);
+        runner.set_capture_masked_mel(true);
+        for (size_t pos = 0; pos < audio.size(); pos += push_samples) {
+            const size_t n = std::min(push_samples, audio.size() - pos);
+            runner.feed_audio(audio.data() + pos, n);
+            (void)runner.step();
+        }
+        auto fin = runner.finalize();
+        return {runner.captured_masked_mel(), std::move(fin.words), std::move(fin.transcript_so_far)};
+    };
+
+    const RunResult res_160 = run_with_push(160);
+    const RunResult res_chunk = run_with_push(2560);
+    const RunResult res_whole = run_with_push(audio.size());
+
+    // Sanity check: some frames were masked (leading silence) and some were kept (speech).
+    size_t masked_count = 0;
+    for (float v : res_whole.masked_mel) {
+        if (v == cfg.vad.masker.mask_value)
+            ++masked_count;
+    }
+    if (masked_count == 0 || masked_count == res_whole.masked_mel.size()) {
+        std::fprintf(
+            stderr, "[FAIL] energy VAD did not separate silence/speech (masked=%zu / %zu)\n",
+            masked_count, res_whole.masked_mel.size());
+        return 1;
+    }
+
+    auto words_equal = [](const std::vector<WordTiming>& a, const std::vector<WordTiming>& b) {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].word != b[i].word || a[i].start_frame != b[i].start_frame ||
+                a[i].end_frame != b[i].end_frame || a[i].speaker_tag != b[i].speaker_tag)
+                return false;
+        }
+        return true;
+    };
+
+    if (res_160.masked_mel != res_whole.masked_mel ||
+        res_chunk.masked_mel != res_whole.masked_mel) {
+        size_t diff_160 = 0, diff_chunk = 0;
+        const size_t n = std::min({res_160.masked_mel.size(), res_chunk.masked_mel.size(),
+                                   res_whole.masked_mel.size()});
+        for (size_t i = 0; i < n; ++i) {
+            if (res_160.masked_mel[i] != res_whole.masked_mel[i])
+                ++diff_160;
+            if (res_chunk.masked_mel[i] != res_whole.masked_mel[i])
+                ++diff_chunk;
+        }
+        std::fprintf(
+            stderr,
+            "[FAIL] r4940930276: masked mel depends on push size "
+            "(diff_160=%zu, diff_chunk=%zu, sizes=%zu/%zu/%zu)\n",
+            diff_160, diff_chunk, res_160.masked_mel.size(), res_chunk.masked_mel.size(),
+            res_whole.masked_mel.size());
+        return 1;
+    }
+    if (!words_equal(res_160.words, res_whole.words) ||
+        !words_equal(res_chunk.words, res_whole.words) ||
+        res_160.transcript != res_whole.transcript ||
+        res_chunk.transcript != res_whole.transcript) {
+        std::fprintf(
+            stderr,
+            "[FAIL] r4940930276: decoded words depend on push size "
+            "(words=%zu/%zu/%zu)\n",
+            res_160.words.size(), res_chunk.words.size(), res_whole.words.size());
+        return 1;
+    }
+
+    std::fprintf(stdout, "[PASS] test_vad_masking_push_size_invariance\n");
+    return 0;
+}
+
 }  // namespace
 
 int
@@ -1259,6 +1469,8 @@ main() {
     if (test_vad_tail_masking_deferred(dir, valid_path) != 0)
         return 1;
     if (test_finalize_head_alloc_failure_retry(valid_path) != 0)
+        return 1;
+    if (test_vad_masking_push_size_invariance(dir, valid_path) != 0)
         return 1;
 
     std::fprintf(stdout, "[PASS] all multitalker tests passed\n");
