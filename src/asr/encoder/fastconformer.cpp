@@ -12,7 +12,7 @@ using namespace nemo_speech::asr;
 #include <cmath>
 #include <cstring>
 
-#include "kernels/cuda/custom_ops.h"
+#include "custom_ops.h"
 #include "runtime.h"
 
 // CUDA implements asymmetric left padding directly. Other builds retain the

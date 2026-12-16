@@ -13,8 +13,8 @@
 #include <utility>
 
 #include "../../runtime/ggml/runtime.h"
+#include "custom_ops.h"
 #include "graph.h"
-#include "kernels/cuda/custom_ops.h"
 #include "nvtx_utils.h"
 #if defined(MAGPIETTS_CUDA_SAMPLING)
 #include <cuda_runtime.h>

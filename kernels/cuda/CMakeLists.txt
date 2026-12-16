@@ -33,9 +33,10 @@ set_target_properties(nemo_speech_cuda_kernels PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON
 )
 
+# Only this directory, never the repository root: on a case-insensitive file system
+# (macOS, Windows) the root's VERSION file would be found as the C++ <version> header.
 target_include_directories(nemo_speech_cuda_kernels PUBLIC
     ${CMAKE_SOURCE_DIR}/kernels/cuda
-    ${CMAKE_SOURCE_DIR}
 )
 
 target_link_libraries(nemo_speech_cuda_kernels PUBLIC ggml)

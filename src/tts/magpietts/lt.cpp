@@ -12,8 +12,8 @@
 #include <string>
 #include <utility>
 
+#include "custom_ops.h"
 #include "graph.h"
-#include "kernels/cuda/custom_ops.h"
 #include "nvtx_utils.h"
 
 #if defined(MAGPIETTS_CUDA_SAMPLING)

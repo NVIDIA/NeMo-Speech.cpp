@@ -18,7 +18,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "kernels/cuda/custom_ops.h"
+#include "custom_ops.h"
 
 namespace ggml_runtime {
 

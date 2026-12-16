@@ -36,9 +36,9 @@
 #include <cstring>
 #include <vector>
 
+#include "custom_ops.h"
 #include "ggml-backend.h"
 #include "ggml.h"
-#include "kernels/cuda/custom_ops.h"
 
 namespace {
 

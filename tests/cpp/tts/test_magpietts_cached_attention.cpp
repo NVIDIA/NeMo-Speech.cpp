@@ -5,10 +5,10 @@
 #include <cstdio>
 #include <vector>
 
+#include "custom_ops.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 #include "ggml.h"
-#include "kernels/cuda/custom_ops.h"
 #include "runtime/ggml/runtime.h"
 #include "tts/magpietts/model.h"
 

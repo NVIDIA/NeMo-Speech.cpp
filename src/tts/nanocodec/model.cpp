@@ -19,11 +19,11 @@
 #if defined(GGML_USE_CUDA)
 #include "ggml-cuda.h"
 #endif
+#include "custom_ops.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "gguf.h"
-#include "kernels/cuda/custom_ops.h"
 #include "model_logging.h"
 #include "nvtx_utils.h"
 

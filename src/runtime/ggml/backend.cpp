@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 
-#include "kernels/cuda/custom_ops.h"
+#include "custom_ops.h"
 #include "model_logging.h"
 #include "runtime.h"
 

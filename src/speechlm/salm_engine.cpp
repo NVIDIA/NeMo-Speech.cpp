@@ -27,10 +27,10 @@
 #endif
 
 #include "audio_resampler.h"
+#include "custom_ops.h"
 #include "features/fe.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "kernels/cuda/custom_ops.h"
 #include "llama.h"
 #include "nvtx_utils.h"
 #include "pee/pee_model.h"
