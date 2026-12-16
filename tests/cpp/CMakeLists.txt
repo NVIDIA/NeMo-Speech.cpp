@@ -49,6 +49,18 @@ if(TARGET nemo_speech_http_server)
     endif()
 endif()
 
+# #72: an RFC 6455 frame header is not aligned to the transport, and Stream::read may return a short
+# count. A frame split inside its header, mask key or extended length must still be parsed, so this
+# drives a real ws::Server from a raw TCP client that splits at each offset. It needs no model, no
+# GPU and no nemo_speech library: only the vendored library under test.
+if(TARGET httplib::httplib)
+    add_executable(test_httplib_ws_frame_split
+        ${CMAKE_SOURCE_DIR}/tests/cpp/common/test_httplib_ws_frame_split.cpp)
+    target_link_libraries(test_httplib_ws_frame_split PRIVATE httplib::httplib)
+    add_test(NAME httplib_ws_frame_split COMMAND test_httplib_ws_frame_split)
+    set_tests_properties(httplib_ws_frame_split PROPERTIES TIMEOUT 120)
+endif()
+
 # Riva Recognize over a fake complete-audio backend (status mapping, SALM transcript policy).
 if(TARGET nemo_speech_grpc_asr)
     add_executable(test_grpc_asr_offline
@@ -154,6 +166,15 @@ if(TARGET nemo_speech_cli)
                         ${CMAKE_SOURCE_DIR}/tests/integration/http_conformance_test.py
                         ${http_conformance_args})
             set_tests_properties(http_openai_conformance PROPERTIES TIMEOUT 600)
+            # Realtime sessions share one worker pool with request/response traffic; a long-lived
+            # WebSocket must not be able to starve plain HTTP (issue #49). Standard library only.
+            add_test(
+                NAME realtime_pool
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cli/realtime_pool_test.py
+                        --binary $<TARGET_FILE:nemo_speech_cli>
+                        --asr-model $ENV{NEMO_SPEECH_TEST_ASR_MODEL}
+                        --audio $ENV{NEMO_SPEECH_TEST_AUDIO})
+            set_tests_properties(realtime_pool PROPERTIES TIMEOUT 900)
             if(nemo_speech_http_tts_conformance)
                 add_test(
                     NAME http_tts_preemption
@@ -162,6 +183,20 @@ if(TARGET nemo_speech_cli)
                             ${http_conformance_args} --tts-preempt)
                 set_tests_properties(http_tts_preemption PROPERTIES TIMEOUT 600)
             endif()
+        endif()
+        # #72: a frame header split by the transport used to end the session silently. Gated on the
+        # ASR model only, unlike the conformance tests above, because this sweep sends text events
+        # rather than audio and needs no audio fixture. It boots a real serve, so it is skipped when
+        # no model is configured. 648 sessions, hence a generous timeout.
+        if(NEMO_SPEECH_BUILD_HTTP AND NEMO_SPEECH_BUILD_ASR AND
+           DEFINED ENV{NEMO_SPEECH_TEST_ASR_MODEL})
+            add_test(
+                NAME realtime_ws_alignment
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_SOURCE_DIR}/tests/cli/realtime_ws_alignment_test.py
+                        --binary $<TARGET_FILE:nemo_speech_cli>
+                        --asr-model $ENV{NEMO_SPEECH_TEST_ASR_MODEL})
+            set_tests_properties(realtime_ws_alignment PROPERTIES TIMEOUT 1200)
         endif()
     endif()
 endif()
