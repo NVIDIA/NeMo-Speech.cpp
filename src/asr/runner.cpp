@@ -1321,6 +1321,7 @@ void
 MultiTalkerStreamRunner::force_eou() {
     if (endpointer_) {
         force_eou_pending_ = true;
+        force_eou_target_frames_ = -1;
         endpointer_->force();
     }
 }
@@ -1410,6 +1411,35 @@ MultiTalkerStreamRunner::next_chunk_mel_frames() const {
                               enc_cfg_.subsampling_factor * (1 + enc_cfg_.cache_right_ctx);
 }
 
+int
+MultiTalkerStreamRunner::count_buffered_complete_chunks() const {
+    const int n_mels = model_->fe_config().n_mels;
+    const int sub = enc_cfg_.subsampling_factor;
+    const int R = enc_cfg_.cache_right_ctx;
+    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
+    int buffered = static_cast<int>((mel_buf_.size() - mel_offset_) / static_cast<size_t>(n_mels));
+    int count = 0;
+    bool first = first_chunk_;
+    while (true) {
+        const int need = first ? enc_cfg_.cache_first_chunk_mel_frames()
+                               : pre_encode_cache_size_ + sub * (1 + R);
+        if (buffered < need)
+            break;
+        ++count;
+        if (first) {
+            first = false;
+            if (need < pre_encode_cache_size_) {
+                buffered += (pre_encode_cache_size_ - need);
+            } else {
+                buffered -= (need - pre_encode_cache_size_);
+            }
+        } else {
+            buffered -= shift_size_mel;
+        }
+    }
+    return count;
+}
+
 int64_t
 MultiTalkerStreamRunner::real_frame_limit() const {
     return real_encoder_frames(total_mel_frames_produced_, enc_cfg_.subsampling_factor);
@@ -1433,7 +1463,14 @@ MultiTalkerStreamRunner::asr_to_diar_frame_ceil(int64_t asr_frame) const {
 
 bool
 MultiTalkerStreamRunner::diar_ready_for_frame(int64_t end_frame) const {
-    if (use_external_diar_ || diar_ == nullptr || finalizing_)
+    if (finalizing_)
+        return true;
+    if (use_external_diar_) {
+        if (external_diar_committed_frames_ < 0)
+            return true;
+        return external_diar_committed_frames_ >= asr_to_diar_frame_ceil(end_frame);
+    }
+    if (diar_ == nullptr)
         return true;
     return diar_->n_frames() >= asr_to_diar_frame_ceil(end_frame);
 }
@@ -1711,6 +1748,7 @@ MultiTalkerStreamRunner::poll_endpoint(StreamingUpdate& update) {
     if (!endpointer_->poll(now_ms, last_speech_ms))
         return false;
     force_eou_pending_ = false;
+    force_eou_target_frames_ = -1;
     for (auto& slot : slots_) {
         if (slot.allocated && slot.head)
             slot.head->finalize();
@@ -1793,6 +1831,10 @@ MultiTalkerStreamRunner::step() {
 
     last_step_new_tokens_.clear();
     const int T_enc = enc_cfg_.cache_chunk_frames;
+    if (force_eou_pending_ && force_eou_target_frames_ < 0) {
+        force_eou_target_frames_ =
+            total_frames_emitted_ + static_cast<int64_t>(count_buffered_complete_chunks()) * T_enc;
+    }
     while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >= next_chunk_mel_frames() &&
            diar_ready_for_frame(total_frames_emitted_ + T_enc)) {
         if (masker_ && !finalizing_) {
@@ -1806,15 +1848,28 @@ MultiTalkerStreamRunner::step() {
                 break;
         }
         process_one_chunk();
-        if (!force_eou_pending_ && poll_endpoint(update))
+        if (force_eou_pending_) {
+            if (force_eou_target_frames_ >= 0 &&
+                total_frames_emitted_ >= force_eou_target_frames_ && poll_endpoint(update)) {
+                break;
+            }
+        } else if (poll_endpoint(update)) {
             break;
+        }
     }
     update.new_token_ids = last_step_new_tokens_;
     for (auto& slot : slots_) {
         if (slot.allocated && slot.head)
             update.late_punctuation += slot.head->take_late_punctuation();
     }
-    if (!update.is_final)
+    // Hold a pending forced endpoint until every complete chunk buffered at the
+    // force request has committed (e.g. while waiting for diarizer probabilities
+    // or VAD look-ahead). If no more audio arrives, finalize() drains those
+    // chunks at end-of-stream. Immediate finalization is preserved when nothing
+    // is blocked (total_frames_emitted_ >= force_eou_target_frames_).
+    const bool force_blocked = force_eou_pending_ && force_eou_target_frames_ >= 0 &&
+                               total_frames_emitted_ < force_eou_target_frames_;
+    if (!update.is_final && !force_blocked)
         poll_endpoint(update);
     if (!update.is_final)
         fill_merged_output(update, /*is_final=*/false);
@@ -1932,6 +1987,7 @@ MultiTalkerStreamRunner::reset() {
     if (endpointer_)
         endpointer_->reset();
     force_eou_pending_ = false;
+    force_eou_target_frames_ = -1;
     vad_scan_frame_ = 0;
     vad_speech_seen_frame_ = -1;
     if (diar_) {

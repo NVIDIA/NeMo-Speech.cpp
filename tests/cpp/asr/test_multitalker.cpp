@@ -1439,6 +1439,111 @@ test_vad_masking_push_size_invariance(const fs::path& dir, const std::string& mo
     return 0;
 }
 
+int
+test_force_eou_blocked_chunk_diarizer(const std::string& model_path) {
+    // Regression test for r4940930295: when a full ASR chunk is buffered but
+    // waiting for diarizer probabilities, force_eou() must NOT finalize early
+    // and leak that chunk into the next utterance.
+    ggml_runtime::Params p;
+    p.use_gpu = false;
+    p.n_threads = 2;
+    p.pe_bin_path = const_cast<char*>("");
+    ggml_runtime::BackendManager bm(p);
+
+    auto loaded = AsrModel::load(bm, model_path);
+    auto* rnnt = dynamic_cast<RnntModel*>(loaded.get());
+    if (!rnnt)
+        return fail("expected RnntModel for forced EOU blocked-chunk test");
+
+    RecognizerConfig cfg;
+    cfg.streaming.rnnt_right_context = 1;
+    AsrRequestOptions opts;
+    opts.enable_word_time_offsets = true;
+
+    // 0.40 s audio (6400 samples) -> 2 complete chunks at R=1 (T_enc=2, 160ms/chunk).
+    std::vector<float> audio(6400);
+    for (size_t i = 0; i < audio.size(); ++i) {
+        audio[i] = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    std::vector<float> probs(40 * 4, 0.0f);
+    for (int f = 0; f < 40; ++f) probs[static_cast<size_t>(f) * 4 + 0] = 0.95f;
+
+    // Baseline: both chunks unblocked before force_eou().
+    MultiTalkerStreamRunner base_runner(rnnt, cfg, nullptr);
+    base_runner.set_request_options(opts);
+    base_runner.set_external_diar_probs(probs, 4, /*frame_sec=*/0.08);
+    base_runner.feed_audio(audio.data(), audio.size());
+    base_runner.force_eou();
+    const auto base_final = base_runner.step();
+    if (!base_final.is_final || base_runner.chunks_processed() < 2)
+        return fail("unblocked force_eou() must immediately finalize all complete chunks");
+    if (base_final.words.empty())
+        return fail("expected words in unblocked forced final");
+
+    // Case 1: chunk 2 is blocked on diarizer probabilities when force_eou() is called.
+    {
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+        runner.set_request_options(opts);
+        runner.set_external_diar_probs(probs, 4, /*frame_sec=*/0.08);
+        runner.set_external_diar_committed_frames(2);  // only chunk 1 [0..2) ready
+        runner.feed_audio(audio.data(), audio.size());
+        auto u1 = runner.step();
+        if (u1.is_final || runner.chunks_processed() != 1)
+            return fail("expected exactly 1 chunk processed before diarizer advances");
+
+        runner.force_eou();
+        auto u_blocked = runner.step();
+        if (u_blocked.is_final) {
+            std::fprintf(
+                stderr,
+                "[FAIL] r4940930295: force_eou() finalized early while chunk 2 waited for "
+                "diarizer (chunks=%d, words=%zu vs baseline chunks=%d, words=%zu)\n",
+                runner.chunks_processed(), u_blocked.words.size(), base_runner.chunks_processed(),
+                base_final.words.size());
+            return 1;
+        }
+
+        // Now diarizer commits probabilities for chunk 2 (and beyond).
+        runner.set_external_diar_committed_frames(40);
+        auto u_forced = runner.step();
+        if (!u_forced.is_final)
+            return fail("held force_eou() must fire once blocked chunk probabilities commit");
+        if (runner.chunks_processed() != base_runner.chunks_processed() ||
+            u_forced.words.size() != base_final.words.size() ||
+            u_forced.transcript_so_far != base_final.transcript_so_far) {
+            std::fprintf(
+                stderr,
+                "[FAIL] r4940930295: forced final missing blocked chunk words "
+                "(got chunks=%d words=%zu, expected chunks=%d words=%zu)\n",
+                runner.chunks_processed(), u_forced.words.size(), base_runner.chunks_processed(),
+                base_final.words.size());
+            return 1;
+        }
+    }
+
+    // Case 2: blocked chunk + force_eou() + no more audio arrives -> finalize() drains it.
+    {
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+        runner.set_request_options(opts);
+        runner.set_external_diar_probs(probs, 4, /*frame_sec=*/0.08);
+        runner.set_external_diar_committed_frames(2);
+        runner.feed_audio(audio.data(), audio.size());
+        (void)runner.step();
+        runner.force_eou();
+        auto u_blocked = runner.step();
+        if (u_blocked.is_final)
+            return fail("case 2: force_eou() must hold while chunk 2 is blocked");
+        auto fin = runner.finalize();
+        if (!fin.is_final || runner.chunks_processed() < base_runner.chunks_processed() ||
+            fin.words.size() < base_final.words.size()) {
+            return fail("case 2: finalize() after held force_eou() must include blocked chunk");
+        }
+    }
+
+    std::fprintf(stdout, "[PASS] test_force_eou_blocked_chunk_diarizer\n");
+    return 0;
+}
+
 }  // namespace
 
 int
@@ -1471,6 +1576,8 @@ main() {
     if (test_finalize_head_alloc_failure_retry(valid_path) != 0)
         return 1;
     if (test_vad_masking_push_size_invariance(dir, valid_path) != 0)
+        return 1;
+    if (test_force_eou_blocked_chunk_diarizer(valid_path) != 0)
         return 1;
 
     std::fprintf(stdout, "[PASS] all multitalker tests passed\n");
