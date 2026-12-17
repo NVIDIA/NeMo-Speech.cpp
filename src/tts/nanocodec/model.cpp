@@ -218,12 +218,12 @@ gguf_i32_array(const gguf_context* ctx, const char* key, const std::vector<int32
     return def;
 }
 
+// Throws std::runtime_error, which NanoCodecModel::load reports as a failed load.
 static ggml_tensor*
 require_tensor(const nc_model& model, const std::string& name) {
     ggml_tensor* t = ggml_get_tensor(model.ctx, name.c_str());
     if (!t) {
-        fprintf(stderr, "missing tensor: %s\n", name.c_str());
-        std::exit(1);
+        throw std::runtime_error("missing tensor: " + name);
     }
     return t;
 }
@@ -1837,7 +1837,13 @@ NanoCodecModel::load(const std::string& path, bool force_cpu, bool verbose) {
         impl_ = std::make_unique<Impl>();
     }
     reset();
-    impl_->loaded = nc_model_load(path, impl_->model, force_cpu, verbose);
+    try {
+        impl_->loaded = nc_model_load(path, impl_->model, force_cpu, verbose);
+    }
+    catch (const std::exception& e) {  // a malformed GGUF fails the load, not the process
+        fprintf(stderr, "failed to load NanoCodec GGUF %s: %s\n", path.c_str(), e.what());
+        impl_->loaded = false;
+    }
     if (!impl_->loaded) {
         reset();
     }
