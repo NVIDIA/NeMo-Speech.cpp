@@ -218,8 +218,12 @@ class ConverterContractTest(unittest.TestCase):
             )
             for invalid, message in failures:
                 with self.subTest(message=message):
-                    (root / "model_config.yaml").write_text(yaml.safe_dump(invalid), encoding="utf-8")
-                    with self.assertRaisesRegex(ValueError, message), redirect_stdout(io.StringIO()):
+                    (root / "model_config.yaml").write_text(
+                        yaml.safe_dump(invalid), encoding="utf-8"
+                    )
+                    with self.assertRaisesRegex(ValueError, message), redirect_stdout(
+                        io.StringIO()
+                    ):
                         convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
 
     def test_asr_unmapped_tensor_raises(self) -> None:
