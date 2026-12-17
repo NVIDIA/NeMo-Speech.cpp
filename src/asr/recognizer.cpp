@@ -115,7 +115,7 @@ resolve_salm_encoder(RecognizerConfig& cfg) {
     const GgufHeader decoder(cfg.model.path);
     if (!decoder)
         return;
-    const std::string named = decoder.str("nemo_speech.speech_model");  // the encoder file
+    const std::string named = ggml_runtime::salm_encoder_file(decoder);
     if (cfg.salm.encoder_path.empty() && !named.empty()) {
         const auto path = std::filesystem::path(cfg.model.path).parent_path() / named;
         if (!std::filesystem::exists(path))

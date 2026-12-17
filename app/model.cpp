@@ -8,7 +8,7 @@
 #include "cli_util.h"
 #include "commands.h"
 #include "json.h"
-#include "model_store.h"
+#include "model_download.h"
 #include "model_utils.h"
 
 namespace {
@@ -17,7 +17,7 @@ using nemo_speech::json::Value;
 
 int
 run_pull(const std::string& repo) {
-    const auto artifacts = pull_indexed_model(repo);
+    const auto artifacts = nemo_speech::model_store::pull(repo, cli_model_options());
     if (cli_json()) {
         Value result(Value::Object{});
         result["repo"] = repo;
@@ -51,7 +51,9 @@ run_model(int argc, char** argv) {
     if (action == "list") {
         if (argc != 1)
             throw std::invalid_argument("model list does not accept arguments");
-        const std::string result = cli_json() ? indexed_models_json() : indexed_models_text();
+        const std::string result = cli_json()
+                                       ? nemo_speech::model_store::models_json(cli_model_index())
+                                       : nemo_speech::model_store::models_text(cli_model_index());
         std::fwrite(result.data(), 1, result.size(), stdout);
         return kCliExitSuccess;
     }

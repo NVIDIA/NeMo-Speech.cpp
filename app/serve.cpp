@@ -20,7 +20,7 @@
 #include "engine_registry.h"
 #include "http_server.h"
 #include "json.h"
-#include "model_store.h"
+#include "model_download.h"
 #include "model_utils.h"
 #include "parameter_parser.h"
 #if defined(NEMO_SPEECH_CLI_TTS)
@@ -404,7 +404,8 @@ run_server(int argc, char** argv) {
         // extension
         if (!asr_path.empty()) {
             const std::filesystem::path file(asr_path);
-            server_config.asr_model_names = indexed_model_names(asr_reference, "asr");
+            server_config.asr_model_names =
+                nemo_speech::model_store::model_names(asr_reference, "asr", cli_model_index());
             server_config.asr_model_names.insert(
                 server_config.asr_model_names.end(),
                 {asr_reference, file.filename().string(), file.stem().string()});

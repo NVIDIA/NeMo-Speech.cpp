@@ -23,26 +23,17 @@
 #include <thread>
 #include <vector>
 
-#include "cli_util.h"
 #include "json.h"
 
 #if defined(_WIN32)
-#include <io.h>
-#include <process.h>
 #include <windows.h>
-#elif defined(__APPLE__)
-#include <fcntl.h>
-#include <mach-o/dyld.h>
-#include <sys/file.h>
-#include <sys/wait.h>
-#include <unistd.h>
 #else
 #include <fcntl.h>
 #include <sys/file.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
+namespace nemo_speech::model_store {
 namespace {
 namespace fs = std::filesystem;
 using nemo_speech::json::Value;
@@ -212,60 +203,20 @@ sha256_file(const fs::path& path) {
     return digest.finish();
 }
 
-fs::path
-executable_path() {
-#if defined(_WIN32)
-    std::wstring buffer(32768, L'\0');
-    const DWORD size =
-        GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-    if (size == 0 || size == buffer.size())
-        return {};
-    buffer.resize(size);
-    return fs::path(buffer);
-#elif defined(__APPLE__)
-    uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    std::string buffer(size, '\0');
-    if (_NSGetExecutablePath(buffer.data(), &size) != 0)
-        return {};
-    buffer.resize(std::strlen(buffer.c_str()));
-    return fs::weakly_canonical(buffer);
-#else
-    std::array<char, 4096> buffer{};
-    const ssize_t size = readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
-    return size > 0 ? fs::path(std::string(buffer.data(), static_cast<size_t>(size))) : fs::path{};
-#endif
-}
-
-fs::path
-index_path() {
-#if defined(_WIN32)
-    if (const wchar_t* override_path = _wgetenv(L"NEMO_SPEECH_MODEL_INDEX")) {
-        if (*override_path)
-            return override_path;
-    }
-#else
-    if (const char* override_path = std::getenv("NEMO_SPEECH_MODEL_INDEX")) {
-        if (*override_path)
-            return override_path;
-    }
-#endif
-    const fs::path executable = executable_path();
-    if (!executable.empty()) {
-        const fs::path installed =
-            executable.parent_path().parent_path() / "share" / "nemo-speech" / "model-index.json";
-        if (fs::is_regular_file(installed))
-            return installed;
-    }
-    throw std::runtime_error(
-        "model index is missing; reinstall NeMo-Speech.cpp or set NEMO_SPEECH_MODEL_INDEX");
+std::string
+read_index_file(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    std::ostringstream output;
+    if (!input || !(output << input.rdbuf()))
+        throw std::runtime_error("cannot read the model index " + path_utf8(path));
+    return output.str();
 }
 
 uint64_t
 integer(const Value& object, const std::string& key) {
     const double value = object.at(key).number();
     if (value < 0 || value > static_cast<double>(UINT64_MAX) || value != std::floor(value))
-        throw std::runtime_error("invalid model index integer: " + key);
+        throw InvalidIndexError("invalid model index integer: " + key);
     return static_cast<uint64_t>(value);
 }
 
@@ -275,7 +226,7 @@ validate_component(const std::string& value, const std::string& field) {
         value.find_first_not_of(
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
             std::string::npos)
-        throw std::runtime_error("unsafe " + field + " in model index: " + value);
+        throw InvalidIndexError("unsafe " + field + " in model index: " + value);
 }
 
 void
@@ -283,7 +234,7 @@ validate_repo(const std::string& repo) {
     const size_t slash = repo.find('/');
     if (slash == std::string::npos || slash == 0 || slash + 1 == repo.size() ||
         repo.find('/', slash + 1) != std::string::npos)
-        throw std::runtime_error("invalid repository in model index: " + repo);
+        throw InvalidIndexError("invalid repository in model index: " + repo);
     validate_component(repo.substr(0, slash), "repository owner");
     validate_component(repo.substr(slash + 1), "repository name");
 }
@@ -292,7 +243,7 @@ void
 validate_revision(const std::string& revision, const std::string& description) {
     if (revision.size() != 40 ||
         revision.find_first_not_of("0123456789abcdef") != std::string::npos)
-        throw std::runtime_error("model index revision must be a full commit SHA: " + description);
+        throw InvalidIndexError("model index revision must be a full commit SHA: " + description);
 }
 
 bool
@@ -306,22 +257,29 @@ looks_like_repo(const std::string& reference) {
     }
 }
 
+// The first entry whose repository ID or alias is `name`; nullptr when none.
+const Model*
+lookup_model(const Index& index, const std::string& name) {
+    for (const auto& model : index.models) {
+        if (model.repo == name ||
+            std::find(model.aliases.begin(), model.aliases.end(), name) != model.aliases.end())
+            return &model;
+    }
+    return nullptr;
+}
+
 const Model&
 find_model(const Index& index, const std::string& repo) {
-    for (const auto& model : index.models) {
-        if (model.repo == repo ||
-            std::find(model.aliases.begin(), model.aliases.end(), repo) != model.aliases.end())
-            return model;
-    }
+    if (const Model* model = lookup_model(index, repo))
+        return *model;
     throw MissingModelError(
         "unknown model repository: " + repo + " (run 'nemo-speech model list')");
 }
 
 Index
-load_index() {
-    Value root = Value::parse(read_text_file(index_path()));
+parse_index(const Value& root) {
     if (integer(root, "schema_version") != 1)
-        throw std::runtime_error("unsupported model index schema");
+        throw InvalidIndexError("unsupported model index schema");
     Index index;
     for (const auto& item : root.at("defaults").object())
         index.defaults.emplace(item.first, item.second.string());
@@ -333,7 +291,7 @@ load_index() {
         model.license_url = model_value.at("license_url").string();
         validate_repo(model.repo);
         if (model.license.empty() || model.license_url.rfind("https://", 0) != 0)
-            throw std::runtime_error("invalid license metadata in model index: " + model.repo);
+            throw InvalidIndexError("invalid license metadata in model index: " + model.repo);
         if (const Value* aliases = model_value.find("aliases")) {
             for (const auto& alias : aliases->array()) {
                 validate_component(alias.string(), "model alias");
@@ -360,23 +318,19 @@ load_index() {
             artifact.range_end =
                 artifact_value.find("range_end") ? integer(artifact_value, "range_end") : 0;
             artifact.stop_before = artifact_value.string_or("stop_before");
-            // asr_encoder: a speech-LLM decoder's encoder file, downloaded next to it; draft: a
-            // speech-LLM draft model (asr.salm.dflash_path).
-            static const std::set<std::string> allowed_roles = {
-                "asr", "asr_encoder", "draft", "diarization", "tts", "codec", "tokenizer"};
-            if (allowed_roles.find(artifact.role) == allowed_roles.end())
-                throw std::runtime_error("unsupported artifact role in model index");
+            if (std::find(std::begin(kRoles), std::end(kRoles), artifact.role) == std::end(kRoles))
+                throw InvalidIndexError("unsupported artifact role in model index");
             if (!artifact.revision.empty())
                 validate_revision(artifact.revision, model.repo + "/" + artifact.role);
             if (!artifact_roles.insert(artifact.role).second)
-                throw std::runtime_error(
+                throw InvalidIndexError(
                     "duplicate artifact role in model index: " + model.repo + "/" + artifact.role);
             validate_component(artifact.filename, "artifact filename");
             if (!artifact.directory.empty())
                 validate_component(artifact.directory, "artifact directory");
             if (artifact.sha256.size() != 64 ||
                 artifact.sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
-                throw std::runtime_error("invalid SHA-256 in model index");
+                throw InvalidIndexError("invalid SHA-256 in model index");
             if (const Value* members = artifact_value.find("members")) {
                 for (const auto& member_value : members->array()) {
                     ArchiveMember member;
@@ -386,7 +340,7 @@ load_index() {
                     validate_component(member.name, "archive member");
                     if (member.sha256.size() != 64 ||
                         member.sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
-                        throw std::runtime_error("invalid archive member SHA-256 in model index");
+                        throw InvalidIndexError("invalid archive member SHA-256 in model index");
                     artifact.members.push_back(std::move(member));
                 }
             }
@@ -403,22 +357,22 @@ load_index() {
             }
             if (artifact.type != "file" && artifact.type != "tar-prefix" &&
                 artifact.type != "tar-ranges")
-                throw std::runtime_error("unsupported artifact type in model index");
+                throw InvalidIndexError("unsupported artifact type in model index");
             if (artifact.size == 0)
-                throw std::runtime_error("model index artifact size must be positive");
+                throw InvalidIndexError("model index artifact size must be positive");
             if (artifact.type == "file" &&
                 (!artifact.directory.empty() || !artifact.stop_before.empty() ||
                  !artifact.members.empty() || !artifact.ranges.empty()))
-                throw std::runtime_error("regular model artifact contains archive-only fields");
+                throw InvalidIndexError("regular model artifact contains archive-only fields");
             if (artifact.type == "tar-prefix" &&
                 (artifact.directory.empty() || artifact.stop_before.empty() ||
                  artifact.members.empty() || !artifact.ranges.empty() ||
                  artifact.range_end != artifact.size - 1))
-                throw std::runtime_error("invalid tokenizer archive metadata in model index");
+                throw InvalidIndexError("invalid tokenizer archive metadata in model index");
             if (artifact.type == "tar-ranges") {
                 if (artifact.directory.empty() || !artifact.stop_before.empty() ||
                     artifact.members.empty() || artifact.ranges.empty() || artifact.range_end != 0)
-                    throw std::runtime_error(
+                    throw InvalidIndexError(
                         "invalid ranged tokenizer archive metadata in model index");
                 uint64_t total_size = 0;
                 uint64_t previous_end = 0;
@@ -427,22 +381,22 @@ load_index() {
                     if (range.end < range.start || range.end == UINT64_MAX ||
                         range.start % 512 != 0 || (range.end + 1) % 512 != 0 ||
                         (i > 0 && range.start <= previous_end))
-                        throw std::runtime_error("invalid tokenizer archive range in model index");
+                        throw InvalidIndexError("invalid tokenizer archive range in model index");
                     const uint64_t range_size = range.end - range.start + 1;
                     if (range_size > UINT64_MAX - total_size)
-                        throw std::runtime_error(
+                        throw InvalidIndexError(
                             "tokenizer archive range size overflows in model index");
                     total_size += range_size;
                     previous_end = range.end;
                 }
                 if (total_size != artifact.size)
-                    throw std::runtime_error(
+                    throw InvalidIndexError(
                         "tokenizer archive ranges do not match artifact size in model index");
             }
             model.artifacts.push_back(std::move(artifact));
         }
         if (model.artifacts.empty())
-            throw std::runtime_error("model has no artifacts in model index: " + model.repo);
+            throw InvalidIndexError("model has no artifacts in model index: " + model.repo);
         index.models.push_back(std::move(model));
     }
     // Entries may share a repository (the decoders of one GGUF repository): its ID selects the
@@ -452,28 +406,45 @@ load_index() {
     for (const auto& model : index.models) {
         if (repos.insert(model.repo).second ? !identifiers.insert(model.repo).second
                                             : model.aliases.empty())
-            throw std::runtime_error("duplicate repository in model index: " + model.repo);
+            throw InvalidIndexError("duplicate repository in model index: " + model.repo);
         for (const auto& alias : model.aliases)
             if (!identifiers.insert(alias).second)
-                throw std::runtime_error("duplicate alias in model index: " + alias);
+                throw InvalidIndexError("duplicate alias in model index: " + alias);
     }
     for (const auto& item : index.defaults) {
         if (identifiers.find(item.second) == identifiers.end())
-            throw std::runtime_error(
+            throw InvalidIndexError(
                 "model index default references an unknown model: " + item.second);
         const Model* model = &find_model(index, item.second);
         const bool provides_role = std::any_of(
             model->artifacts.begin(), model->artifacts.end(),
             [&](const Artifact& artifact) { return artifact.role == item.first; });
         if (!provides_role)
-            throw std::runtime_error("model index default does not provide role: " + item.first);
+            throw InvalidIndexError("model index default does not provide role: " + item.first);
     }
     for (const auto& model : index.models)
         for (const auto& companion : model.companions)
             if (identifiers.find(companion) == identifiers.end())
-                throw std::runtime_error(
+                throw InvalidIndexError(
                     "model index companion references an unknown model: " + companion);
     return index;
+}
+
+Index
+load_index(const fs::path& path) {
+    if (path.empty())
+        throw std::runtime_error(
+            "model index is missing; reinstall NeMo-Speech.cpp or set NEMO_SPEECH_MODEL_INDEX");
+    const std::string text = read_index_file(path);
+    try {
+        return parse_index(Value::parse(text));
+    }
+    catch (const InvalidIndexError&) {
+        throw;
+    }
+    catch (const std::exception& error) {
+        throw InvalidIndexError("invalid model index " + path_utf8(path) + ": " + error.what());
+    }
 }
 
 const Artifact&
@@ -482,9 +453,12 @@ find_artifact(const Model& model, const std::string& role, bool directory) {
         if (artifact.role == role && (artifact.type != "file") == directory)
             return artifact;
     }
+    std::string provided;
+    for (const auto& artifact : model.artifacts)
+        provided += (provided.empty() ? "" : ", ") + artifact.role;
     throw MissingModelError(
         model.repo + " does not provide the indexed " + role +
-        (directory ? " directory" : " model"));
+        (directory ? " directory" : " model") + " (it provides: " + provided + ")");
 }
 
 std::vector<std::string>
@@ -524,35 +498,6 @@ defaults_for(const Index& index, const Model& model) {
         if (&find_model(index, item.second) == &model)
             result.push_back(item.first);
     return result;
-}
-
-fs::path
-cache_root() {
-#if defined(_WIN32)
-    if (const wchar_t* override_path = _wgetenv(L"NEMO_SPEECH_MODEL_DIR")) {
-        if (*override_path)
-            return fs::path(override_path);
-    }
-#else
-    if (const char* override_path = std::getenv("NEMO_SPEECH_MODEL_DIR")) {
-        if (*override_path)
-            return override_path;
-    }
-#endif
-#if defined(_WIN32)
-    if (const wchar_t* local = _wgetenv(L"LOCALAPPDATA"))
-        return fs::path(local) / "NeMoSpeech" / "models";
-#elif defined(__APPLE__)
-    if (const char* home = std::getenv("HOME"))
-        return fs::path(home) / "Library" / "Caches" / "NeMoSpeech" / "models";
-#else
-    if (const char* cache = std::getenv("XDG_CACHE_HOME"))
-        return fs::path(cache) / "nemo-speech" / "models";
-    if (const char* home = std::getenv("HOME"))
-        return fs::path(home) / ".cache" / "nemo-speech" / "models";
-#endif
-    throw std::runtime_error(
-        "cannot determine the model cache directory; set NEMO_SPEECH_MODEL_DIR");
 }
 
 fs::path
@@ -611,246 +556,8 @@ class ArtifactLock {
 };
 
 std::string
-base_url() {
-    std::string result = "https://huggingface.co";
-    if (const char* override_url = std::getenv("NEMO_SPEECH_HF_BASE_URL"))
-        if (*override_url)
-            result = override_url;
-    while (!result.empty() && result.back() == '/') result.pop_back();
-    const bool https = result.rfind("https://", 0) == 0;
-    auto loopback_authority = [](const std::string& url) {
-        if (url.rfind("http://", 0) != 0)
-            return false;
-        const size_t end = url.find_first_of("/?#", 7);
-        const std::string authority = url.substr(7, end == std::string::npos ? end : end - 7);
-        auto matches = [&](const std::string& host) {
-            if (authority == host)
-                return true;
-            if (authority.rfind(host + ":", 0) != 0)
-                return false;
-            const std::string port = authority.substr(host.size() + 1);
-            if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos)
-                return false;
-            try {
-                const unsigned long value = std::stoul(port);
-                return value > 0 && value <= 65535;
-            }
-            catch (const std::exception&) {
-                return false;
-            }
-        };
-        return matches("127.0.0.1") || matches("localhost") || matches("[::1]");
-    };
-    const bool loopback = loopback_authority(result);
-    if (!https && !loopback)
-        throw std::runtime_error(
-            "NEMO_SPEECH_HF_BASE_URL must use HTTPS (HTTP is allowed only for loopback tests)");
-    return result;
-}
-
-std::string
 artifact_revision(const Model& model, const Artifact& artifact) {
     return artifact.revision.empty() ? model.revision : artifact.revision;
-}
-
-std::string
-download_url(const Model& model, const Artifact& artifact) {
-    return base_url() + "/" + model.repo + "/resolve/" + artifact_revision(model, artifact) + "/" +
-           artifact.filename + "?download=true";
-}
-
-int
-run_curl(const std::vector<std::string>& arguments) {
-    const fs::path executable = model_downloader_executable();
-    if (executable.empty())
-        return 127;
-#if defined(_WIN32)
-    auto widen_utf8 = [](const std::string& value) {
-        if (value.empty())
-            return std::wstring();
-        const int size = MultiByteToWideChar(
-            CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr,
-            0);
-        if (size <= 0)
-            throw std::runtime_error("could not encode a curl argument for Windows");
-        std::wstring result(static_cast<size_t>(size), L'\0');
-        if (MultiByteToWideChar(
-                CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-                result.data(), size) != size)
-            throw std::runtime_error("could not encode a curl argument for Windows");
-        return result;
-    };
-    std::vector<std::wstring> wide;
-    wide.reserve(arguments.size() + 1);
-    wide.emplace_back(executable.wstring());
-    for (const auto& argument : arguments) wide.emplace_back(widen_utf8(argument));
-    std::vector<const wchar_t*> argv;
-    argv.reserve(wide.size() + 1);
-    for (const auto& argument : wide) argv.push_back(argument.c_str());
-    argv.push_back(nullptr);
-    const intptr_t status = _wspawnv(_P_WAIT, executable.c_str(), argv.data());
-    return status < 0 ? 127 : static_cast<int>(status);
-#else
-    const std::string executable_string = executable.string();
-    std::vector<char*> argv;
-    argv.reserve(arguments.size() + 2);
-    argv.push_back(const_cast<char*>(executable_string.c_str()));
-    for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
-    argv.push_back(nullptr);
-    const pid_t child = fork();
-    if (child < 0)
-        throw std::runtime_error("could not start curl");
-    if (child == 0) {
-        execv(executable_string.c_str(), argv.data());
-        _exit(127);
-    }
-    int status = 0;
-    if (waitpid(child, &status, 0) != child)
-        throw std::runtime_error("could not wait for curl");
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
-#endif
-}
-
-std::string
-curl_missing_message() {
-    std::string message =
-        "automatic model download requires the curl executable, but it was not found on PATH. "
-        "Local model paths and models already in NEMO_SPEECH_MODEL_DIR still work. ";
-#if defined(_WIN32)
-    message +=
-        "Windows 10 and 11 include curl.exe; ensure %SystemRoot%\\System32 is on PATH or repair "
-        "the Windows curl installation.";
-#elif defined(__APPLE__)
-    message += "macOS includes /usr/bin/curl; ensure /usr/bin is on PATH.";
-#else
-    message +=
-        "Install it with your package manager (for example, 'sudo apt install curl', "
-        "'sudo dnf install curl', or 'sudo pacman -S curl').";
-#endif
-    return message;
-}
-
-bool
-stderr_is_terminal() {
-#if defined(_WIN32)
-    return _isatty(_fileno(stderr)) != 0;
-#else
-    return isatty(STDERR_FILENO) != 0;
-#endif
-}
-
-void
-download(const Model& model, const Artifact& artifact, const fs::path& output) {
-    const bool loopback = base_url().rfind("http://", 0) == 0;
-    const std::string protocols = loopback ? "=http,https" : "=https";
-    fs::path curl_errors = output;
-    curl_errors += ".curl-errors";
-    auto invoke = [&](bool resume, const fs::path& destination, const std::string& range) {
-        std::error_code remove_error;
-        fs::remove(curl_errors, remove_error);
-        std::vector<std::string> arguments = {
-            "--fail",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--proto",
-            protocols,
-            "--proto-redir",
-            protocols,
-            "--retry",
-            "3",
-            "--retry-delay",
-            "1",
-            "--connect-timeout",
-            "20",
-            "--speed-limit",
-            "1024",
-            "--speed-time",
-            "30",
-            "--output",
-            destination.u8string()};
-        if (!range.empty()) {
-            arguments.push_back("--range");
-            arguments.push_back(range);
-        } else if (resume && fs::exists(destination)) {
-            arguments.push_back("--continue-at");
-            arguments.push_back("-");
-        }
-        if (cli_quiet() || cli_json() || !stderr_is_terminal()) {
-            arguments.push_back("--silent");
-            arguments.push_back("--show-error");
-            arguments.push_back("--stderr");
-            arguments.push_back(curl_errors.u8string());
-        } else {
-            arguments.push_back("--progress-bar");
-        }
-        arguments.push_back(download_url(model, artifact));
-        return run_curl(arguments);
-    };
-    int status = 0;
-    if (artifact.type == "tar-ranges") {
-        std::ofstream combined(output, std::ios::binary | std::ios::trunc);
-        if (!combined)
-            throw std::runtime_error("cannot create ranged artifact " + path_utf8(output));
-        for (size_t i = 0; i < artifact.ranges.size(); ++i) {
-            const auto& range = artifact.ranges[i];
-            fs::path segment = output;
-            segment += ".range-" + std::to_string(i);
-            std::error_code error;
-            fs::remove(segment, error);
-            status = invoke(
-                false, segment, std::to_string(range.start) + "-" + std::to_string(range.end));
-            if (status != 0) {
-                fs::remove(segment, error);
-                break;
-            }
-            const uint64_t expected_size = range.end - range.start + 1;
-            const uintmax_t actual_size = fs::file_size(segment, error);
-            if (error || actual_size != expected_size) {
-                fs::remove(segment, error);
-                throw std::runtime_error("downloaded tokenizer archive range has the wrong size");
-            }
-            bool assembled = false;
-            {
-                std::ifstream input(segment, std::ios::binary);
-                assembled = input && (combined << input.rdbuf());
-            }
-            // Close the segment before removing it; Windows cannot delete open files.
-            fs::remove(segment, error);
-            if (!assembled)
-                throw std::runtime_error("cannot assemble ranged tokenizer artifact");
-        }
-        combined.close();
-        if (!combined)
-            throw std::runtime_error("cannot assemble ranged tokenizer artifact");
-    } else {
-        const std::string range = artifact.type == "tar-prefix"
-                                      ? "0-" + std::to_string(artifact.range_end)
-                                      : std::string{};
-        status = invoke(true, output, range);
-    }
-    if (status == 33 && artifact.type == "file") {
-        std::error_code error;
-        fs::remove(output, error);
-        status = invoke(false, output, {});
-    }
-    if (status == 127)
-        throw std::runtime_error(curl_missing_message());
-    if (status != 0) {
-        std::string detail;
-        if (fs::is_regular_file(curl_errors)) {
-            detail = read_text_file(curl_errors);
-            while (!detail.empty() && (detail.back() == '\n' || detail.back() == '\r'))
-                detail.pop_back();
-        }
-        std::error_code error;
-        fs::remove(curl_errors, error);
-        throw std::runtime_error(
-            "curl failed while downloading " + model.repo + " (exit code " +
-            std::to_string(status) + ")" + (detail.empty() ? "" : ": " + detail));
-    }
-    std::error_code error;
-    fs::remove(curl_errors, error);
 }
 
 struct FileState {
@@ -1180,33 +887,48 @@ extract_tar_artifact(
     }
 }
 
-PulledModelArtifact
-materialize(const Model& model, const Artifact& artifact) {
+
+bool
+installed(const fs::path& destination, const Artifact& artifact) {
+    if (artifact.type == "file")
+        return valid_file(destination, artifact, true);
+    std::error_code error;
+    if (!fs::is_directory(destination, error) || error)
+        return false;
+    return std::all_of(
+        artifact.members.begin(), artifact.members.end(), [&](const ArchiveMember& member) {
+            return valid_member(destination / member.name, member);
+        });
+}
+
+InstalledArtifact
+materialize(const Model& model, const Artifact& artifact, const Options& options) {
     const fs::path directory = model_directory(model);
     const std::string revision = artifact_revision(model, artifact);
-    fs::create_directories(directory);
     const fs::path destination =
         artifact.type == "file" ? directory / artifact.filename : directory / artifact.directory;
+    auto cached = [&] {
+        if (options.verbose)
+            std::fprintf(stderr, "[model] cached: %s\n", path_utf8(destination).c_str());
+        return InstalledArtifact{model.repo, artifact.role, revision, destination, true};
+    };
+    // Checked once without the lock: a cache hit needs no write access (a read-only cache) and
+    // does not wait for another process's download.
+    if (installed(destination, artifact))
+        return cached();
+    if (!options.fetch)
+        throw MissingModelError(
+            model.repo + " (" + artifact.role + ") has no verified copy in the model cache " +
+            path_utf8(directory) + ", and downloads are off; pull it while online ('nemo-speech " +
+            "pull " + model.repo + "')");
+    fs::create_directories(directory);
     fs::path lock_path = destination;
     lock_path += ".lock";
     ArtifactLock lock(lock_path);
-    if (artifact.type == "file" && valid_file(destination, artifact, true)) {
-        if (cli_verbose())
-            std::fprintf(stderr, "[model] cached: %s\n", path_utf8(destination).c_str());
-        return {model.repo, artifact.role, destination, true};
-    }
-    if (artifact.type != "file") {
-        bool valid = fs::is_directory(destination);
-        for (const auto& member : artifact.members)
-            valid = valid && valid_member(destination / member.name, member);
-        if (valid) {
-            if (cli_verbose())
-                std::fprintf(stderr, "[model] cached: %s\n", path_utf8(destination).c_str());
-            return {model.repo, artifact.role, destination, true};
-        }
-    }
+    if (installed(destination, artifact))  // another process installed it meanwhile
+        return cached();
 
-    if (!cli_quiet() && !cli_json()) {
+    if (options.notices) {
         std::fprintf(
             stderr,
             "[model] downloading %s@%.12s (%s, %.1f MiB)\n"
@@ -1232,9 +954,14 @@ materialize(const Model& model, const Artifact& artifact) {
                 discard_partial_download(partial);
         }
         write_partial_revision(partial, revision);
-        download(model, artifact, partial);
+        FetchRequest request{model.repo, revision, artifact.filename, {}, artifact.size, partial};
+        if (artifact.type == "tar-prefix")
+            request.ranges.push_back({0, artifact.range_end});
+        for (const auto& range : artifact.ranges)
+            request.ranges.push_back({range.start, range.end});
+        options.fetch(request);
     }
-    if (!cli_quiet() && !cli_json())
+    if (options.notices)
         std::fprintf(stderr, "[model] verifying size and SHA-256...\n");
     if (!valid_file(partial, artifact)) {
         std::string actual_size = "unavailable";
@@ -1255,9 +982,9 @@ materialize(const Model& model, const Artifact& artifact) {
         fs::remove(partial_revision_path(partial), error);
         throw std::runtime_error(
             "downloaded artifact failed size or SHA-256 verification: " + model.repo + "/" +
-            artifact.filename + " (revision " + artifact_revision(model, artifact) +
-            ", expected size " + std::to_string(artifact.size) + ", actual size " + actual_size +
-            ", expected SHA-256 " + artifact.sha256 + ", actual SHA-256 " + actual_sha256 + ")");
+            artifact.filename + " (revision " + revision + ", expected size " +
+            std::to_string(artifact.size) + ", actual size " + actual_size + ", expected SHA-256 " +
+            artifact.sha256 + ", actual SHA-256 " + actual_sha256 + ")");
     }
 
     std::error_code error;
@@ -1274,7 +1001,13 @@ materialize(const Model& model, const Artifact& artifact) {
     } else {
         const fs::path extracting = directory / (artifact.directory + ".extracting");
         fs::remove_all(extracting, error);
-        extract_tar_artifact(partial, extracting, artifact);
+        try {
+            extract_tar_artifact(partial, extracting, artifact);
+        }
+        catch (...) {
+            fs::remove_all(extracting, error);
+            throw;
+        }
         fs::remove_all(destination, error);
         error.clear();
         fs::rename(extracting, destination, error);
@@ -1285,15 +1018,64 @@ materialize(const Model& model, const Artifact& artifact) {
         fs::remove(partial, error);
         fs::remove(partial_revision_path(partial), error);
     }
-    if (!cli_quiet() && !cli_json())
+    if (options.notices)
         std::fprintf(stderr, "[model] ready: %s\n", path_utf8(destination).c_str());
-    return {model.repo, artifact.role, destination, false};
+    return {model.repo, artifact.role, revision, destination, false};
+}
+
+}  // namespace
+
+fs::path
+index_path(const fs::path& prefix) {
+#if defined(_WIN32)
+    if (const wchar_t* override_path = _wgetenv(L"NEMO_SPEECH_MODEL_INDEX")) {
+        if (*override_path)
+            return override_path;
+    }
+#else
+    if (const char* override_path = std::getenv("NEMO_SPEECH_MODEL_INDEX")) {
+        if (*override_path)
+            return override_path;
+    }
+#endif
+    const fs::path installed = prefix / "share" / "nemo-speech" / "model-index.json";
+    std::error_code error;
+    return !prefix.empty() && fs::is_regular_file(installed, error) ? installed : fs::path{};
 }
 
 fs::path
+cache_root() {
+#if defined(_WIN32)
+    if (const wchar_t* override_path = _wgetenv(L"NEMO_SPEECH_MODEL_DIR")) {
+        if (*override_path)
+            return fs::path(override_path);
+    }
+#else
+    if (const char* override_path = std::getenv("NEMO_SPEECH_MODEL_DIR")) {
+        if (*override_path)
+            return override_path;
+    }
+#endif
+#if defined(_WIN32)
+    if (const wchar_t* local = _wgetenv(L"LOCALAPPDATA"))
+        return fs::path(local) / "NeMoSpeech" / "models";
+#elif defined(__APPLE__)
+    if (const char* home = std::getenv("HOME"))
+        return fs::path(home) / "Library" / "Caches" / "NeMoSpeech" / "models";
+#else
+    if (const char* cache = std::getenv("XDG_CACHE_HOME"))
+        return fs::path(cache) / "nemo-speech" / "models";
+    if (const char* home = std::getenv("HOME"))
+        return fs::path(home) / ".cache" / "nemo-speech" / "models";
+#endif
+    throw std::runtime_error(
+        "cannot determine the model cache directory; set NEMO_SPEECH_MODEL_DIR");
+}
+
+std::optional<fs::path>
 resolve(
-    const std::string& reference, const std::string& role, const std::string& description,
-    bool directory, bool with_encoder) {
+    const std::string& reference, const std::string& role, bool directory, bool with_encoder,
+    const std::string& description, const Options& options) {
     std::error_code error;
     if (!reference.empty()) {
         const fs::path local(reference);
@@ -1302,62 +1084,46 @@ resolve(
         if (exists && !error)
             return fs::absolute(local);
     }
-    const Index index = load_index();
-    std::string repo = reference;
-    if (repo.empty()) {
+    const Index index = load_index(options.index);
+    std::string name = reference;
+    if (name.empty()) {
         const auto found = index.defaults.find(role);
         if (found == index.defaults.end())
             throw MissingModelError(description + " path is required");
-        repo = found->second;
+        name = found->second;
     }
-    const Model* model = nullptr;
-    for (const auto& candidate : index.models)
-        if (!model && (candidate.repo == repo ||
-                       std::find(candidate.aliases.begin(), candidate.aliases.end(), repo) !=
-                           candidate.aliases.end()))
-            model = &candidate;
-    if (!model) {
-        if (reference.empty() || looks_like_repo(reference))
-            throw MissingModelError(
-                "unknown " + description + " repository: " + repo +
-                " (run 'nemo-speech model list')");
-        throw MissingModelError(
-            description + (directory ? " directory does not exist: " : " file does not exist: ") +
-            reference);
-    }
+    const Model* model = lookup_model(index, name);
+    if (!model)
+        return std::nullopt;
     const Artifact& artifact = find_artifact(*model, role, directory);
     // A speech-LLM decoder loads the encoder file it names from its own directory, unless the
     // caller sets another encoder.
     if (role == "asr" && with_encoder)
         for (const auto& encoder : model->artifacts)
             if (encoder.role == "asr_encoder")
-                materialize(*model, encoder);
-    return materialize(*model, artifact).path;
+                materialize(*model, encoder, options);
+    return materialize(*model, artifact, options).path;
 }
 
-}  // namespace
-
-fs::path
-resolve_indexed_model_file(
-    const std::string& reference, const std::string& role, const std::string& description,
-    bool with_encoder) {
-    return resolve(reference, role, description, false, with_encoder);
-}
-
-fs::path
-resolve_indexed_model_directory(
-    const std::string& reference, const std::string& role, const std::string& description) {
-    return resolve(reference, role, description, true, true);
+MissingModelError
+unknown_reference(const std::string& reference, const std::string& description, bool directory) {
+    if (reference.empty() || looks_like_repo(reference))
+        return MissingModelError(
+            "unknown " + description + " repository: " + reference +
+            " (run 'nemo-speech model list')");
+    return MissingModelError(
+        description + (directory ? " directory does not exist: " : " file does not exist: ") +
+        reference);
 }
 
 std::vector<std::string>
-indexed_model_names(const std::string& reference, const std::string& role) {
+model_names(const std::string& reference, const std::string& role, const fs::path& index_file) {
     try {
         // a local file comes before the index (resolve), and then carries none of its names
         std::error_code error;
         if (!reference.empty() && fs::is_regular_file(fs::path(reference), error))
             return {};
-        const Index index = load_index();
+        const Index index = load_index(index_file);
         std::string repo = reference;
         if (repo.empty()) {
             const auto found = index.defaults.find(role);
@@ -1375,25 +1141,26 @@ indexed_model_names(const std::string& reference, const std::string& role) {
     }
 }
 
-std::vector<PulledModelArtifact>
-pull_indexed_model(const std::string& repo) {
-    const Index index = load_index();
-    std::vector<PulledModelArtifact> result;
+std::vector<InstalledArtifact>
+pull(const std::string& reference, const Options& options) {
+    const Index index = load_index(options.index);
+    std::vector<InstalledArtifact> result;
     std::set<const Model*> visited;
-    std::function<void(const std::string&)> pull = [&](const std::string& current_repo) {
-        const Model& model = find_model(index, current_repo);
+    std::function<void(const std::string&)> pull_model = [&](const std::string& name) {
+        const Model& model = find_model(index, name);
         if (!visited.insert(&model).second)
             return;
-        for (const auto& artifact : model.artifacts) result.push_back(materialize(model, artifact));
-        for (const auto& companion : model.companions) pull(companion);
+        for (const auto& artifact : model.artifacts)
+            result.push_back(materialize(model, artifact, options));
+        for (const auto& companion : model.companions) pull_model(companion);
     };
-    pull(repo);
+    pull_model(reference);
     return result;
 }
 
 std::string
-indexed_models_json() {
-    const Index index = load_index();
+models_json(const fs::path& index_file) {
+    const Index index = load_index(index_file);
     Value output(Value::Object{});
     Value::Object defaults;
     for (const auto& item : index.defaults) defaults.emplace(item.first, item.second);
@@ -1427,8 +1194,8 @@ indexed_models_json() {
 }
 
 std::string
-indexed_models_text() {
-    const Index index = load_index();
+models_text(const fs::path& index_file) {
+    const Index index = load_index(index_file);
     std::ostringstream output;
     auto has_role = [](const Model& model, const std::string& role) {
         return std::any_of(
@@ -1504,24 +1271,4 @@ indexed_models_text() {
     return output.str();
 }
 
-fs::path
-model_downloader_executable() {
-#if defined(_WIN32)
-    std::wstring buffer(32768, L'\0');
-    const DWORD size = SearchPathW(
-        nullptr, L"curl.exe", nullptr, static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
-    if (size == 0 || size >= buffer.size())
-        return {};
-    buffer.resize(size);
-    return fs::path(buffer);
-#else
-    std::istringstream paths(std::getenv("PATH") ? std::getenv("PATH") : "");
-    std::string directory;
-    while (std::getline(paths, directory, ':')) {
-        const fs::path candidate = fs::path(directory.empty() ? "." : directory) / "curl";
-        if (access(candidate.c_str(), X_OK) == 0)
-            return fs::absolute(candidate);
-    }
-    return {};
-#endif
-}
+}  // namespace nemo_speech::model_store

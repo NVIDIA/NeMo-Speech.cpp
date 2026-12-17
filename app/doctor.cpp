@@ -10,7 +10,7 @@
 #include "commands.h"
 #include "ggml-backend.h"
 #include "json.h"
-#include "model_store.h"
+#include "model_download.h"
 
 namespace {
 using nemo_speech::json::Value;

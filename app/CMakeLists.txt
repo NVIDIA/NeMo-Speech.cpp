@@ -8,12 +8,13 @@ add_executable(nemo_speech_cli
     cli_util.cpp
     doctor.cpp
     model.cpp
-    model_store.cpp
+    model_download.cpp
     model_utils.cpp
 )
 set_target_properties(nemo_speech_cli PROPERTIES OUTPUT_NAME nemo-speech)
 target_link_libraries(nemo_speech_cli PRIVATE
     nemo_speech_common
+    nemo_speech_model_store
     nemo_speech_device_names
     nemo_speech_engine_registry
     ggml

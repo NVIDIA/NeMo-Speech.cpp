@@ -6,12 +6,16 @@
 #include <functional>
 #include <string>
 
+// An existing local file (directory) as an absolute path. With NEMO_SPEECH_MODEL_RESOLVER set
+// (model_download.h), another reference goes to the resolver, e.g. a Hugging Face reference.
 std::filesystem::path require_model_file(const std::string& path, const std::string& description);
 std::filesystem::path require_model_directory(
     const std::string& path, const std::string& description);
 
-// with_encoder: an indexed speech-LLM decoder (role "asr") also brings the encoder file it names;
-// false when asr.salm.encoder_path sets another one.
+// A local path, an index entry for `role` (repository ID or alias, downloaded into the model
+// cache) or, for an empty reference, the index default for `role`; with NEMO_SPEECH_MODEL_RESOLVER
+// set, another reference goes to the resolver. with_encoder: an indexed speech-LLM decoder (role
+// "asr") also brings the encoder file it names; false when asr.salm.encoder_path sets another one.
 std::filesystem::path resolve_model_file(
     const std::string& reference, const std::string& role, const std::string& description,
     bool with_encoder = true);

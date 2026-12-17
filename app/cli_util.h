@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "device_name.h"
+#include "model_store.h"
 
 inline constexpr int kCliExitSuccess = 0;
 inline constexpr int kCliExitRuntime = 1;
@@ -15,10 +16,7 @@ inline constexpr int kCliExitInvalidArgument = 2;
 inline constexpr int kCliExitMissingModel = 3;
 inline constexpr int kCliExitUnsupportedFeature = 4;
 
-class MissingModelError : public std::runtime_error {
-   public:
-    using std::runtime_error::runtime_error;
-};
+using MissingModelError = nemo_speech::model_store::MissingModelError;
 
 class UnsupportedFeatureError : public std::runtime_error {
    public:

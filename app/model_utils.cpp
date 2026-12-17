@@ -12,7 +12,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "json.h"
-#include "model_store.h"
+#include "model_download.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -25,11 +25,25 @@ require_path(const std::string& value, const std::string& description, bool dire
     const fs::path path(value);
     std::error_code error;
     const bool valid = directory ? fs::is_directory(path, error) : fs::is_regular_file(path, error);
-    if (!valid || error)
-        throw MissingModelError(
-            description + (directory ? " directory does not exist: " : " file does not exist: ") +
-            value);
-    return fs::absolute(path);
+    if (valid && !error)
+        return fs::absolute(path);
+    if (model_resolver_configured())  // e.g. a Hugging Face reference
+        return resolve_with_model_resolver(value, directory ? "directory" : "file");
+    throw MissingModelError(
+        description + (directory ? " directory does not exist: " : " file does not exist: ") +
+        value);
+}
+
+fs::path
+resolve_model(
+    const std::string& reference, const std::string& role, const std::string& description,
+    bool directory, bool with_encoder) {
+    if (const auto path = nemo_speech::model_store::resolve(
+            reference, role, directory, with_encoder, description, cli_model_options()))
+        return *path;
+    if (model_resolver_configured())
+        return resolve_with_model_resolver(reference, role, with_encoder);
+    throw nemo_speech::model_store::unknown_reference(reference, description, directory);
 }
 
 }  // namespace
@@ -48,13 +62,13 @@ fs::path
 resolve_model_file(
     const std::string& reference, const std::string& role, const std::string& description,
     bool with_encoder) {
-    return resolve_indexed_model_file(reference, role, description, with_encoder);
+    return resolve_model(reference, role, description, false, with_encoder);
 }
 
 fs::path
 resolve_model_directory(
     const std::string& reference, const std::string& role, const std::string& description) {
-    return resolve_indexed_model_directory(reference, role, description);
+    return resolve_model(reference, role, description, true, true);
 }
 
 std::function<std::string(const std::string&)>

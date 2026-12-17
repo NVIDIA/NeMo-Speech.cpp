@@ -34,7 +34,8 @@ Pulling `magpie` also installs its tokenizer assets and the required NanoCodec
 companion. Downloads use the system `curl` executable, follow HTTPS only,
 resume interrupted regular-file downloads, and are accepted only after the
 pinned size and SHA-256 match. Concurrent processes share per-artifact cache
-locks. Run `nemo-speech doctor` to confirm that `curl` is available.
+locks. Run `nemo-speech doctor` to confirm that `curl` is available. The `nemo-speech`
+of the [Python package](python.md#command-line) downloads through `huggingface_hub` instead.
 
 The cache location is platform-specific:
 
