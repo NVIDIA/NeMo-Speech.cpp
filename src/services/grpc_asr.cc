@@ -342,22 +342,21 @@ class StreamingAsrSession {
             const auto& runtime = request.runtime_config();
             const auto force_it = runtime.find("force_eou");
             const bool forced = force_it != runtime.end() && force_it->second == "true";
+            audio_chunk_.clear();
+            if (request.has_audio_content() && !request.audio_content().empty())
+                decoder_->process(request.audio_content(), &audio_chunk_);
+            if (!audio_chunk_.empty()) {
+                const int sample_rate =
+                    decoder_->sample_rate() > 0 ? decoder_->sample_rate() : default_rate_;
+                stream_->push(audio_chunk_.data(), audio_chunk_.size(), sample_rate);
+            }
+            // The force flag closes the utterance including audio from this request.
             if (forced)
                 stream_->force_endpoint();
-            if (!request.has_audio_content() || request.audio_content().empty()) {
-                if (forced)
-                    (void)drain_finals(responses);
-                return grpc::Status::OK;
-            }
-
-            audio_chunk_.clear();
-            decoder_->process(request.audio_content(), &audio_chunk_);
-            if (audio_chunk_.empty())
-                return grpc::Status::OK;
-            const int sample_rate =
-                decoder_->sample_rate() > 0 ? decoder_->sample_rate() : default_rate_;
-            stream_->push(audio_chunk_.data(), audio_chunk_.size(), sample_rate);
-            append_partial(drain_finals(responses), responses);
+            if (!audio_chunk_.empty())
+                append_partial(drain_finals(responses), responses);
+            else if (forced)
+                (void)drain_finals(responses);
             return grpc::Status::OK;
         });
     }
