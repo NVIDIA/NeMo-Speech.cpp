@@ -1425,28 +1425,85 @@ relpos_attention_tensor_cores(
 
 namespace nemo_speech::kernels {
 
+// The layouts the kernels compute. The support check and compute share it, so a graph that passes
+// the check cannot reach a kernel that would read it wrongly.
+static bool
+fused_attention_layout_ok(const struct ggml_tensor* op) {
+    const ggml_tensor* q = op->src[0];
+    const ggml_tensor* k = op->src[1];
+    const ggml_tensor* v = op->src[2];
+    const ggml_tensor* p = op->src[3];
+    const ggml_tensor* bias_u = op->src[4];
+    const ggml_tensor* bias_v = op->src[5];
+    const ggml_tensor* mask = op->src[6];
+    const ggml_tensor* kv_cache = op->src[7];
+    const ggml_tensor* slot_ids = op->src[8];
+    const ggml_tensor* cache_state = op->src[9];
+    if (q == nullptr || k == nullptr || v == nullptr) {
+        return false;
+    }
+    // An F32 query and result, K/V/P together in F32 or F16.
+    if (q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+        (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) || v->type != k->type) {
+        return false;
+    }
+    FusedAttnParams params{};
+    std::memcpy(&params, ggml_custom_op_ext_params(op), sizeof(params));
+    const int64_t d_k = q->ne[0], q_len = q->ne[1], n_head = q->ne[2], batch = q->ne[3];
+    // d_k is a power of two, and the generic kernel runs one thread per element of a row.
+    if ((d_k & (d_k - 1)) != 0 || d_k > 1024) {
+        return false;
+    }
+    if (k->ne[0] != d_k || v->ne[0] != d_k || v->ne[1] != k->ne[1] || k->ne[2] != n_head ||
+        v->ne[2] != n_head || k->ne[3] != batch || v->ne[3] != batch) {
+        return false;
+    }
+    if (p != nullptr) {
+        if (p->type != k->type || p->ne[0] != d_k || p->ne[2] != n_head || bias_u == nullptr ||
+            bias_v == nullptr || bias_u->type != GGML_TYPE_F32 || bias_v->type != GGML_TYPE_F32 ||
+            bias_u->ne[0] != d_k || bias_v->ne[0] != d_k || bias_u->ne[1] != n_head ||
+            bias_v->ne[1] != n_head) {
+            return false;
+        }
+    }
+    const bool cached = kv_cache != nullptr;
+    const int64_t cache_len = cached ? params.cache_len : 0;
+    if (cached) {
+        if (slot_ids == nullptr || cache_state == nullptr || kv_cache->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(kv_cache) || kv_cache->ne[0] != d_k * n_head * cache_len ||
+            kv_cache->ne[2] != 2 || kv_cache->ne[3] != 1 || slot_ids->type != GGML_TYPE_I32 ||
+            !ggml_is_contiguous(slot_ids) || slot_ids->ne[0] != batch ||
+            cache_state->type != GGML_TYPE_I32 || !ggml_is_contiguous(cache_state) ||
+            cache_state->ne[0] != batch || (cache_state->ne[1] != 1 && cache_state->ne[1] != 2)) {
+            return false;
+        }
+    } else if (slot_ids != nullptr || cache_state != nullptr) {
+        return false;
+    }
+    if (mask != nullptr) {
+        if (mask->type != GGML_TYPE_F32 || !ggml_is_contiguous(mask) ||
+            mask->ne[0] != cache_len + k->ne[1]) {
+            return false;
+        }
+        // Streaming: shared across the batch or one key-mask column per stream. Offline: a shared
+        // or per-batch key vector, or one column per query.
+        if (cached ? ((mask->ne[1] != 1 && mask->ne[1] != batch) || mask->ne[2] != 1 ||
+                      mask->ne[3] != 1)
+                   : ((mask->ne[1] != 1 && mask->ne[1] != q_len) || mask->ne[2] != 1 ||
+                      (mask->ne[3] != 1 && mask->ne[3] != batch))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool
 fused_attention_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch) {
     (void)device;
     (void)cc;
     (void)highest_compiled_arch;
-    const ggml_tensor* q = op->src[0];
-    const ggml_tensor* k = op->src[1];
-    const ggml_tensor* v = op->src[2];
-    const ggml_tensor* p = op->src[3];
-    if (q == nullptr || k == nullptr || v == nullptr) {
-        return false;
-    }
-    // The types the kernels read: an F32 query and result, K/V/P together in F32 or F16.
-    if (q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
-        (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) || v->type != k->type ||
-        (p != nullptr && p->type != k->type)) {
-        return false;
-    }
-    // d_k is a power of two, and the generic kernel runs one thread per element of a row.
-    const int64_t d_k = q->ne[0];
-    return (d_k & (d_k - 1)) == 0 && d_k <= 1024;
+    return fused_attention_layout_ok(op);
 }
 
 void
@@ -1464,13 +1521,7 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     const bool cached = kv_cache != nullptr;
     const bool relative = p != nullptr;
 
-    GGML_ASSERT(q->type == GGML_TYPE_F32);
-    // K/V/P may be F32 or (all together) F16 — see the kernel comment.
-    GGML_ASSERT(k->type == v->type);
-    GGML_ASSERT(!relative || k->type == p->type);
-    GGML_ASSERT(k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    GGML_ASSERT(!relative || (bias_u->type == GGML_TYPE_F32 && bias_v->type == GGML_TYPE_F32));
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(fused_attention_layout_ok(dst) && "fused_attention: unsupported layout");
 
     FusedAttnParams params{};
     std::memcpy(&params, ggml_custom_op_ext_params(dst), sizeof(params));
@@ -1483,46 +1534,6 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     const int cache_len = cached ? params.cache_len : 0;
     const int kv_len = cache_len + chunk_len;
 
-    GGML_ASSERT((d_k & (d_k - 1)) == 0 && "fused_attention: d_k must be a power of two");
-    GGML_ASSERT(k->ne[0] == d_k && v->ne[0] == d_k);
-    GGML_ASSERT(k->ne[1] == chunk_len && v->ne[1] == chunk_len);
-    GGML_ASSERT(k->ne[2] == n_head && v->ne[2] == n_head);
-    GGML_ASSERT(k->ne[3] == batch && v->ne[3] == batch);
-    if (relative) {
-        GGML_ASSERT(p->ne[0] == d_k && p->ne[2] == n_head);
-        GGML_ASSERT(bias_u->ne[0] == d_k && bias_v->ne[0] == d_k);
-        GGML_ASSERT(bias_u->ne[1] == n_head && bias_v->ne[1] == n_head);
-    }
-    if (cached) {
-        GGML_ASSERT(slot_ids != nullptr);
-        GGML_ASSERT(cache_state != nullptr);
-        GGML_ASSERT(kv_cache->type == GGML_TYPE_F32 && ggml_is_contiguous(kv_cache));
-        GGML_ASSERT(kv_cache->ne[0] == (int64_t)d_k * n_head * cache_len);
-        GGML_ASSERT(kv_cache->ne[2] == 2 && kv_cache->ne[3] == 1);
-        GGML_ASSERT(slot_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_ids));
-        GGML_ASSERT(slot_ids->ne[0] == batch);
-        GGML_ASSERT(cache_state->type == GGML_TYPE_I32 && ggml_is_contiguous(cache_state));
-        GGML_ASSERT(cache_state->ne[0] == batch);
-        GGML_ASSERT(cache_state->ne[1] == 1 || cache_state->ne[1] == 2);
-    } else {
-        GGML_ASSERT(slot_ids == nullptr);
-        GGML_ASSERT(cache_state == nullptr);
-    }
-    if (mask != nullptr) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F32);
-        GGML_ASSERT(ggml_is_contiguous(mask));
-        GGML_ASSERT(mask->ne[0] == kv_len);
-        if (cached) {
-            // Streaming: shared across the batch or one key-mask column per
-            // stream.
-            GGML_ASSERT(mask->ne[1] == 1 || mask->ne[1] == batch);
-            GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == 1);
-        } else {
-            // Offline: shared/per-batch key vector or one column per query.
-            GGML_ASSERT(mask->ne[1] == 1 || mask->ne[1] == q_len);
-            GGML_ASSERT(mask->ne[2] == 1 && (mask->ne[3] == 1 || mask->ne[3] == batch));
-        }
-    }
     const long m_sq = (mask != nullptr && !cached && mask->ne[1] == q_len && q_len > 1)
                           ? (long)(mask->nb[1] / sizeof(float))
                           : 0;

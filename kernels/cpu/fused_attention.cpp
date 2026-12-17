@@ -278,12 +278,12 @@ fused_attention_cpu_compute(const struct ggml_cpu_custom_op_ctx* ctx, struct ggm
     }
 }
 
-void
+bool
 register_cpu_ops_impl() {
-    // Fails only for a null function.
-    GGML_ASSERT(ggml_cpu_register_custom_op(
+    // Fails only when the host is out of memory.
+    return ggml_cpu_register_custom_op(
         kOpFusedAttn, fused_attention_cpu_supports, fused_attention_cpu_compute,
-        fused_attention_cpu_work_size));
+        fused_attention_cpu_work_size);
 }
 
 void

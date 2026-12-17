@@ -5,15 +5,16 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <new>
 
 namespace nemo_speech::kernels {
 
 #if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
-void register_cuda_ops_impl();
+bool register_cuda_ops_impl();
 void unregister_cuda_ops_impl();
 #endif
 #if defined(NEMO_SPEECH_GGML_PATCHED)
-void register_cpu_ops_impl();
+bool register_cpu_ops_impl();
 void unregister_cpu_ops_impl();
 #endif
 
@@ -45,11 +46,21 @@ Registration g_registration;
 void
 register_cuda_ops() {
 #if defined(NEMO_SPEECH_GGML_PATCHED)
+    // All or nothing. A failed attempt removes what it added, which needs no memory, and throws:
+    // call_once then lets the next call try again.
     std::call_once(g_registration.once, []() {
+        bool ok = true;
 #if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
-        register_cuda_ops_impl();
+        ok = register_cuda_ops_impl();
 #endif
-        register_cpu_ops_impl();
+        ok = ok && register_cpu_ops_impl();
+        if (!ok) {
+#if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
+            unregister_cuda_ops_impl();
+#endif
+            unregister_cpu_ops_impl();
+            throw std::bad_alloc();
+        }
         g_registration.done.store(true);
     });
 #endif

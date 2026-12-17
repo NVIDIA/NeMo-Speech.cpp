@@ -49,15 +49,21 @@ constexpr FusionPass kFusionPasses[] = {
 
 }  // namespace
 
-void
+bool
 register_cuda_ops_impl() {
-    // A registration fails only for a zero id or a null function, which this table does not hold.
+    // The table holds no zero id or null function, so a registration fails only when the host is
+    // out of memory. The caller then removes the entries that were added.
     for (const CustomOp& op : kCustomOps) {
-        GGML_ASSERT(ggml_cuda_register_custom_op(op.id, op.supports, op.compute));
+        if (!ggml_cuda_register_custom_op(op.id, op.supports, op.compute)) {
+            return false;
+        }
     }
     for (const FusionPass& pass : kFusionPasses) {
-        GGML_ASSERT(ggml_cuda_register_fusion_pass(pass.id, pass.pass));
+        if (!ggml_cuda_register_fusion_pass(pass.id, pass.pass)) {
+            return false;
+        }
     }
+    return true;
 }
 
 void

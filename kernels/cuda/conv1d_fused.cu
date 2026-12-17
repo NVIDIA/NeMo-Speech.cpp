@@ -505,6 +505,14 @@ conv1d_fused_get_scratch(int device, cudaStream_t stream) {
         sc.kernels_ready = true;
     }
     if (!sc.partials) {
+        // Not while the stream is capturing: the zero-fill below would only be recorded, and lost
+        // with a capture that is discarded. That call runs unsplit.
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+            capture != cudaStreamCaptureStatusNone) {
+            (void)cudaGetLastError();
+            return sc;
+        }
         // Out of memory leaves the stream without scratch: its convolutions run unsplit, and a
         // later call tries again.
         if (cudaMalloc(&sc.partials, CF_SCRATCH_FLOATS * sizeof(float)) != cudaSuccess ||

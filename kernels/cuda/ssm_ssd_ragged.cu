@@ -602,8 +602,12 @@ ssm_ssd_ragged(const ggml_cuda_custom_op_ctx* ctx, ggml_tensor* dst) {
 
     // Without memory for the workspace nothing is launched, and the scan kernel computes the
     // segments.
-    PoolAlloc<float> cs(ctx), dts(ctx), CB(ctx), S(ctx), Yi(ctx), Ys(ctx);
-    PoolAlloc<TP> Xd(ctx), Xw(ctx), Bc(ctx), Cc(ctx), Sp(ctx);
+    // Declared in allocation order: the pool frees in reverse order only.
+    PoolAlloc<float> cs(ctx), dts(ctx);
+    PoolAlloc<TP> Xd(ctx), Xw(ctx), Bc(ctx), Cc(ctx);
+    PoolAlloc<float> CB(ctx), S(ctx);
+    PoolAlloc<TP> Sp(ctx);
+    PoolAlloc<float> Yi(ctx), Ys(ctx);
     if (!cs.try_alloc((size_t)n_chunks * H * Q) || !dts.try_alloc((size_t)n_chunks * H * Q) ||
         !Xd.try_alloc((size_t)nb * Q * W) || !Xw.try_alloc((size_t)nb * Q * W) ||
         !Bc.try_alloc((size_t)nb * Q * N) || !Cc.try_alloc((size_t)nb * Q * N) ||

@@ -131,10 +131,15 @@ resolve_target() {
         RESOLVED_SHA="$(llama rev-parse 'FETCH_HEAD^{commit}')"
         return 0
     fi
+    # A ref that only the submodule's own remote has, for example on a fork.
+    if [ "${remote}" != "origin" ] && llama fetch --quiet origin "${RESOLVED_REF}" 2>/dev/null; then
+        RESOLVED_SHA="$(llama rev-parse 'FETCH_HEAD^{commit}')"
+        return 0
+    fi
     if RESOLVED_SHA="$(llama rev-parse --verify --quiet "${RESOLVED_REF}^{commit}")"; then
         return 0
     fi
-    die "could not resolve ref '${RESOLVED_REF}' locally or from ${remote}"
+    die "could not resolve ref '${RESOLVED_REF}' from ${remote}, from the submodule's origin or locally"
 }
 
 # series_files DIR: the patches DIR/series lists, in apply order. Every *.patch in
@@ -322,18 +327,27 @@ case "${1:-}" in
         old="$(pin)"
         resolve_target "${target_arg}"
         new="${RESOLVED_SHA}"
+        resume=""
         if [ "${new}" = "${old}" ]; then
-            # A rebase that stopped for conflicts has already moved the pin: this is not a completed replay.
+            # An earlier run has already moved the pin: this is not a completed replay if it stopped for
+            # conflicts, or before the replay started.
             if [ -d "${WORK}" ]; then
                 work_git_dir="$(git -C "${WORK}" rev-parse --git-dir)"
                 if [ -d "${work_git_dir}/rebase-merge" ] || [ -d "${work_git_dir}/rebase-apply" ]; then
                     die "the series in ${WORK} is still being rebased onto ${RESOLVED_REF}: resolve the conflicts (git rebase --continue) and run export, or run abort"
                 fi
+                if ! git -C "${WORK}" merge-base --is-ancestor "${new}" HEAD 2>/dev/null; then
+                    old="$(series_base "${WORK}")"
+                    [ -n "${old}" ] || die "the series in ${WORK} is based neither on ${RESOLVED_REF} nor on the committed pin; run abort"
+                    resume=1
+                fi
             fi
-            echo "llama.cpp is already pinned at ${RESOLVED_REF} (${old:0:12})."
-            exit 0
+            if [ -z "${resume}" ]; then
+                echo "llama.cpp is already pinned at ${RESOLVED_REF} (${old:0:12})."
+                exit 0
+            fi
         fi
-        if [ "${target_arg}" = "latest-release" ] \
+        if [ -z "${resume}" ] && [ "${target_arg}" = "latest-release" ] \
             && llama merge-base --is-ancestor "${new}" "${old}" 2>/dev/null; then
             die "pinned commit $(describe_commit "${old}") is already ahead of ${RESOLVED_REF} (${new:0:12}); pass '${RESOLVED_REF}' explicitly to downgrade"
         fi

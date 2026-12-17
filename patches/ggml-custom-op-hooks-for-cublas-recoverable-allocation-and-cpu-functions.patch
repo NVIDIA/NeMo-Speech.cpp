@@ -17,10 +17,10 @@ inside ggml for that reason.
 Upstream: stays here with the hooks it extends.
 
 diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
-index dc6453c6eaa16667f720f987659ad42d03a403a2..13b323847b99425928922003f7ae3dcaa7d41ffd 100644
+index dc6453c6eaa16667f720f987659ad42d03a403a2..218d6ccacfa5dec5438f7832a09b2956d647db58 100644
 --- a/ggml/include/ggml-cpu.h
 +++ b/ggml/include/ggml-cpu.h
-@@ -147,6 +147,45 @@ extern "C" {
+@@ -147,6 +147,46 @@ extern "C" {
      GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
      GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
  
@@ -40,7 +40,8 @@ index dc6453c6eaa16667f720f987659ad42d03a403a2..13b323847b99425928922003f7ae3dca
 +    typedef size_t (*ggml_cpu_custom_op_work_size_fn)(const struct ggml_tensor * op, int n_threads);
 +
 +    // Several libraries of one process can register the same id. The first registration runs, and the next one takes
-+    // over when it is removed. work_size_fn may be NULL. Returns false when the arguments are invalid.
++    // over when it is removed. work_size_fn may be NULL. Returns false when the arguments are invalid or the host is out
++    // of memory.
 +    GGML_BACKEND_API bool ggml_cpu_register_custom_op(
 +            uint32_t                        op_id,
 +            ggml_cpu_custom_op_supports_fn  supports_fn,
@@ -67,7 +68,7 @@ index dc6453c6eaa16667f720f987659ad42d03a403a2..13b323847b99425928922003f7ae3dca
  }
  #endif
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index 9ae408d5a6069255e5c511627199209decc98318..1bb9cd80edd3c9e81ea4b237fb2c2479c1b11ee9 100644
+index aa205879f4e28123521865da89e2eec019453496..8697d3fd6fb15bc64249fa70a1365a5d2e00c1b2 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
 @@ -92,6 +92,14 @@ struct ggml_cuda_custom_op_ctx {
@@ -159,10 +160,10 @@ index b9cd445cc9f1267b955acf82ab3073d3692fedb4..5070cc7d41fdcb5a4f12440d896d4580
 +#include "ops.nemo.inc"
 diff --git a/ggml/src/ggml-cpu/ops.nemo.inc b/ggml/src/ggml-cpu/ops.nemo.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..b4556b51c3310c73b8bfc6fcbded7548155aa859
+index 0000000000000000000000000000000000000000..f9f97032b3df9e88a588393d0ce6e4d5b26b81c8
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/ops.nemo.inc
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,151 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +// Included at the end of ops.cpp: the CPU functions of extended custom ops (ggml_custom_op_ext).
@@ -170,6 +171,7 @@ index 0000000000000000000000000000000000000000..b4556b51c3310c73b8bfc6fcbded7548
 +#include <condition_variable>
 +#include <memory>
 +#include <mutex>
++#include <new>
 +#include <vector>
 +
 +namespace {
@@ -179,7 +181,8 @@ index 0000000000000000000000000000000000000000..b4556b51c3310c73b8bfc6fcbded7548
 +    ggml_cpu_custom_op_supports_fn  supports_fn;
 +    ggml_cpu_custom_op_compute_fn   compute_fn;
 +    ggml_cpu_custom_op_work_size_fn work_size_fn;
-+    int                             in_flight = 0; // threads inside its functions, guarded by the registry mutex
++    int                             in_flight = 0;     // threads inside its functions, guarded by the registry mutex
++    bool                            retired   = false; // being unregistered: no new call finds it
 +};
 +
 +// Every registration is kept, in order, and the first one of an id runs.
@@ -208,7 +211,7 @@ index 0000000000000000000000000000000000000000..b4556b51c3310c73b8bfc6fcbded7548
 +        nemo_cpu_custom_ops & r = nemo_cpu_custom_ops_get();
 +        std::lock_guard<std::mutex> lock(r.mutex);
 +        for (const auto & e : r.ops) {
-+            if (e->op_id == op_id) {
++            if (e->op_id == op_id && !e->retired) {
 +                op = e;
 +                ++op->in_flight;
 +                return;
@@ -244,12 +247,16 @@ index 0000000000000000000000000000000000000000..b4556b51c3310c73b8bfc6fcbded7548
 +    nemo_cpu_custom_ops & r = nemo_cpu_custom_ops_get();
 +    std::lock_guard<std::mutex> lock(r.mutex);
 +    for (const auto & e : r.ops) {
-+        if (e->op_id == op_id && e->supports_fn == supports_fn && e->compute_fn == compute_fn) {
++        if (e->op_id == op_id && e->supports_fn == supports_fn && e->compute_fn == compute_fn && !e->retired) {
 +            return true;  // idempotent
 +        }
 +    }
-+    r.ops.push_back(std::make_shared<nemo_cpu_custom_op>(
-+            nemo_cpu_custom_op{ op_id, supports_fn, compute_fn, work_size_fn }));
++    try {
++        r.ops.push_back(std::make_shared<nemo_cpu_custom_op>(
++                nemo_cpu_custom_op{ op_id, supports_fn, compute_fn, work_size_fn }));
++    } catch (const std::bad_alloc &) {
++        return false;
++    }
 +    return true;
 +}
 +
@@ -258,24 +265,27 @@ index 0000000000000000000000000000000000000000..b4556b51c3310c73b8bfc6fcbded7548
 +        ggml_cpu_custom_op_compute_fn compute_fn) {
 +    nemo_cpu_custom_ops & r = nemo_cpu_custom_ops_get();
 +    std::unique_lock<std::mutex> lock(r.mutex);
-+    std::vector<std::shared_ptr<nemo_cpu_custom_op>> removed;
-+    for (auto it = r.ops.begin(); it != r.ops.end();) {
-+        if ((*it)->op_id == op_id && (*it)->compute_fn == compute_fn) {
-+            removed.push_back(*it);
-+            it = r.ops.erase(it);
-+        } else {
-+            ++it;
++    // No host allocation here: a library unload must not depend on one.
++    const auto matches = [&](const std::shared_ptr<nemo_cpu_custom_op> & e) {
++        return e->op_id == op_id && e->compute_fn == compute_fn;
++    };
++    for (const auto & e : r.ops) {
++        if (matches(e)) {
++            e->retired = true;
 +        }
 +    }
-+    // new calls find the next registration of the id; wait for the ones already inside the removed functions
++    // new calls find the next registration of the id; wait for the ones already inside the retired functions
 +    r.idle.wait(lock, [&]() {
-+        for (const auto & e : removed) {
-+            if (e->in_flight != 0) {
++        for (const auto & e : r.ops) {
++            if (matches(e) && e->in_flight != 0) {
 +                return false;
 +            }
 +        }
 +        return true;
 +    });
++    for (auto it = r.ops.begin(); it != r.ops.end();) {
++        it = matches(*it) ? r.ops.erase(it) : it + 1;
++    }
 +}
 +
 +void ggml_cpu_custom_op_barrier(const struct ggml_cpu_custom_op_ctx * ctx) {
@@ -297,14 +307,19 @@ index 0000000000000000000000000000000000000000..b4556b51c3310c73b8bfc6fcbded7548
 +    if (!call.op) {
 +        GGML_ABORT("ggml-cpu: custom op_id 0x%08x not registered", ggml_custom_op_ext_id(dst));
 +    }
++    // The plan sized the work buffer with the registration that ran then. One that needs more can have taken over
++    // since, when the first was unregistered between the plan and this call.
++    if (call.op->work_size_fn && call.op->work_size_fn(dst, params->nth) > params->wsize) {
++        GGML_ABORT("ggml-cpu: custom op_id 0x%08x was planned by another registration", ggml_custom_op_ext_id(dst));
++    }
 +    const struct ggml_cpu_custom_op_ctx ctx = { params->ith, params->nth, params->threadpool, params->wdata, params->wsize };
 +    call.op->compute_fn(&ctx, dst);
 +}
 diff --git a/ggml/src/ggml-cuda/nemo-hooks.cu b/ggml/src/ggml-cuda/nemo-hooks.cu
-index fdb0c3d25ab9230085ef6ddf3e8d6f1b15ef20b8..62d8cdbdcf66754ad8e9dd7553ec04e94ddd60ce 100644
+index 1a3c29cec6d1d7169a69470bd5259949257cc92e..443f2b5668d746ba409c237067189fcb91fced73 100644
 --- a/ggml/src/ggml-cuda/nemo-hooks.cu
 +++ b/ggml/src/ggml-cuda/nemo-hooks.cu
-@@ -62,6 +62,14 @@ static void * pool_alloc_cb(void * pool, size_t bytes, size_t * actual_size) {
+@@ -64,6 +64,14 @@ static void * pool_alloc_cb(void * pool, size_t bytes, size_t * actual_size) {
      return static_cast<ggml_cuda_pool *>(pool)->alloc(bytes, actual_size);
  }
  
@@ -319,7 +334,7 @@ index fdb0c3d25ab9230085ef6ddf3e8d6f1b15ef20b8..62d8cdbdcf66754ad8e9dd7553ec04e9
  static void pool_free_cb(void * pool, void * ptr, size_t size) {
      static_cast<ggml_cuda_pool *>(pool)->free(ptr, size);
  }
-@@ -97,6 +105,10 @@ static ggml_cuda_custom_op_ctx make_custom_op_ctx(ggml_backend_cuda_context & ct
+@@ -99,6 +107,10 @@ static ggml_cuda_custom_op_ctx make_custom_op_ctx(ggml_backend_cuda_context & ct
      out.can_fuse                   = can_fuse_cb;
      out.can_fuse_subgraph          = can_fuse_subgraph_cb;
      out.check_fusion_memory_ranges = ggml_cuda_hook_check_fusion_memory_ranges;

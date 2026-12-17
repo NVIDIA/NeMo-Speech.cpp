@@ -11,10 +11,10 @@ Upstream: not planned (upstream reaches this pair only through its fusion).
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 38848c82c45e484832fdcdf55fa64ce617fbc316..564af4414d106f566fa1dba2b6699c6086e1dfee 100644
+index e327e28b293bb0ea6cfcfd9559eb7d94ab97d6b2..0f6cb08c3109ae42414eb953cf5d6409763f2e39 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -7209,7 +7209,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -7225,7 +7225,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_ROPE:
          case GGML_OP_ROPE_BACK: {
              return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) &&

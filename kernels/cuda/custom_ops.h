@@ -70,6 +70,7 @@ static_assert(sizeof(StftPowerParams) <= 52, "StftPowerParams exceeds inline op_
 // kernels when they are compiled in, and the CPU functions of the ops that have one.
 // Safe to call from any thread; no-op without the patched ggml.
 // The registration is removed when the library that holds this code is unloaded.
+// Throws std::bad_alloc, with nothing registered, when the host is out of memory.
 void register_cuda_ops();
 
 // Fused multi-head attention with optional relative-position (Transformer-XL) terms and an

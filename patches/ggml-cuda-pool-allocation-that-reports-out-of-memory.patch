@@ -37,7 +37,7 @@ index ee71569b4bb9e4e8958adc0a1f1b88138ddbd31b..0a2a4892135350853020ad08264b1f32
      }
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index d8ac97029cbfedcb148038f2674623058bbe0a34..5c4aab50b52f9f2a9398dd3e29551a04a0c43ca0 100644
+index 0e0ae3e53243a3cf262e2ccfaf4f8b4f7991c58d..7ed295bfdbe048b88f601d2bf732e4d024d73299 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -576,7 +576,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
@@ -122,7 +122,33 @@ index d8ac97029cbfedcb148038f2674623058bbe0a34..5c4aab50b52f9f2a9398dd3e29551a04
  #if defined(GGML_USE_HIP)
              mappings.push_back({start_ptr, reserve_size});
  #endif
-@@ -836,9 +865,14 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+@@ -776,15 +805,23 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                     access_descs.push_back(access);
+                 }
+-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
++                status = cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size());
+             } else {
+                 // set access for non P2P
+                 CUmemAccessDesc access = {};
+                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                 access.location.id = physical_device;
+                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
++                status = cuMemSetAccess(start_ptr, reserve_size, &access, 1);
++            }
++            if (!fatal && status == CUDA_ERROR_OUT_OF_MEMORY) {
++                CU_CHECK(cuMemUnmap(start_ptr, reserve_size));
++#if defined(GGML_USE_HIP)
++                mappings.pop_back();
++#endif
++                return out_of_memory();
+             }
++            CU_CHECK(status);
+ 
+             // add to the pool
+             pool_size += reserve_size;
+@@ -836,9 +873,14 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
          GGML_ASSERT(pool_size == 0);
      }
  

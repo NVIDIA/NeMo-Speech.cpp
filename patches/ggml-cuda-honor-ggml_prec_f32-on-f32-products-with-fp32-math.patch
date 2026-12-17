@@ -14,7 +14,7 @@ quantized products; needs a test-backend-ops case comparing marked F32 GEMMs
 with the CPU).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 564af4414d106f566fa1dba2b6699c6086e1dfee..69eaddff8b50eff37262827f1f90dae9d54f661f 100644
+index 0f6cb08c3109ae42414eb953cf5d6409763f2e39..5305197c48ff366f331ecac75358a7e30789a429 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2578,6 +2578,22 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
