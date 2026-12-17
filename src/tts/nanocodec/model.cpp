@@ -19,6 +19,7 @@
 #if defined(GGML_USE_CUDA)
 #include "ggml-cuda.h"
 #endif
+#include "../../runtime/ggml/runtime.h"  // ggml_runtime::load_dynamic_backends
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -636,7 +637,7 @@ nc_model_load(
         return false;
     }
 
-    ggml_backend_load_all();
+    ggml_runtime::load_dynamic_backends();
     if (!force_cpu) {
         model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
         if (!model.backend) {

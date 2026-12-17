@@ -265,6 +265,14 @@ void keep_cuda_graphs_resident();
 // in-place copy races with llama.cpp's multi-stream scheduler in the same process.
 void keep_skinny_q8_weights_separate();
 
+// Registers the ggml backends built as loadable libraries (GGML_BACKEND_DL) before devices
+// are enumerated or chosen; call it instead of ggml_backend_load_all(), which also loads
+// every file named like a backend in the current working directory and so runs code from
+// wherever the process was started. Loads only from GGML_BACKEND_DIR, or else from the
+// directory of the library this code is linked into. Builds that link their backends
+// statically (all presets of this project) have them registered already: it does nothing.
+void load_dynamic_backends();
+
 struct Params {
     bool use_gpu = false;
     int gpu_device_idx = 0;
