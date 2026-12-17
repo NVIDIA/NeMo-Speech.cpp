@@ -93,6 +93,15 @@ struct NmtServerConfig {
     ServiceEnablement enabled = ServiceEnablement::Auto;
     nemo_speech::nmt::TranslatorConfig translator;
 
+    // The first GPU when the build has a GPU backend, else the CPU, as serve and translate.
+    NmtServerConfig() {
+#if defined(NEMO_SPEECH_SERVER_GPU_BACKEND)
+        translator.backend.gpu = 0;
+#else
+        translator.backend.gpu = -1;
+#endif
+    }
+
     void Register(nemo_speech::common::ParameterParser& parser) {
         parser.Register(
             "enabled",
