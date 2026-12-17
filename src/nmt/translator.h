@@ -73,6 +73,8 @@ struct TranslatorConfig {
 
 class Translator {
    public:
+    // Loads the model. Throws std::invalid_argument for a configuration out of range (checked
+    // before anything is loaded) and std::runtime_error when loading fails.
     explicit Translator(TranslatorConfig cfg);
     ~Translator();
 

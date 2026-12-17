@@ -17,9 +17,11 @@ if(WIN32)
 endif()
 
 target_include_directories(nemo_speech_nmt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# The runtime archive (ggml_runtime::gpu_device: GPUs numbered as the other engines number them)
+# comes before llama on the link line; see src/s2s/CMakeLists.txt.
 target_link_libraries(nemo_speech_nmt
     PUBLIC nemo_speech_common
-    PRIVATE llama
+    PRIVATE nemo_speech_runtime_ggml llama
 )
 
 # llama is PRIVATE and ggml-cuda links CUDA::cuda_driver PRIVATE, so the stub
