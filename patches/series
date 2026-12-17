@@ -54,3 +54,4 @@ ggml-fastconformer-subsampling-pointwise-convolution.patch
 ggml-stft-power-spectrum-op-with-radix-2-and-bluestein-ffts.patch
 ggml-cuda-keep-mul-mat-batch-dimensions.patch
 ggml-guard-batched-attention-and-frontend-kernels.patch
+llama-no-random-device-entropy-on-linux.patch

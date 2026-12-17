@@ -129,7 +129,13 @@ option(NEMO_SPEECH_BUILD_ASR       "Build automatic speech recognition" ON)
 option(NEMO_SPEECH_BUILD_DIAR      "Build standalone and ASR-integrated diarization" ON)
 option(NEMO_SPEECH_BUILD_TTS       "Build text-to-speech" ON)
 option(NEMO_SPEECH_BUILD_NMT       "Build text translation (links llama.cpp)" ${NEMO_SPEECH_WITH_NMT})
-option(NEMO_SPEECH_BUILD_S2S       "Build full-duplex Nemotron voicechat" OFF)
+# VoiceChat runs only on NVIDIA GPUs; Python wheels (SKBUILD) include it in CUDA builds.
+if(SKBUILD AND GGML_CUDA)
+    set(_nemo_speech_s2s_default ON)
+else()
+    set(_nemo_speech_s2s_default OFF)
+endif()
+option(NEMO_SPEECH_BUILD_S2S       "Build full-duplex Nemotron voicechat" ${_nemo_speech_s2s_default})
 option(NEMO_SPEECH_BUILD_SPEECHLM  "Build speech-LLM transcription (speech encoder + llama.cpp decoder)" OFF)
 option(NEMO_SPEECH_BUILD_CLI       "Build the unified nemo-speech CLI" ON)
 option(NEMO_SPEECH_BUILD_MIC_CAPTURE "Build microphone capture in the CLI and examples" ON)
@@ -141,6 +147,7 @@ option(NEMO_SPEECH_BUILD_TESTS     "Build first-party test executables" OFF)
 option(BUILD_TESTING                 "Build first-party test executables" ${NEMO_SPEECH_BUILD_TESTS})
 option(NEMO_SPEECH_BUILD_EXAMPLES  "Build public in-process API examples" OFF)
 option(NEMO_SPEECH_BUILD_TOOLS     "Build developer diagnostic tools" OFF)
+option(NEMO_SPEECH_BUILD_PYTHON    "Build the nemo_speech_cpp Python extension (pyproject.toml sets it)" OFF)
 option(GGML_VULKAN                   "Enable ggml Vulkan backend"            OFF)
 option(GGML_METAL                    "Enable ggml Metal backend (Apple Silicon only)" OFF)
 set(NEMO_SPEECH_DEPENDENCY_PREFIX "${CMAKE_SOURCE_DIR}/.deps" CACHE PATH
@@ -388,8 +395,8 @@ foreach(_nemo_speech_flag
 endforeach()
 configure_file(cmake/nemo_speech_build_info.h.in
     "${CMAKE_BINARY_DIR}/generated/nemo_speech_build_info.h" @ONLY)
-# Device names over the backends of this build (src/runtime/device_name.h), for the CLI and
-# riva_server.
+# Device names over the backends of this build (src/runtime/device_name.h), for the CLI and the
+# Python extension.
 add_library(nemo_speech_device_names INTERFACE)
 target_include_directories(nemo_speech_device_names INTERFACE
     "${CMAKE_BINARY_DIR}/generated"
@@ -411,6 +418,7 @@ endif()
 add_subdirectory(src/runtime/ggml)
 add_subdirectory(src/common)
 add_subdirectory(src/batching)
+add_subdirectory(src/model_store)
 if(NEMO_SPEECH_BUILD_HTTP)
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib/httplib.h")
         message(FATAL_ERROR
@@ -425,6 +433,15 @@ if(NEMO_SPEECH_BUILD_HTTP)
     set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
     set(HTTPLIB_TEST OFF CACHE BOOL "" FORCE)
     add_subdirectory(third_party/cpp-httplib EXCLUDE_FROM_ALL)
+    # Its non-blocking DNS uses getaddrinfo_a, which glibc before 2.34 (e.g. manylinux_2_28)
+    # keeps in libanl.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND HTTPLIB_USE_NON_BLOCKING_GETADDRINFO)
+        include(CheckFunctionExists)
+        check_function_exists(getaddrinfo_a NEMO_SPEECH_LIBC_HAS_GETADDRINFO_A)
+        if(NOT NEMO_SPEECH_LIBC_HAS_GETADDRINFO_A)
+            target_link_libraries(httplib INTERFACE anl)
+        endif()
+    endif()
 endif()
 if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR)
     add_subdirectory(src/asr)
@@ -472,6 +489,9 @@ if(BUILD_TESTING)
 endif()
 if(NEMO_SPEECH_BUILD_TOOLS)
     add_subdirectory(tools)
+endif()
+if(NEMO_SPEECH_BUILD_PYTHON)
+    add_subdirectory(python)
 endif()
 
 if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR OR
@@ -561,6 +581,29 @@ if(NEMO_SPEECH_TTS_WITH_ZH)
         DESTINATION "${NEMO_SPEECH_THIRD_PARTY_LICENSE_DIR}/cppjieba")
     install(FILES third_party/cppjieba/deps/limonp/LICENSE
         DESTINATION "${NEMO_SPEECH_THIRD_PARTY_LICENSE_DIR}/limonp")
+endif()
+
+# Python wheel builds (scikit-build-core, see pyproject.toml). Wheels cannot
+# store symlinks, so a versioned shared library would ship as three full copies
+# (libX.so, libX.so.N, libX.so.N.M.P). Inside a wheel the libraries are private
+# to the package, which loads them by their unversioned names, so drop the
+# version suffixes there.
+if(SKBUILD)
+    function(nemo_speech_unversion_shared_libraries dir)
+        get_property(targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(target IN LISTS targets)
+            get_target_property(type ${target} TYPE)
+            if(type STREQUAL "SHARED_LIBRARY")
+                set_property(TARGET ${target} PROPERTY VERSION)
+                set_property(TARGET ${target} PROPERTY SOVERSION)
+            endif()
+        endforeach()
+        get_property(subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+        foreach(subdir IN LISTS subdirs)
+            nemo_speech_unversion_shared_libraries("${subdir}")
+        endforeach()
+    endfunction()
+    nemo_speech_unversion_shared_libraries("${CMAKE_SOURCE_DIR}")
 endif()
 
 configure_package_config_file(

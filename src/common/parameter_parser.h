@@ -154,4 +154,18 @@ class ParameterParser {
 // ignored, so the C ABI libraries read the servers' YAML files unchanged.
 void RegisterIgnoredEngineSwitch(ParameterParser& parser, const std::string& section);
 
+// A `key: value` leaf of a config file: its dotted key (e.g. "asr.model.path"), the value, and
+// its line number.
+struct ConfigFileEntry {
+    std::string key;
+    std::string value;
+    int line = 0;
+};
+
+// The leaves of a config file in ParameterParser::ApplyYaml's format, in file order, without
+// checking the keys; with a non-empty `sections`, only the keys under those top-level sections.
+// Throws std::invalid_argument when the file cannot be opened or leaves the supported subset.
+std::vector<ConfigFileEntry> ReadConfigFile(
+    const std::string& path, const std::vector<std::string>& sections = {});
+
 }  // namespace nemo_speech::common

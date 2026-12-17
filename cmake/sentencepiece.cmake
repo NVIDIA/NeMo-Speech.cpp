@@ -1,6 +1,72 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 include_guard(GLOBAL)
+
+# The pinned SentencePiece, built as a private static archive. This is the only
+# recipe: source installs such as `pip install` turn on the option below to build
+# it when no installed copy is found (other builds keep failing fast when
+# SentencePiece is missing), and scripts/build_sentencepiece_static.sh builds it
+# ahead of time for the release archives and images through cmake/sentencepiece/.
+option(NEMO_SPEECH_FETCH_SENTENCEPIECE
+    "Build the pinned SentencePiece from source when no installed static archive is found" OFF)
+set(NEMO_SPEECH_SENTENCEPIECE_COMMIT 31646a467d2051eb904e0b45de3a73e91fe1c1e3)
+set(NEMO_SPEECH_SENTENCEPIECE_SHA256
+    b4eb17e6bea5c9380ddd79d04d01d6aa5e280be8f3e3cef1f745a80e6d9451ce)
+
+# Defines the nemo_speech_sentencepiece build step once, installs its licenses
+# under NEMO_SPEECH_LICENSE_INSTALL_DIR, and returns the archive and include
+# paths it produces.
+function(nemo_speech_build_sentencepiece out_lib out_include)
+    set(prefix "${CMAKE_BINARY_DIR}/_deps/sentencepiece")
+    set(source "${prefix}/src/nemo_speech_sentencepiece")
+    set(lib "${prefix}/lib/libsentencepiece.a")
+    # Only the public header: SentencePiece's source tree also holds a common.h
+    # that would shadow llama.cpp's.
+    set(include "${prefix}/include")
+    if(NOT TARGET nemo_speech_sentencepiece)
+        include(ExternalProject)
+        set(args
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+            -DSPM_BUILD_TEST=OFF
+            -DSPM_ENABLE_SHARED=OFF
+            -DSPM_ENABLE_TCMALLOC=OFF)
+        if(APPLE)
+            list(APPEND args
+                "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}"
+                "-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
+        ExternalProject_Add(nemo_speech_sentencepiece
+            URL "https://github.com/google/sentencepiece/archive/${NEMO_SPEECH_SENTENCEPIECE_COMMIT}.tar.gz"
+            URL_HASH "SHA256=${NEMO_SPEECH_SENTENCEPIECE_SHA256}"
+            DOWNLOAD_EXTRACT_TIMESTAMP ON
+            PREFIX "${prefix}"
+            CMAKE_ARGS ${args}
+            BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target sentencepiece-static
+            INSTALL_COMMAND
+                ${CMAKE_COMMAND} -E copy <BINARY_DIR>/src/libsentencepiece.a "${lib}"
+            COMMAND
+                ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/src/sentencepiece_processor.h
+                "${include}/sentencepiece_processor.h"
+            BUILD_BYPRODUCTS "${lib}" "${include}/sentencepiece_processor.h"
+            USES_TERMINAL_DOWNLOAD ON)
+        # The archive also carries the abseil, darts-clone and protobuf-lite code
+        # that SentencePiece bundles.
+        set(licenses "${NEMO_SPEECH_LICENSE_INSTALL_DIR}/third_party/sentencepiece")
+        install(FILES "${source}/LICENSE" DESTINATION "${licenses}")
+        install(FILES "${source}/third_party/absl/LICENSE"
+            DESTINATION "${licenses}" RENAME absl-LICENSE)
+        install(FILES "${source}/third_party/darts_clone/LICENSE"
+            DESTINATION "${licenses}" RENAME darts-clone-LICENSE)
+        install(FILES "${source}/third_party/protobuf-lite/LICENSE"
+            DESTINATION "${licenses}" RENAME protobuf-lite-LICENSE)
+    endif()
+    set(${out_lib} "${lib}" PARENT_SCOPE)
+    set(${out_include} "${include}" PARENT_SCOPE)
+endfunction()
+
 function(nemo_speech_link_sentencepiece target)
     # SentencePiece is a core ASR dependency: the RNNT head tokenizes word-boosting
     # phrases with the model's embedded tokenizer (context biasing in
@@ -19,6 +85,10 @@ function(nemo_speech_link_sentencepiece target)
         # shared abseil, which release archives cannot carry.
         find_library(SENTENCEPIECE_STATIC_LIB libsentencepiece.a
             PATHS "${NEMO_SPEECH_DEPENDENCY_PREFIX}/sentencepiece/lib" NO_DEFAULT_PATH)
+    endif()
+    if(NOT SENTENCEPIECE_STATIC_LIB AND NEMO_SPEECH_FETCH_SENTENCEPIECE AND NOT WIN32)
+        nemo_speech_build_sentencepiece(SENTENCEPIECE_STATIC_LIB SENTENCEPIECE_INCLUDE_DIR)
+        add_dependencies(${target} nemo_speech_sentencepiece)
     endif()
     if(SENTENCEPIECE_STATIC_LIB)
         find_path(SENTENCEPIECE_INCLUDE_DIR sentencepiece_processor.h

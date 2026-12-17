@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// Device names of the CLI (auto, cpu, cuda[:N], metal, vulkan[:N], gpu[:N]) as the GPU index
-// of the engine configs: -1 is the CPU.
+// Device names of the CLI and the Python package (auto, cpu, cuda[:N], metal, vulkan[:N],
+// gpu[:N]) as the GPU index of the engine configs: -1 is the CPU.
 #pragma once
 
 #include <cerrno>

@@ -7,3 +7,9 @@ __pycache__/
 core.*
 client_logs/
 .venv/
+
+# Python package build products (dev symlinks and in-tree builds)
+python/nemo_speech_cpp/_core*
+*.egg-info/
+dist/
+python/nightly-version.txt

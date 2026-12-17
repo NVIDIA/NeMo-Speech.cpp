@@ -1,0 +1,125 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Python package: `pip install .` builds the C++ libraries, the nanobind extension and the
+# native nemo-speech CLI into one wheel. Pick a GPU backend the way llama-cpp-python does:
+#   CMAKE_ARGS="-DGGML_CUDA=ON" pip install .
+# Any CMake option in docs/build.md can be passed the same way. The published CUDA packages
+# (nemo-speech-cpp-cu12, -cu13) are this project renamed by scripts/python/cuda_variant.py; see
+# .github/workflows/python-wheels.yml.
+
+[build-system]
+requires = ["scikit-build-core>=0.11", "nanobind>=2.9"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "nemo-speech-cpp"
+dynamic = ["version"]
+description = "On-device speech recognition, diarization, translation and synthesis with NVIDIA NeMo models (NeMo-Speech.cpp)"
+readme = "docs/python.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "NVIDIA Corporation" }]
+keywords = ["speech", "asr", "tts", "diarization", "translation", "nemo", "ggml", "gguf"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy>=1.26", "huggingface_hub>=1.0"]
+
+[project.optional-dependencies]
+mic = ["sounddevice>=0.4.6"]
+test = ["pytest>=8"]
+
+[project.scripts]
+nemo-speech = "nemo_speech_cpp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/NVIDIA/NeMo-Speech.cpp"
+Documentation = "https://github.com/NVIDIA/NeMo-Speech.cpp/blob/main/docs/python.md"
+Issues = "https://github.com/NVIDIA/NeMo-Speech.cpp/issues"
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.version = ">=3.26"
+ninja.make-fallback = true
+build-dir = "build/python/{wheel_tag}"
+# The C++ project installs under the package directory: libraries in lib/ (bin/ on Windows),
+# the native CLI in bin/, model index and licenses in share/.
+wheel.install-dir = "nemo_speech_cpp"
+wheel.packages = ["python/nemo_speech_cpp"]
+# The extension uses the stable ABI from CPython 3.12; older and free-threaded interpreters get
+# version-specific wheels automatically.
+wheel.py-api = "cp312"
+wheel.exclude = ["nemo_speech_cpp/include/**", "nemo_speech_cpp/lib/cmake/**", "nemo_speech_cpp/lib/*.a", "nemo_speech_cpp/share/doc/**"]
+sdist.exclude = [
+    ".claude/", ".deps/", ".github/", "build/", "build-*/", "models/*.gguf", "test_files/",
+    "llama.cpp/models/", "llama.cpp/docs/", "llama.cpp/media/", "llama.cpp/gguf-py/",
+    "llama.cpp/tests/", "llama.cpp/benches/", "llama.cpp/.github/",
+    "third_party/open_jtalk/", "third_party/cppjieba/",
+]
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "VERSION"
+regex = '^NEMO_SPEECH_VERSION:\s*(?P<value>[0-9]+\.[0-9]+\.[0-9]+(?:[.a-z0-9]*))\s*$'
+
+# Nightly wheels (.github/workflows/python-wheels.yml) take a PEP 440 development version, e.g.
+# 0.3.1.dev20261103, from a file the workflow writes; the C++ build keeps reading VERSION.
+[[tool.scikit-build.overrides]]
+if.env.NEMO_SPEECH_PYTHON_NIGHTLY = true
+metadata.version.provider = "scikit_build_core.metadata.regex"
+metadata.version.input = "python/nightly-version.txt"
+metadata.version.regex = '^NEMO_SPEECH_VERSION:\s*(?P<value>[0-9]+\.[0-9]+\.[0-9]+(?:[.a-z0-9]*))\s*$'
+
+[tool.scikit-build.cmake.define]
+NEMO_SPEECH_BUILD_PYTHON = "ON"
+NEMO_SPEECH_FETCH_SENTENCEPIECE = "ON"
+NEMO_SPEECH_BUILD_ASR = "ON"
+NEMO_SPEECH_BUILD_DIAR = "ON"
+NEMO_SPEECH_BUILD_TTS = "ON"
+NEMO_SPEECH_BUILD_NMT = "ON"
+NEMO_SPEECH_BUILD_SPEECHLM = "ON"
+NEMO_SPEECH_BUILD_HTTP = "ON"
+NEMO_SPEECH_BUILD_CLI = "ON"
+NEMO_SPEECH_BUILD_GRPC = "OFF"
+NEMO_SPEECH_BUILD_TESTS = "OFF"
+NEMO_SPEECH_BUILD_EXAMPLES = "OFF"
+CMAKE_INSTALL_LIBDIR = "lib"
+
+[tool.cibuildwheel]
+# The cp312 wheel uses the stable ABI and serves CPython 3.12 and later; 3.11 and the
+# free-threaded 3.14t interpreter get their own wheels.
+build = ["cp311-*", "cp312-*", "cp314t-*"]
+skip = ["*-musllinux_*", "*_i686", "*-win32"]
+build-verbosity = 1
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+test-requires = ["pytest"]
+test-command = "pytest {project}/python/tests -q -p no:cacheprovider --import-mode=importlib"
+# Portable x86-64-v3 / armv8 binaries, as the release archives.
+environment = { CMAKE_ARGS = "-DGGML_NATIVE=OFF" }
+
+[tool.cibuildwheel.linux]
+before-all = "dnf install -y git"  # applies the ggml patch series
+
+[[tool.cibuildwheel.overrides]]
+select = "*-macosx_arm64"
+environment = { CMAKE_ARGS = "-DGGML_NATIVE=OFF -DGGML_METAL=ON -DNEMO_SPEECH_GGML_PATCHED=OFF", MACOSX_DEPLOYMENT_TARGET = "13.3" }
+
+[[tool.cibuildwheel.overrides]]
+select = "*-macosx_x86_64"
+environment = { CMAKE_ARGS = "-DGGML_NATIVE=OFF", MACOSX_DEPLOYMENT_TARGET = "13.3" }
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]

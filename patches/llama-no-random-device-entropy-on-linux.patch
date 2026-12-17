@@ -1,0 +1,25 @@
+From: Prabhsimran Singh <prabhsimrans@nvidia.com>
+Subject: llama: no random_device::entropy() with libstdc++ on Linux
+
+libstdc++'s std::random_device is a true RNG on Linux. Asking it for entropy()
+references GLIBCXX_3.4.25, newer than the manylinux_2_28 policy allows, so
+Python wheels could not be repaired.
+
+Upstream: not planned (packaging).
+
+--- a/src/llama-sampler.cpp
++++ b/src/llama-sampler.cpp
+@@ -340,7 +340,13 @@
+ static uint32_t get_rng_seed(uint32_t seed) {
+     if (seed == LLAMA_DEFAULT_SEED) {
+         // use system clock if std::random_device is not a true RNG
++#if defined(__GLIBCXX__) && defined(__linux__)
++        // libstdc++ reads /dev/urandom or the CPU's RNG on Linux, and entropy() needs
++        // GLIBCXX_3.4.25, which manylinux_2_28 wheels cannot reference
++        static bool is_rd_prng = false;
++#else
+         static bool is_rd_prng = std::random_device().entropy() == 0;
++#endif
+         if (is_rd_prng) {
+             return (uint32_t) std::chrono::system_clock::now().time_since_epoch().count();
+         }

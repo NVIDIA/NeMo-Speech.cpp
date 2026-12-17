@@ -240,6 +240,18 @@ ParameterParser::ApplyOverrides(
 void
 ParameterParser::ApplyYaml(
     const std::string& path, const std::vector<std::string>& sections) const {
+    for (const auto& entry : ReadConfigFile(path, sections)) {
+        const Entry* e = ByKey(entry.key);
+        if (!e)
+            throw std::invalid_argument(
+                "config '" + path + "' line " + std::to_string(entry.line) + ": unknown key '" +
+                entry.key + "'");
+        e->set(entry.value);
+    }
+}
+
+std::vector<ConfigFileEntry>
+ReadConfigFile(const std::string& path, const std::vector<std::string>& sections) {
     std::ifstream in(path, std::ios::binary);
     if (!in)
         throw std::invalid_argument("config: cannot open file '" + path + "'");
@@ -249,15 +261,16 @@ ParameterParser::ApplyYaml(
     // `key:` opens a section, `#` starts a comment, and a value may be quoted.
     // The dotted keys it produces (e.g. asr.vad.masker.onset) mirror the CLI
     // flags one-to-one. Anything outside the subset - tabs, sequences, flow
-    // `[`/`{`, anchors, multi-line scalars - is rejected. Leaf keys must be
-    // registered (unknown key = error); a key with no value (a commented-out
-    // default, or a section whose keys are all commented out) is skipped, so
-    // documentation configs that comment out whole blocks load cleanly.
+    // `[`/`{`, anchors, multi-line scalars - is rejected. A key with no value
+    // (a commented-out default, or a section whose keys are all commented out)
+    // is skipped, so documentation configs that comment out whole blocks load
+    // cleanly.
     struct Frame {
         int indent;
         std::string key;
     };
     std::vector<Frame> stack;  // open sections; dotted prefix = join(keys, '.')
+    std::vector<ConfigFileEntry> entries;
     std::string line;
     int lineno = 0;
     auto fail = [&](const std::string& msg) {
@@ -331,11 +344,9 @@ ParameterParser::ApplyYaml(
             if (std::find(sections.begin(), sections.end(), section) == sections.end())
                 continue;
         }
-        const Entry* e = ByKey(dotted);
-        if (!e)
-            fail("unknown key '" + dotted + "'");
-        e->set(val);
+        entries.push_back({dotted, val, lineno});
     }
+    return entries;
 }
 
 void

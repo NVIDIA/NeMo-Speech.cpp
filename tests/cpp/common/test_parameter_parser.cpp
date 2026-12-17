@@ -254,6 +254,35 @@ test_yaml() {
     std::remove(path.c_str());
 }
 
+// ReadConfigFile: what a file sets, without a registered config (the Python package reads the
+// model paths a config file names before it resolves the default models).
+void
+test_read_config_file() {
+    using nemo_speech::common::ReadConfigFile;
+    const std::string path = write_temp(
+        "nemo_speech_test_parameter_parser_read.yaml",
+        "asr:\n  # model:\n  model:\n    path: \"/m/asr.gguf\"  # quoted\n  unknown: 1\n"
+        "tts:\n  magpie-model: /m/tts.gguf\n");
+    const auto entries = ReadConfigFile(path, {"asr"});
+    check(
+        entries.size() == 2 && entries[0].key == "asr.model.path" &&
+            entries[0].value == "/m/asr.gguf" && entries[0].line == 4 &&
+            entries[1].key == "asr.unknown" && entries[1].value == "1",
+        "read: the asr: leaves, unchecked");
+    const auto all = ReadConfigFile(path);
+    check(
+        all.size() == 3 && all[2].key == "tts.magpie-model" && all[2].value == "/m/tts.gguf",
+        "read: every section without a filter");
+    std::remove(path.c_str());
+    const std::string bad =
+        write_temp("nemo_speech_test_parameter_parser_read_bad.yaml", "asr:\n  - x\n");
+    check(
+        rejection([&] { ReadConfigFile(bad, {"asr"}); }).find("line 2: sequences") !=
+            std::string::npos,
+        "read: a parse error");
+    std::remove(bad.c_str());
+}
+
 void
 test_engine_switch() {
     const std::vector<std::pair<const char*, int>> values = {
@@ -308,6 +337,7 @@ main() {
     test_set();
     test_overrides();
     test_yaml();
+    test_read_config_file();
     test_engine_switch();
     test_bounded_int();
     if (failures) {

@@ -15,6 +15,7 @@ Start with:
 - [HTTP API reference](api.md)
 - [Client integration](clients.md)
 - [Native SDK integration](sdk.md)
+- [Python package](python.md)
 - [Troubleshooting](troubleshooting.md)
 - [Build from source](build.md)
 

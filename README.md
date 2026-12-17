@@ -148,6 +148,10 @@ find_package(NeMoSpeech REQUIRED COMPONENTS ASR)
 target_link_libraries(my_app PRIVATE NeMoSpeech::ASR)
 ```
 
+From Python, `pip install nemo-speech-cpp` (`nemo-speech-cpp-cu13` or `-cu12` for NVIDIA GPUs)
+installs the same engine with a Python API and the `nemo-speech` CLI; see the
+[Python package](docs/python.md).
+
 See [native SDK integration](docs/sdk.md) for in-process C/C++ usage, or
 [client integration](docs/clients.md) for OpenAI SDK, curl, and Riva-compatible
 gRPC usage.
@@ -180,6 +184,7 @@ Windows, and container instructions are in
 | [Servers](docs/server.md) | HTTP playground/realtime serving and the separate Riva-compatible gRPC server |
 | [HTTP API reference](docs/api.md) | Every endpoint's request fields, responses, and the realtime protocol |
 | [Native SDK](docs/sdk.md) | CMake components, C ABI lifetimes, threading, and examples |
+| [Python package](docs/python.md) | `pip install`, the Python API, Hugging Face models, and the CLI |
 | [Client integration](docs/clients.md) | OpenAI SDKs, curl, and Riva gRPC clients |
 | [Troubleshooting](docs/troubleshooting.md) | `doctor` output and common runtime failures |
 | [Build from source](docs/build.md) | Presets, optional components, dependencies, containers, and artifacts |
