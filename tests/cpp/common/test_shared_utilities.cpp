@@ -192,6 +192,18 @@ main() {
         require(log_filter.should_emit(GGML_LOG_LEVEL_DEBUG), "verbose debug logging");
         require(log_filter.should_emit(GGML_LOG_LEVEL_CONT), "verbose continuation log");
 
+        require(parse_device("cpu") == -1, "CPU device");
+        require(parse_device("auto") == default_gpu_index(), "auto device");
+        if (nemo_speech::runtime::kHasGpuBackend)
+            require(parse_device("gpu:2") == 2, "GPU ordinal");
+        else
+            require_throws_with([] { parse_device("gpu"); }, "CPU-only build", "GPU on CPU");
+        require_throws_with(
+            [] { parse_device("tpu", "device"); }, "device must be auto, cpu", "unknown device");
+        require_throws_with(
+            [] { parse_device(NEMO_SPEECH_BUILD_CUDA ? "cuda:x" : "cuda"); },
+            NEMO_SPEECH_BUILD_CUDA ? "integer from 0 to 1024" : "no CUDA backend", "CUDA device");
+
         namespace fs = std::filesystem;
         const fs::path root = fs::temp_directory_path() / "nemo-speech-input";
         require(

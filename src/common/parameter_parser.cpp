@@ -47,6 +47,16 @@ to_int(const std::string& key, const std::string& v) {
     }
 }
 
+int
+to_int(const std::string& key, const std::string& v, int min, int max) {
+    const int x = to_int(key, v);
+    if (x < min || x > max)
+        throw std::invalid_argument(
+            "config " + key + ": " + v + " is outside [" + std::to_string(min) + ", " +
+            std::to_string(max) + "]");
+    return x;
+}
+
 double
 to_double(const std::string& key, const std::string& v) {
     try {
@@ -87,6 +97,16 @@ trim(const std::string& s) {
     return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
 }
 
+// The servers' engine switch: "auto" -> -1, else a bool -> 1 or 0.
+int
+to_enablement(const std::string& key, const std::string& v) {
+    std::string s = v;
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (s == "auto")
+        return -1;
+    return detail::to_bool(key, v) ? 1 : 0;
+}
+
 std::string
 env_name(const std::string& env_prefix, const std::string& dotted_key) {
     std::string e = env_prefix + "_" + dotted_key;
@@ -103,6 +123,19 @@ ParameterParser::Add(
     std::function<void(const std::string&)> set, std::string doc) {
     entries_.push_back(
         {std::move(key), std::move(aliases), is_bool, std::move(set), std::move(doc)});
+}
+
+void
+ParameterParser::RegisterEngineSwitch(const std::string& name, int* field, const std::string& doc) {
+    const std::string key = prefix_ + name;
+    Add(
+        key, {}, false,
+        [field, key](const std::string& v) {
+            const int enabled = to_enablement(key, v);
+            if (field)
+                *field = enabled;
+        },
+        doc);
 }
 
 const ParameterParser::Entry*
@@ -175,7 +208,38 @@ ParameterParser::ApplyEnv(const std::string& env_prefix) const {
 }
 
 void
-ParameterParser::ApplyYaml(const std::string& path) const {
+ParameterParser::Set(const std::string& key, const std::string& value) const {
+    const Entry* e = ByKey(key);
+    if (!e)
+        throw std::invalid_argument("config: unknown key '" + key + "'");
+    e->set(value);
+}
+
+void
+ParameterParser::ApplyOverrides(
+    const std::string& section, const char* const* entries, size_t count) const {
+    if (count > 0 && !entries)
+        throw std::invalid_argument(
+            "config: overrides is NULL but override_count is " + std::to_string(count));
+    const std::string prefix = section + ".";
+    for (size_t i = 0; i < count; ++i) {
+        if (!entries[i])
+            throw std::invalid_argument("config: overrides[" + std::to_string(i) + "] is NULL");
+        const std::string entry = entries[i];
+        const size_t eq = entry.find('=');
+        if (eq == std::string::npos || eq == 0)
+            throw std::invalid_argument(
+                "config: override '" + entry + "' is not of the form key=value");
+        std::string key = entry.substr(0, eq);
+        if (key.rfind(prefix, 0) != 0)
+            key = prefix + key;
+        Set(key, entry.substr(eq + 1));
+    }
+}
+
+void
+ParameterParser::ApplyYaml(
+    const std::string& path, const std::vector<std::string>& sections) const {
     std::ifstream in(path, std::ios::binary);
     if (!in)
         throw std::invalid_argument("config: cannot open file '" + path + "'");
@@ -262,11 +326,23 @@ ParameterParser::ApplyYaml(const std::string& path) const {
             dotted += '.';
         }
         dotted += key;
+        if (!sections.empty()) {
+            const std::string section = dotted.substr(0, dotted.find('.'));
+            if (std::find(sections.begin(), sections.end(), section) == sections.end())
+                continue;
+        }
         const Entry* e = ByKey(dotted);
         if (!e)
             fail("unknown key '" + dotted + "'");
         e->set(val);
     }
+}
+
+void
+RegisterIgnoredEngineSwitch(ParameterParser& parser, const std::string& section) {
+    parser.RegisterEngineSwitch(
+        section + ".enabled", nullptr,
+        "Server engine switch (auto, true, false); ignored by the library");
 }
 
 std::string

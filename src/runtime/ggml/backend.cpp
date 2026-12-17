@@ -37,19 +37,38 @@ keep_skinny_q8_weights_separate() {
     set_environment_default("GGML_SKINNY_Q8_INPLACE", "0");
 }
 
+bool
+is_gpu_device(ggml_backend_dev_t dev) {
+    if (dev == nullptr)
+        return false;
+    const auto type = ggml_backend_dev_type(dev);
+    return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
 ggml_backend_dev_t
 gpu_device(int ordinal) {
     if (ordinal < 0)
         return nullptr;
     for (size_t i = 0, gpu = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        const auto type = ggml_backend_dev_type(dev);
-        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)
-            continue;
-        if (gpu++ == static_cast<size_t>(ordinal))
+        if (is_gpu_device(dev) && gpu++ == static_cast<size_t>(ordinal))
             return dev;
     }
     return nullptr;
+}
+
+int
+gpu_ordinal(ggml_backend_dev_t dev) {
+    if (!is_gpu_device(dev))
+        return -1;
+    for (size_t i = 0, gpu = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t candidate = ggml_backend_dev_get(i);
+        if (candidate == dev)
+            return static_cast<int>(gpu);
+        if (is_gpu_device(candidate))
+            ++gpu;
+    }
+    return -1;
 }
 
 BackendManager::BackendManager(Params params) {
@@ -88,9 +107,7 @@ BackendManager::init_backends() {
     ggml_backend_dev_t dev = nullptr;
     if (borrowed_gpu_backend_ != nullptr) {
         dev = ggml_backend_get_device(borrowed_gpu_backend_);
-        const auto dev_type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
-        if (dev == nullptr || (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU &&
-                               dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        if (!is_gpu_device(dev)) {
             throw std::runtime_error("borrowed GPU backend is not a GPU device");
         }
         auto* buft = ggml_backend_dev_buffer_type(dev);

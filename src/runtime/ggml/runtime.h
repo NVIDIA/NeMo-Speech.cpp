@@ -265,9 +265,14 @@ void keep_cuda_graphs_resident();
 // in-place copy races with llama.cpp's multi-stream scheduler in the same process.
 void keep_skinny_q8_weights_separate();
 
+// A discrete or integrated (unified-memory, such as DGX Spark) GPU: the devices gpu_device()
+// counts.
+bool is_gpu_device(ggml_backend_dev_t dev);
 // GPU `ordinal` among the registered discrete and integrated GPUs, in registry order: the device
 // that Params::gpu_device_idx selects. nullptr when there is no such GPU.
 ggml_backend_dev_t gpu_device(int ordinal);
+// The ordinal gpu_device() maps to `dev`; -1 when `dev` is not a registered GPU.
+int gpu_ordinal(ggml_backend_dev_t dev);
 
 // Registers the ggml backends built as loadable libraries (GGML_BACKEND_DL) before devices
 // are enumerated or chosen; call it instead of ggml_backend_load_all(), which also loads

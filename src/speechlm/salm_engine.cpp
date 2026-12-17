@@ -71,14 +71,6 @@ cancel_result(SalmResult& r) {
     r.timestamp_error.clear();
 }
 
-// Unified-memory GPUs (such as DGX Spark) register as integrated; count them like the backend
-// manager does so asr.backend.gpu indexes the same device.
-bool
-is_gpu_device(ggml_backend_dev_t dev) {
-    const auto type = ggml_backend_dev_type(dev);
-    return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
-}
-
 const char* kTurnEnd = "<|im_end|>";
 
 // ggml reports a CUDA error, then aborts. When the error is "out of memory" (the CUDA memory pool
@@ -446,14 +438,9 @@ struct SalmEngine::Impl {
         mp.load_mtp = cfg.mtp_draft > 0 && cfg.dflash_path.empty();
         if (cfg.gpu >= 0) {
             mp.load_mode = LLAMA_LOAD_MODE_NONE;
-            // The requested GPU alone: by default llama.cpp splits the layers over every GPU.
-            for (size_t i = 0, gpu_index = 0; i < ggml_backend_dev_count(); ++i) {
-                auto dev = ggml_backend_dev_get(i);
-                if (is_gpu_device(dev) && static_cast<int>(gpu_index++) == cfg.gpu) {
-                    decoder_devices[0] = dev;
-                    break;
-                }
-            }
+            // The requested GPU alone (numbered as asr.backend.gpu indexes it): by default
+            // llama.cpp splits the layers over every GPU.
+            decoder_devices[0] = ggml_runtime::gpu_device(cfg.gpu);
             if (!decoder_devices[0])
                 throw std::runtime_error("GPU " + std::to_string(cfg.gpu) + " not found");
             mp.devices = decoder_devices;
@@ -644,38 +631,30 @@ struct SalmEngine::Impl {
         tok_batch = llama_batch_init(cfg.n_batch, 0, cfg.max_sequences);
         dft_pos.resize(cfg.n_batch);
         emb_batch = llama_batch_init(cfg.n_batch, n_embd, cfg.max_sequences);
-        if (cfg.gpu >= 0) {
-            int gpu_index = 0;
-            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                auto dev = ggml_backend_dev_get(i);
-                if (!is_gpu_device(dev) || gpu_index++ != cfg.gpu)
-                    continue;
-                if (fast) {
-                    emb_copy_backend = ggml_backend_dev_init(dev, nullptr);
-                    ggml_init_params ip = {3 * ggml_tensor_overhead(), nullptr, true};
-                    emb_dev_ctx = ggml_init(ip);
-                    for (auto& t : emb_dev)
-                        t = ggml_new_tensor_2d(emb_dev_ctx, GGML_TYPE_F32, n_embd, cfg.n_batch);
-                    emb_zero = ggml_new_tensor_2d(emb_dev_ctx, GGML_TYPE_F32, n_embd, 64);
-                    emb_dev_buf = ggml_backend_alloc_ctx_tensors_from_buft(
-                        emb_dev_ctx, ggml_backend_dev_buffer_type(dev));
-                    if (!emb_copy_backend || !emb_dev_buf)
-                        throw std::runtime_error("SALM: device staging of prefill rows failed");
-                    ggml_backend_buffer_clear(emb_dev_buf, 0);
-                    ggml_init_params vp = {2 * ggml_tensor_overhead(), nullptr, true};
-                    emb_view_ctx = ggml_init(vp);
-                    // the encoder output stays on the device (same GPU) for the staging copies
-                    pee.set_proj_on_device(true);
-                } else if (auto host = ggml_backend_dev_host_buffer_type(dev)) {
-                    emb_pinned = ggml_backend_buft_alloc_buffer(
-                        host, (size_t)cfg.n_batch * n_embd * sizeof(float));
-                    if (emb_pinned) {
-                        emb_batch_heap = emb_batch.embd;
-                        emb_batch.embd =
-                            static_cast<float*>(ggml_backend_buffer_get_base(emb_pinned));
-                    }
+        if (ggml_backend_dev_t dev = ggml_runtime::gpu_device(cfg.gpu)) {
+            if (fast) {
+                emb_copy_backend = ggml_backend_dev_init(dev, nullptr);
+                ggml_init_params ip = {3 * ggml_tensor_overhead(), nullptr, true};
+                emb_dev_ctx = ggml_init(ip);
+                for (auto& t : emb_dev)
+                    t = ggml_new_tensor_2d(emb_dev_ctx, GGML_TYPE_F32, n_embd, cfg.n_batch);
+                emb_zero = ggml_new_tensor_2d(emb_dev_ctx, GGML_TYPE_F32, n_embd, 64);
+                emb_dev_buf = ggml_backend_alloc_ctx_tensors_from_buft(
+                    emb_dev_ctx, ggml_backend_dev_buffer_type(dev));
+                if (!emb_copy_backend || !emb_dev_buf)
+                    throw std::runtime_error("SALM: device staging of prefill rows failed");
+                ggml_backend_buffer_clear(emb_dev_buf, 0);
+                ggml_init_params vp = {2 * ggml_tensor_overhead(), nullptr, true};
+                emb_view_ctx = ggml_init(vp);
+                // the encoder output stays on the device (same GPU) for the staging copies
+                pee.set_proj_on_device(true);
+            } else if (auto host = ggml_backend_dev_host_buffer_type(dev)) {
+                emb_pinned = ggml_backend_buft_alloc_buffer(
+                    host, (size_t)cfg.n_batch * n_embd * sizeof(float));
+                if (emb_pinned) {
+                    emb_batch_heap = emb_batch.embd;
+                    emb_batch.embd = static_cast<float*>(ggml_backend_buffer_get_base(emb_pinned));
                 }
-                break;
             }
         }
 

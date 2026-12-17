@@ -14,6 +14,7 @@ add_executable(nemo_speech_cli
 set_target_properties(nemo_speech_cli PROPERTIES OUTPUT_NAME nemo-speech)
 target_link_libraries(nemo_speech_cli PRIVATE
     nemo_speech_common
+    nemo_speech_device_names
     nemo_speech_engine_registry
     ggml
     ggml-base

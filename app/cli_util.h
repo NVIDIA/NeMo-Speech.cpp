@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "device_name.h"
+
 inline constexpr int kCliExitSuccess = 0;
 inline constexpr int kCliExitRuntime = 1;
 inline constexpr int kCliExitInvalidArgument = 2;
@@ -25,8 +27,8 @@ class UnsupportedFeatureError : public std::runtime_error {
 
 int parse_int(const std::string& value, const std::string& option, int minimum, int maximum);
 double parse_double(const std::string& value, const std::string& option);
-int default_gpu_index();
-int parse_device(const std::string& value, const std::string& option = "--device");
+using nemo_speech::runtime::default_gpu_index;
+using nemo_speech::runtime::parse_device;
 std::string json_escape(const std::string& value);
 std::string read_text_file(const std::filesystem::path& path);
 std::vector<std::filesystem::path> collect_wav_inputs(

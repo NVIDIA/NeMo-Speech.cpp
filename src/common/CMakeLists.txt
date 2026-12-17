@@ -14,6 +14,7 @@ add_library(nemo_speech_common STATIC
     audio_miniaudio.cpp
     audio_resampler.cpp
     json.cpp
+    json_writer.cpp
     parameter_parser.cpp
     subtitles.cpp
     utf8_text.cpp

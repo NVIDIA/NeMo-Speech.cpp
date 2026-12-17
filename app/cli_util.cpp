@@ -65,59 +65,6 @@ parse_double(const std::string& value, const std::string& option) {
     return parsed;
 }
 
-int
-default_gpu_index() {
-#if defined(NEMO_SPEECH_CLI_CUDA) || defined(NEMO_SPEECH_CLI_METAL) || \
-    defined(NEMO_SPEECH_CLI_VULKAN)
-    return 0;
-#else
-    return -1;
-#endif
-}
-
-int
-parse_device(const std::string& value, const std::string& option) {
-    if (value == "auto")
-        return default_gpu_index();
-    if (value == "cpu")
-        return -1;
-
-    const auto parse_index = [&] {
-        const auto colon = value.find(':');
-        return colon == std::string::npos ? 0 : parse_int(value.substr(colon + 1), option, 0, 1024);
-    };
-    if (value == "cuda" || value.rfind("cuda:", 0) == 0) {
-#if defined(NEMO_SPEECH_CLI_CUDA)
-        return parse_index();
-#else
-        throw std::invalid_argument(option + " requested CUDA, but this build has no CUDA backend");
-#endif
-    }
-    if (value == "metal") {
-#if defined(NEMO_SPEECH_CLI_METAL)
-        return 0;
-#else
-        throw std::invalid_argument(
-            option + " requested Metal, but this build has no Metal backend");
-#endif
-    }
-    if (value == "vulkan" || value.rfind("vulkan:", 0) == 0) {
-#if defined(NEMO_SPEECH_CLI_VULKAN)
-        return parse_index();
-#else
-        throw std::invalid_argument(
-            option + " requested Vulkan, but this build has no Vulkan backend");
-#endif
-    }
-    if (value == "gpu" || value.rfind("gpu:", 0) == 0) {
-        if (default_gpu_index() < 0)
-            throw std::invalid_argument(option + " requested a GPU, but this is a CPU-only build");
-        return parse_index();
-    }
-    throw std::invalid_argument(
-        option + " must be auto, cpu, cuda[:N], metal, vulkan[:N], or gpu[:N]");
-}
-
 std::string
 json_escape(const std::string& value) {
     std::ostringstream output;

@@ -19,9 +19,12 @@
 //   p.ApplyEnv();                         // env  overrides file
 //   for (argv) p.ParseCliArg(arg, ...);   // CLI  overrides env
 //
-// Precedence is the caller's apply order (defaults < file < env < CLI above).
+// Precedence is the caller's apply order (defaults < file < env < CLI above). The C ABI
+// libraries apply a config_file with ApplyYaml and their "key=value" overrides with
+// ApplyOverrides.
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <type_traits>
@@ -33,6 +36,8 @@ namespace nemo_speech::common {
 // String -> value parsers (throw std::invalid_argument for invalid user input).
 namespace detail {
 int to_int(const std::string& key, const std::string& v);
+// to_int, also refusing a value outside [min, max].
+int to_int(const std::string& key, const std::string& v, int min, int max);
 double to_double(const std::string& key, const std::string& v);
 float to_float(const std::string& key, const std::string& v);
 bool to_bool(const std::string& key, const std::string& v);
@@ -62,6 +67,10 @@ class ParameterParser {
         Add(prefix_ + name, std::move(aliases), is_bool, std::move(set), doc);
     }
 
+    // The servers' engine switch (e.g. "asr.enabled"): "auto", or a bool. Stores -1 (auto), 1
+    // or 0 in *field; a NULL field validates the value and ignores it.
+    void RegisterEngineSwitch(const std::string& name, int* field, const std::string& doc);
+
     // A nested child config: anything exposing Register(ParameterParser&).
     // Recurses under "<name>." so the child's keys nest - same verb as a leaf.
     // (The trailing template arg SFINAE-restricts this to config structs, so a
@@ -89,8 +98,20 @@ class ParameterParser {
     void ApplyEnv(const std::string& env_prefix = "NEMO_SPEECH") const;
 
     // Load a YAML file whose nested maps mirror the dotted keys; set each scalar
-    // leaf. Throws on a parse error, an unknown key, or a bad value.
-    void ApplyYaml(const std::string& path) const;
+    // leaf. Throws on a parse error, an unknown key, or a bad value. A non-empty
+    // `sections` reads only the keys under those top-level sections (e.g. {"asr"}),
+    // so one file can configure several engines; the others are skipped unchecked.
+    void ApplyYaml(const std::string& path, const std::vector<std::string>& sections = {}) const;
+
+    // Set one registered dotted key (e.g. "asr.vad.masker.onset") from its string
+    // form, as a YAML leaf or CLI value would. Throws std::invalid_argument for an
+    // unknown key or a bad value.
+    void Set(const std::string& key, const std::string& value) const;
+
+    // Apply the C ABI's "key=value" overrides with Set(), the "<section>." key prefix optional.
+    // Throws std::invalid_argument for a NULL list with a nonzero count, a NULL entry, an entry
+    // without '=' or with an empty key, an unknown key, or a bad value.
+    void ApplyOverrides(const std::string& section, const char* const* entries, size_t count) const;
 
     // Human-readable list of keys + aliases for --help.
     std::string Help() const;
@@ -128,5 +149,9 @@ class ParameterParser {
     std::string prefix_;  // current dotted prefix during the recursive Register walk
     std::vector<Entry> entries_;
 };
+
+// Registers "<section>.enabled", the servers' engine switch, as a key that is validated and
+// ignored, so the C ABI libraries read the servers' YAML files unchanged.
+void RegisterIgnoredEngineSwitch(ParameterParser& parser, const std::string& section);
 
 }  // namespace nemo_speech::common
