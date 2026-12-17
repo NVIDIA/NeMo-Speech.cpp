@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "ggml-backend.h"
+
 namespace nemo_speech::tts::nanocodec {
 
 struct NanoCodecHParams {
@@ -48,6 +50,9 @@ class NanoCodecModel {
     bool loaded() const;
     // Whether the decoder runs on an accelerator backend (not the CPU).
     bool onAccelerator() const;
+    // A new compute backend on the model's accelerator (its own stream) that can run this model's
+    // decode graphs alongside the default one; nullptr on the CPU. The caller frees it.
+    ggml_backend_t createComputeBackend() const;
 
     const NanoCodecHParams& hparams() const;
     int sampleRate() const;
@@ -110,12 +115,17 @@ class NanoCodecDecoder {
    public:
     explicit NanoCodecDecoder(const NanoCodecModel& model);
 
-    bool decode(const NanoCodecFrames& frames, int threads, std::vector<float>& audio) const;
+    // An optional backend from NanoCodecModel::createComputeBackend lets decodes run in parallel.
+    bool decode(
+        const NanoCodecFrames& frames, int threads, std::vector<float>& audio,
+        ggml_backend_t backend = nullptr) const;
     bool initStreamGraph(
         NanoCodecStreamState& state, int chunk_frames, NanoCodecStreamGraph& graph) const;
+    // `backend` (optional, from NanoCodecModel::createComputeBackend) computes the chunk instead
+    // of the model's default backend, so decodes on different backends can overlap.
     bool decodeStream(
         NanoCodecStreamState& state, NanoCodecStreamGraph& graph, const NanoCodecFrames& frames,
-        int threads, std::vector<float>& audio) const;
+        int threads, std::vector<float>& audio, ggml_backend_t backend = nullptr) const;
     bool decodeStreamAll(
         const NanoCodecFrames& frames, int chunk_frames, int threads,
         std::vector<float>& audio) const;

@@ -1,0 +1,244 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml: fused FastConformer subsampling stem
+
+The first stage of a FastConformer striding subsampler (a 3x3 stride-2
+convolution from one channel, bias, ReLU and the padding mask) produces the
+encoder's largest activation: 256 channels at half the input resolution. On
+CUDA, ggml lowers it to im2col, a K=9 GEMM, an F32 conversion, a layout
+permute and three elementwise passes over that tensor, a fifth of a batched
+Canary encode.
+
+ggml_conv_stem computes it in one pass: each thread reads its 3x3 input
+window once and writes 16 channels. CUDA only.
+
+Upstream: not planned (model-specific).
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 0036f856cd65c20c26cef58bf23755f11c015a69..477497b103d0913d7b11c70053494db28de588ff 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -607,6 +607,7 @@ extern "C" {
+         GGML_OP_SSM_GATE_NORM,
+         GGML_OP_DFLASH_CONV,
+         GGML_OP_CONFORMER_CONV_DW,
++        GGML_OP_CONV_STEM,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -2630,6 +2631,18 @@ extern "C" {
+             struct ggml_tensor  * eps,
+             enum ggml_type        type);
+ 
++    // First stage of a FastConformer striding subsampler (CUDA only):
++    //   out = relu(conv2d(x, w, stride 2, padding 1) + bias) * mask
++    // x [W, H, 1, B] F32; w [3, 3, 1, C] F32 or F16; bias: C elements F32; mask: OH*B elements
++    // F32 (row oh of item b at b*OH + oh, broadcast over OW and C) or NULL.
++    // Output [OW, OH, C, B] F32 with OW = (W - 1) / 2 + 1, OH = (H - 1) / 2 + 1.
++    GGML_API struct ggml_tensor * ggml_conv_stem(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * w,
++            struct ggml_tensor  * bias,
++            struct ggml_tensor  * mask);
++
+     // Fused causal 1-D convolution over [T, C] activations (T contiguous, CUDA only):
+     //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
+     // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index a946c9af3ada6d75d700453ff78c15e3ce518c15..e1bf68eccfc90fb7b797eac88c62f967c610a8f9 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2058,6 +2058,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 GGML_ABORT("CONFORMER_CONV_DW has no CPU path (CUDA-only)");
+             } break;
++        case GGML_OP_CONV_STEM:
++            {
++                GGML_ABORT("CONV_STEM has no CPU path (CUDA-only)");
++            } break;
+         case GGML_OP_FLASH_ATTN_BACK:
+             {
+                 int32_t t = ggml_get_op_params_i32(tensor, 0);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 57af39900c2bb731029fb8fdd2a4c71f8cfa59f8..e367596b67fd3d92dd6d3d02c78f1d1db82c150d 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -446,6 +446,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+     switch (op->op) {
+         case GGML_OP_CONV1D_FUSED:
+         case GGML_OP_CONFORMER_CONV_DW:
++        case GGML_OP_CONV_STEM:
+             return false;  // CUDA-only; CPU falls back to the unfused graph
+         case GGML_OP_FUSED_ATTN:
+             return op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16;
+diff --git a/ggml/src/ggml-cuda/conformer-conv.cu b/ggml/src/ggml-cuda/conformer-conv.cu
+index 2b132e488fd45d4e016e9563f4d0815f860af439..69b0d0c54fe2c757f875a07e4cd6b4f7bdb53d40 100644
+--- a/ggml/src/ggml-cuda/conformer-conv.cu
++++ b/ggml/src/ggml-cuda/conformer-conv.cu
+@@ -82,3 +82,74 @@ void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// Subsampler stem: 3x3 stride-2 convolution from one input channel, bias, ReLU and the time
++// mask. Unfused it is im2col, a K=9 GEMM, an F32 conversion, a layout permute and three
++// elementwise passes over the largest activation of the encoder. Each thread reads its 3x3
++// input window once and produces CONV_STEM_C channels.
++static constexpr int CONV_STEM_C = 16;
++
++template <typename W>
++static __global__ void conv_stem_kernel(
++        const float * __restrict__ x, const W * __restrict__ w, const float * __restrict__ bias,
++        const float * __restrict__ mask, float * __restrict__ dst, int IW, int IH, int OW, int OH, int C) {
++    __shared__ float ws[CONV_STEM_C][9];
++    __shared__ float bs[CONV_STEM_C];
++    const int c0 = blockIdx.y * CONV_STEM_C;
++    const int b = blockIdx.z;
++    for (int i = threadIdx.x; i < CONV_STEM_C * 9; i += blockDim.x) {
++        const int c = c0 + i / 9;
++        ws[i / 9][i % 9] = c < C ? (float) w[(size_t) c * 9 + i % 9] : 0.0f;
++    }
++    for (int i = threadIdx.x; i < CONV_STEM_C; i += blockDim.x) {
++        bs[i] = c0 + i < C ? bias[c0 + i] : 0.0f;
++    }
++    __syncthreads();
++
++    const int64_t p = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (p >= (int64_t) OW * OH) {
++        return;
++    }
++    const int ow = p % OW, oh = p / OW;
++    const float * xb = x + (size_t) b * IW * IH;
++    float in[9];
++#pragma unroll
++    for (int kh = 0; kh < 3; ++kh) {
++#pragma unroll
++        for (int kw = 0; kw < 3; ++kw) {
++            const int iw = 2 * ow - 1 + kw, ih = 2 * oh - 1 + kh;
++            in[kh * 3 + kw] = iw >= 0 && iw < IW && ih >= 0 && ih < IH ? xb[(size_t) ih * IW + iw] : 0.0f;
++        }
++    }
++    const float m = mask ? mask[(size_t) b * OH + oh] : 1.0f;
++    float * out = dst + ((size_t) b * C + c0) * OW * OH + p;
++    for (int c = 0; c < CONV_STEM_C && c0 + c < C; ++c) {
++        float acc = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 9; ++k) {
++            acc += ws[c][k] * in[k];
++        }
++        out[(size_t) c * OW * OH] = fmaxf(acc + bs[c], 0.0f) * m;
++    }
++}
++
++void ggml_cuda_op_conv_stem(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * w = dst->src[1];
++    const ggml_tensor * bias = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const int IW = (int) x->ne[0], IH = (int) x->ne[1];
++    const int OW = (int) dst->ne[0], OH = (int) dst->ne[1], C = (int) dst->ne[2], B = (int) dst->ne[3];
++    const dim3 grid((unsigned) (((int64_t) OW * OH + 255) / 256), (C + CONV_STEM_C - 1) / CONV_STEM_C, B);
++    const float * m = mask ? (const float *) mask->data : nullptr;
++    if (w->type == GGML_TYPE_F16) {
++        conv_stem_kernel<half><<<grid, 256, 0, ctx.stream()>>>(
++            (const float *) x->data, (const half *) w->data, (const float *) bias->data, m, (float *) dst->data,
++            IW, IH, OW, OH, C);
++    } else {
++        conv_stem_kernel<float><<<grid, 256, 0, ctx.stream()>>>(
++            (const float *) x->data, (const float *) w->data, (const float *) bias->data, m, (float *) dst->data,
++            IW, IH, OW, OH, C);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/conformer-conv.cuh b/ggml/src/ggml-cuda/conformer-conv.cuh
+index 1af63846dc3f79d5b49bac16c7579949f82ee358..4c2d21705834107a707159763eeb3d6c3750ca2a 100644
+--- a/ggml/src/ggml-cuda/conformer-conv.cuh
++++ b/ggml/src/ggml-cuda/conformer-conv.cuh
+@@ -5,3 +5,4 @@
+ #define CONFORMER_CONV_DW_MAX_K 31
+ 
+ void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++void ggml_cuda_op_conv_stem(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 6efacf9adb82fd49ae7036344f60fa75c277fe71..20489ad5d82040836381b1cd9db01f75149d453f 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2528,6 +2528,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_CONFORMER_CONV_DW:
+             ggml_cuda_op_conformer_conv_dw(ctx, dst);
+             break;
++        case GGML_OP_CONV_STEM:
++            ggml_cuda_op_conv_stem(ctx, dst);
++            break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -6566,6 +6569,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return ggml_cuda_conv1d_fused_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+         case GGML_OP_CONFORMER_CONV_DW:
+             return op->src[2]->ne[0] <= CONFORMER_CONV_DW_MAX_K;
++        case GGML_OP_CONV_STEM:
++            return true;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+         case GGML_OP_OPT_STEP_ADAMW:
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 40a8ee68019607a64b61d880686783aa7441a9d6..011f702ec7d88bc15cf3282a4555cb7c6cedbc98 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1106,9 +1106,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SSM_GATE_NORM",
+     "DFLASH_CONV",
+     "CONFORMER_CONV_DW",
++    "CONV_STEM",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
++static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1228,9 +1229,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "ssm_gate_norm(y,x,D,z,w)",
+     "dflash_conv(x,coef,base)",
+     "conformer_conv_dw(x,w)",
++    "conv_stem(x,w)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
++static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5774,6 +5776,31 @@ struct ggml_tensor * ggml_conformer_conv_dw(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_conv_stem(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * w,
++        struct ggml_tensor  * bias,
++        struct ggml_tensor  * mask) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[2] == 1);
++    GGML_ASSERT((w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16) && ggml_is_contiguous(w));
++    GGML_ASSERT(w->ne[0] == 3 && w->ne[1] == 3 && w->ne[2] == 1);
++    const int64_t C  = w->ne[3];
++    const int64_t OW = (x->ne[0] - 1) / 2 + 1;
++    const int64_t OH = (x->ne[1] - 1) / 2 + 1;
++    GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == C);
++    GGML_ASSERT(mask == NULL || (mask->type == GGML_TYPE_F32 && ggml_is_contiguous(mask) &&
++                                 ggml_nelements(mask) == OH * x->ne[3]));
++
++    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, OW, OH, C, x->ne[3]);
++    result->op     = GGML_OP_CONV_STEM;
++    result->src[0] = x;
++    result->src[1] = w;
++    result->src[2] = bias;
++    result->src[3] = mask;
++    return result;
++}
++
+ struct ggml_tensor * ggml_conv1d_fused(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,

@@ -7,6 +7,10 @@ if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR)
     add_executable(check_backend_coverage check_backend_coverage.cpp)
     target_link_libraries(check_backend_coverage PRIVATE nemo_speech_asr)
 
+    # Canary (AED) diagnostics and the parity driver of its acceptance harness.
+    add_executable(aed_dump aed_dump.cpp)
+    target_link_libraries(aed_dump PRIVATE nemo_speech_asr Threads::Threads)
+
     add_executable(bench_asr_batching bench_asr_batching.cpp)
     target_link_libraries(bench_asr_batching PRIVATE nemo_speech_asr Threads::Threads)
     if(GGML_CUDA)

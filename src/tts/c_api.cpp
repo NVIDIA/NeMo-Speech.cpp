@@ -197,6 +197,8 @@ to_config(const nemo_speech_tts_synthesizer_config* c) {
         if (HAS_FIELD(r, nemo_speech_tts_runtime_config, lt_fp32))
             cfg.lt_fp32 = r->lt_fp32;
     }
+    if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, max_batch_size) && c->max_batch_size > 0)
+        cfg.max_batch_size = c->max_batch_size;
     return cfg;
 }
 

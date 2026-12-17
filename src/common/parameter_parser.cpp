@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 
@@ -18,6 +19,17 @@ namespace {
 [[noreturn]] void
 bad_value(const std::string& key, const std::string& v, const char* type) {
     throw std::invalid_argument("config " + key + ": invalid " + type + " value '" + v + "'");
+}
+
+std::optional<bool>
+parse_bool_word(std::string word) {
+    std::transform(
+        word.begin(), word.end(), word.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (word == "true" || word == "yes" || word == "on")
+        return true;
+    if (word == "false" || word == "no" || word == "off")
+        return false;
+    return std::nullopt;
 }
 }  // namespace
 
@@ -56,12 +68,12 @@ to_float(const std::string& key, const std::string& v) {
 
 bool
 to_bool(const std::string& key, const std::string& v) {
-    std::string s = v;
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-    if (s == "1" || s == "true" || s == "yes" || s == "on")
+    if (v == "1")
         return true;
-    if (s == "0" || s == "false" || s == "no" || s == "off")
+    if (v == "0")
         return false;
+    if (const auto word = parse_bool_word(v))
+        return *word;
     bad_value(key, v, "bool");
 }
 }  // namespace detail
@@ -111,8 +123,11 @@ ParameterParser::ByAlias(const std::string& a) const {
 }
 
 bool
-ParameterParser::ParseCliArg(const std::string& arg, const char* next, bool* consumed_next) const {
+ParameterParser::ParseCliArg(
+    const std::string& arg, const char* next, bool* consumed_next, std::string* warning) const {
     *consumed_next = false;
+    if (warning)
+        warning->clear();
     std::string key = arg, val;
     bool has_eq = false;
     if (const auto pos = arg.find('='); pos != std::string::npos) {
@@ -130,7 +145,15 @@ ParameterParser::ParseCliArg(const std::string& arg, const char* next, bool* con
     if (!e)
         return false;
     if (e->is_bool) {
-        e->set(has_eq ? val : "true");  // bare flag = true
+        // Only an attached value can disambiguate a boolean literal from positional input.
+        e->set(has_eq ? val : "true");
+        if (warning && !has_eq && next) {
+            if (const auto value = detail::parse_bool_word(next)) {
+                *warning = "'" + std::string(next) + "' after " + arg +
+                           " is treated as positional text. Use " + arg + "=" +
+                           (*value ? "true" : "false") + " to set the flag value.";
+            }
+        }
         return true;
     }
     if (!has_eq) {

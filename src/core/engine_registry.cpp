@@ -258,7 +258,7 @@ EngineRegistry::capabilities() const {
 #if defined(NEMO_SPEECH_REGISTRY_SPEECH)
     composed = speech_ != nullptr;
 #endif
-    if (!composed && asr_ && asr_->supports_translation())
+    if (!composed && asr_ && (asr_->supports_translation() || asr_->supports_native_translation()))
         result.emplace_back("speech-translation");
 #endif
 #if defined(NEMO_SPEECH_REGISTRY_S2S)

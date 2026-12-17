@@ -6,6 +6,9 @@ keeps its own stream, decoder state, transcript, and result. Batching is opt-in
 because collecting a batch adds queueing latency to otherwise uncontended local
 inference.
 
+Token-by-token decoders (Canary's AED decoder, MagpieTTS) use the shared
+static and in-flight batching library instead: see [`batching.md`](batching.md).
+
 RNNT/TDT decoder stages use a work-conserving scheduler because their next
 operation is conditional. Predictor requests split by recurrent-state bank,
 and joint requests split by remaining frame count and optional bias. The

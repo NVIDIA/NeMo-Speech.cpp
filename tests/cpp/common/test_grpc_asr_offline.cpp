@@ -87,6 +87,18 @@ main() {
             "alternative language_code lost");
         check(alternative.words_size() == 0, "timeless WordInfo for a requested language");
 
+        // Canary prompt overrides must leave the standard word-offset field in charge for SALM.
+        for (bool offsets : {false, true}) {
+            request.mutable_config()->set_enable_word_time_offsets(offsets);
+            (*request.mutable_config()->mutable_custom_configuration())["timestamps"] =
+                offsets ? "no" : "yes";
+            response.Clear();
+            status = service.Recognize(nullptr, &request, &response);
+            check(status.ok(), "Recognize with custom configuration failed");
+            check(
+                fake->last.enable_word_time_offsets == offsets, "Canary override applied to SALM");
+        }
+
         // Contexts without phrases are dropped, as on HTTP; non-empty ones still reach the backend.
         request = make_request("", true);
         request.mutable_config()->add_speech_contexts()->set_boost(4.0f);

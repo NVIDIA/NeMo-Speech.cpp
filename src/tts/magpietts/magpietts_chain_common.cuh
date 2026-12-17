@@ -646,8 +646,12 @@ template <class Tier>
 static inline bool
 ltf_chain_phase_fits(int N, int Kdim, int R) {
     const int rows = (N + Tier::grid - 1) / Tier::grid;
+    const int scale_row_bytes = (Kdim >> 5) * sizeof(__half);
+    // For uneven tiles, both floor and ceiling row counts occur, so each row
+    // must be aligned. Even tiles only need an aligned tile stride.
     return rows <= LTF_WARPS * R && rows * Kdim <= Tier::stage_bytes &&
-           rows * (Kdim >> 5) <= Tier::stage_scales;
+           rows * (Kdim >> 5) <= Tier::stage_scales && (rows * scale_row_bytes) % 16 == 0 &&
+           (N * scale_row_bytes) % 16 == 0;
 }
 
 // Whether the Tier instantiation `kernel` can run: all Tier::grid blocks co-resident (grid

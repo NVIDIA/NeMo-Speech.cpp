@@ -27,6 +27,7 @@ K_QUANTS = (
 
 # (linear weight type, default non-linear type, general.file_type)
 DEPLOYMENT_WEIGHT_TYPES = {
+    "f32": (GGMLQuantizationType.F32, GGMLQuantizationType.F32, 0),
     "bf16": (GGMLQuantizationType.BF16, GGMLQuantizationType.F32, 32),
     "fp16": (GGMLQuantizationType.F16, GGMLQuantizationType.F32, 1),
     "q8_0": (GGMLQuantizationType.Q8_0, GGMLQuantizationType.F32, 7),

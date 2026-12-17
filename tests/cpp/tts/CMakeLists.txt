@@ -37,6 +37,69 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
         SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
+# In-flight batching: the batched decoder step against the serial decoder (needs a model:
+# NEMO_SPEECH_TEST_TTS_MODEL, skipped otherwise). The slot pool and scheduler tests live in
+# tests/cpp/batching (shared library).
+if(NEMO_SPEECH_GGML_PATCHED)
+    add_executable(test_magpietts_batch_decoder test_magpietts_batch_decoder.cpp)
+    target_link_libraries(test_magpietts_batch_decoder PRIVATE nemo_speech_tts_magpietts)
+    add_test(NAME magpietts_batch_decoder COMMAND test_magpietts_batch_decoder)
+    set_tests_properties(magpietts_batch_decoder PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    # End to end: concurrent requests, slot reuse, cancellation (needs the model, codec and
+    # tokenizer: NEMO_SPEECH_TEST_TTS_MODEL / _CODEC_MODEL / _TOKENIZER_DIR).
+    add_executable(test_magpietts_batch_engine test_magpietts_batch_engine.cpp)
+    target_link_libraries(test_magpietts_batch_engine PRIVATE nemo_speech_tts_magpietts Threads::Threads)
+    add_test(NAME magpietts_batch_engine COMMAND test_magpietts_batch_engine --check --slots 4)
+    add_test(NAME magpietts_batch_stateless_codec
+             COMMAND test_magpietts_batch_engine --slots 4 --no-stateful-codec)
+    add_test(NAME magpietts_batch_cpu_fp32_lt
+             COMMAND test_magpietts_batch_engine --slots 2 --n 2 --cpu-fp32-lt)
+    add_test(NAME magpietts_batch_cuda_graph_sampling
+             COMMAND test_magpietts_batch_engine --slots 2 --n 2 --cuda-graph-sampling)
+    set_tests_properties(magpietts_batch_engine magpietts_batch_stateless_codec
+                         magpietts_batch_cpu_fp32_lt magpietts_batch_cuda_graph_sampling
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    # Batch invariance of the CUDA step, including the graph fallback.
+    add_executable(test_magpietts_batch_fused test_magpietts_batch_fused.cpp)
+    target_link_libraries(test_magpietts_batch_fused PRIVATE nemo_speech_tts_magpietts)
+    add_test(NAME magpietts_batch_fused COMMAND test_magpietts_batch_fused --rows 1,3,8 --steps 16)
+    add_test(NAME magpietts_batch_fused_no_cfg
+             COMMAND test_magpietts_batch_fused --no-cfg --rows 17,32 --steps 4)
+    add_test(NAME magpietts_batch_top_k
+             COMMAND test_magpietts_batch_fused --large-top-k --rows 8 --steps 16)
+    add_test(NAME magpietts_batch_graph_invariance
+             COMMAND test_magpietts_batch_fused --graphs --rows 1,4,17 --steps 16)
+    add_test(NAME magpietts_batch_graph_invariance_no_cfg
+             COMMAND test_magpietts_batch_fused --graphs --no-cfg --rows 1,4,17 --steps 16)
+    set_tests_properties(magpietts_batch_fused magpietts_batch_fused_no_cfg magpietts_batch_top_k
+                         magpietts_batch_graph_invariance magpietts_batch_graph_invariance_no_cfg
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    add_executable(test_magpietts_batch_longform test_magpietts_batch_longform.cpp)
+    target_link_libraries(test_magpietts_batch_longform PRIVATE nemo_speech_tts_magpietts)
+    add_test(NAME magpietts_batch_longform COMMAND test_magpietts_batch_longform)
+    # Over 512 text tokens in total: only each chunk's window has to fit the text capacity.
+    add_test(NAME magpietts_batch_longform_over_capacity
+             COMMAND test_magpietts_batch_longform --repeat 2)
+    set_tests_properties(magpietts_batch_longform magpietts_batch_longform_over_capacity
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    add_test(NAME magpietts_batch_engine_stress
+             COMMAND test_magpietts_batch_engine --slots 6 --stress 150 --max-steps 120)
+    set_tests_properties(magpietts_batch_engine_stress PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
+endif()
+
+# The fused attention op over a multi-slot K/V arena (in-flight batching layout): CPU forward vs a
+# scalar reference, and CUDA vs CPU when a GPU backend is present.
+if(NEMO_SPEECH_GGML_PATCHED)
+    add_executable(test_magpietts_slot_attention test_magpietts_slot_attention.cpp)
+    target_link_libraries(test_magpietts_slot_attention PRIVATE ggml)
+    # Links ggml directly, so runtime_ggml's PUBLIC CUDA::cuda_driver stub doesn't
+    # reach it; add it so libggml-cuda's NEEDED libcuda.so.1 resolves without a driver.
+    if(GGML_CUDA)
+        target_link_libraries(test_magpietts_slot_attention PRIVATE CUDA::cuda_driver)
+    endif()
+    add_test(NAME magpietts_slot_attention COMMAND test_magpietts_slot_attention)
+endif()
+
 if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_magpietts_cached_attention test_magpietts_cached_attention.cpp)
     target_link_libraries(test_magpietts_cached_attention PRIVATE nemo_speech_tts_magpietts)

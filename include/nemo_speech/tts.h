@@ -76,7 +76,7 @@ typedef struct nemo_speech_tts_model_config {
 typedef struct nemo_speech_tts_runtime_config {
     size_t size;
     int32_t speaker;
-    int32_t threads;        // CPU threads; 0 = min(8, hardware threads)
+    int32_t threads;        // CPU thread limit (default 8, 0 = all detected hardware threads)
     int32_t codec_threads;  // 0 = threads
     int32_t seed;
     int32_t steps;
@@ -110,6 +110,8 @@ typedef struct nemo_speech_tts_synthesizer_config {
     const nemo_speech_tts_runtime_config* runtime;
     const char* default_language_code;  // NULL/"" = en-US
     const char* default_voice_name;     // speaker name, model.name, or numeric index
+    // Concurrent requests sharing decoder steps. 0 or 1 synthesizes one request at a time.
+    int32_t max_batch_size;
 } nemo_speech_tts_synthesizer_config;
 
 // ---- Per-request options ----

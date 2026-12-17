@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "aed_model.h"
 #include "gguf.h"
 #include "model.h"
 #include "silero_vad.h"
@@ -35,6 +36,8 @@ head_name(HeadKind head) {
             return "rnnt";
         case HeadKind::Tdt:
             return "tdt";
+        case HeadKind::Aed:
+            return "aed";
     }
     return "unknown";
 }
@@ -45,6 +48,8 @@ make_backend(const BackendConfig& backend) {
     p.use_gpu = (backend.gpu >= 0);
     p.gpu_device_idx = std::max(backend.gpu, 0);
     p.pe_bin_path = const_cast<char*>("");
+    p.fe_backend = backend.fe_backend;
+    p.gpu_fft = backend.gpu_fft;
     if (backend.threads > 0) {
         p.n_threads = backend.threads;
     } else {
@@ -228,6 +233,12 @@ Recognizer::log_execution_status(bool streaming) const {
             }
             return;
         }
+        if (model_->decodes_whole_requests()) {
+            std::fprintf(
+                stderr, "[asr] mode=streaming head=%s buffered: one final result per stream\n",
+                head_name(head));
+            return;
+        }
         if (head == HeadKind::Ctc) {
             const float window = cfg_.streaming.ctc_left_padding + cfg_.streaming.chunk_size +
                                  cfg_.streaming.ctc_right_padding;
@@ -267,6 +278,10 @@ std::vector<std::pair<std::string, BatchMetrics>>
 Recognizer::batch_metrics() const {
     if (offline_backend_)
         return {{"salm", offline_backend_->batch_metrics()}};
+    if (model_->head_kind() == HeadKind::Aed) {
+        const auto& canary = static_cast<const AedModel&>(*model_);
+        return {{"frontend", canary.offline_frontend_batch_metrics()}};
+    }
     std::vector<std::pair<std::string, BatchMetrics>> out{
         {"frontend", model_->fe().batch_metrics()}};
     if (model_->head_kind() == HeadKind::Ctc) {
@@ -296,6 +311,9 @@ Recognizer::make_runner() const {
         throw std::invalid_argument(
             "SALM supports complete audio only; streaming recognition is unavailable");
     // head_kind() is the authoritative runner discriminator.
+    if (auto runner = model_->make_request_runner()) {
+        return runner;
+    }
     if (model_->head_kind() != HeadKind::Ctc) {
         auto* transducer = static_cast<RnntModel*>(model_.get());
         if (!transducer->supports_cache_streaming())
@@ -314,6 +332,19 @@ void
 Recognizer::warmup() {
     if (offline_backend_) {
         offline_backend_->warmup();
+        return;
+    }
+    if (model_->decodes_whole_requests()) {
+        // One second of silence builds the encoder and decoder-step graphs (and starts the
+        // batching engine when batching is enabled).
+        auto runner = make_runner();
+        AsrRequestOptions opts;
+        opts.language_code = supported_languages().front();
+        opts.enable_automatic_punctuation = true;
+        runner->set_request_options(opts);
+        std::vector<float> silence(static_cast<size_t>(model_->sample_rate()), 0.0f);
+        runner->feed_audio(silence.data(), silence.size());
+        runner->finalize();
         return;
     }
     // Push ~4 s of silence through a real runner so the lazy per-shape graph
@@ -508,7 +539,8 @@ RecognitionStream::build_result_(const StreamingUpdate& u, bool is_final) const 
     const auto langs = runner_->detected_languages();
     const bool want_off = opts_.needs_word_timings();
     const std::string lang0 = langs.empty() ? std::string() : langs.front();
-    std::string postproc_language = opts_.language_code;
+    std::string postproc_language =
+        opts_.target_language.empty() ? opts_.language_code : opts_.target_language;
     std::string normalized_requested = postproc_language;
     std::transform(
         normalized_requested.begin(), normalized_requested.end(), normalized_requested.begin(),
@@ -687,6 +719,19 @@ RecognitionStream::finish() {
     const ScopedBatchCohort cohort_scope(
         pending_cohort_target_ > 0 ? pending_cohort_target_ : current_batch_cohort_target());
     pending_cohort_target_ = 0;
+
+    // Canary emits garbage on utterances shorter than 160 ms. Check the original input
+    // duration before finalizing so resampling cannot round a short clip up to the cutoff.
+    if (input_sample_rate_ > 0 && input_ms_() < 160 &&
+        recognizer_->model_->head_kind() == HeadKind::Aed) {
+        Result result;
+        result.stability = 1.0f;
+        result.audio_processed =
+            static_cast<float>(static_cast<double>(input_samples_) / input_sample_rate_);
+        result.alternatives.emplace_back();
+        return result;
+    }
+
     if (resampler_ && !resampler_flushed_) {
         resampled_audio_.clear();
         resampler_->finish(&resampled_audio_);
@@ -737,13 +782,40 @@ RecognitionStream::word_speaker_(int32_t start_ms, int32_t end_ms) const {
 std::unique_ptr<RecognitionStream>
 Recognizer::streaming_recognize(
     AsrRequestOptions opts, const std::string& language_code, bool coordinate_ingress) {
+    auto runner = make_runner();  // rejects offline-only (SALM) backends, which have no model_
+    validate_request_languages(language_code, opts.target_language);
     opts.language_code = language_code;
-    auto runner = make_runner();
+    opts.preserve_model_formatting = model_->decodes_whole_requests();
     log_execution_status(/*streaming=*/true);
     if (model_->has_prompt())
         runner->set_prompt_index(model_->prompt_index_for_lang(language_code));
     return std::make_unique<RecognitionStream>(
         this, std::move(runner), std::move(opts), coordinate_ingress);
+}
+
+void
+Recognizer::validate_source_language(const std::string& language_code) const {
+    if (model_ && model_->head_kind() == HeadKind::Aed) {
+        const std::string source = aed_base_language(language_code);
+        if (source.empty() || source == "auto")
+            throw std::invalid_argument("Canary requires an explicit source language");
+        if (!static_cast<const AedModel&>(*model_).supports_language(source))
+            throw std::invalid_argument(
+                "Canary does not support source language '" + language_code + "'");
+    }
+}
+
+void
+Recognizer::validate_request_languages(
+    const std::string& language_code, const std::string& target_language) const {
+    validate_source_language(language_code);
+    if (target_language.empty() ||
+        aed_base_language(target_language) == aed_base_language(language_code))
+        return;
+    if (!translates_natively(language_code, target_language))
+        throw std::invalid_argument(
+            "this ASR model cannot translate speech from '" + language_code + "' into '" +
+            target_language + "'; load a translation model instead");
 }
 
 Result
@@ -756,16 +828,19 @@ Recognizer::recognize(
         opts.enable_automatic_punctuation = true;
         return offline_backend_->recognize(samples, n, std::move(opts), language_code, sample_rate);
     }
+    validate_request_languages(language_code, opts.target_language);
     // A lone in-flight request skips the ingress gather wait entirely.
     const ScopedActiveCount active(active_offline_requests_);
     const ScopedBatchCohort cohort_scope(offline_ingress_batches_.arrive(active.count()));
     const ggml_backend_t gpu = bm_->gpu_backend_handle();
     const bool vulkan =
         gpu != nullptr && std::string(ggml_backend_name(gpu)).rfind("Vulkan", 0) == 0;
-    const bool exceeds_offline_limit = exceeds_offline_position_limit(*model_, n, sample_rate);
+    const bool aed = model_->decodes_whole_requests();
+    const bool exceeds_offline_limit =
+        !aed && exceeds_offline_position_limit(*model_, n, sample_rate);
     const bool supports_streaming =
-        model_->head_kind() == HeadKind::Ctc ||
-        static_cast<RnntModel*>(model_.get())->supports_cache_streaming();
+        !aed && (model_->head_kind() == HeadKind::Ctc ||
+                 static_cast<RnntModel*>(model_.get())->supports_cache_streaming());
     // Vulkan RNNT support was originally validated on the cache-aware graph.
     // Keep that compatibility route until the offline graph has Vulkan parity
     // coverage; CTC and offline-only TDT remain offline.
@@ -773,7 +848,10 @@ Recognizer::recognize(
                                 (vulkan && model_->head_kind() != HeadKind::Ctc)) &&
                                supports_streaming;
     std::unique_ptr<AsrRunner> runner;
-    if (use_streaming) {
+    if (aed) {
+        // A whole-request decoder segments long audio itself.
+        runner = make_runner();
+    } else if (use_streaming) {
         runner = make_runner();
     } else {
         // Past the positional-encoding limit OfflineRunner splits the audio at
@@ -784,6 +862,7 @@ Recognizer::recognize(
     if (model_->has_prompt())
         runner->set_prompt_index(model_->prompt_index_for_lang(language_code));
     opts.language_code = language_code;
+    opts.preserve_model_formatting = aed;
     auto stream = std::make_unique<RecognitionStream>(
         this, std::move(runner), std::move(opts), /*coordinate_ingress=*/false);
     stream->push(samples, n, sample_rate);
@@ -792,18 +871,27 @@ Recognizer::recognize(
 
 bool
 Recognizer::supports_streaming() const {
-    return !offline_backend_ && (model_->head_kind() == HeadKind::Ctc ||
-                                 static_cast<RnntModel*>(model_.get())->supports_cache_streaming());
+    return !offline_backend_ &&
+           (model_->head_kind() == HeadKind::Ctc || model_->decodes_whole_requests() ||
+            static_cast<RnntModel*>(model_.get())->supports_cache_streaming());
 }
 
 bool
 Recognizer::supports_word_timestamps() const {
-    return !offline_backend_ || offline_backend_->supports_word_timestamps();
+    if (offline_backend_)
+        return offline_backend_->supports_word_timestamps();
+    return model_->head_kind() != HeadKind::Aed ||
+           static_cast<const AedModel&>(*model_).supports_timestamps();
 }
 
 bool
 Recognizer::supports_translation() const {
     return offline_backend_ && offline_backend_->supports_translation();
+}
+
+bool
+Recognizer::supports_native_translation() const {
+    return model_ && model_->head_kind() == HeadKind::Aed;
 }
 
 bool
@@ -848,6 +936,19 @@ Recognizer::supported_languages() const {
     if (languages.empty())
         languages.push_back("en-US");
     return languages;
+}
+
+bool
+Recognizer::translates_natively(const std::string& source, const std::string& target) const {
+    return model_ && model_->translates(source, target);
+}
+
+bool
+Recognizer::decoder_batch_stats(uint64_t& steps, uint64_t& rows) const {
+    if (!model_)
+        return false;
+    int max_active = 0;
+    return model_->decode_batch_stats(steps, rows, max_active);
 }
 
 double

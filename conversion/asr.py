@@ -154,6 +154,8 @@ def _pick_dtype(
                                   pos_bias, pe table, etc. The runtime keeps
                                   these in F32 in memory.
     """
+    if linear_qtype == GGMLQuantizationType.F32:
+        return GGMLQuantizationType.F32, None  # --outtype f32: every tensor stays F32
     if (
         cache_aware_rnnt
         and linear_qtype == GGMLQuantizationType.Q8_0
@@ -263,13 +265,16 @@ load_state_dict = _load_state_dict
 
 
 def detect_head_type(cfg: dict, sd: dict) -> str:
-    """Return 'ctc', 'rnnt', or 'tdt' from config + state_dict.
+    """Return 'ctc', 'rnnt', 'tdt' or 'aed' from config + state_dict.
 
     Decisions:
+        * model_config has a `transf_decoder` block ⇒ AED (Canary).
         * model_config has a `joint` block ⇒ RNNT.
         * Otherwise, state_dict has joint/lstm tensors ⇒ RNNT.
         * Else ⇒ CTC.
     """
+    if "transf_decoder" in cfg:
+        return "aed"
     if "joint" in cfg:
         decoding = cfg.get("decoding", {}) or {}
         durations = decoding.get("durations")
@@ -417,6 +422,207 @@ def reshape_for_emission(name: str, arr: np.ndarray) -> np.ndarray:
 
 
 # ===========================================================================
+# Shared metadata and tensor emission (CTC, RNNT/TDT and AED)
+# ===========================================================================
+
+
+def encoder_hparams(cfg: dict) -> dict:
+    """FastConformer encoder hyper-parameters from a NeMo model config."""
+    enc_cfg = cfg.get("encoder", {})
+    if "params" in enc_cfg:
+        enc_cfg = enc_cfg["params"]
+    d_model = int(enc_cfg["d_model"])
+    n_layers = int(enc_cfg["n_layers"])
+    n_heads = int(enc_cfg["n_heads"])
+    ff_exp = int(enc_cfg.get("ff_expansion_factor", 4))
+    d_ff = d_model * ff_exp
+    conv_kernel = int(enc_cfg["conv_kernel_size"])
+    subsample = int(enc_cfg.get("subsampling_factor", 8))
+    subsample_conv_channels = int(enc_cfg.get("subsampling_conv_channels", 256))
+    feat_in = int(enc_cfg["feat_in"])
+    xscaling = bool(enc_cfg.get("xscaling", True))
+    use_bias = bool(enc_cfg.get("use_bias", True))
+    pe_max_len = int(enc_cfg.get("pos_emb_max_len", 5000))
+
+    # `att_context_size` is either a single `[left, right]` pair (offline /
+    # full-attention models like parakeet-ctc) or a list of pairs
+    # (cache-aware-trained models like nemotron, which support multiple
+    # (left, right) chunk modes at inference time).
+    att_ctx_raw = enc_cfg.get("att_context_size", [-1, -1])
+    if isinstance(att_ctx_raw, list) and len(att_ctx_raw) > 0 and isinstance(att_ctx_raw[0], list):
+        # List of pairs — NeMo's active/default attention preset is the
+        # first entry. Preserve that for full-utterance inference; the
+        # cache-aware runtime can still select another right context.
+        pairs = att_ctx_raw
+        default_context = pairs[0]
+        train_left_ctx, train_right_ctx = int(default_context[0]), int(default_context[1])
+        offline_left_ctx, offline_right_ctx = train_left_ctx, train_right_ctx
+        cache_supported = True
+    elif isinstance(att_ctx_raw, list) and len(att_ctx_raw) >= 2:
+        offline_left_ctx = int(att_ctx_raw[0])
+        offline_right_ctx = int(att_ctx_raw[1])
+        train_left_ctx = int(att_ctx_raw[0]) if att_ctx_raw[0] != -1 else 0
+        train_right_ctx = int(att_ctx_raw[1]) if att_ctx_raw[1] != -1 else 0
+        cache_supported = att_ctx_raw[0] != -1
+    else:
+        train_left_ctx = 0
+        train_right_ctx = 0
+        offline_left_ctx = -1
+        offline_right_ctx = -1
+        cache_supported = False
+
+    conv_norm = str(enc_cfg.get("conv_norm_type", "batch_norm"))
+    conv_context = str(enc_cfg.get("conv_context_size", "symmetric"))
+    att_context_style = str(enc_cfg.get("att_context_style", "regular"))
+    cache_supported = cache_supported and att_context_style != "regular"
+
+    return {
+        "d_model": d_model,
+        "n_layers": n_layers,
+        "n_heads": n_heads,
+        "d_ff": d_ff,
+        "conv_kernel": conv_kernel,
+        "subsample": subsample,
+        "subsample_conv_channels": subsample_conv_channels,
+        "feat_in": feat_in,
+        "xscaling": xscaling,
+        "use_bias": use_bias,
+        "pe_max_len": pe_max_len,
+        "cache_supported": cache_supported,
+        "train_left_ctx": train_left_ctx,
+        "train_right_ctx": train_right_ctx,
+        "offline_left_ctx": offline_left_ctx,
+        "offline_right_ctx": offline_right_ctx,
+        "conv_norm": conv_norm,
+        "conv_context": conv_context,
+        "att_context_style": att_context_style,
+    }
+
+
+def write_encoder_frontend_kv(gw: GGUFWriter, enc: dict, pp_cfg: dict, q8_layout: str) -> None:
+    """Encoder and preprocessor `asr.*` metadata."""
+    gw.add_uint32(KEY_ENC_D_MODEL, enc["d_model"])
+    gw.add_uint32(KEY_ENC_N_LAYERS, enc["n_layers"])
+    gw.add_uint32(KEY_ENC_N_HEADS, enc["n_heads"])
+    gw.add_uint32(KEY_ENC_D_FF, enc["d_ff"])
+    gw.add_uint32(KEY_ENC_CONV_KERNEL, enc["conv_kernel"])
+    gw.add_uint32(KEY_ENC_SUBSAMPLE, enc["subsample"])
+    gw.add_uint32(KEY_ENC_SUBSAMPLE_CONV_CHANNELS, enc["subsample_conv_channels"])
+    gw.add_uint32(KEY_ENC_FEAT_IN, enc["feat_in"])
+    gw.add_bool(KEY_ENC_XSCALING, enc["xscaling"])
+    gw.add_bool(KEY_ENC_USE_BIAS, enc["use_bias"])
+    gw.add_string(KEY_ENC_Q8_LAYOUT, "tensor_planar_v1" if q8_layout == "planar" else "block_q8_0")
+    gw.add_string(
+        KEY_ENC_QKV_Q8_LAYOUT,
+        "tensor_planar_v1" if q8_layout == "planar" else "block_q8_0",
+    )
+    gw.add_uint32(KEY_ENC_PE_MAX_LEN, enc["pe_max_len"])
+    gw.add_bool(KEY_ENC_CACHE_SUPPORTED, enc["cache_supported"])
+    gw.add_uint32(KEY_ENC_TRAIN_LEFT_CTX, enc["train_left_ctx"])
+    gw.add_uint32(KEY_ENC_TRAIN_RIGHT_CTX, enc["train_right_ctx"])
+    gw.add_int32(KEY_ENC_OFFLINE_LEFT_CTX, enc["offline_left_ctx"])
+    gw.add_int32(KEY_ENC_OFFLINE_RIGHT_CTX, enc["offline_right_ctx"])
+    gw.add_string(KEY_ENC_CONV_NORM, enc["conv_norm"])
+    gw.add_string(KEY_ENC_CONV_CONTEXT, enc["conv_context"])
+    gw.add_string(KEY_ENC_ATT_CONTEXT_STYLE, enc["att_context_style"])
+
+    gw.add_uint32(KEY_FE_SAMPLE_RATE, int(pp_cfg.get("sample_rate", 16000)))
+    gw.add_float32(KEY_FE_WINDOW_SIZE, float(pp_cfg.get("window_size", 0.025)))
+    gw.add_float32(KEY_FE_WINDOW_STRIDE, float(pp_cfg.get("window_stride", 0.01)))
+    gw.add_uint32(KEY_FE_N_FFT, int(pp_cfg.get("n_fft", 512)))
+    gw.add_uint32(KEY_FE_N_MELS, int(pp_cfg.get("features", enc["feat_in"])))
+    gw.add_string(KEY_FE_NORMALIZE, str(pp_cfg.get("normalize", "per_feature")))
+    gw.add_float32(KEY_FE_PREEMPH, float(pp_cfg.get("preemph", 0.97) or 0.0))
+    gw.add_float32(KEY_FE_DITHER, float(pp_cfg.get("dither", 1e-5)))
+    # NeMo FilterbankFeatures / the Transformers Nemotron processor use a
+    # symmetric Hann centered inside n_fft. center=True emits one trailing
+    # padded frame, which their attention mask marks invalid. Serialize all
+    # three choices so the runtime never has to guess frontend geometry.
+    gw.add_bool(KEY_FE_STFT_CENTER_WINDOW, True)
+    gw.add_bool(KEY_FE_HANN_PERIODIC, False)
+    gw.add_bool(KEY_FE_MASK_INVALID_FRAMES, True)
+
+
+def add_pe_and_filterbank(gw: GGUFWriter, enc: dict, pp_cfg: dict) -> None:
+    """The encoder's relative positional encoding table and the mel filterbank."""
+    # ---- Positional encoding (analytical) ----
+    # Always emit as F32; it's a relatively small lookup table that the
+    # encoder slices by position at runtime.
+    pe = build_pe(enc["d_model"], enc["pe_max_len"])
+    gw.add_tensor("encoder.pos_enc.pe", pe, raw_dtype=GGMLQuantizationType.F32)
+
+    # ---- Mel filterbank (Slaney-normalized) ----
+    # Match NeMo's Slaney-normalized filterbank. The runtime's analytical
+    # fallback uses unit-peak triangles, which can shift WER on noisy audio.
+    fb_sr = int(pp_cfg.get("sample_rate", 16000))
+    fb_n_fft = int(pp_cfg.get("n_fft", 512))
+    fb_n_mels = int(pp_cfg.get("features", enc["feat_in"]))
+    try:
+        import librosa  # type: ignore
+
+        fb = librosa.filters.mel(
+            sr=fb_sr,
+            n_fft=fb_n_fft,
+            n_mels=fb_n_mels,
+            fmin=0.0,
+            fmax=fb_sr / 2.0,
+            norm="slaney",
+            htk=False,
+        ).astype(np.float32)
+    except ImportError:
+        print(
+            "WARN: librosa not installed; skipping asr.preprocessor.fb. "
+            "Runtime will fall back to unit-peak triangles (lossy on noisy audio).",
+            file=sys.stderr,
+        )
+        fb = None
+    if fb is not None:
+        gw.add_tensor("preprocessor.fb", fb, raw_dtype=GGMLQuantizationType.F32)
+
+
+def emit_tensor(
+    gw: GGUFWriter,
+    dst_name: str,
+    arr: np.ndarray,
+    linear_qtype: GGMLQuantizationType,
+    default_qtype: GGMLQuantizationType,
+    q8_layout: str,
+    dtype_counts: dict,
+    pick=None,
+) -> None:
+    """Write one tensor in the dtype `_pick_dtype` (or `pick`) chooses for it."""
+    chosen_qtype, fallback_reason = (pick or _pick_dtype)(
+        dst_name, arr.shape, linear_qtype, default_qtype
+    )
+    if fallback_reason is not None:
+        print(f"[convert] kept fp16 ({fallback_reason}): {dst_name}")
+
+    if chosen_qtype in (GGMLQuantizationType.F32,):
+        gw.add_tensor(dst_name, arr.astype(np.float32), raw_dtype=GGMLQuantizationType.F32)
+    elif chosen_qtype == GGMLQuantizationType.F16:
+        gw.add_tensor(dst_name, arr.astype(np.float16), raw_dtype=GGMLQuantizationType.F16)
+    else:
+        # BF16, Q8_0, Q4_K, Q5_K, Q6_K — go through the (possibly
+        # ctypes-backed) quantizer, which returns a packed uint8 byte
+        # buffer matching the layout ggml expects on-disk.
+        packed = _quantize(arr, chosen_qtype)
+        if (
+            q8_layout == "planar"
+            and chosen_qtype == GGMLQuantizationType.Q8_0
+            and _is_planar_q8_weight(dst_name)
+        ):
+            packed = _q8_0_to_tensor_planar(packed, int(arr.shape[-1]))
+        # `packed` is a uint8 byte-shape array (e.g. Q8_0 with row=1024
+        # → 1088 bytes/row). gguf's add_tensor_info converts byte-shape
+        # back to logical shape via quant_shape_from_byte_shape when
+        # tensor.dtype is uint8 + raw_dtype is set. Leave raw_shape
+        # unset so the byte shape from `packed.shape` flows through.
+        gw.add_tensor(dst_name, packed, raw_dtype=chosen_qtype)
+
+    dtype_counts[chosen_qtype.name] = dtype_counts.get(chosen_qtype.name, 0) + 1
+
+
+# ===========================================================================
 # Conversion driver
 # ===========================================================================
 
@@ -468,58 +674,26 @@ def convert(
         head_type = head_override or detect_head_type(cfg, sd)
         print(f"[convert] head_type = {head_type}")
 
-        # ---- Encoder hparams ----
-        enc_cfg = cfg.get("encoder", {})
-        if "params" in enc_cfg:
-            enc_cfg = enc_cfg["params"]
-        d_model = int(enc_cfg["d_model"])
-        n_layers = int(enc_cfg["n_layers"])
-        n_heads = int(enc_cfg["n_heads"])
-        ff_exp = int(enc_cfg.get("ff_expansion_factor", 4))
-        d_ff = d_model * ff_exp
-        conv_kernel = int(enc_cfg["conv_kernel_size"])
-        subsample = int(enc_cfg.get("subsampling_factor", 8))
-        subsample_conv_channels = int(enc_cfg.get("subsampling_conv_channels", 256))
-        feat_in = int(enc_cfg["feat_in"])
-        xscaling = bool(enc_cfg.get("xscaling", True))
-        use_bias = bool(enc_cfg.get("use_bias", True))
-        pe_max_len = int(enc_cfg.get("pos_emb_max_len", 5000))
+        enc = encoder_hparams(cfg)
+        if head_type == "aed":
+            from .asr_aed import convert_aed
 
-        # `att_context_size` is either a single `[left, right]` pair (offline /
-        # full-attention models like parakeet-ctc) or a list of pairs
-        # (cache-aware-trained models like nemotron, which support multiple
-        # (left, right) chunk modes at inference time).
-        att_ctx_raw = enc_cfg.get("att_context_size", [-1, -1])
-        if (
-            isinstance(att_ctx_raw, list)
-            and len(att_ctx_raw) > 0
-            and isinstance(att_ctx_raw[0], list)
-        ):
-            # List of pairs — NeMo's active/default attention preset is the
-            # first entry. Preserve that for full-utterance inference; the
-            # cache-aware runtime can still select another right context.
-            pairs = att_ctx_raw
-            default_context = pairs[0]
-            train_left_ctx, train_right_ctx = int(default_context[0]), int(default_context[1])
-            offline_left_ctx, offline_right_ctx = train_left_ctx, train_right_ctx
-            cache_supported = True
-        elif isinstance(att_ctx_raw, list) and len(att_ctx_raw) >= 2:
-            offline_left_ctx = int(att_ctx_raw[0])
-            offline_right_ctx = int(att_ctx_raw[1])
-            train_left_ctx = int(att_ctx_raw[0]) if att_ctx_raw[0] != -1 else 0
-            train_right_ctx = int(att_ctx_raw[1]) if att_ctx_raw[1] != -1 else 0
-            cache_supported = att_ctx_raw[0] != -1
-        else:
-            train_left_ctx = 0
-            train_right_ctx = 0
-            offline_left_ctx = -1
-            offline_right_ctx = -1
-            cache_supported = False
-
-        conv_norm = str(enc_cfg.get("conv_norm_type", "batch_norm"))
-        conv_context = str(enc_cfg.get("conv_context_size", "symmetric"))
-        att_context_style = str(enc_cfg.get("att_context_style", "regular"))
-        cache_supported = cache_supported and att_context_style != "regular"
+            convert_aed(root, files, cfg, sd, out_path, weight_type, q8_layout, enc)
+            return
+        d_model, n_layers, n_heads, d_ff = (
+            enc["d_model"],
+            enc["n_layers"],
+            enc["n_heads"],
+            enc["d_ff"],
+        )
+        conv_kernel, subsample, feat_in, xscaling = (
+            enc["conv_kernel"],
+            enc["subsample"],
+            enc["feat_in"],
+            enc["xscaling"],
+        )
+        cache_supported = enc["cache_supported"]
+        train_left_ctx, train_right_ctx = enc["train_left_ctx"], enc["train_right_ctx"]
 
         # ---- Preprocessor hparams ----
         pp_cfg = cfg.get("preprocessor", {})
@@ -639,32 +813,7 @@ def convert(
         gw.add_string(KEY_HEAD_TYPE, head_type)
         gw.add_uint32("general.file_type", file_type_value)
 
-        gw.add_uint32(KEY_ENC_D_MODEL, d_model)
-        gw.add_uint32(KEY_ENC_N_LAYERS, n_layers)
-        gw.add_uint32(KEY_ENC_N_HEADS, n_heads)
-        gw.add_uint32(KEY_ENC_D_FF, d_ff)
-        gw.add_uint32(KEY_ENC_CONV_KERNEL, conv_kernel)
-        gw.add_uint32(KEY_ENC_SUBSAMPLE, subsample)
-        gw.add_uint32(KEY_ENC_SUBSAMPLE_CONV_CHANNELS, subsample_conv_channels)
-        gw.add_uint32(KEY_ENC_FEAT_IN, feat_in)
-        gw.add_bool(KEY_ENC_XSCALING, xscaling)
-        gw.add_bool(KEY_ENC_USE_BIAS, use_bias)
-        gw.add_string(
-            KEY_ENC_Q8_LAYOUT, "tensor_planar_v1" if q8_layout == "planar" else "block_q8_0"
-        )
-        gw.add_string(
-            KEY_ENC_QKV_Q8_LAYOUT,
-            "tensor_planar_v1" if q8_layout == "planar" else "block_q8_0",
-        )
-        gw.add_uint32(KEY_ENC_PE_MAX_LEN, pe_max_len)
-        gw.add_bool(KEY_ENC_CACHE_SUPPORTED, cache_supported)
-        gw.add_uint32(KEY_ENC_TRAIN_LEFT_CTX, train_left_ctx)
-        gw.add_uint32(KEY_ENC_TRAIN_RIGHT_CTX, train_right_ctx)
-        gw.add_int32(KEY_ENC_OFFLINE_LEFT_CTX, offline_left_ctx)
-        gw.add_int32(KEY_ENC_OFFLINE_RIGHT_CTX, offline_right_ctx)
-        gw.add_string(KEY_ENC_CONV_NORM, conv_norm)
-        gw.add_string(KEY_ENC_CONV_CONTEXT, conv_context)
-        gw.add_string(KEY_ENC_ATT_CONTEXT_STYLE, att_context_style)
+        write_encoder_frontend_kv(gw, enc, pp_cfg, q8_layout)
 
         if multitalker_enabled:
             gw.add_bool(KEY_MT_ENABLED, True)
@@ -677,22 +826,6 @@ def convert(
             )
             gw.add_bool(KEY_MT_ADD_BG_SPK_KERNEL, add_bg_spk_kernel)
             gw.add_uint32(KEY_MT_NUM_SPEAKERS, num_speakers)
-
-        gw.add_uint32(KEY_FE_SAMPLE_RATE, int(pp_cfg.get("sample_rate", 16000)))
-        gw.add_float32(KEY_FE_WINDOW_SIZE, float(pp_cfg.get("window_size", 0.025)))
-        gw.add_float32(KEY_FE_WINDOW_STRIDE, float(pp_cfg.get("window_stride", 0.01)))
-        gw.add_uint32(KEY_FE_N_FFT, int(pp_cfg.get("n_fft", 512)))
-        gw.add_uint32(KEY_FE_N_MELS, int(pp_cfg.get("features", feat_in)))
-        gw.add_string(KEY_FE_NORMALIZE, str(pp_cfg.get("normalize", "per_feature")))
-        gw.add_float32(KEY_FE_PREEMPH, float(pp_cfg.get("preemph", 0.97) or 0.0))
-        gw.add_float32(KEY_FE_DITHER, float(pp_cfg.get("dither", 1e-5)))
-        # NeMo FilterbankFeatures / the Transformers Nemotron processor use a
-        # symmetric Hann centered inside n_fft. center=True emits one trailing
-        # padded frame, which their attention mask marks invalid. Serialize all
-        # three choices so the runtime never has to guess frontend geometry.
-        gw.add_bool(KEY_FE_STFT_CENTER_WINDOW, True)
-        gw.add_bool(KEY_FE_HANN_PERIODIC, False)
-        gw.add_bool(KEY_FE_MASK_INVALID_FRAMES, True)
 
         if head_type == "ctc":
             gw.add_uint32(KEY_CTC_NUM_CLASSES, num_classes)
@@ -738,39 +871,7 @@ def convert(
         else:
             gw.add_string(KEY_TOK_TYPE, "none")
 
-        # ---- Positional encoding (analytical) ----
-        # Always emit as F32; it's a relatively small lookup table that the
-        # encoder slices by position at runtime.
-        pe = build_pe(d_model, pe_max_len)
-        gw.add_tensor("encoder.pos_enc.pe", pe, raw_dtype=GGMLQuantizationType.F32)
-
-        # ---- Mel filterbank (Slaney-normalized) ----
-        # Match NeMo's Slaney-normalized filterbank. The runtime's analytical
-        # fallback uses unit-peak triangles, which can shift WER on noisy audio.
-        fb_sr = int(pp_cfg.get("sample_rate", 16000))
-        fb_n_fft = int(pp_cfg.get("n_fft", 512))
-        fb_n_mels = int(pp_cfg.get("features", feat_in))
-        try:
-            import librosa  # type: ignore
-
-            fb = librosa.filters.mel(
-                sr=fb_sr,
-                n_fft=fb_n_fft,
-                n_mels=fb_n_mels,
-                fmin=0.0,
-                fmax=fb_sr / 2.0,
-                norm="slaney",
-                htk=False,
-            ).astype(np.float32)
-        except ImportError:
-            print(
-                "WARN: librosa not installed; skipping asr.preprocessor.fb. "
-                "Runtime will fall back to unit-peak triangles (lossy on noisy audio).",
-                file=sys.stderr,
-            )
-            fb = None
-        if fb is not None:
-            gw.add_tensor("preprocessor.fb", fb, raw_dtype=GGMLQuantizationType.F32)
+        add_pe_and_filterbank(gw, enc, pp_cfg)
 
         # ---- Walk state_dict and emit tensors ----
         emitted, skipped = 0, 0
@@ -786,40 +887,19 @@ def convert(
                 continue
             arr = tensor.detach().cpu().float().numpy()
             arr = reshape_for_emission(dst_name, arr)
-
-            chosen_qtype, fallback_reason = _pick_dtype(
+            cache_aware_rnnt = cache_supported and head_type == "rnnt"
+            emit_tensor(
+                gw,
                 dst_name,
-                arr.shape,
+                arr,
                 linear_qtype,
                 default_qtype,
-                cache_aware_rnnt=cache_supported and head_type == "rnnt",
+                q8_layout,
+                dtype_counts,
+                pick=lambda n, sh, lq, dq: _pick_dtype(
+                    n, sh, lq, dq, cache_aware_rnnt=cache_aware_rnnt
+                ),
             )
-            if fallback_reason is not None:
-                print(f"[convert] kept fp16 ({fallback_reason}): {dst_name}")
-
-            if chosen_qtype in (GGMLQuantizationType.F32,):
-                gw.add_tensor(dst_name, arr.astype(np.float32), raw_dtype=GGMLQuantizationType.F32)
-            elif chosen_qtype == GGMLQuantizationType.F16:
-                gw.add_tensor(dst_name, arr.astype(np.float16), raw_dtype=GGMLQuantizationType.F16)
-            else:
-                # BF16, Q8_0, Q4_K, Q5_K, Q6_K — go through the (possibly
-                # ctypes-backed) quantizer, which returns a packed uint8 byte
-                # buffer matching the layout ggml expects on-disk.
-                packed = _quantize(arr, chosen_qtype)
-                if (
-                    q8_layout == "planar"
-                    and chosen_qtype == GGMLQuantizationType.Q8_0
-                    and _is_planar_q8_weight(dst_name)
-                ):
-                    packed = _q8_0_to_tensor_planar(packed, int(arr.shape[-1]))
-                # `packed` is a uint8 byte-shape array (e.g. Q8_0 with row=1024
-                # → 1088 bytes/row). gguf's add_tensor_info converts byte-shape
-                # back to logical shape via quant_shape_from_byte_shape when
-                # tensor.dtype is uint8 + raw_dtype is set. Leave raw_shape
-                # unset so the byte shape from `packed.shape` flows through.
-                gw.add_tensor(dst_name, packed, raw_dtype=chosen_qtype)
-
-            dtype_counts[chosen_qtype.name] = dtype_counts.get(chosen_qtype.name, 0) + 1
             emitted += 1
 
         print(f"[convert] emitted {emitted} tensors, skipped {skipped}")

@@ -32,6 +32,48 @@ def expect_json_error(result: subprocess.CompletedProcess, exit_code: int, error
     return error
 
 
+def check_synthesize_text(binary: str, directory: pathlib.Path) -> None:
+    missing_model = str(directory / "missing-magpie.gguf")
+    command = ("synthesize", "--magpie-model", missing_model)
+
+    result = run(binary, "--json", *command, "--tts.use-cfg", "false", "Hello")
+    error = expect_json_error(result, 2, "invalid_argument")
+    assert "one TEXT argument" in error["message"]
+    assert "--tts.use-cfg=false" in json.loads(result.stderr)["warnings"][0]
+
+    result = run(binary, *command, "--tts.use-cfg", "false", "Hello")
+    assert result.returncode == 2 and result.stdout == "", result.stdout + result.stderr
+    assert "warning:" in result.stderr and "--tts.use-cfg=false" in result.stderr
+
+    result = run(binary, "--json", *command, "--tts.use-cfg", "No")
+    error = expect_json_error(result, 3, "missing_model")
+    assert missing_model in error["message"]
+    assert "'No'" in json.loads(result.stderr)["warnings"][0]
+
+    for text_args in (
+        ("--tts.use-cfg=false", "No"),
+        ("Hello world", "--tts.use-cfg=false"),
+        ("--voice", "No", "Hello"),
+    ):
+        result = run(binary, "--json", *command, *text_args)
+        error = expect_json_error(result, 3, "missing_model")
+        assert missing_model in error["message"]
+        assert "warnings" not in json.loads(result.stderr)
+
+    for text_args in (("Hello", "world"), ("Hello world", "Good morning"), ("", "Hello")):
+        error = expect_json_error(
+            run(binary, "--json", *command, *text_args), 2, "invalid_argument"
+        )
+        assert "one TEXT argument" in error["message"]
+
+    input_file = directory / "input.txt"
+    input_file.write_text("Hello from a file", encoding="utf-8")
+    error = expect_json_error(
+        run(binary, "--json", *command, "--input", str(input_file)), 3, "missing_model"
+    )
+    assert missing_model in error["message"]
+
+
 def main() -> None:
     binary = sys.argv[1]
     expect_live = "--expect-live" in sys.argv[2:]
@@ -197,6 +239,7 @@ def main() -> None:
         if synthesize_help.returncode == 0:
             assert "metal" in synthesize_help.stdout
             assert "vulkan" in synthesize_help.stdout
+            check_synthesize_text(binary, pathlib.Path(temporary))
 
         doctor = run(binary, "doctor", "--json")
         assert doctor.returncode in (0, 1), doctor.stdout + doctor.stderr

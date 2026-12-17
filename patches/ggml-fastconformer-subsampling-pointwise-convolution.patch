@@ -1,0 +1,221 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml: FastConformer subsampling pointwise convolution
+
+After its first stage, a FastConformer striding subsampler runs 1x1
+convolutions over [W, H, C, B] activations, each followed by its bias, ReLU and
+the padding mask. ggml lowers the convolution to im2col, an F16 GEMM, an F32
+conversion and a layout permute before the three elementwise passes.
+
+Per batch item a 1x1 convolution is a [W*H, C] x [C, O] product whose
+column-major result is already [W, H, O]. ggml_conv_pointwise runs it as one
+strided-batched TF32 cuBLAS GEMM and one bias/ReLU/mask pass. CUDA only.
+
+Upstream: not planned (model-specific).
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 477497b103d0913d7b11c70053494db28de588ff..845017b92b2989304415d7403cf2179f564cc216 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -608,6 +608,7 @@ extern "C" {
+         GGML_OP_DFLASH_CONV,
+         GGML_OP_CONFORMER_CONV_DW,
+         GGML_OP_CONV_STEM,
++        GGML_OP_CONV_POINTWISE,
+ 
+         GGML_OP_COUNT,
+     };
+@@ -2643,6 +2644,17 @@ extern "C" {
+             struct ggml_tensor  * bias,
+             struct ggml_tensor  * mask);
+ 
++    // 1x1 convolution of a striding subsampler with its bias, ReLU and mask (CUDA only):
++    //   out[w, h, o, b] = relu(sum_c w[c, o] * x[w, h, c, b] + bias[o]) * mask[b * H + h]
++    // x [W, H, C, B] F32 contiguous; w: C*O elements (c fastest), F32 or F16; bias: O elements
++    // F32; mask: H*B elements F32 or NULL. Output [W, H, O, B] F32. Computed in TF32.
++    GGML_API struct ggml_tensor * ggml_conv_pointwise(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * x,
++            struct ggml_tensor  * w,
++            struct ggml_tensor  * bias,
++            struct ggml_tensor  * mask);
++
+     // Fused causal 1-D convolution over [T, C] activations (T contiguous, CUDA only):
+     //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
+     // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index e1bf68eccfc90fb7b797eac88c62f967c610a8f9..4e7655d1aab0bf75b0d82d7591d91d539cdc4246 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2062,6 +2062,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 GGML_ABORT("CONV_STEM has no CPU path (CUDA-only)");
+             } break;
++        case GGML_OP_CONV_POINTWISE:
++            {
++                GGML_ABORT("CONV_POINTWISE has no CPU path (CUDA-only)");
++            } break;
+         case GGML_OP_FLASH_ATTN_BACK:
+             {
+                 int32_t t = ggml_get_op_params_i32(tensor, 0);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index e367596b67fd3d92dd6d3d02c78f1d1db82c150d..a1a4c5e0013abaef28e4075cb700d6b94468c1b4 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -447,6 +447,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         case GGML_OP_CONV1D_FUSED:
+         case GGML_OP_CONFORMER_CONV_DW:
+         case GGML_OP_CONV_STEM:
++        case GGML_OP_CONV_POINTWISE:
+             return false;  // CUDA-only; CPU falls back to the unfused graph
+         case GGML_OP_FUSED_ATTN:
+             return op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16;
+diff --git a/ggml/src/ggml-cuda/conformer-conv.cu b/ggml/src/ggml-cuda/conformer-conv.cu
+index 69b0d0c54fe2c757f875a07e4cd6b4f7bdb53d40..49a6206df887e1a0ce1ce2571840287ea91a9cff 100644
+--- a/ggml/src/ggml-cuda/conformer-conv.cu
++++ b/ggml/src/ggml-cuda/conformer-conv.cu
+@@ -1,4 +1,5 @@
+ #include "conformer-conv.cuh"
++#include "convert.cuh"
+ #include "unary.cuh"
+ 
+ // GLU -> padding mask -> depthwise conv -> BatchNorm -> SiLU in one pass over
+@@ -153,3 +154,49 @@ void ggml_cuda_op_conv_stem(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// Subsampler 1x1 convolution over [W, H, C, B]: per item, [W*H, C] x [C, O] is a GEMM whose
++// column-major result is already [W, H, O]. ggml instead lowers it to im2col, an F16 GEMM, an
++// F32 conversion and a permute before the bias, ReLU and mask passes.
++static __global__ void conv_pointwise_epilogue(
++        float * __restrict__ y, const float * __restrict__ bias, const float * __restrict__ mask,
++        int64_t n, int WH, int W, int H, int O) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    const int64_t plane = i / WH;  // b * O + o
++    const int o = plane % O;
++    const int b = plane / O;
++    const int h = (i % WH) / W;
++    y[i] = fmaxf(y[i] + bias[o], 0.0f) * (mask ? mask[(size_t) b * H + h] : 1.0f);
++}
++
++void ggml_cuda_op_conv_pointwise(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    const ggml_tensor * w = dst->src[1];
++    const ggml_tensor * bias = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const int W = (int) x->ne[0], H = (int) x->ne[1], C = (int) x->ne[2], B = (int) x->ne[3];
++    const int O = (int) dst->ne[2];
++    const int WH = W * H;
++    cudaStream_t stream = ctx.stream();
++
++    ggml_cuda_pool_alloc<float> w32(ctx.pool());
++    const float * wp = (const float *) w->data;
++    if (w->type == GGML_TYPE_F16) {
++        w32.alloc((size_t) C * O);
++        ggml_get_to_fp32_cuda(GGML_TYPE_F16)(w->data, w32.get(), (int64_t) C * O, stream);
++        wp = w32.get();
++    }
++    const float one = 1.0f, zero = 0.0f;
++    CUBLAS_CHECK(cublasGemmStridedBatchedEx(ctx.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N, WH, O, C,
++        &one, x->data, CUDA_R_32F, WH, (long long) WH * C,
++        wp, CUDA_R_32F, C, 0,
++        &zero, dst->data, CUDA_R_32F, WH, (long long) WH * O,
++        B, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
++    const int64_t n = ggml_nelements(dst);
++    conv_pointwise_epilogue<<<(n + 255) / 256, 256, 0, stream>>>(
++        (float *) dst->data, (const float *) bias->data, mask ? (const float *) mask->data : nullptr, n, WH, W, H, O);
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/conformer-conv.cuh b/ggml/src/ggml-cuda/conformer-conv.cuh
+index 4c2d21705834107a707159763eeb3d6c3750ca2a..f8b2c1b259a2783722525206c77647ff4f94ccf8 100644
+--- a/ggml/src/ggml-cuda/conformer-conv.cuh
++++ b/ggml/src/ggml-cuda/conformer-conv.cuh
+@@ -6,3 +6,4 @@
+ 
+ void ggml_cuda_op_conformer_conv_dw(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_conv_stem(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++void ggml_cuda_op_conv_pointwise(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 20489ad5d82040836381b1cd9db01f75149d453f..6a3b5949e3a5b4ebb4a9219e20555df17ccdcb9c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2531,6 +2531,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_CONV_STEM:
+             ggml_cuda_op_conv_stem(ctx, dst);
+             break;
++        case GGML_OP_CONV_POINTWISE:
++            ggml_cuda_op_conv_pointwise(ctx, dst);
++            break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -6570,6 +6573,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_CONFORMER_CONV_DW:
+             return op->src[2]->ne[0] <= CONFORMER_CONV_DW_MAX_K;
+         case GGML_OP_CONV_STEM:
++        case GGML_OP_CONV_POINTWISE:
+             return true;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 011f702ec7d88bc15cf3282a4555cb7c6cedbc98..b8e4b074e624a45d485d52419007f9558a9edf28 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1107,9 +1107,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DFLASH_CONV",
+     "CONFORMER_CONV_DW",
+     "CONV_STEM",
++    "CONV_POINTWISE",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
++static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1230,9 +1231,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "dflash_conv(x,coef,base)",
+     "conformer_conv_dw(x,w)",
+     "conv_stem(x,w)",
++    "conv_pointwise(x,w)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
++static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5801,6 +5803,30 @@ struct ggml_tensor * ggml_conv_stem(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_conv_pointwise(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * x,
++        struct ggml_tensor  * w,
++        struct ggml_tensor  * bias,
++        struct ggml_tensor  * mask) {
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
++    GGML_ASSERT((w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16) && ggml_is_contiguous(w));
++    const int64_t C = x->ne[2];
++    const int64_t O = ggml_nelements(w) / C;
++    GGML_ASSERT(ggml_nelements(w) == C * O);
++    GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == O);
++    GGML_ASSERT(mask == NULL || (mask->type == GGML_TYPE_F32 && ggml_is_contiguous(mask) &&
++                                 ggml_nelements(mask) == x->ne[1] * x->ne[3]));
++
++    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], O, x->ne[3]);
++    result->op     = GGML_OP_CONV_POINTWISE;
++    result->src[0] = x;
++    result->src[1] = w;
++    result->src[2] = bias;
++    result->src[3] = mask;
++    return result;
++}
++
+ struct ggml_tensor * ggml_conv1d_fused(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,

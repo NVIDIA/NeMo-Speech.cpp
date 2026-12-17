@@ -131,6 +131,10 @@ SubSampling::build_graph(
     ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
     ggml_runtime::TensorContainer* session_tensor_container) {
     const bool causal = (cfg_.conv_context == ConvContext::Causal);
+    if (!causal && cfg_.fused_subsampling && session->params.use_gpu) {
+        // The fused stages, without padding masks (one unpadded segment).
+        return build_graph_masked(session, input_tensors, {}, session_tensor_container);
+    }
     ggml_runtime::TensorBag conv_output;
     if (!causal) {
         // Symmetric convolutions use their native padding.
@@ -166,6 +170,80 @@ SubSampling::build_graph(
         conv_output = bag;
         (void)bf_ctx_in;
     }
+    return project(session, conv_output, session_tensor_container);
+}
+
+ggml_runtime::TensorBag
+SubSampling::build_graph_masked(
+    ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+    const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
+    ggml_runtime::TensorContainer* session_tensor_container) {
+    if (cfg_.conv_context == ConvContext::Causal) {
+        throw std::runtime_error(
+            "masked subsampling supports symmetric (offline) convolutions only");
+    }
+    // Stages end at their ReLU: conv(s2) relu | dw(s2) pw relu | dw(s2) pw relu.
+    ggml_runtime::TensorBag bag = input_tensors;
+    size_t stage = 0;
+    size_t first_module = 0;
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+    if (cfg_.fused_subsampling && session->params.use_gpu) {
+        // The first stage (conv, bias, ReLU, mask) as one op over the largest activation.
+        auto x = bag.get_tensor(0);
+        auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(x.buft);
+        auto tensor = [&](const char* suffix) {
+            return session->model_tensor_container->get_tensor_by_name(name_ + ".conv.0" + suffix)
+                .tensor;
+        };
+        ggml_tensor* mask = !stage_masks.empty() ? stage_masks[0].tensor : nullptr;
+        bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
+            ggml_conv_stem(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+            x.buft));
+        first_module = 2;  // Conv2D, ReLU
+        stage = 1;
+    }
+#endif
+    for (size_t mi = first_module; mi < conv_->modules.size(); ++mi) {
+        auto* m = conv_->modules[mi];
+#ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+        // A later stage's 1x1 conv, bias, ReLU and mask as one strided GEMM and one epilogue pass.
+        if (first_module > 0 && dynamic_cast<ggml_runtime::Conv2D*>(m) != nullptr &&
+            mi + 1 < conv_->modules.size() &&
+            dynamic_cast<ggml_runtime::ReLU*>(conv_->modules[mi + 1]) != nullptr) {
+            auto x = bag.get_tensor(0);
+            auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(x.buft);
+            auto tensor = [&](const char* suffix) {
+                return session->model_tensor_container
+                    ->get_tensor_by_name(name_ + ".conv." + std::to_string(mi) + suffix)
+                    .tensor;
+            };
+            ggml_tensor* mask = stage < stage_masks.size() ? stage_masks[stage].tensor : nullptr;
+            bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
+                ggml_conv_pointwise(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+                x.buft));
+            ++stage;
+            ++mi;  // its ReLU
+            continue;
+        }
+#endif
+        bag = m->build_graph(session, bag, session_tensor_container);
+        if (dynamic_cast<ggml_runtime::ReLU*>(m) != nullptr) {
+            if (stage < stage_masks.size() && stage_masks[stage].tensor != nullptr) {
+                auto t = bag.get_tensor(0);
+                auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(t.buft);
+                bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
+                    ggml_mul(bf_ctx.ctx, t.tensor, stage_masks[stage].tensor), t.buft));
+            }
+            ++stage;
+        }
+    }
+    return project(session, bag, session_tensor_container);
+}
+
+ggml_runtime::TensorBag
+SubSampling::project(
+    ggml_runtime::Session* session, ggml_runtime::TensorBag conv_output,
+    ggml_runtime::TensorContainer* session_tensor_container) {
     auto conv_ret_tensor = conv_output.get_tensor(0);
     auto buft_ctx = session_tensor_container->get_ctx_of_buffer_type(conv_ret_tensor.buft);
     // NeMo: x = x.view(b, -1, t) then Linear along feature dim.
@@ -224,10 +302,14 @@ ConformerFF::build_graph(
     ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
     ggml_runtime::TensorContainer* session_tensor_container) {
     auto ff_input = input_tensors.get_tensor(0);
-    if (session->params.use_gpu && ff_input.tensor->type == GGML_TYPE_F32 &&
-        session->gguf_loader->get_tensor_type(name_ + ".linear1.weight") == GGML_TYPE_BF16) {
+    const ggml_type w1_type = session->gguf_loader->get_tensor_type(name_ + ".linear1.weight");
+    const ggml_type w2_type = session->gguf_loader->get_tensor_type(name_ + ".linear2.weight");
+    auto half_input = [&](ggml_type w) {
+        return w == GGML_TYPE_BF16 || (f16_inputs_ && w == GGML_TYPE_F16);
+    };
+    if (session->params.use_gpu && ff_input.tensor->type == GGML_TYPE_F32 && half_input(w1_type)) {
         auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(ff_input.buft);
-        auto cast = ggml_cast(bf_ctx.ctx, ff_input.tensor, GGML_TYPE_BF16);
+        auto cast = ggml_cast(bf_ctx.ctx, ff_input.tensor, w1_type);
         input_tensors.set_first_tensor(ggml_runtime::ggml_bf_tensor(cast, ff_input.buft));
     }
     auto out_bag = linear1_->build_graph(session, input_tensors, session_tensor_container);
@@ -237,9 +319,8 @@ ConformerFF::build_graph(
     // The second BF16 projection already rounds this activation to BF16 in
     // the CUDA backend. Make that conversion graph-visible so CUDA can fuse
     // SiLU with the cast and let cuBLAS consume the result directly.
-    if (session->params.use_gpu &&
-        session->gguf_loader->get_tensor_type(name_ + ".linear2.weight") == GGML_TYPE_BF16) {
-        silu = ggml_cast(bf_ctx.ctx, silu, GGML_TYPE_BF16);
+    if (session->params.use_gpu && half_input(w2_type)) {
+        silu = ggml_cast(bf_ctx.ctx, silu, w2_type);
     }
     out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(silu, bf_ctx.buft));
     return linear2_->build_graph(session, out_bag, session_tensor_container);
@@ -419,8 +500,8 @@ ConformerConv::build_post_glu(
         session->model_tensor_container->get_tensor_by_name(name_ + ".pointwise_conv2.weight");
     y_ct = ggml_silu(bf_ctx.ctx, y_ct);
     if (session->params.use_gpu && y_ct->type == GGML_TYPE_F32 &&
-        w2.tensor->type == GGML_TYPE_BF16) {
-        y_ct = ggml_cast(bf_ctx.ctx, y_ct, GGML_TYPE_BF16);
+        (w2.tensor->type == GGML_TYPE_BF16 || (f16_inputs_ && w2.tensor->type == GGML_TYPE_F16))) {
+        y_ct = ggml_cast(bf_ctx.ctx, y_ct, w2.tensor->type);
     }
     ggml_tensor* w2_mat = w2.tensor;
     if (w2_mat->ne[0] == 1 && w2_mat->ne[2] > 1) {
@@ -481,8 +562,8 @@ ConformerConv::build_graph(
         session->model_tensor_container->get_tensor_by_name(name_ + ".pointwise_conv1.weight");
     ggml_tensor* pointwise_input = input_tensor.tensor;
     if (session->params.use_gpu && pointwise_input->type == GGML_TYPE_F32 &&
-        w1.tensor->type == GGML_TYPE_BF16) {
-        pointwise_input = ggml_cast(bf_ctx.ctx, pointwise_input, GGML_TYPE_BF16);
+        (w1.tensor->type == GGML_TYPE_BF16 || (f16_inputs_ && w1.tensor->type == GGML_TYPE_F16))) {
+        pointwise_input = ggml_cast(bf_ctx.ctx, pointwise_input, w1.tensor->type);
     }
     ggml_tensor* w1_mat = w1.tensor;
     if (w1_mat->ne[0] == 1 && w1_mat->ne[2] > 1) {
@@ -499,6 +580,36 @@ ConformerConv::build_graph(
     }
     ggml_runtime::TensorBag out_bag;
 #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
+    if (fused_core_ && session->params.use_gpu && norm_kind_ == ConvNorm::BatchNorm &&
+        context_ == ConvContext::Symmetric && ggml_is_contiguous(x_ct)) {
+        // GLU, the post-GLU padding mask, the depthwise conv, BatchNorm and SiLU in one op over
+        // the channel-inner (2*C,T,B) activations, straight into pointwise-conv2's input.
+        auto tensor = [&](const std::string& suffix) {
+            return session->model_tensor_container->get_tensor_by_name(name_ + suffix).tensor;
+        };
+        auto w2 = tensor(".pointwise_conv2.weight");
+        const bool f16_out = f16_inputs_ && w2->type == GGML_TYPE_F16;
+        ggml_tensor* valid =
+            input_tensors.tensor_count() >= 2 ? input_tensors.get_tensor(1).tensor : nullptr;
+        ggml_tensor* y_ct = ggml_conformer_conv_dw(
+            bf_ctx.ctx, x_ct, valid, tensor(".depthwise_conv.weight"),
+            use_bias_ ? tensor(".depthwise_conv.bias") : nullptr,
+            tensor(".batch_norm.running_mean"), tensor(".batch_norm.running_var"),
+            tensor(".batch_norm.weight"), tensor(".batch_norm.bias"), tensor(".batch_norm.eps"),
+            f16_out ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        ggml_backend_t gpu = session->gpu_backend_handle();
+        if (gpu && ggml_backend_supports_op(gpu, y_ct)) {
+            if (w2->ne[0] == 1 && w2->ne[2] > 1) {
+                w2 = ggml_reshape_2d(bf_ctx.ctx, w2, w2->ne[1], w2->ne[2]);
+            }
+            auto z = ggml_mul_mat(bf_ctx.ctx, w2, y_ct);
+            if (use_bias_) {
+                z = ggml_add(bf_ctx.ctx, z, tensor(".pointwise_conv2.bias"));
+            }
+            out_bag.add_tensor(ggml_runtime::ggml_bf_tensor(z, input_tensor.buft));
+            return out_bag;
+        }
+    }
     if (session->params.use_gpu) {
         // Split contiguous (2*C,T,B) in the CUDA GLU kernel and materialize
         // only the final (T,C,B) depthwise-convolution layout.
@@ -524,6 +635,12 @@ ConformerConv::build_graph(
         auto part_b_sigmoid = ggml_sigmoid(bf_ctx.ctx, part_b);
         auto x_glu = ggml_mul(bf_ctx.ctx, part_a, part_b_sigmoid);
         out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(x_glu, input_tensor.buft));
+    }
+    if (input_tensors.tensor_count() >= 2) {
+        // optional post-GLU valid mask [T, 1, B] (EncoderConfig::mask_conv_after_glu)
+        auto x = out_bag.get_tensor(0);
+        out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
+            ggml_mul(bf_ctx.ctx, x.tensor, input_tensors.get_tensor(1).tensor), x.buft));
     }
 
     return build_post_glu(
@@ -689,7 +806,9 @@ ConformerLayer::ConformerLayer(const std::string& name, const EncoderConfig& cfg
     feed_forward1_ = new ConformerFF(name_ + ".feed_forward1", cfg.d_model, cfg.d_ff, cfg.use_bias);
     norm_self_att_ = new ggml_runtime::LayerNorm(name_ + ".norm_self_att", input_shape);
     self_attn_ = new ggml_runtime::RelPositionMultiHeadAttention(
-        name_ + ".self_attn", cfg.n_heads, cfg.d_model, cfg.use_bias);
+        name_ + ".self_attn", cfg.n_heads, cfg.d_model, cfg.use_bias, cfg.f32_attention,
+        cfg.fused_attention_cpu, cfg.tensor_core_attention);
+    self_attn_->set_f16_inputs(cfg.f16_activations);
     norm_conv_ = new ggml_runtime::LayerNorm(name_ + ".norm_conv", input_shape);
     conv_ = new ConformerConv(
         name_ + ".conv", cfg.d_model, cfg.conv_kernel_size, cfg.use_bias, cfg.conv_norm,
@@ -697,6 +816,10 @@ ConformerLayer::ConformerLayer(const std::string& name, const EncoderConfig& cfg
     norm_feed_forward2_ = new ggml_runtime::LayerNorm(name_ + ".norm_feed_forward2", input_shape);
     feed_forward2_ = new ConformerFF(name_ + ".feed_forward2", cfg.d_model, cfg.d_ff, cfg.use_bias);
     norm_out_ = new ggml_runtime::LayerNorm(name_ + ".norm_out", input_shape);
+    feed_forward1_->set_f16_inputs(cfg.f16_activations);
+    feed_forward2_->set_f16_inputs(cfg.f16_activations);
+    conv_->set_f16_inputs(cfg.f16_activations);
+    conv_->set_fused_core(cfg.fused_conv_module);
 }
 
 ConformerLayer::~ConformerLayer() {
@@ -782,13 +905,24 @@ ConformerLayer::build_graph(
     ggml_runtime::TensorBag conv_in;
     conv_in.add_tensor(ggml_runtime::ggml_bf_tensor(residual, input_tensor.buft));
     conv_in = norm_conv_->build_graph(session, conv_in, session_tensor_container);
-    if (cache == nullptr && input_tensors.tensor_count() >= 4) {
+    // The fused conv module masks right after the GLU; pointwise conv 1 and the GLU act per frame,
+    // so masking their input as well only changes padded frames, which that mask zeroes anyway.
+    const bool masked_after_glu_only = cfg_.fused_conv_module && cfg_.mask_conv_after_glu;
+    if (cache == nullptr && input_tensors.tensor_count() >= 4 && !masked_after_glu_only) {
         auto normalized = conv_in.get_tensor(0);
         auto valid = input_tensors.get_tensor(3);
         auto masked = ggml_mul(bf_ctx.ctx, normalized.tensor, valid.tensor);
         conv_in.set_first_tensor(ggml_runtime::ggml_bf_tensor(masked, normalized.buft));
     }
     if (cache == nullptr) {
+        if (cfg_.mask_conv_after_glu && input_tensors.tensor_count() >= 4) {
+            // [1, T, B] valid mask -> [T, 1, B], the post-GLU (T, C, B) layout
+            auto valid = input_tensors.get_tensor(3);
+            conv_in.add_tensor(ggml_runtime::ggml_bf_tensor(
+                ggml_reshape_3d(
+                    bf_ctx.ctx, valid.tensor, valid.tensor->ne[1], 1, valid.tensor->ne[2]),
+                valid.buft));
+        }
         conv_in = conv_->build_graph(session, conv_in, session_tensor_container);
     } else if (cache->dw_conv_w_ct != nullptr && conv_->supports_ct_layout()) {
         // Channels-inner conv module: needs the repacked depthwise weight and
@@ -1382,6 +1516,15 @@ FastConformerEncoder::build_pre_encode(
     ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
     ggml_runtime::TensorContainer* session_tensor_container) {
     return pre_encode_->build_graph(session, input_tensors, session_tensor_container);
+}
+
+ggml_runtime::TensorBag
+FastConformerEncoder::build_pre_encode_masked(
+    ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+    const std::vector<ggml_runtime::ggml_bf_tensor>& stage_masks,
+    ggml_runtime::TensorContainer* session_tensor_container) {
+    return pre_encode_->build_graph_masked(
+        session, input_tensors, stage_masks, session_tensor_container);
 }
 
 ggml_runtime::TensorBag

@@ -102,6 +102,24 @@ if(GGML_CUDA)
     target_link_libraries(asr_c_smoke PRIVATE CUDA::cuda_driver)
 endif()
 
+# Canary (AED) through the C ABI: transcription, streaming and native speech translation.
+# Registered when the build is configured with a Canary GGUF and a 16 kHz WAV.
+set(NEMO_SPEECH_TEST_AED_MODEL "" CACHE FILEPATH
+    "Canary GGUF for the asr_c_smoke_aed test (empty: not registered)")
+set(NEMO_SPEECH_TEST_AED_AUDIO "${CMAKE_SOURCE_DIR}/test_files/asr/wav/test/jfk.wav" CACHE FILEPATH
+    "16 kHz mono WAV for the asr_c_smoke_aed test")
+if(NEMO_SPEECH_TEST_AED_MODEL)
+    if(GGML_CUDA)
+        set(_aed_smoke_gpu 0)
+    else()
+        set(_aed_smoke_gpu -1)
+    endif()
+    add_test(NAME asr_c_smoke_aed
+             COMMAND asr_c_smoke ${NEMO_SPEECH_TEST_AED_MODEL} ${NEMO_SPEECH_TEST_AED_AUDIO}
+                     ${_aed_smoke_gpu} de)
+    set_tests_properties(asr_c_smoke_aed PROPERTIES TIMEOUT 600)
+endif()
+
 add_executable(asr_c_dlopen ${CMAKE_SOURCE_DIR}/tests/c/asr_c_dlopen.c)
 target_link_libraries(asr_c_dlopen PRIVATE ${CMAKE_DL_LIBS})
 
@@ -115,3 +133,9 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_test(NAME skinny_q8_dispatch COMMAND test_skinny_q8_dispatch)
     set_tests_properties(skinny_q8_dispatch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+# Canary (AED) requests on the shared batching library, with a scripted backend (no model).
+add_executable(test_aed_batch_scheduler test_aed_batch_scheduler.cpp)
+target_link_libraries(test_aed_batch_scheduler PRIVATE nemo_speech_asr Threads::Threads)
+add_test(NAME asr_aed_batch_scheduler COMMAND test_aed_batch_scheduler)
+set_tests_properties(asr_aed_batch_scheduler PROPERTIES TIMEOUT 120)

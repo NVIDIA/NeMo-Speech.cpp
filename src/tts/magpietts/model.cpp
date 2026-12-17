@@ -3,6 +3,7 @@
 #include "model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -1039,6 +1040,30 @@ linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b) {
     return y;
 }
 
+ggml_tensor*
+batch_mul_mat(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x) {
+    ggml_tensor* y = ggml_mul_mat(ctx, w, x);
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+    ggml_mul_mat_set_hint(y, GGML_HINT_KEEP_BATCH_DIMENSIONS);
+#endif
+    return y;
+}
+
+ggml_tensor*
+batch_linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b) {
+    // Use fixed-width products in the outer batch dimension. Both columns
+    // share the weight load, and extra lanes leave the matrix shape unchanged.
+    constexpr int64_t columns = 2;
+    const int64_t lanes = x->ne[1];
+    const int padding = (columns - lanes % columns) % columns;
+    ggml_tensor* input = padding ? ggml_pad(ctx, x, 0, padding, 0, 0) : x;
+    ggml_tensor* batched =
+        ggml_reshape_3d(ctx, input, x->ne[0], columns, (lanes + padding) / columns);
+    ggml_tensor* y = batch_mul_mat(ctx, w, batched);
+    y = ggml_view_2d(ctx, y, y->ne[0], lanes, y->nb[1], 0);
+    return b ? ggml_add(ctx, y, b) : y;
+}
+
 static ggml_tensor*
 causal_shift(ggml_context* ctx, ggml_tensor* x, int shift) {
     if (shift == 0) {
@@ -1439,7 +1464,15 @@ compute_graph(
 
     {
         const ggml_nvtx::range nvtx_alloc("magpietts_graph_alloc");
-        ggml_gallocr_alloc_graph(allocr, gf);
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            // Out of device memory: fail this graph instead of uploading into unallocated
+            // tensors, which aborts the process.
+            fprintf(stderr, "failed to allocate magpietts graph\n");
+            if (owned) {
+                ggml_gallocr_free(allocr);
+            }
+            return false;
+        }
     }
 
     {
@@ -1924,10 +1957,30 @@ magpietts_resolve_lt_backend(
 }
 
 bool
+magpietts_uses_cpu_local_transformer(
+    const magpietts_model& model, magpietts_backend_preference requested, bool fp32) {
+    return requested == MAGPIETTS_BACKEND_CPU || ggml_backend_is_cpu(model.backend) ||
+           (fp32 && !magpietts_backend_is_cuda(model.backend));
+}
+
+bool
 magpietts_resolve_sampling_backend(
-    const magpietts_model& model, magpietts_backend_preference requested, bool& use_cuda_sampling) {
+    const magpietts_model& model, magpietts_backend_preference requested,
+    bool cpu_local_transformer, bool& use_cuda_sampling) {
     use_cuda_sampling = false;
-    if (requested == MAGPIETTS_BACKEND_CPU) {
+    if (cpu_local_transformer && requested == MAGPIETTS_BACKEND_CUDA) {
+        // Sampling reads the local transformer's logits, so a CPU local transformer keeps
+        // sampling on the CPU. Say so once instead of silently ignoring the request.
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            fprintf(
+                stderr,
+                "--sampling-backend cuda: the local transformer runs on CPU, so sampling uses "
+                "CPU\n");
+        }
+        return true;
+    }
+    if (cpu_local_transformer || requested == MAGPIETTS_BACKEND_CPU) {
         return true;
     }
 
@@ -1971,26 +2024,19 @@ MagpieCodeGenerator::generate(
         !magpietts_resolve_lt_backend(model, params.lt_backend, use_cuda_lt)) {
         return false;
     }
+    const bool cpu_local_transformer =
+        params.use_local_transformer &&
+        magpietts_uses_cpu_local_transformer(model, params.lt_backend, params.lt_fp32);
     bool use_cuda_sampling = false;
-    if (!magpietts_resolve_sampling_backend(model, params.sampling_backend, use_cuda_sampling)) {
-        return false;
-    }
-    if (params.sampling_backend == MAGPIETTS_BACKEND_AUTO && params.use_local_transformer &&
-        !use_cuda_lt) {
-        use_cuda_sampling = false;
-    }
-    if (params.use_local_transformer && !use_cuda_lt && use_cuda_sampling) {
-        fprintf(
-            stderr,
-            "--lt-backend cpu with --sampling-backend cuda is not supported when the local "
-            "transformer is enabled\n");
+    if (!magpietts_resolve_sampling_backend(
+            model, params.sampling_backend, cpu_local_transformer, use_cuda_sampling)) {
         return false;
     }
 
     magpietts_model local_transformer_owner;
     const bool use_fp32_local = params.use_local_transformer && params.lt_fp32;
     const bool force_local_transformer_cpu =
-        params.use_local_transformer && !use_cuda_lt && magpietts_backend_is_cuda(model.backend);
+        cpu_local_transformer && !ggml_backend_is_cpu(model.backend);
     const magpietts_model* local_transformer_override = local_transformer_cpu_model;
     if (use_fp32_local) {
         if (!magpietts_model_init_local_transformer_fp32(
@@ -2086,8 +2132,7 @@ MagpieCodeGenerator::generate(
     const int64_t generation_start_us = ggml_time_us();
     {
         const ggml_nvtx::range nvtx_loop("magpietts_generate_loop");
-        const int max_decoder_positions =
-            (h.max_decoder_steps + h.frame_stacking_factor - 1) / h.frame_stacking_factor;
+        const int max_decoder_positions = magpietts_max_decoder_positions(h);
         for (int step = 0; step < max_decoder_positions; ++step) {
             const ggml_nvtx::range nvtx_step("magpietts_generate_step");
             const int64_t frame_start_us = ggml_time_us();
