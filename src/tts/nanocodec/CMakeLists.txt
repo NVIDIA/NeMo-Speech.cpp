@@ -9,7 +9,8 @@ target_include_directories(nemo_speech_tts_nanocodec_obj PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../..
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common
 )
-target_link_libraries(nemo_speech_tts_nanocodec_obj PUBLIC ggml nemo_speech_cuda_kernels)
+# The runtime archive provides ggml_runtime::load_dynamic_backends (and brings ggml).
+target_link_libraries(nemo_speech_tts_nanocodec_obj PUBLIC nemo_speech_runtime_ggml nemo_speech_cuda_kernels)
 
 set(NANOCODEC_TARGETS
     nemo_speech_tts_nanocodec_obj
