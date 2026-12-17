@@ -310,7 +310,7 @@ index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..a02e84096636875fe9d28b95a4e04594
      bool offload_kqv;
      bool flash_attn;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a96577f11cef90d0ace744de7e2ea7392f3dc153..6d5b02de5c00f8fc117e91cabd8dec8880f68a9b 100644
+index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f675319373e 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -30,12 +30,25 @@
@@ -540,14 +540,13 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..6d5b02de5c00f8fc117e91cabd8dec88
      }
  
      inp->self_k_rot = mctx_cur->get_k_rot();
-@@ -4200,6 +4287,36 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4200,6 +4287,35 @@ ggml_tensor * llm_graph_context::build_rs(
      return output_states;
  }
  
 +// Chunk rows {segment, start, length, index in segment} for segments long enough for chunked SSD.
-+// Must match GGML_SSM_SSD_CHUNK / GGML_SSM_SSD_MIN_LEN in ggml-cuda/ssm-ssd-ragged.cuh.
 +int64_t llama_ssd_chunk_rows(const llama_ubatch & ubatch, int32_t * rows) {
-+    constexpr int32_t chunk = 128, min_len = 64;
++    constexpr int32_t chunk = GGML_NEMO_SSM_SSD_CHUNK, min_len = GGML_NEMO_SSM_SSD_MIN_LEN;
 +    int64_t n = 0;
 +    for (size_t s = 0; s + 1 < ubatch.seq_offsets.size(); ++s) {
 +        const int32_t start = ubatch.seq_offsets[s], len = ubatch.seq_offsets[s+1] - start;
@@ -577,7 +576,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..6d5b02de5c00f8fc117e91cabd8dec88
  static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
             ggml_context * ctx0,
       const llama_ubatch & ubatch,
-@@ -4219,8 +4336,24 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4219,8 +4335,24 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
      inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
      inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
  
@@ -1801,10 +1800,10 @@ index 72ad1b0e371832f3c5cfaeeca989a61904cc98eb..70a9f0c0e5bb5d4ef46475dbd34bdcbb
                  } else {
                      llama_kv_cache::layer_filter_cb filter = nullptr;
 diff --git a/src/models/mamba-base.cpp b/src/models/mamba-base.cpp
-index 4e16f18aaaf0af4638f209b87e83b2d087d83ead..11a50049e211c345624c6403ce139a6684b958d6 100644
+index 4e16f18aaaf0af4638f209b87e83b2d087d83ead..a77aa0fb429fa1e2a98e10363047e9238543aa03 100644
 --- a/src/models/mamba-base.cpp
 +++ b/src/models/mamba-base.cpp
-@@ -169,6 +169,104 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
+@@ -169,6 +169,105 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
      const int64_t n_seq_tokens = ubatch.n_seq_tokens;
      const int64_t K            = cparams.n_rs_seq > 0 ? (int64_t) cparams.n_rs_seq + 1 : 1;
  
@@ -1879,14 +1878,15 @@ index 4e16f18aaaf0af4638f209b87e83b2d087d83ead..11a50049e211c345624c6403ce139a66
 +        y_ssm = ggml_ssm_scan_ragged(ctx0, all, x, dt, model.layers[il].ssm_a, B, C, inp->own_ids, inp->seq_offsets, K);
 +        if (inp->ssd_chunks) ggml_ssm_scan_set_chunks(y_ssm, inp->ssd_chunks);
 +        y_ssm = ggml_ssm_scan_to_indexed(ctx0, y_ssm, state_dst);
-+        y_ssm->op_params[4] = 1;  // write ids follow the read ids (see ggml-cuda ssm-scan)
-+        // ReplaySSM decode: every sequence contributes one token (op_params[3] = cache length)
++        auto * scan_params = ggml_ssm_scan_packed_get_params(y_ssm);
++        scan_params->pinned = 1;  // write ids follow the read ids
++        // ReplaySSM decode: every sequence contributes one token (replay = cache length)
 +        const int replay = (int) mctx_cur->get_ssm_replay();
-+        if (replay > 0 && K == 1 && (int64_t) ubatch.n_tokens == n_seqs) y_ssm->op_params[3] = replay;
++        if (replay > 0 && K == 1 && (int64_t) ubatch.n_tokens == n_seqs) scan_params->replay = replay;
 +        if (verify) {
 +            GGML_ASSERT(replay > 0 && "MTP verify steps need ReplaySSM rows");
-+            y_ssm->op_params[3] = replay;
-+            y_ssm->op_params[5] = mtp_maxt;
++            scan_params->replay = replay;
++            scan_params->maxt   = mtp_maxt;
 +        }
 +        ggml_build_forward_expand(gf, y_ssm);
 +        const size_t yts = ggml_type_size(y_ssm->type);
@@ -1909,7 +1909,7 @@ index 4e16f18aaaf0af4638f209b87e83b2d087d83ead..11a50049e211c345624c6403ce139a66
      GGML_ASSERT(n_seqs != 0);
      GGML_ASSERT(ubatch.equal_seqs());
      GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
-@@ -242,7 +340,8 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
+@@ -242,7 +341,8 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
          // (this is necessary in order to properly use the states before they are overwritten,
          //  while avoiding to make unnecessary copies of the states)
          auto get_ssm_rows = [&](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
@@ -1919,7 +1919,7 @@ index 4e16f18aaaf0af4638f209b87e83b2d087d83ead..11a50049e211c345624c6403ce139a66
  
              // TODO: use semistructured matrices to implement state-space duality
              // => {d_inner, n_seq_tokens, n_seqs} and {d_state, d_inner, n_seqs}
-@@ -250,19 +349,33 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
+@@ -250,19 +350,32 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,
              return ggml_ssm_scan(ctx, ssm, x, dt, A, B, C, ids, K);
          };
  
@@ -1947,8 +1947,7 @@ index 4e16f18aaaf0af4638f209b87e83b2d087d83ead..11a50049e211c345624c6403ce139a66
 +                ggml_row_size(initial->type, d_state), ggml_row_size(initial->type, d_state*head_dim), initial->nb[1], 0);
 +            auto * state_dst = ggml_view_3d(ctx0, ssm_states_all, D, n_seqs, K,
 +                ssm_states_all->nb[1], (size_t) mem_size*row_size, kv_head*row_size);
-+            y_ssm = ggml_ssm_scan(ctx0, states, x, dt, A, B, C, inp->s_copy_main, K);
-+            y_ssm = ggml_ssm_scan_to(ctx0, y_ssm, state_dst);
++            y_ssm = ggml_ssm_scan_to(ctx0, states, x, dt, A, B, C, K, state_dst);
 +            ggml_build_forward_expand(gf, y_ssm);
 +        } else {
 +            y_ssm = build_rs(inp, ssm_states_all, hparams.n_embd_s(), ubatch.n_seqs, get_ssm_rows);

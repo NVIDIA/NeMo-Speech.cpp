@@ -31,6 +31,8 @@ constexpr CustomOp kCustomOps[] = {
     {GGML_NEMO_OP_BUILD_KQ_MASK, kq_mask_supports, kq_mask_compute},
     {GGML_NEMO_OP_SSM_GATE_NORM, ssm_gate_norm_supports, ssm_gate_norm_compute},
     {GGML_NEMO_OP_SSM_CONV_RAGGED, ssm_conv_ragged_supports, ssm_conv_ragged_compute},
+    {GGML_NEMO_OP_SSM_SCAN_PACKED, ssm_scan_packed_supports, ssm_scan_packed_compute},
+    {GGML_NEMO_OP_DFLASH_CONV, dflash_conv_supports, dflash_conv_compute},
 };
 
 constexpr FusionPass kFusionPasses[] = {

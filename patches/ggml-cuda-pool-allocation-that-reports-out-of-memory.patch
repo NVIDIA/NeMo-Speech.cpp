@@ -37,10 +37,10 @@ index ee71569b4bb9e4e8958adc0a1f1b88138ddbd31b..0a2a4892135350853020ad08264b1f32
      }
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 91a227378812dbc7340470e0f049d49595e59010..37ac18671fa328703973b2d472e0a59c5e41c1a4 100644
+index a0124a3c834e434ab59ba2027613240ad6e4c3d2..ab5c06e08a59243e4f2db8ca0bbcb8682ac5a379 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -577,7 +577,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -576,7 +576,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
  #endif // USE_CUDA_GRAPH
      }
  
@@ -49,7 +49,7 @@ index 91a227378812dbc7340470e0f049d49595e59010..37ac18671fa328703973b2d472e0a59c
  #ifdef DEBUG_CUDA_MALLOC
          int nnz = 0;
          size_t max_size = 0;
-@@ -620,6 +620,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+@@ -619,6 +619,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
          look_ahead_size = 256 * ((look_ahead_size + 255)/256);
          ggml_cuda_set_device(device);
          cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
@@ -60,7 +60,7 @@ index 91a227378812dbc7340470e0f049d49595e59010..37ac18671fa328703973b2d472e0a59c
          if (err == cudaErrorMemoryAllocation) {
              (void)cudaGetLastError();
              const size_t cached_bytes = pool_size;
-@@ -696,7 +700,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -695,7 +699,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
          }
      }
  
@@ -69,7 +69,7 @@ index 91a227378812dbc7340470e0f049d49595e59010..37ac18671fa328703973b2d472e0a59c
          // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
          const size_t alignment = 128;
          size = alignment * ((size + alignment - 1) / alignment);
-@@ -715,6 +719,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -714,6 +718,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                      max_size >>= 1;
                      err = cuMemAddressReserve(&pool_addr, max_size, 0, 0, 0);
                  }
@@ -79,7 +79,7 @@ index 91a227378812dbc7340470e0f049d49595e59010..37ac18671fa328703973b2d472e0a59c
                  CU_CHECK(err);
                  if (max_size < CUDA_POOL_VMM_MAX_SIZE) {
                      GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: reserved %.2f GiB of virtual memory instead of %.2f GiB\n",
-@@ -722,6 +729,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -721,6 +728,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                  }
              }
  
@@ -89,7 +89,7 @@ index 91a227378812dbc7340470e0f049d49595e59010..37ac18671fa328703973b2d472e0a59c
              GGML_ASSERT(pool_size + reserve_size <= max_size);
  
              // allocate more physical memory
-@@ -730,11 +740,20 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -729,11 +739,20 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
              prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
              prop.location.id = physical_device;
              CUmemGenericAllocationHandle handle;
@@ -112,7 +112,7 @@ index 91a227378812dbc7340470e0f049d49595e59010..37ac18671fa328703973b2d472e0a59c
  #if defined(GGML_USE_HIP)
              mappings.push_back({start_ptr, reserve_size});
  #endif
-@@ -837,9 +856,14 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+@@ -836,9 +855,14 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
          GGML_ASSERT(pool_size == 0);
      }
  

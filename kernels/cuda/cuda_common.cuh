@@ -153,6 +153,14 @@ bool ssm_conv_ragged_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void ssm_conv_ragged_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
 
+bool ssm_scan_packed_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void ssm_scan_packed_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool dflash_conv_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void dflash_conv_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
 int try_fuse_conv_transpose_1d_grouped2(
     const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgraph* cgraph, int node_idx);
 int try_fuse_half_snake(

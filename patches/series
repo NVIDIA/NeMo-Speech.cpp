@@ -17,8 +17,7 @@ ggml-cuda-split-k-gemv-for-small-batches-of-thin-f32-weights-the-moe-router.patc
 ggml-cuda-top-k-for-small-k-over-long-rows-without-cub.patch
 ggml-fit-q2_0-block-scales-to-the-weights-and-the-importance-matrix.patch
 ggml-cuda-nemo-serving-controls-extension-hooks-and-idle-graph-guard.patch
-ggml-packed-multi-sequence-hybrid-ssm-mtp-verify-scan-and-sparse-flash-attention.patch
-ggml-dflash_conv-op-for-the-dflash2-drafter-s-dynamic-grouped-convolution.patch
+ggml-builders-for-the-packed-hybrid-model-custom-ops-and-sparse-flash-attention.patch
 llama-batched-serving-for-hybrid-models.patch
 llama-batched-greedy-argmax-outputs.patch
 llama-per-sequence-token-mask-for-batched-serving.patch

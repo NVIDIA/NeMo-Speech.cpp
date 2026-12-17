@@ -6,7 +6,7 @@ Keep MagpieTTS's fixed-width products independent in cuBLAS, even with one matri
 Upstream: candidate (add a backend test that compares tagged products across batch sizes).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 8a8f4238d87203d42fb844e13ac18183637877f5..cdd9421cffce3b90b4b33cf9e8a001b9f261e4ea 100644
+index ffad747b6a5e7f5fe00c8d68f1fd1be681809d79..72fcc7c0f143318cf3b92ce5cfcc19c843277f08 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -283,6 +283,7 @@ extern "C" {
@@ -18,10 +18,10 @@ index 8a8f4238d87203d42fb844e13ac18183637877f5..cdd9421cffce3b90b4b33cf9e8a001b9
  
      // model file types
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 0b07efe398a2f6dac89e71247f175acfdfcdfe68..91a227378812dbc7340470e0f049d49595e59010 100644
+index 8ed17c8d9186de9e03124e64a18d0c469cd92b15..a0124a3c834e434ab59ba2027613240ad6e4c3d2 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2047,6 +2047,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2046,6 +2046,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      const int64_t r2 = ne12/ne02;
      const int64_t r3 = ne13/ne03;
  
@@ -29,7 +29,7 @@ index 0b07efe398a2f6dac89e71247f175acfdfcdfe68..91a227378812dbc7340470e0f049d495
      const bool flatten_shared_weight =
          ne02 == 1 && ne03 == 1 && ne12*ne13 > 1 && s12 == ne11*s11 && s13 == ne12*s12;
  
-@@ -2067,14 +2068,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2066,14 +2067,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
      // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
      //     probably because the internal kernel selection logic is suboptimal.
@@ -46,7 +46,7 @@ index 0b07efe398a2f6dac89e71247f175acfdfcdfe68..91a227378812dbc7340470e0f049d495
          CUBLAS_CHECK(
              cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                      ne01, ne11, ne10,
-@@ -2083,7 +2084,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2082,7 +2083,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                      beta,   dst_ptr, cu_data_type,   ldc,
                      cu_compute_type,
                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -55,7 +55,7 @@ index 0b07efe398a2f6dac89e71247f175acfdfcdfe68..91a227378812dbc7340470e0f049d495
          // A single shared weight matrix broadcast over contiguous outer activation
          // dimensions is one large GEMM, not a collection of independent skinny
          // GEMMs. [K,T,B,D] and [K,T*B*D] have identical storage order; likewise
-@@ -2098,7 +2099,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2097,7 +2098,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                      beta,   dst_ptr, cu_data_type,   ldc,
                      cu_compute_type,
                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -64,7 +64,7 @@ index 0b07efe398a2f6dac89e71247f175acfdfcdfe68..91a227378812dbc7340470e0f049d495
          // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
          const int64_t sma = ne02 == 1 ? s03 : s02;
          const int64_t smb = ne12 == 1 ? s13 : s12;
-@@ -2619,12 +2620,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -2618,12 +2619,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          return;
      }
      // Small batches of thin F32 weights (the MoE router): split-K GEMV instead of mul_mat_f's few blocks.

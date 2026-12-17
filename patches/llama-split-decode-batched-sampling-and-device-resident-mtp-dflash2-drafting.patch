@@ -1082,7 +1082,7 @@ index a02e84096636875fe9d28b95a4e045944e6dd914..a2158ea8c9fc6ff73fa6c4f772e0cfde
  
      bool causal_attn;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index cded3fdacba18c53104da5307d4bc4a4401ffb30..c889df8001a71cc1057dcba43e45f4d9b7049ee8 100644
+index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303f6846794 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -4,6 +4,7 @@
@@ -1253,7 +1253,7 @@ index cded3fdacba18c53104da5307d4bc4a4401ffb30..c889df8001a71cc1057dcba43e45f4d9
  
      // vector embeddings path (ubatch.embd != nullptr)
      inps[1] = embd1;
-@@ -4889,10 +4951,57 @@ void llm_graph_context::build_sampling() const {
+@@ -4888,10 +4950,57 @@ void llm_graph_context::build_sampling() const {
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);
@@ -1936,7 +1936,7 @@ index b384d952738ca6d57b082e9bfceef7248e4ca4f2..87f9ae235e1d911a984628b74c3b59ee
  
      build_dflash2_selector(*this, model, inp_tokens);
 diff --git a/src/models/mamba-base.cpp b/src/models/mamba-base.cpp
-index 11a50049e211c345624c6403ce139a6684b958d6..1ced37233e962eacc307373163e874c0eedd36d5 100644
+index a77aa0fb429fa1e2a98e10363047e9238543aa03..a35da3cde1c8aea5567898d15358aa98c094f2d6 100644
 --- a/src/models/mamba-base.cpp
 +++ b/src/models/mamba-base.cpp
 @@ -183,11 +183,10 @@ ggml_tensor * llm_build_mamba_base::build_mamba2_layer(llm_graph_input_rs * inp,

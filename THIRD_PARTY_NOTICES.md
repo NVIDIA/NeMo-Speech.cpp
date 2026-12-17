@@ -210,6 +210,18 @@ Portions of `src/runtime/ggml/`, `src/asr/encoder/fastconformer.*`, and
 
 Copyright (c) 2025 Jason Ni
 
+### llama.cpp Mamba-2 scan kernel
+
+The scan kernel `ssm_scan_f32_group` in `kernels/cuda/ssm_scan_packed.cu` is a
+modified copy of the Mamba-2 scan kernel in
+[`llama.cpp`](https://github.com/ggml-org/llama.cpp),
+`ggml/src/ggml-cuda/ssm-scan.cu` at release `v1.1.0`, revision
+`171527522610996f5f0acf12334e185156ca8f44`.
+
+Copyright (c) 2023-2026 The ggml authors
+
+License: MIT.
+
 ### Mandarin tokenizer
 
 The generated Mandarin tokenizer tables contain data derived from:

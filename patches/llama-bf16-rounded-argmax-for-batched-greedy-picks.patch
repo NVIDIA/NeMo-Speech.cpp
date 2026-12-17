@@ -26,10 +26,10 @@ index c9c7488824d9c9f045ef71f80572ce9a08512516..182e1c131a19af607e995bf545cb34e2
  
      // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index c889df8001a71cc1057dcba43e45f4d9b7049ee8..c1ca2ff8d7bef64b036bc729796bd0456407bc9c 100644
+index 4fb8248f13b88841c0576cb72fc4c303f6846794..d64cf3e7637573c499d24a1eeeed1afd96d8d82e 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4947,7 +4947,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4946,7 +4946,7 @@ void llm_graph_context::build_sampling() const {
              if (name[0] == '+') ++name;
              return std::strcmp(name, "greedy") == 0;
          };

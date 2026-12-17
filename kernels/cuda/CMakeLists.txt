@@ -29,6 +29,8 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
             nanocodec_ops.cu
             registry.cu
             serving_ops.cu
+            ssm_scan_packed.cu
+            ssm_ssd_ragged.cu
             stft.cu
             voicechat_fusions.cu
         )

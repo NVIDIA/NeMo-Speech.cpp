@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Custom ops of the batched speech-LLM decoder, built by ggml_build_kq_mask(),
-// ggml_ssm_gate_norm() and ggml_ssm_conv_ragged*() in the patched ggml (ids and parameters in
-// ggml.h):
+// ggml_ssm_gate_norm(), ggml_ssm_conv_ragged*() and ggml_dflash_conv() in the patched ggml (ids and
+// parameters in ggml.h):
 //   - the dense KQ mask from key positions, sequence-membership words and queries
 //   - the Mamba-2 output gate with its group RMS norm
 //   - the packed Mamba conv: ragged batches, one-token decode in place, and MTP verify
+//   - the DFlash2 drafter's dynamic grouped convolution
+// The packed Mamba scan is in ssm_scan_packed.cu.
 
 #include "cuda_common.cuh"
 
@@ -228,6 +230,38 @@ stride_f32(const ggml_tensor* t, int dim) {
     return static_cast<int64_t>(t->nb[dim] / sizeof(float));
 }
 
+// DFlash2 dynamic grouped convolution: one thread per (channel, token), taps unrolled for K > 0.
+// y[h, t] = sum_j (coef[h / group, j, t] + base[h, j]) * x[h, t - j] within a block of `block`
+// tokens.
+template <int K>
+__global__ void
+dflash_conv_f32(
+    const float* __restrict__ x, const char* __restrict__ coef, const char* __restrict__ base,
+    float* __restrict__ y, const int64_t n_embd, const int64_t group, const int block,
+    const size_t c0, const size_t c1, const size_t c2, const size_t b0, const size_t b1, int k) {
+    const int64_t h = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t t = blockIdx.y;
+    if (h >= n_embd) {
+        return;
+    }
+    const int pos = (int)(t % block);
+    const char* c = coef + (h / group) * c0 + t * c2;
+    const char* b = base + h * b0;
+    float acc = 0.0f;
+    const int kk = K > 0 ? K : k;
+#pragma unroll
+    for (int j = 0; j < (K > 0 ? K : 8); ++j) {
+        if (j >= kk) {
+            break;
+        }
+        if (pos >= j) {
+            const float w = *(const float*)(c + j * c1) + *(const float*)(b + j * b1);
+            acc += w * x[(t - j) * n_embd + h];
+        }
+    }
+    y[t * n_embd + h] = acc;
+}
+
 }  // namespace
 
 bool
@@ -355,6 +389,50 @@ ssm_conv_ragged_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
         float* sout = yd + static_cast<size_t>(channels) * tokens;
         ssm_conv_ragged_states<<<(count + 255) / 256, 256, 0, stream>>>(
             xd, sd, od, sout, channels, sequences, width, stride, params->K);
+    }
+    NEMO_CUDA_CHECK(cudaGetLastError());
+}
+
+bool
+dflash_conv_supports(const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch) {
+    (void)device;
+    (void)cc;
+    (void)highest_compiled_arch;
+    const ggml_tensor* x = op->src[0];
+    const ggml_tensor* coef = op->src[1];
+    const ggml_tensor* base = op->src[2];
+    if (!x || !coef || !base || x->type != GGML_TYPE_F32 || coef->type != GGML_TYPE_F32 ||
+        base->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // up to 8 taps, one grid row per token
+    return ggml_is_contiguous(x) && coef->ne[0] > 0 && coef->ne[1] >= 1 && coef->ne[1] <= 8 &&
+           op->ne[1] <= 65535;
+}
+
+void
+dflash_conv_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst) {
+    const ggml_tensor* x = dst->src[0];
+    const ggml_tensor* coef = dst->src[1];
+    const ggml_tensor* base = dst->src[2];
+    const auto* params =
+        static_cast<const ggml_dflash_conv_params*>(ggml_custom_op_ext_params(dst));
+    const int k = (int)coef->ne[1];
+    GGML_ASSERT(k >= 1 && k <= 8);
+    const int64_t n_embd = x->ne[0], n_tokens = x->ne[1];
+    const int64_t group = n_embd / coef->ne[0];
+    GGML_ASSERT(n_tokens <= 65535 && "dflash_conv: grid y limit");
+    const dim3 grid((n_embd + 255) / 256, n_tokens);
+    auto launch = [&](auto kernel) {
+        kernel<<<grid, 256, 0, static_cast<cudaStream_t>(ctx->stream)>>>(
+            (const float*)x->data, (const char*)coef->data, (const char*)base->data,
+            (float*)dst->data, n_embd, group, params->block, coef->nb[0], coef->nb[1], coef->nb[2],
+            base->nb[0], base->nb[1], k);
+    };
+    if (k == 2) {
+        launch(dflash_conv_f32<2>);
+    } else {
+        launch(dflash_conv_f32<0>);
     }
     NEMO_CUDA_CHECK(cudaGetLastError());
 }

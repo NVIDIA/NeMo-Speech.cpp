@@ -57,10 +57,10 @@ index dc6453c6eaa16667f720f987659ad42d03a403a2..deebbf0ced63b43ee5b062bb501a6ee2
  }
  #endif
 diff --git a/ggml/include/ggml-cuda.h b/ggml/include/ggml-cuda.h
-index 3dfb52d4b3037d9b3a27c62219a7a8434ce6a2c5..282e2f64e26918ed1a7df0f97d30d4d0fd7967bf 100644
+index 3dfb52d4b3037d9b3a27c62219a7a8434ce6a2c5..bb66fdd33b159d84465af80de58e23b08e70bc63 100644
 --- a/ggml/include/ggml-cuda.h
 +++ b/ggml/include/ggml-cuda.h
-@@ -92,6 +92,12 @@ struct ggml_cuda_custom_op_ctx {
+@@ -92,6 +92,14 @@ struct ggml_cuda_custom_op_ctx {
      // false when a write would land on memory that the fused nodes still read.
      bool    (*check_fusion_memory_ranges)(const struct ggml_cgraph * cgraph, int node_idx, int node_count,
                                            const int * out_nodes, int out_count);
@@ -70,14 +70,16 @@ index 3dfb52d4b3037d9b3a27c62219a7a8434ce6a2c5..282e2f64e26918ed1a7df0f97d30d4d0
 +    void * (*cublas_handle)(void * backend);
 +    // Like pool_alloc, but returns NULL when the device is out of memory.
 +    void * (*pool_alloc_try)(void * pool, size_t bytes, size_t * actual_size);
++    // The backend's serving.fused switch (ggml_backend_cuda_set_serving).
++    bool serving_fused;
  };
  
  typedef bool (*ggml_cuda_custom_op_supports_fn)(
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 4937441a2c9cc145e45002a68fdf30437563ad9a..86e235ee4138010dca898bb5e446bf9b8938dd7c 100644
+index 4632df162c4bd894453eabd1dc2ce5ac03300cc9..9a7f1774e0e473760de26ecba899a7363998212b 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2529,7 +2529,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2525,7 +2525,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
              {
                  struct ggml_custom_op_params p;
                  memcpy(&p, node->op_params, sizeof(p));
@@ -88,7 +90,7 @@ index 4937441a2c9cc145e45002a68fdf30437563ad9a..86e235ee4138010dca898bb5e446bf9b
                  } else {
                      n_tasks = MIN(p.n_tasks, n_threads);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index aaa05fe71eb8534884a41e79094e8888a3e309e2..4942034f247b588e9ec9ec1a59bf55f050c9278a 100644
+index 905055f25429966d0660fd9cd7f358a1c560e57f..8bc4bdbb6803dde811b5386a891e255772472569 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
 @@ -441,10 +441,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
@@ -102,8 +104,8 @@ index aaa05fe71eb8534884a41e79094e8888a3e309e2..4942034f247b588e9ec9ec1a59bf55f0
 -        return fun != nullptr;
 +        return fun != nullptr || ggml_cpu_custom_op_supported(op);
      }
-     if (op->op == GGML_OP_DFLASH_CONV) return false;
-     if (op->op == GGML_OP_SSM_SCAN && (op->src[7] || op->src[8])) {
+     switch (op->op) {
+         case GGML_OP_CPY:
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
 index b9cd445cc9f1267b955acf82ab3073d3692fedb4..5070cc7d41fdcb5a4f12440d896d45809dc96f69 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
@@ -241,7 +243,7 @@ index 0000000000000000000000000000000000000000..a360b659034b50553be0355513236c2c
 +    e.compute_fn(&ctx, dst);
 +}
 diff --git a/ggml/src/ggml-cuda/nemo-hooks.cu b/ggml/src/ggml-cuda/nemo-hooks.cu
-index f22156746f294780670d5c0de5c1ab1f639f5aee..92196f85221d617a2efa0eb4285656a2e1165c86 100644
+index f22156746f294780670d5c0de5c1ab1f639f5aee..e8a29e3ca775c3a6363ca8e4b1b9472aff66a25b 100644
 --- a/ggml/src/ggml-cuda/nemo-hooks.cu
 +++ b/ggml/src/ggml-cuda/nemo-hooks.cu
 @@ -63,6 +63,14 @@ static void * pool_alloc_cb(void * pool, size_t bytes, size_t * actual_size) {
@@ -259,13 +261,14 @@ index f22156746f294780670d5c0de5c1ab1f639f5aee..92196f85221d617a2efa0eb4285656a2
  static void pool_free_cb(void * pool, void * ptr, size_t size) {
      static_cast<ggml_cuda_pool *>(pool)->free(ptr, size);
  }
-@@ -98,6 +106,9 @@ static ggml_cuda_custom_op_ctx make_custom_op_ctx(ggml_backend_cuda_context & ct
+@@ -98,6 +106,10 @@ static ggml_cuda_custom_op_ctx make_custom_op_ctx(ggml_backend_cuda_context & ct
      out.can_fuse                   = can_fuse_cb;
      out.can_fuse_subgraph          = can_fuse_subgraph_cb;
      out.check_fusion_memory_ranges = ggml_cuda_hook_check_fusion_memory_ranges;
 +    out.backend                    = static_cast<void *>(&ctx);
 +    out.cublas_handle              = cublas_handle_cb;
 +    out.pool_alloc_try             = pool_alloc_try_cb;
++    out.serving_fused              = ctx.serving.fused;
      return out;
  }
  

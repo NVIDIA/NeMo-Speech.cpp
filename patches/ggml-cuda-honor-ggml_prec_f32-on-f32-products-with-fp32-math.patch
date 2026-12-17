@@ -14,10 +14,10 @@ quantized products; needs a test-backend-ops case comparing marked F32 GEMMs
 with the CPU).
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 253be1e9fabaddaae19ad4515400a552824bcd36..0b07efe398a2f6dac89e71247f175acfdfcdfe68 100644
+index a7ed88c36ad5f78b8a2c47cb335476735c6ab810..8ed17c8d9186de9e03124e64a18d0c469cd92b15 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2579,6 +2579,22 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
+@@ -2578,6 +2578,22 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
  static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_TENSOR_BINARY_OP_LOCALS
  
@@ -40,7 +40,7 @@ index 253be1e9fabaddaae19ad4515400a552824bcd36..0b07efe398a2f6dac89e71247f175acf
      if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
          return;
      }
-@@ -2628,7 +2644,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -2627,7 +2643,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
          return;
      }
