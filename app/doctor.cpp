@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../src/runtime/ggml/runtime.h"  // ggml_runtime::load_dynamic_backends
 #include "cli_util.h"
 #include "commands.h"
 #include "ggml-backend.h"
@@ -130,7 +131,7 @@ build_features() {
 
 Value
 backend_devices() {
-    ggml_backend_load_all();
+    ggml_runtime::load_dynamic_backends();  // the devices the libraries see
     Value::Array devices;
     for (size_t index = 0; index < ggml_backend_dev_count(); ++index) {
         const auto device = ggml_backend_dev_get(index);

@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "../../runtime/ggml/runtime.h"  // ggml_runtime::load_dynamic_backends
 #include "decoder.h"
 #include "encoder.h"
 #include "graph.h"
@@ -871,7 +872,7 @@ magpietts_model_load_impl(
     }
 
     model.cuda_unified_memory = force_cpu ? false : magpietts_configure_unified_memory(uma_mode);
-    ggml_backend_load_all();
+    ggml_runtime::load_dynamic_backends();
     if (!force_cpu) {
         model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
         if (!model.backend) {
