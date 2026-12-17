@@ -310,10 +310,10 @@ index c71582a3cd2e49c4c7fdcf97ce8bac0a9e56780c..a02e84096636875fe9d28b95a4e04594
      bool offload_kqv;
      bool flash_attn;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f675319373e 100644
+index a96577f11cef90d0ace744de7e2ea7392f3dc153..b025387b4ba634c7729dd81e8219c2a4349fc357 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -30,12 +30,25 @@
+@@ -30,12 +30,37 @@
  
  // dedup helpers
  
@@ -329,6 +329,18 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
 +    return ubatch.n_seqs_unq > 0 ? (int32_t) ((ubatch.n_tokens + ubatch.n_seqs_unq - 1)/ubatch.n_seqs_unq) : 0;
 +}
 +
++// Flash attention reads the sources of a metadata-only mask when it runs, after the mask node. A node at the end of
++// the graph that lists them as its sources keeps them allocated until then.
++static void kq_mask_hold_metadata(ggml_context * ctx, ggml_cgraph * gf) {
++    const int n_nodes = ggml_graph_n_nodes(gf);
++    for (int i = 0; i < n_nodes; ++i) {
++        ggml_tensor * node = ggml_graph_node(gf, i);
++        if (ggml_is_kq_mask_meta(node)) {
++            ggml_build_forward_expand(gf, ggml_kq_mask_hold(ctx, node));
++        }
++    }
++}
++
  static ggml_tensor * build_attn_inp_kq_mask(
          ggml_context * ctx,
          const llama_kv_cache_context * mctx,
@@ -340,7 +352,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
      const auto n_kv     = mctx->get_n_kv();
      const auto n_tokens = ubatch.n_tokens;
      const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
-@@ -43,6 +56,39 @@ static ggml_tensor * build_attn_inp_kq_mask(
+@@ -43,6 +68,39 @@ static ggml_tensor * build_attn_inp_kq_mask(
      // flash attention and the lightning indexer require an f16 mask
      const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
  
@@ -380,7 +392,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
      ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
      ggml_set_input(res);
      ggml_set_name(res, "attn_inp_kq_mask");
-@@ -61,6 +107,13 @@ static bool can_reuse_kq_mask(
+@@ -61,6 +119,13 @@ static bool can_reuse_kq_mask(
  
      bool res = true;
  
@@ -394,7 +406,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
      res &= (kq_mask->ne[0] == n_kv);
      res &= (kq_mask->ne[1] == n_tokens/n_stream);
      res &= (kq_mask->ne[2] == 1);
-@@ -106,7 +159,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
+@@ -106,7 +171,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
          ggml_context * ctx,
          const llama_kv_cache_context * mctx,
          const llama_ubatch & ubatch,
@@ -404,7 +416,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
      llm_attn_mask attn_mask;
  
      attn_mask.n_kv = mctx->get_n_kv();
-@@ -115,7 +169,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
+@@ -115,7 +181,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
  
      if (n_kv_rows == 0) {
          attn_mask.rows = nullptr;
@@ -413,7 +425,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
      } else {
          const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
  
-@@ -529,7 +583,9 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
+@@ -529,7 +595,9 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
  void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
      const int64_t n_rs = mctx->get_n_rs();
  
@@ -424,7 +436,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
          GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
          int32_t * data = (int32_t *) s_copy->data;
  
-@@ -574,6 +630,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+@@ -574,6 +642,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
      this->mctx = mctx;
  
      bool res = true;
@@ -432,7 +444,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
  
      res &= s_copy->ne[0] == mctx->get_n_rs();
  
-@@ -1270,6 +1327,15 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+@@ -1270,6 +1339,15 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
  }
  
  void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
@@ -448,7 +460,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
      mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
      mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
  
-@@ -1278,7 +1344,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1278,7 +1356,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
@@ -459,7 +471,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -1297,6 +1365,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+@@ -1297,6 +1377,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
      this->mctx = mctx;
  
      bool res = true;
@@ -467,7 +479,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
  
      res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
    //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
-@@ -1326,7 +1395,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+@@ -1326,7 +1407,9 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
@@ -478,7 +490,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -1345,6 +1416,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
+@@ -1345,6 +1428,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
      this->mctx = mctx;
  
      bool res = true;
@@ -486,7 +498,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
  
      res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
  
-@@ -1385,7 +1457,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
+@@ -1385,7 +1469,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
  
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
@@ -497,7 +509,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
          GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
          int32_t * data = (int32_t *) inp_rs->s_copy->data;
  
-@@ -1485,6 +1559,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+@@ -1485,6 +1571,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
      this->mctx = mctx;
  
      bool res = true;
@@ -505,7 +517,15 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
  
      const auto * attn_ctx = mctx->get_attn();
  
-@@ -3155,6 +3230,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -1625,6 +1712,7 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+ }
+ 
+ void llm_graph_result::set_outputs(const llm_graph_params & params) {
++    kq_mask_hold_metadata(ctx_compute.get(), gf);
+     if (t_logits != nullptr) {
+         ggml_set_output(t_logits);
+     }
+@@ -3155,6 +3243,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
  
      // split the batch into streams if needed
      const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
@@ -515,23 +535,16 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
  
      // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
      // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
-@@ -3214,6 +3292,15 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+@@ -3214,6 +3305,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
          ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
          ggml_prec_set_acc(cur, GGML_PREC_F32);
-+        if (ggml_is_kq_mask_meta(kq_mask)) {
-+            // Flash attention reads the metadata-only mask's sources after the mask node has run. Make the ones it
-+            // reads (cell positions, queries, list offsets, cells) sources of the attention node, so that they stay
-+            // allocated until then. Slots 0-5 are q, k, v, mask, sinks and kv_rows; 6 and 7 hold the indexed bias,
-+            // which is not combined with a metadata mask.
-+            GGML_ASSERT(kv_rows == nullptr && bias_table == nullptr);
-+            static const int meta_src[4] = { 0, 2, 3, 4 };
-+            for (int i = 0; i < 4; ++i) cur->src[6 + i] = kq_mask->src[meta_src[i]];
-+        }
++        // kv_rows and the indexed bias are not combined with a metadata-only mask
++        GGML_ASSERT(!ggml_is_kq_mask_meta(kq_mask) || (kv_rows == nullptr && bias_table == nullptr));
  
          if (bias_table) {
              ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
-@@ -3415,7 +3502,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+@@ -3415,7 +3508,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
          inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
          inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
  
@@ -540,7 +553,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
      }
  
      inp->self_k_rot = mctx_cur->get_k_rot();
-@@ -4200,6 +4287,35 @@ ggml_tensor * llm_graph_context::build_rs(
+@@ -4200,6 +4293,35 @@ ggml_tensor * llm_graph_context::build_rs(
      return output_states;
  }
  
@@ -576,7 +589,7 @@ index a96577f11cef90d0ace744de7e2ea7392f3dc153..e80e512bd334d0b6a0c6974a23770f67
  static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
             ggml_context * ctx0,
       const llama_ubatch & ubatch,
-@@ -4219,8 +4335,24 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4219,8 +4341,24 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
      inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
      inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
  

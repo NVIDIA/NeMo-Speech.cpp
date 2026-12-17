@@ -12,7 +12,7 @@ ggml_argmax is unchanged.
 Upstream: stays here (greedy decoding of BF16 speech-LLM checkpoints).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 76d867e990482a64af6afc7553fc6afa69038b6a..ffad747b6a5e7f5fe00c8d68f1fd1be681809d79 100644
+index f0535845769ae3a5b6451c15e5e63e1d23ce7698..173b31be5e2351a6fa9f16ef31cc79c01313076f 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -900,6 +900,11 @@ extern "C" {
@@ -146,7 +146,7 @@ index f28690f6821598f97921b7e0098caa800bccfd3e..92756b22f316ad5c5e5b8ec5ca21ea29
              return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
                  && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32
 diff --git a/ggml/src/ggml.nemo.inc b/ggml/src/ggml.nemo.inc
-index 8533a430d25c1ea6b0205f6b6872679fc89aab21..7a64e900e9de8fbdde54164c33f0eea149fb23dd 100644
+index 6839b41de22df64e46ab2f7c20d9958454aa3f3d..e5cd213f51301e85cdeac0fe76e628588376cade 100644
 --- a/ggml/src/ggml.nemo.inc
 +++ b/ggml/src/ggml.nemo.inc
 @@ -1,6 +1,16 @@

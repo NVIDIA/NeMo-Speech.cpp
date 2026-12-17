@@ -94,10 +94,10 @@ index 3a19216b1dc4ce1e6b60bc7051e3b06204ebb674..84118214b5322df0797b7948c99cee91
 +    }
 +}
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index e80e512bd334d0b6a0c6974a23770f675319373e..ae8b9d7f7c315c16f0ef06d4e06e2b3010921875 100644
+index b025387b4ba634c7729dd81e8219c2a4349fc357..1c7935e54b8f9f640227e3788a4e12d90f6ece75 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4848,6 +4848,52 @@ void llm_graph_context::build_sampling() const {
+@@ -4854,6 +4854,52 @@ void llm_graph_context::build_sampling() const {
      res->t_sampled_logits.resize(n_rows, nullptr);
      res->t_candidates.resize(n_rows, nullptr);
  

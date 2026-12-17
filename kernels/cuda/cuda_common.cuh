@@ -145,6 +145,10 @@ void stft_power_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
 bool kq_mask_supports(const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void kq_mask_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
 
+bool kq_mask_hold_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void kq_mask_hold_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
 bool ssm_gate_norm_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void ssm_gate_norm_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);

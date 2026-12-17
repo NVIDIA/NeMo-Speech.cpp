@@ -100,10 +100,10 @@ index 84118214b5322df0797b7948c99cee91028f473e..dd59ab08c4d78b7efc0036f4f7b8a208
      ctx->synchronize();
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index ae8b9d7f7c315c16f0ef06d4e06e2b3010921875..e4e1c77159eaaf568b8d37a5efed9894be39cd83 100644
+index 1c7935e54b8f9f640227e3788a4e12d90f6ece75..8baad9f8837d03dc83faacfc28a83e00fadd1e0a 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1832,6 +1832,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+@@ -1845,6 +1845,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
      h_nextn_dev      (params.h_nextn_dev),
      h_nextn_src      (params.h_nextn_src),
      samplers         (params.samplers),
@@ -112,7 +112,7 @@ index ae8b9d7f7c315c16f0ef06d4e06e2b3010921875..e4e1c77159eaaf568b8d37a5efed9894
      cb_func          (params.cb),
      res              (params.res),
      ctx0             (res->get_ctx()),
-@@ -4852,6 +4854,27 @@ void llm_graph_context::build_sampling() const {
+@@ -4858,6 +4860,27 @@ void llm_graph_context::build_sampling() const {
      // sampler graphs or full-vocabulary D2H transfers. Only sequences with another sampler (temperature
      // sampling) get their own sampler graph, on their rows only.
      if (n_rows > 0 && cparams.serving.batched) {
@@ -140,7 +140,7 @@ index ae8b9d7f7c315c16f0ef06d4e06e2b3010921875..e4e1c77159eaaf568b8d37a5efed9894
          auto is_greedy = [](llama_sampler * sampler) {
              if (std::strcmp(llama_sampler_name(sampler), "chain") == 0) {
                  if (llama_sampler_chain_n(sampler) != 1) return false;
-@@ -4861,7 +4884,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4867,7 +4890,7 @@ void llm_graph_context::build_sampling() const {
              if (name[0] == '+') ++name;
              return std::strcmp(name, "greedy") == 0;
          };
@@ -149,7 +149,7 @@ index ae8b9d7f7c315c16f0ef06d4e06e2b3010921875..e4e1c77159eaaf568b8d37a5efed9894
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);
-@@ -4882,7 +4905,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4888,7 +4911,7 @@ void llm_graph_context::build_sampling() const {
                  sampler->iface->backend_reset(sampler);
              }
              for (uint32_t row : rows) {
@@ -158,7 +158,7 @@ index ae8b9d7f7c315c16f0ef06d4e06e2b3010921875..e4e1c77159eaaf568b8d37a5efed9894
                  llama_sampler_data data = { logits_row, nullptr, nullptr, nullptr };
                  sampler->iface->backend_apply(sampler, ctx0, gf, &data);
                  if (data.sampled != nullptr) {
-@@ -5015,3 +5038,5 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
+@@ -5021,3 +5044,5 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
  
      return relative_bucket;
  }

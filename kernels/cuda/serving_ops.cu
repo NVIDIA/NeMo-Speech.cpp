@@ -4,7 +4,8 @@
 // Custom ops of the batched speech-LLM decoder, built by ggml_build_kq_mask(),
 // ggml_ssm_gate_norm(), ggml_ssm_conv_ragged*() and ggml_dflash_conv() in the patched ggml (ids and
 // parameters in ggml.h):
-//   - the dense KQ mask from key positions, sequence-membership words and queries
+//   - the dense KQ mask from key positions, sequence-membership words and queries, and the node
+//     that keeps a metadata-only mask's sources allocated (ggml_kq_mask_hold)
 //   - the Mamba-2 output gate with its group RMS norm
 //   - the packed Mamba conv: ragged batches, one-token decode in place, and MTP verify
 //   - the DFlash2 drafter's dynamic grouped convolution
@@ -287,6 +288,22 @@ kq_mask_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* d
             pos, seq, query, static_cast<float*>(dst->data), dst->ne[0]);
     }
     NEMO_CUDA_CHECK(cudaGetLastError());
+}
+
+// ggml_kq_mask_hold: the node exists for the allocator, which keeps its sources until it has run.
+bool
+kq_mask_hold_supports(const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch) {
+    (void)op;
+    (void)device;
+    (void)cc;
+    (void)highest_compiled_arch;
+    return true;
+}
+
+void
+kq_mask_hold_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst) {
+    (void)ctx;
+    (void)dst;
 }
 
 bool

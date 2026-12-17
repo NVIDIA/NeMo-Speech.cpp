@@ -16,10 +16,10 @@ Upstream: not planned in this form (packed hybrid-model serving kernels).
 Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 40ead65b984e64566bdee832a85d06bd1f2434f0..76d867e990482a64af6afc7553fc6afa69038b6a 100644
+index 40ead65b984e64566bdee832a85d06bd1f2434f0..f0535845769ae3a5b6451c15e5e63e1d23ce7698 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -2320,6 +2320,129 @@ extern "C" {
+@@ -2320,6 +2320,136 @@ extern "C" {
              struct ggml_tensor  * sx,
              struct ggml_tensor  * c);
  
@@ -31,6 +31,7 @@ index 40ead65b984e64566bdee832a85d06bd1f2434f0..76d867e990482a64af6afc7553fc6afa
 +    #define GGML_NEMO_OP_SSM_CONV_RAGGED 0x4E4D2003u
 +    #define GGML_NEMO_OP_SSM_SCAN_PACKED 0x4E4D2004u
 +    #define GGML_NEMO_OP_DFLASH_CONV 0x4E4D2005u
++    #define GGML_NEMO_OP_KQ_MASK_HOLD 0x4E4D2006u
 +
 +    struct ggml_kq_mask_params {
 +        int32_t n_kv_seq_max; // per-sequence KV bound for sparse flash attention (0: none)
@@ -89,9 +90,15 @@ index 40ead65b984e64566bdee832a85d06bd1f2434f0..76d867e990482a64af6afc7553fc6afa
 +            enum ggml_type type);
 +    // Mask with the same shape and op id as ggml_build_kq_mask, but only metadata: rows have zero stride.
 +    // seq_off I32 [n_seq+1] and seq_cells I32 [n_kv] list the cells of each sequence sorted by position.
++    // Flash attention reads key_pos, query, seq_off and seq_cells through the mask when it runs: add a
++    // ggml_kq_mask_hold node after the last attention node of the graph.
 +    GGML_API struct ggml_tensor * ggml_build_kq_mask_meta(
 +            struct ggml_context * ctx, struct ggml_tensor * key_pos, struct ggml_tensor * key_seq,
 +            struct ggml_tensor * query, struct ggml_tensor * seq_off, struct ggml_tensor * seq_cells, enum ggml_type type);
++
++    // A node that computes nothing and has the metadata tensors of a ggml_build_kq_mask_meta mask as its sources. The
++    // allocator frees a tensor after its last consumer, so the metadata stays allocated up to this node.
++    GGML_API struct ggml_tensor * ggml_kq_mask_hold(struct ggml_context * ctx, struct ggml_tensor * mask);
 +
 +    // DFlash2 dynamic grouped convolution over blocks of `block` consecutive tokens: a token sees itself and the k - 1
 +    // tokens before it in its block, y[h, t] = sum_j (coef[h / group, j, t] + base[h, j]) * x[h, t - j].
@@ -968,10 +975,10 @@ index 8ad3c8fcd2c4c9791bd53c396a686ab0955747e4..7fa05e6031f971cc6dd1677831e00f45
  
  struct ggml_tensor * ggml_ssm_scan(
 diff --git a/ggml/src/ggml.nemo.inc b/ggml/src/ggml.nemo.inc
-index 8bee598bbdbbafc6bb92d735b1ab92c395554a8a..8533a430d25c1ea6b0205f6b6872679fc89aab21 100644
+index 8bee598bbdbbafc6bb92d735b1ab92c395554a8a..6839b41de22df64e46ab2f7c20d9958454aa3f3d 100644
 --- a/ggml/src/ggml.nemo.inc
 +++ b/ggml/src/ggml.nemo.inc
-@@ -1,6 +1,193 @@
+@@ -1,6 +1,200 @@
  // Functions that the NeMo-Speech.cpp patch series adds to ggml.c,
  // included at the end of that file.
  
@@ -998,6 +1005,13 @@ index 8bee598bbdbbafc6bb92d735b1ab92c395554a8a..8533a430d25c1ea6b0205f6b6872679f
 +    ggml_kq_mask_get_params(r)->meta = 1;
 +    r->nb[1] = r->nb[2] = r->nb[3] = 0;
 +    return r;
++}
++
++struct ggml_tensor * ggml_kq_mask_hold(struct ggml_context * ctx, struct ggml_tensor * mask) {
++    GGML_ASSERT(ggml_is_kq_mask_meta(mask));
++    // the sources that flash attention reads: key positions, queries, list offsets and cells
++    struct ggml_tensor * args[4] = { mask->src[0], mask->src[2], mask->src[3], mask->src[4] };
++    return ggml_custom_op_ext(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 4, GGML_NEMO_OP_KQ_MASK_HOLD, NULL, 0);
 +}
 +
 +struct ggml_tensor * ggml_ssm_conv_ragged(

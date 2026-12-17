@@ -6,7 +6,7 @@ Keep MagpieTTS's fixed-width products independent in cuBLAS, even with one matri
 Upstream: candidate (add a backend test that compares tagged products across batch sizes).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index ffad747b6a5e7f5fe00c8d68f1fd1be681809d79..72fcc7c0f143318cf3b92ce5cfcc19c843277f08 100644
+index 173b31be5e2351a6fa9f16ef31cc79c01313076f..f3d878480da50d7959e1825f1aa0a98f718c523d 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -283,6 +283,7 @@ extern "C" {

@@ -1082,7 +1082,7 @@ index a02e84096636875fe9d28b95a4e045944e6dd914..a2158ea8c9fc6ff73fa6c4f772e0cfde
  
      bool causal_attn;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303f6846794 100644
+index 8baad9f8837d03dc83faacfc28a83e00fadd1e0a..1c5654a9b0fc9db0cc5ba97eab8fde8072a6e502 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -4,6 +4,7 @@
@@ -1093,7 +1093,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
  #include "llama-cparams.h"
  #include "llama-sampler.h"
  
-@@ -56,7 +57,8 @@ static ggml_tensor * build_attn_inp_kq_mask(
+@@ -68,7 +69,8 @@ static ggml_tensor * build_attn_inp_kq_mask(
      // flash attention and the lightning indexer require an f16 mask
      const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
  
@@ -1103,7 +1103,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
          auto * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
          // with per-sequence cell lists the membership words are never read: a 1-cell placeholder (the full tensor was a
          // ~21 MB host->device input copy per pass)
-@@ -187,7 +189,27 @@ static llm_attn_mask build_attn_inp_attn_mask(
+@@ -199,7 +201,27 @@ static llm_attn_mask build_attn_inp_attn_mask(
  
  // impl
  
@@ -1131,7 +1131,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
      if (ubatch->token) {
          const int64_t n_tokens = ubatch->n_tokens;
  
-@@ -252,7 +274,8 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
+@@ -264,7 +286,8 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
  }
  
  bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
@@ -1141,7 +1141,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
  
      res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
      res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
-@@ -269,8 +292,12 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
+@@ -281,8 +304,12 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
  
      const int64_t n_tokens = ubatch->n_tokens;
  
@@ -1156,7 +1156,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
      } else {
          // note: mtmd embedding input goes through here
          GGML_ASSERT(ubatch->embd);
-@@ -285,14 +312,33 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
+@@ -297,14 +324,33 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
          return;
      }
  
@@ -1195,7 +1195,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
  
      res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
      res &= (!params.ubatch.embd)       || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
-@@ -1658,6 +1704,7 @@ void llm_graph_result::reset() {
+@@ -1670,6 +1716,7 @@ void llm_graph_result::reset() {
      t_embd        = nullptr;
      t_embd_pooled = nullptr;
      t_h_nextn     = nullptr;
@@ -1203,7 +1203,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
  
      t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
      std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
-@@ -1712,6 +1759,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+@@ -1725,6 +1772,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
      if (t_h_nextn != nullptr) {
          ggml_set_output(t_h_nextn);
      }
@@ -1213,7 +1213,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
      {
          const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
          for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
-@@ -2875,9 +2925,17 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+@@ -2888,9 +2938,17 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
          ggml_set_input(inp->tokens);
          res->t_inp_tokens = inp->tokens;
  
@@ -1233,7 +1233,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
  
          if (has_mixed) {
              inp->mixed_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tok_rows);
-@@ -2936,7 +2994,6 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+@@ -2949,7 +3007,6 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
          if (n_embd_inp != n_embd) {
              cur = ggml_pad(ctx0, cur, hparams.n_embd_inp() - n_embd, 0, 0, 0);
          }
@@ -1241,7 +1241,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
          return cur;
      };
  
-@@ -2946,6 +3003,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+@@ -2959,6 +3016,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
  
      // token embeddings path (ubatch.token != nullptr)
      inps[0] = build_tok(embd0, inp->tokens);
@@ -1253,7 +1253,7 @@ index e4e1c77159eaaf568b8d37a5efed9894be39cd83..4fb8248f13b88841c0576cb72fc4c303
  
      // vector embeddings path (ubatch.embd != nullptr)
      inps[1] = embd1;
-@@ -4888,10 +4950,57 @@ void llm_graph_context::build_sampling() const {
+@@ -4894,10 +4956,57 @@ void llm_graph_context::build_sampling() const {
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);

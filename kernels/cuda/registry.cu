@@ -29,6 +29,7 @@ constexpr CustomOp kCustomOps[] = {
     {kOpStftPower, stft_power_supports, stft_power_compute},
     // built by the patched ggml, ids in ggml.h
     {GGML_NEMO_OP_BUILD_KQ_MASK, kq_mask_supports, kq_mask_compute},
+    {GGML_NEMO_OP_KQ_MASK_HOLD, kq_mask_hold_supports, kq_mask_hold_compute},
     {GGML_NEMO_OP_SSM_GATE_NORM, ssm_gate_norm_supports, ssm_gate_norm_compute},
     {GGML_NEMO_OP_SSM_CONV_RAGGED, ssm_conv_ragged_supports, ssm_conv_ragged_compute},
     {GGML_NEMO_OP_SSM_SCAN_PACKED, ssm_scan_packed_supports, ssm_scan_packed_compute},
