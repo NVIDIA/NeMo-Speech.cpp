@@ -323,6 +323,13 @@ case "${1:-}" in
         resolve_target "${target_arg}"
         new="${RESOLVED_SHA}"
         if [ "${new}" = "${old}" ]; then
+            # A rebase that stopped for conflicts has already moved the pin: this is not a completed replay.
+            if [ -d "${WORK}" ]; then
+                work_git_dir="$(git -C "${WORK}" rev-parse --git-dir)"
+                if [ -d "${work_git_dir}/rebase-merge" ] || [ -d "${work_git_dir}/rebase-apply" ]; then
+                    die "the series in ${WORK} is still being rebased onto ${RESOLVED_REF}: resolve the conflicts (git rebase --continue) and run export, or run abort"
+                fi
+            fi
             echo "llama.cpp is already pinned at ${RESOLVED_REF} (${old:0:12})."
             exit 0
         fi

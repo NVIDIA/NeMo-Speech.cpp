@@ -484,6 +484,7 @@ constexpr int CF_MAX_TILES = 4096;
 struct conv1d_fused_scratch {
     float* partials = nullptr;
     int* counters = nullptr;
+    bool kernels_ready = false;
 };
 static conv1d_fused_scratch&
 conv1d_fused_get_scratch(int device, cudaStream_t stream) {
@@ -492,13 +493,7 @@ conv1d_fused_get_scratch(int device, cudaStream_t stream) {
     static auto& scratch = *new std::map<std::pair<int, cudaStream_t>, conv1d_fused_scratch>;
     std::lock_guard<std::mutex> lock(mutex);
     conv1d_fused_scratch& sc = scratch[{device, stream}];
-    if (!sc.partials) {
-        NEMO_CUDA_CHECK(cudaMalloc(&sc.partials, CF_SCRATCH_FLOATS * sizeof(float)));
-        NEMO_CUDA_CHECK(cudaMalloc(&sc.counters, CF_MAX_TILES * sizeof(int)));
-        // On the stream that uses them: a cudaMemset on the legacy default stream is not ordered
-        // against ggml's non-blocking streams, so a first launch on a busy GPU could read the
-        // counters before they were zeroed.
-        NEMO_CUDA_CHECK(cudaMemsetAsync(sc.counters, 0, CF_MAX_TILES * sizeof(int), stream));
+    if (!sc.kernels_ready) {
         NEMO_CUDA_CHECK(cudaFuncSetAttribute(
             conv1d_fused_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
         NEMO_CUDA_CHECK(cudaFuncSetAttribute(
@@ -507,6 +502,25 @@ conv1d_fused_get_scratch(int device, cudaStream_t stream) {
             conv1d_fused_kernel<64, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
         NEMO_CUDA_CHECK(cudaFuncSetAttribute(
             conv1d_fused_kernel<32, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+        sc.kernels_ready = true;
+    }
+    if (!sc.partials) {
+        // Out of memory leaves the stream without scratch: its convolutions run unsplit, and a
+        // later call tries again.
+        if (cudaMalloc(&sc.partials, CF_SCRATCH_FLOATS * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&sc.counters, CF_MAX_TILES * sizeof(int)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (sc.partials) {
+                NEMO_CUDA_CHECK(cudaFree(sc.partials));
+            }
+            sc.partials = nullptr;
+            sc.counters = nullptr;
+            return sc;
+        }
+        // On the stream that uses them: a cudaMemset on the legacy default stream is not ordered
+        // against ggml's non-blocking streams, so a first launch on a busy GPU could read the
+        // counters before they were zeroed.
+        NEMO_CUDA_CHECK(cudaMemsetAsync(sc.counters, 0, CF_MAX_TILES * sizeof(int), stream));
     }
     return sc;
 }
@@ -580,7 +594,8 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
     cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
     geometry g = plan(p);
     conv1d_fused_scratch& sc = conv1d_fused_get_scratch(ctx->device, stream);
-    if (g.partial_floats > CF_SCRATCH_FLOATS || g.tiles_m * g.tiles_n > CF_MAX_TILES) {
+    if (!sc.partials || g.partial_floats > CF_SCRATCH_FLOATS ||
+        g.tiles_m * g.tiles_n > CF_MAX_TILES) {
         g.splits = 1;
         g.chunks_per_split = p.n_chunks;
         g.partial_floats = 0;
@@ -590,8 +605,11 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
     p.partials = sc.partials;
     p.counters = sc.counters;
     dim3 grid(g.tiles_m, g.tiles_n, g.splits);
-    if (p.groups > 1 && p.tiles_n > 1 && p.cache_len + p.T <= 65535) {
-        PoolAlloc<half> activated(ctx, (size_t)p.groups * (p.cache_len + p.T) * p.cin_pad);
+    // Grouped convolutions read a packed, activated copy of the input. Without memory for it the
+    // unpacked kernel computes the same convolution.
+    PoolAlloc<half> activated(ctx);
+    if (p.groups > 1 && p.tiles_n > 1 && p.cache_len + p.T <= 65535 &&
+        activated.try_alloc((size_t)p.groups * (p.cache_len + p.T) * p.cin_pad) != nullptr) {
         p.activated = activated.get();
         conv1d_activate_pack<<<
             dim3((p.cin_pad + 127) / 128, p.cache_len + p.T, p.groups), 128, 0, stream>>>(

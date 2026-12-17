@@ -103,17 +103,21 @@ float_to_half_kernel(const float* __restrict__ src, half* __restrict__ dst, int6
 }
 
 // out[M, N] (column-major, ld M) = W^T x in F16 with F16 accumulation, as ggml's cuBLAS path.
-void
+// Returns false, with nothing launched, when the F16 copy of an F32 input cannot be allocated.
+bool
 gemm_f16(const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* mm, half* out) {
     const ggml_tensor* w = mm->src[0];
     const ggml_tensor* x = mm->src[1];
     const int64_t M = w->ne[1], K = w->ne[0], N = ggml_nrows(x);
     cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
 
-    PoolAlloc<half> x16(ctx, x->type == GGML_TYPE_F32 ? static_cast<size_t>(ggml_nelements(x)) : 0);
+    PoolAlloc<half> x16(ctx);
     const half* xp = static_cast<const half*>(x->data);
     if (x->type == GGML_TYPE_F32) {
         const int64_t n = ggml_nelements(x);
+        if (x16.try_alloc(static_cast<size_t>(n)) == nullptr) {
+            return false;
+        }
         float_to_half_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
             static_cast<const float*>(x->data), x16.get(), n);
         NEMO_CUDA_CHECK(cudaGetLastError());
@@ -125,6 +129,15 @@ gemm_f16(const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* mm, half* out) {
         handle, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &one, w->data, CUDA_R_16F,
         w->nb[1] / sizeof(half), xp, CUDA_R_16F, K, &zero, out, CUDA_R_16F, M, CUBLAS_COMPUTE_16F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return true;
+}
+
+// The GEMM into a temporary F16 buffer `y`. Returns false, with nothing launched, when the device
+// is out of memory: the caller leaves the nodes unfused.
+bool
+gemm_to_temporary(const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* mm, PoolAlloc<half>& y) {
+    return y.try_alloc(static_cast<size_t>(ggml_nelements(mm))) != nullptr &&
+           gemm_f16(ctx, mm, y.get());
 }
 
 __global__ void
@@ -162,7 +175,7 @@ bias_residual_f32(
 }
 
 // silu(mm + bias) stored to the F16 cast node.
-void
+bool
 gemm_bias_silu_f16(
     const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* mm, const ggml_tensor* bias_add,
     ggml_tensor* cast) {
@@ -170,16 +183,19 @@ gemm_bias_silu_f16(
     GGML_ASSERT(bias_ok(mm, bias_add, &bias));
     GGML_ASSERT(cast->type == GGML_TYPE_F16 && ggml_is_contiguous(cast) && mm->ne[0] % 2 == 0);
     // Not in place: the allocator may have given the cast node the GEMM input's buffer.
-    PoolAlloc<half> y(ctx, static_cast<size_t>(ggml_nelements(mm)));
-    gemm_f16(ctx, mm, y.get());
+    PoolAlloc<half> y(ctx);
+    if (!gemm_to_temporary(ctx, mm, y)) {
+        return false;
+    }
     const int64_t n2 = ggml_nelements(cast) / 2;
     bias_silu_f16<<<(n2 + 255) / 256, 256, 0, static_cast<cudaStream_t>(ctx->stream)>>>(
         (const half2*)y.get(), (const float*)bias->data, (half2*)cast->data, n2, mm->ne[0] / 2);
     NEMO_CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 // (mm + bias) * scale + residual (residual may be null) stored to the F32 node dst.
-void
+bool
 gemm_bias_residual(
     const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* mm, const ggml_tensor* bias_add,
     float scale, const ggml_tensor* residual, ggml_tensor* dst) {
@@ -189,14 +205,17 @@ gemm_bias_residual(
     GGML_ASSERT(
         residual == nullptr || (residual->type == GGML_TYPE_F32 && ggml_is_contiguous(residual) &&
                                 ggml_are_same_shape(residual, dst)));
-    PoolAlloc<half> y(ctx, static_cast<size_t>(ggml_nelements(mm)));
-    gemm_f16(ctx, mm, y.get());
+    PoolAlloc<half> y(ctx);
+    if (!gemm_to_temporary(ctx, mm, y)) {
+        return false;
+    }
     const int64_t n2 = ggml_nelements(dst) / 2;
     bias_residual_f32<<<(n2 + 255) / 256, 256, 0, static_cast<cudaStream_t>(ctx->stream)>>>(
         (const half2*)y.get(), (const float*)bias->data,
         residual ? (const float2*)residual->data : nullptr, (float2*)dst->data, scale, n2,
         mm->ne[0] / 2);
     NEMO_CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 // Residual epilogue followed by the next LayerNorm: one block per row writes the residual
@@ -254,7 +273,7 @@ bias_residual_ln(
 
 // (mm + bias) * scale + residual, then LayerNorm(gamma, beta, eps) into ln_out (F32 or F16). The
 // residual sum is stored to r_out unless it is null (nothing else reads it).
-void
+bool
 gemm_bias_residual_ln(
     const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* mm, const ggml_tensor* bias_add,
     float scale, const ggml_tensor* residual, ggml_tensor* r_out, const ggml_tensor* gamma,
@@ -263,8 +282,10 @@ gemm_bias_residual_ln(
     GGML_ASSERT(bias_ok(mm, bias_add, &bias));
     const int ncols = (int)mm->ne[0];
     GGML_ASSERT(ncols == 1024);
-    PoolAlloc<half> y(ctx, static_cast<size_t>(ggml_nelements(mm)));
-    gemm_f16(ctx, mm, y.get());
+    PoolAlloc<half> y(ctx);
+    if (!gemm_to_temporary(ctx, mm, y)) {
+        return false;
+    }
     const int64_t rows = ggml_nrows(mm);
     float* r = r_out ? (float*)r_out->data : nullptr;
     const float* res = residual ? (const float*)residual->data : nullptr;
@@ -279,6 +300,7 @@ gemm_bias_residual_ln(
             (const float*)beta->data, (float*)ln_out->data, ncols, eps);
     }
     NEMO_CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 float
@@ -309,12 +331,17 @@ try_fuse_gemm_epilogue(
     // Memory: the GEMM reads its weights and input into a temporary before the epilogue writes,
     // so an output may have the input's buffer. The epilogue reads the residual one element
     // before it writes that element, so the output may be the residual itself (an in-place add),
-    // but must not overlap it in any other way.
+    // but must not overlap it in any other way. It reads the bias, and the LayerNorm weights,
+    // while other threads write, so an output must not overlap those at all.
     const auto overlaps = [](const ggml_tensor* a, const ggml_tensor* b) {
         const char* a0 = (const char*)a->data;
         const char* b0 = (const char*)b->data;
         return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
     };
+    const ggml_tensor* bias = nullptr;
+    if (!bias_ok(node, bias_add, &bias)) {
+        return 0;
+    }
     // A fusion pass must not fuse views as intermediate nodes. An in-place bias add is a view of
     // the GEMM output only, and both are replaced here, so it may be one.
     const auto internal = [&](int idx, const ggml_tensor* view_of) {
@@ -348,9 +375,9 @@ try_fuse_gemm_epilogue(
         ggml_tensor* cast = ggml_graph_node(cgraph, i + 3);
         if (ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == bias_add &&
             silu->type == GGML_TYPE_F32 && cast->src[0] == silu && cast->type == GGML_TYPE_F16 &&
-            ggml_is_contiguous(cast) && (uintptr_t)cast->data % alignof(half2) == 0) {
-            gemm_bias_silu_f16(ctx, node, bias_add, cast);
-            return 4;
+            ggml_is_contiguous(cast) && (uintptr_t)cast->data % alignof(half2) == 0 &&
+            !overlaps(cast, bias)) {
+            return gemm_bias_silu_f16(ctx, node, bias_add, cast) ? 4 : 0;
         }
     }
     auto residual_of = [&](const ggml_tensor* add,
@@ -363,7 +390,7 @@ try_fuse_gemm_epilogue(
                        ggml_are_same_shape(r, add) && ggml_are_same_shape(add, bias_add) &&
                        (uintptr_t)r->data % alignof(float2) == 0 &&
                        (uintptr_t)add->data % alignof(float2) == 0 &&
-                       (add->data == r->data || !overlaps(add, r))
+                       (add->data == r->data || !overlaps(add, r)) && !overlaps(add, bias)
                    ? r
                    : nullptr;
     };
@@ -411,15 +438,20 @@ try_fuse_gemm_epilogue(
         // A graph output must be written even when LayerNorm is its only graph reader.
         ggml_tensor* residual_out =
             add_uses == 2 || (add->flags & GGML_TENSOR_FLAG_OUTPUT) ? add : nullptr;
+        const auto reads_while_writing = [&](const ggml_tensor* written) {
+            return overlaps(written, bias) || overlaps(written, gamma) || overlaps(written, beta);
+        };
         if ((residual && overlaps(out, residual)) ||
-            (residual_out && overlaps(out, residual_out))) {
+            (residual_out && overlaps(out, residual_out)) || reads_while_writing(out) ||
+            (residual_out && reads_while_writing(residual_out))) {
             return 0;
         }
         float eps;
         std::memcpy(&eps, norm->op_params, sizeof(float));
-        gemm_bias_residual_ln(
-            ctx, node, bias_add, scale, residual, residual_out, gamma, beta, eps, out);
-        return extra;
+        return gemm_bias_residual_ln(
+                   ctx, node, bias_add, scale, residual, residual_out, gamma, beta, eps, out)
+                   ? extra
+                   : 0;
     };
     if (head_ok && tail({GGML_OP_SCALE, GGML_OP_ADD})) {
         const ggml_tensor* scale = ggml_graph_node(cgraph, i + 2);
@@ -429,8 +461,9 @@ try_fuse_gemm_epilogue(
             if (const int extra = try_residual_ln(i + 3, op_param_f32(scale, 0), residual)) {
                 return 4 + extra;
             }
-            gemm_bias_residual(ctx, node, bias_add, op_param_f32(scale, 0), residual, add);
-            return 4;
+            return gemm_bias_residual(ctx, node, bias_add, op_param_f32(scale, 0), residual, add)
+                       ? 4
+                       : 0;
         }
     }
     if (head_ok && tail({GGML_OP_ADD})) {
@@ -440,15 +473,13 @@ try_fuse_gemm_epilogue(
             if (const int extra = try_residual_ln(i + 2, 1.0f, residual)) {
                 return 3 + extra;
             }
-            gemm_bias_residual(ctx, node, bias_add, 1.0f, residual, add);
-            return 3;
+            return gemm_bias_residual(ctx, node, bias_add, 1.0f, residual, add) ? 3 : 0;
         }
     }
     static constexpr enum ggml_op kMulMatAdd[2] = {GGML_OP_MUL_MAT, GGML_OP_ADD};
-    if ((uintptr_t)bias_add->data % alignof(float2) == 0 &&
+    if ((uintptr_t)bias_add->data % alignof(float2) == 0 && !overlaps(bias_add, bias) &&
         ctx->can_fuse(cgraph, i, kMulMatAdd, 2)) {
-        gemm_bias_residual(ctx, node, bias_add, 1.0f, nullptr, bias_add);
-        return 2;
+        return gemm_bias_residual(ctx, node, bias_add, 1.0f, nullptr, bias_add) ? 2 : 0;
     }
     return 0;
 }

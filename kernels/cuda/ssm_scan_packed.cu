@@ -704,8 +704,9 @@ ssm_scan_packed_supports(
     const int64_t n_group = B->ne[1];
     const int64_t n_seq = offsets ? offsets->ne[0] - 1 : x->ne[3];
     const int64_t K = params->K > 0 ? params->K : 1;
-    // Mamba-2 (one decay per head), whole warps per state row
-    if (A->ne[0] != 1 || A->nb[1] != sizeof(float) || head_dim % 16 != 0 ||
+    // Mamba-2 (one decay per head), whole warps per state row, whole groups of heads
+    if (A->ne[0] != 1 || A->nb[1] != sizeof(float) || head_dim % 16 != 0 || n_group <= 0 ||
+        n_head % n_group != 0 ||
         (d_state != 64 && d_state != 96 && d_state != 128 && d_state != 256)) {
         return false;
     }
@@ -827,10 +828,8 @@ ssm_scan_packed_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     GGML_ASSERT(src5->nb[2] <= (size_t)INT_MAX);
     GGML_ASSERT(src5->nb[3] <= (size_t)INT_MAX);
 
-    const bool chunked = ssm_ssd_ragged_supported(ctx, dst);
-    if (chunked) {
-        ssm_ssd_ragged(ctx, dst);
-    }
+    // The scan kernel skips the long segments only when the chunked SSD has computed them.
+    const bool chunked = ssm_ssd_ragged_supported(ctx, dst) && ssm_ssd_ragged(ctx, dst);
     // final and snapshot states: into the state destination, or after y in dst (F32)
     const int skip = chunked ? GGML_NEMO_SSM_SSD_MIN_LEN : 0;
     const int64_t out_snap =

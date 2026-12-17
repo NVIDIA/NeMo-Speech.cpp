@@ -1431,10 +1431,22 @@ fused_attention_supports(
     (void)device;
     (void)cc;
     (void)highest_compiled_arch;
-    return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
-           (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0 &&  // d_k power of two
-           op->src[1]->type == op->src[2]->type &&
-           (op->src[3] == nullptr || op->src[3]->type == op->src[1]->type);
+    const ggml_tensor* q = op->src[0];
+    const ggml_tensor* k = op->src[1];
+    const ggml_tensor* v = op->src[2];
+    const ggml_tensor* p = op->src[3];
+    if (q == nullptr || k == nullptr || v == nullptr) {
+        return false;
+    }
+    // The types the kernels read: an F32 query and result, K/V/P together in F32 or F16.
+    if (q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+        (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) || v->type != k->type ||
+        (p != nullptr && p->type != k->type)) {
+        return false;
+    }
+    // d_k is a power of two, and the generic kernel runs one thread per element of a row.
+    const int64_t d_k = q->ne[0];
+    return (d_k & (d_k - 1)) == 0 && d_k <= 1024;
 }
 
 void
@@ -1554,6 +1566,24 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     const int32_t* active_lengths =
         cached && cache_state->ne[1] == 2 ? active_ring_heads + cache_state->ne[0] : nullptr;
 
+    // The specialized kernels read four values per load. Views whose base or strides are not
+    // aligned for that run the generic kernel, which reads single values.
+    const auto aligned = [](const void* ptr, size_t element_size) {
+        return reinterpret_cast<uintptr_t>(ptr) % (4 * element_size) == 0;
+    };
+    const auto strides4 = [](long a, long b, long c) {
+        return a % 4 == 0 && b % 4 == 0 && c % 4 == 0;
+    };
+    const bool vec_aligned =
+        aligned(q->data, qe) && strides4(q_sq, q_sh, q_sb) && aligned(k->data, ke) &&
+        strides4(k_sj, k_sh, k_sb) && aligned(v->data, ke) && strides4(v_sj, v_sh, v_sb) &&
+        (!relative ||
+         (aligned(p->data, pe) && strides4(p_sr, p_sh, 0) && aligned(bias_u->data, sizeof(float)) &&
+          aligned(bias_v->data, sizeof(float)))) &&
+        (!cached || (aligned(kv_cache->data, sizeof(float)) && strides4(cache_ss, cache_sp, 0)));
+    // The fixed-shape relative-position kernels attend to every cached row.
+    const bool all_cached_rows = active_lengths == nullptr;
+
     auto update_cache = [&]() {
         if (!cached) {
             return;
@@ -1589,22 +1619,30 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     }
 
     const bool use_cached_q1_warp64 = !relative && cached && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) &&
-                                      ctx->warp_size == 32 && d_k == 64 && q_len == 1;
-    if (use_cached_q1_warp64) {
+                                      ctx->warp_size == 32 && d_k == 64 && q_len == 1 &&
+                                      vec_aligned;
+    // Several blocks per (head, batch) combine through a workspace. When it cannot be allocated
+    // the generic kernel below runs instead.
+    PoolAlloc<float> partials(ctx);
+    PoolAlloc<int> counters(ctx);
+    int q1_splits = (kv_len + 95) / 96;
+    q1_splits = q1_splits < 1 ? 1 : (q1_splits > 8 ? 8 : q1_splits);
+    const bool q1_workspace =
+        !use_cached_q1_warp64 || q1_splits == 1 ||
+        (partials.try_alloc((size_t)batch * n_head * q1_splits * 66) != nullptr &&
+         counters.try_alloc((size_t)batch * n_head) != nullptr);
+    if (use_cached_q1_warp64 && q1_workspace) {
         constexpr int threads = 256;
         constexpr int warps = threads / 32;
         constexpr int value_partials = 4 * 64;
         // Split the key range across blocks (~96 keys per block) so a
         // (head, batch) pair uses several SMs when the cache is long.
-        int splits = (kv_len + 95) / 96;
-        splits = splits < 1 ? 1 : (splits > 8 ? 8 : splits);
+        const int splits = q1_splits;
         const int per_split = (kv_len + splits - 1) / splits;
         const size_t split_shmem =
             ((size_t)64 + warps + value_partials + per_split) * sizeof(float);
         GGML_ASSERT(split_shmem <= max_shmem);
         const dim3 split_grid(n_head, splits, batch);
-        PoolAlloc<float> partials(ctx, (size_t)batch * n_head * splits * 66);
-        PoolAlloc<int> counters(ctx, (size_t)batch * n_head);
         if (splits > 1) {
             NEMO_CUDA_CHECK(
                 cudaMemsetAsync(counters.get(), 0, (size_t)batch * n_head * sizeof(int), stream));
@@ -1634,20 +1672,22 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     // device requirements are met. For Q=2, KV=72, occupancy determines
     // whether one block processes one or two query rows.
     const bool use_sm100_q2 = relative && ctx->cc == RELPOS_ATTN_CC_SM100 && ctx->warp_size == 32 &&
-                              d_k == RELPOS_ATTN_DK_128 && q_len == 2 && kv_len == 72 && m_sq == 0;
-    const bool use_register_q2 = relative && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) &&
-                                 ctx->cc >= NEMO_CUDA_CC_AMPERE && ctx->warp_size == 32 &&
-                                 d_k == RELPOS_ATTN_DK_128 && q_len == 2 && kv_len == 72 &&
-                                 cached && cache_len == 70 && chunk_len == 2 && n_head == 8;
-    const bool use_register_q4 = relative && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) &&
-                                 ctx->cc >= NEMO_CUDA_CC_AMPERE && ctx->warp_size == 32 &&
-                                 d_k == RELPOS_ATTN_DK_128 && q_len == 4 && kv_len == 60 &&
-                                 cached && cache_len == 56 && chunk_len == 4 && n_head == 8;
+                              d_k == RELPOS_ATTN_DK_128 && q_len == 2 && kv_len == 72 &&
+                              m_sq == 0 && vec_aligned && all_cached_rows;
+    const bool use_register_q2 =
+        relative && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) && ctx->cc >= NEMO_CUDA_CC_AMPERE &&
+        ctx->warp_size == 32 && d_k == RELPOS_ATTN_DK_128 && q_len == 2 && kv_len == 72 && cached &&
+        cache_len == 70 && chunk_len == 2 && n_head == 8 && vec_aligned && all_cached_rows;
+    const bool use_register_q4 =
+        relative && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) && ctx->cc >= NEMO_CUDA_CC_AMPERE &&
+        ctx->warp_size == 32 && d_k == RELPOS_ATTN_DK_128 && q_len == 4 && kv_len == 60 && cached &&
+        cache_len == 56 && chunk_len == 4 && n_head == 8 && vec_aligned && all_cached_rows;
     const bool common_q = q_len == 1 || q_len == 2 || q_len == 4 || q_len == 7 || q_len == 14;
     const bool use_register_common =
         relative && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) && ctx->cc >= NEMO_CUDA_CC_AMPERE &&
         ctx->warp_size == 32 && d_k == RELPOS_ATTN_DK_128 && common_q &&
-        (cache_len == 56 || cache_len == 70) && cached && chunk_len == q_len && n_head == 8;
+        (cache_len == 56 || cache_len == 70) && cached && chunk_len == q_len && n_head == 8 &&
+        vec_aligned && all_cached_rows;
     if (use_register_q4) {
         constexpr int register_warps = 6;
         constexpr int register_queries = 4;

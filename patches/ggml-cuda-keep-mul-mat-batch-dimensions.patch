@@ -18,7 +18,7 @@ index 173b31be5e2351a6fa9f16ef31cc79c01313076f..f3d878480da50d7959e1825f1aa0a98f
  
      // model file types
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8ed17c8d9186de9e03124e64a18d0c469cd92b15..a0124a3c834e434ab59ba2027613240ad6e4c3d2 100644
+index 69eaddff8b50eff37262827f1f90dae9d54f661f..d8ac97029cbfedcb148038f2674623058bbe0a34 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -2046,6 +2046,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const

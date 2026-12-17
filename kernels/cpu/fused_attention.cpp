@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 #include "custom_ops.h"
 #include "ggml-cpu.h"
@@ -21,52 +20,70 @@ namespace nemo_speech::kernels {
 
 namespace {
 
-// IEEE half to float. The conversion is exact, so it matches every other implementation.
-inline float
-half_to_float(uint16_t h) {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    uint32_t exponent = (h >> 10) & 0x1Fu;
-    uint32_t mantissa = h & 0x3FFu;
-    uint32_t bits;
-    if (exponent == 0) {
-        if (mantissa == 0) {
-            bits = sign;
-        } else {
-            // subnormal: shift the leading one into the implicit position
-            int shift = 0;
-            while ((mantissa & 0x400u) == 0) {
-                mantissa <<= 1;
-                ++shift;
-            }
-            mantissa &= 0x3FFu;
-            bits = sign | (static_cast<uint32_t>(127 - 15 - shift + 1) << 23) | (mantissa << 13);
-        }
-    } else if (exponent == 0x1Fu) {
-        bits = sign | 0x7F800000u | (mantissa << 13);
-    } else {
-        bits = sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
+// `n` values of an F32 or F16 buffer, starting at element `idx`, as F32: the buffer itself, or
+// the F16 values converted into `tmp`.
+inline const float*
+row_f32(const char* base, ggml_type type, int64_t idx, int64_t n, float* tmp) {
+    if (type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(base) + idx, tmp, n);
+        return tmp;
     }
-    float out;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
+    return reinterpret_cast<const float*>(base) + idx;
 }
 
-inline float
-load(const char* base, ggml_type type, size_t idx) {
-    return type == GGML_TYPE_F16 ? half_to_float(reinterpret_cast<const uint16_t*>(base)[idx])
-                                 : reinterpret_cast<const float*>(base)[idx];
+// Work buffer floats per thread: scores over every key, the two biased queries and one row.
+int64_t
+scratch_floats(const ggml_tensor* op) {
+    FusedAttnParams params{};
+    std::memcpy(&params, ggml_custom_op_ext_params(op), sizeof(params));
+    const int64_t cache_len = op->src[7] != nullptr ? params.cache_len : 0;
+    return cache_len + op->src[1]->ne[1] + 3 * op->src[0]->ne[0];
+}
+
+bool
+is_type(const ggml_tensor* t, ggml_type type) {
+    return t != nullptr && t->type == type;
 }
 
 }  // namespace
 
+// What the compute function reads: an F32 query and result, K/V of one type (F32 or F16) with
+// the query's row width, heads and batch, and the optional operands in the types it indexes.
 bool
 fused_attention_cpu_supports(const struct ggml_tensor* op) {
+    const ggml_tensor* q = op->src[0];
     const ggml_tensor* k = op->src[1];
     const ggml_tensor* v = op->src[2];
     const ggml_tensor* p = op->src[3];
-    return op->src[0] != nullptr && k != nullptr && v != nullptr &&
-           (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && v->type == k->type &&
-           (p == nullptr || p->type == k->type);
+    const ggml_tensor* mask = op->src[6];
+    const ggml_tensor* kv_cache = op->src[7];
+    if (!is_type(q, GGML_TYPE_F32) || op->type != GGML_TYPE_F32 || k == nullptr || v == nullptr ||
+        (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) || v->type != k->type) {
+        return false;
+    }
+    if (k->ne[0] != q->ne[0] || k->ne[2] != q->ne[2] || k->ne[3] != q->ne[3] ||
+        !ggml_are_same_shape(k, v)) {
+        return false;
+    }
+    if (p != nullptr &&
+        (p->type != k->type || p->ne[0] != q->ne[0] || p->ne[2] != q->ne[2] ||
+         !is_type(op->src[4], GGML_TYPE_F32) || !is_type(op->src[5], GGML_TYPE_F32))) {
+        return false;
+    }
+    if (mask != nullptr && mask->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (kv_cache != nullptr &&
+        (kv_cache->type != GGML_TYPE_F32 || !is_type(op->src[8], GGML_TYPE_I32) ||
+         !is_type(op->src[9], GGML_TYPE_I32))) {
+        return false;
+    }
+    return true;
+}
+
+size_t
+fused_attention_cpu_work_size(const struct ggml_tensor* op, int n_threads) {
+    return static_cast<size_t>(n_threads) * static_cast<size_t>(scratch_floats(op)) * sizeof(float);
 }
 
 void
@@ -119,12 +136,13 @@ fused_attention_cpu_compute(const struct ggml_cpu_custom_op_ctx* ctx, struct ggm
 
     const int ith = ctx->ith;
     const int nth = ctx->nth;
-    // Per thread: scores over every key, plus the biased queries.
-    thread_local std::vector<float> scratch;
-    scratch.resize(static_cast<size_t>(kv_len + 2 * d_k));
-    float* sc = scratch.data();
+    // Per thread, in the op's work buffer: scores over every key, the biased queries and one row.
+    const int64_t per_thread = scratch_floats(dst);
+    GGML_ASSERT(ctx->wsize >= static_cast<size_t>(nth) * per_thread * sizeof(float));
+    float* sc = static_cast<float*>(ctx->wdata) + ith * per_thread;
     float* qu = sc + kv_len;
     float* qv = qu + d_k;
+    float* row_tmp = qv + d_k;
 
     // key j of batch item b, head h (logical order: cached rows, then the chunk)
     auto key_ptr = [&](const ggml_tensor* src, int plane, int64_t b, int64_t h, int64_t j,
@@ -167,16 +185,18 @@ fused_attention_cpu_compute(const struct ggml_cpu_custom_op_ctx* ctx, struct ggm
             int64_t idx = 0;
             const char* kb = key_ptr(k, 0, b, h, j, idx);
             const ggml_type kt = (cached && j < cache_len) ? GGML_TYPE_F32 : k->type;
+            const float* krow = row_f32(kb, kt, idx, d_k, row_tmp);
             float s = 0.0f;
             for (int64_t d = 0; d < d_k; ++d) {
-                s += load(kb, kt, idx + d) * qu[d];
+                s += krow[d] * qu[d];
             }
             if (relative) {
                 const int64_t r = (q_len - 1) + j - i;  // rel-shift index
                 const char* pr = static_cast<const char*>(p->data) + h * p->nb[2] + r * p->nb[1];
+                const float* prow = row_f32(pr, p->type, 0, d_k, row_tmp);
                 float bd = 0.0f;
                 for (int64_t d = 0; d < d_k; ++d) {
-                    bd += load(pr, p->type, d) * qv[d];
+                    bd += prow[d] * qv[d];
                 }
                 s += bd;
             }
@@ -200,9 +220,10 @@ fused_attention_cpu_compute(const struct ggml_cpu_custom_op_ctx* ctx, struct ggm
             int64_t idx = 0;
             const char* vb = key_ptr(v, 1, b, h, j, idx);
             const ggml_type vt = (cached && j < cache_len) ? GGML_TYPE_F32 : v->type;
+            const float* vrow = row_f32(vb, vt, idx, d_k, row_tmp);
             const float w = sc[j];
             for (int64_t d = 0; d < d_k; ++d) {
-                out[d] += w * load(vb, vt, idx + d);
+                out[d] += w * vrow[d];
             }
         }
         for (int64_t d = 0; d < d_k; ++d) {
@@ -247,8 +268,10 @@ fused_attention_cpu_compute(const struct ggml_cpu_custom_op_ctx* ctx, struct ggm
                 const char* row = static_cast<const char*>(src->data) + lane * src->nb[3] +
                                   h * src->nb[2] + src_j * src->nb[1];
                 float* dst_row = base + phys * n_feat + h * d_k;
-                for (int64_t d = 0; d < d_k; ++d) {
-                    dst_row[d] = load(row, src->type, d);
+                if (src->type == GGML_TYPE_F16) {
+                    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(row), dst_row, d_k);
+                } else {
+                    std::memcpy(dst_row, row, static_cast<size_t>(d_k) * sizeof(float));
                 }
             }
         }
@@ -257,8 +280,10 @@ fused_attention_cpu_compute(const struct ggml_cpu_custom_op_ctx* ctx, struct ggm
 
 void
 register_cpu_ops_impl() {
-    ggml_cpu_register_custom_op(
-        kOpFusedAttn, fused_attention_cpu_supports, fused_attention_cpu_compute);
+    // Fails only for a null function.
+    GGML_ASSERT(ggml_cpu_register_custom_op(
+        kOpFusedAttn, fused_attention_cpu_supports, fused_attention_cpu_compute,
+        fused_attention_cpu_work_size));
 }
 
 void

@@ -133,7 +133,10 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     target_link_libraries(
         test_cuda_fusion_passes PRIVATE ggml nemo_speech_cuda_kernels CUDA::cuda_driver)
     add_test(NAME cuda_fusion_passes COMMAND test_cuda_fusion_passes)
-    set_tests_properties(cuda_fusion_passes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # The registry test counts calls into fusion passes, which this switch turns off.
+    set_tests_properties(
+        cuda_fusion_passes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+        ENVIRONMENT "GGML_CUDA_DISABLE_FUSION=0")
 
     add_executable(test_cuda_top_k test_cuda_top_k.cpp)
     target_link_libraries(test_cuda_top_k PRIVATE ggml CUDA::cuda_driver)

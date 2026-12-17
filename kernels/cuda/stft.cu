@@ -153,8 +153,9 @@ stft_dft_kernel(
 // FFT of the circular conj-chirp filter for (device, N), computed once in double on the host.
 static const float2*
 bluestein_filter(int device, int n_fft, int m, cudaStream_t stream) {
-    static std::mutex mu;
-    static std::map<std::pair<int, int>, float2*> cache;
+    // Never destroyed: at unload they would go before the registration that routes calls here.
+    static std::mutex& mu = *new std::mutex;
+    static auto& cache = *new std::map<std::pair<int, int>, float2*>;
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find({device, n_fft});
     if (it != cache.end()) {

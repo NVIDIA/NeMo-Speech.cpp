@@ -567,7 +567,8 @@ ssm_ssd_ragged_supported(const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* 
     const ggml_tensor *s = dst->src[0], *x = dst->src[1], *A = dst->src[3], *B = dst->src[4],
                       *ch = dst->src[9];
     const ggml_ssm_scan_packed_params* params = ggml_ssm_scan_packed_get_params(dst);
-    if (!(ch && dst->src[7] && params->K <= 8 && A->ne[0] == 1 && A->nb[1] == sizeof(float) &&
+    // K == 1: both paths write the final state only, not the rollback snapshots before it
+    if (!(ch && dst->src[7] && params->K <= 1 && A->ne[0] == 1 && A->nb[1] == sizeof(float) &&
           s->ne[0] == B->ne[0] && s->ne[1] == ssdq::P && x->ne[1] % B->ne[1] == 0 &&
           ch->type == GGML_TYPE_I32 && ch->ne[0] == 4 && ggml_is_contiguous(ch) &&
           s->nb[1] == s->ne[0] * ggml_type_size(s->type) &&
@@ -578,13 +579,14 @@ ssm_ssd_ragged_supported(const ggml_cuda_custom_op_ctx* ctx, const ggml_tensor* 
     return !params->pinned || ssd_seq_usable(ctx, dst);
 }
 
-void
+bool
 ssm_ssd_ragged(const ggml_cuda_custom_op_ctx* ctx, ggml_tensor* dst) {
     const ggml_tensor *s0 = dst->src[0], *x = dst->src[1], *dt = dst->src[2], *A = dst->src[3];
     const ggml_tensor *B = dst->src[4], *C = dst->src[5], *ids = dst->src[6], *ch = dst->src[9];
     const int n_chunks = (int)ch->ne[1];
-    if (n_chunks == 0)
-        return;
+    if (n_chunks == 0) {
+        return false;
+    }
     const int N = (int)s0->ne[0], P = (int)s0->ne[1], H = (int)x->ne[1], G = (int)B->ne[1];
     const int HG = H / G, W = HG * P;
     const int64_t nb = (int64_t)n_chunks * G;
@@ -595,16 +597,21 @@ ssm_ssd_ragged(const ggml_cuda_custom_op_ctx* ctx, ggml_tensor* dst) {
         nv_bfloat16;  // packed GEMM operands; accumulation, chunk states and outputs stay F32
     if (ssd_seq_usable(ctx, dst)) {
         ssd_seq(ctx, dst);
-        return;
+        return true;
     }
 
-    PoolAlloc<float> cs(ctx, (size_t)n_chunks * H * Q), dts(ctx, (size_t)n_chunks * H * Q);
-    PoolAlloc<TP> Xd(ctx, (size_t)nb * Q * W), Xw(ctx, (size_t)nb * Q * W);
-    PoolAlloc<TP> Bc(ctx, (size_t)nb * Q * N), Cc(ctx, (size_t)nb * Q * N);
-    PoolAlloc<float> CB(ctx, (size_t)nb * Q * Q);
-    PoolAlloc<float> S(ctx, (size_t)nb * N * W);
-    PoolAlloc<TP> Sp(ctx, (size_t)nb * N * W);
-    PoolAlloc<float> Yi(ctx, (size_t)nb * Q * W), Ys(ctx, (size_t)nb * Q * W);
+    // Without memory for the workspace nothing is launched, and the scan kernel computes the
+    // segments.
+    PoolAlloc<float> cs(ctx), dts(ctx), CB(ctx), S(ctx), Yi(ctx), Ys(ctx);
+    PoolAlloc<TP> Xd(ctx), Xw(ctx), Bc(ctx), Cc(ctx), Sp(ctx);
+    if (!cs.try_alloc((size_t)n_chunks * H * Q) || !dts.try_alloc((size_t)n_chunks * H * Q) ||
+        !Xd.try_alloc((size_t)nb * Q * W) || !Xw.try_alloc((size_t)nb * Q * W) ||
+        !Bc.try_alloc((size_t)nb * Q * N) || !Cc.try_alloc((size_t)nb * Q * N) ||
+        !CB.try_alloc((size_t)nb * Q * Q) || !S.try_alloc((size_t)nb * N * W) ||
+        !Sp.try_alloc((size_t)nb * N * W) || !Yi.try_alloc((size_t)nb * Q * W) ||
+        !Ys.try_alloc((size_t)nb * Q * W)) {
+        return false;
+    }
 
     ssd_cumsum_kernel<<<dim3(n_chunks, H), Q, 0, stream>>>(
         chunks, (const float*)dt->data, (const float*)A->data, dt->nb[1] / sizeof(float),
@@ -674,6 +681,7 @@ ssm_ssd_ragged(const ggml_cuda_custom_op_ctx* ctx, ggml_tensor* dst) {
     ssd_unpack_kernel<<<dim3(n_chunks, G, Q), 256, 0, stream>>>(
         chunks, Yi.get(), Ys.get(), cs.get(), H, G, P, (float*)dst->data);
     NEMO_CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 }  // namespace nemo_speech::kernels

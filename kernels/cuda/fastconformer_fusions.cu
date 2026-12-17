@@ -278,10 +278,12 @@ try_fuse_batch_norm(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgrap
     const int64_t channels = input->ne[1];
     const bool graph_ok =
         sqrt_t->src[0] == var_add && div_t->src[0] == sub && div_t->src[1] == sqrt_t;
-    const bool params_ok = variance != nullptr && epsilon != nullptr && weight != nullptr &&
-                           bias != nullptr && ggml_nelements(mean) == channels &&
-                           ggml_nelements(variance) == channels &&
-                           ggml_nelements(weight) == channels && ggml_nelements(bias) == channels;
+    // one value per channel, along the channel axis: any other broadcast stays unfused
+    const auto per_channel = [&](const ggml_tensor* t) {
+        return t != nullptr && t->ne[1] == channels && ggml_nelements(t) == channels;
+    };
+    const bool params_ok = epsilon != nullptr && per_channel(mean) && per_channel(variance) &&
+                           per_channel(weight) && per_channel(bias);
     const bool types_ok =
         input->type == GGML_TYPE_F32 && mean->type == GGML_TYPE_F32 && variance != nullptr &&
         variance->type == GGML_TYPE_F32 && epsilon != nullptr && epsilon->type == GGML_TYPE_F32 &&

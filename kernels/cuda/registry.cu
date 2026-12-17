@@ -51,11 +51,12 @@ constexpr FusionPass kFusionPasses[] = {
 
 void
 register_cuda_ops_impl() {
+    // A registration fails only for a zero id or a null function, which this table does not hold.
     for (const CustomOp& op : kCustomOps) {
-        ggml_cuda_register_custom_op(op.id, op.supports, op.compute);
+        GGML_ASSERT(ggml_cuda_register_custom_op(op.id, op.supports, op.compute));
     }
     for (const FusionPass& pass : kFusionPasses) {
-        ggml_cuda_register_fusion_pass(pass.id, pass.pass);
+        GGML_ASSERT(ggml_cuda_register_fusion_pass(pass.id, pass.pass));
     }
 }
 

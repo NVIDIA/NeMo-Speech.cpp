@@ -37,7 +37,7 @@ index ee71569b4bb9e4e8958adc0a1f1b88138ddbd31b..0a2a4892135350853020ad08264b1f32
      }
  
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a0124a3c834e434ab59ba2027613240ad6e4c3d2..ab5c06e08a59243e4f2db8ca0bbcb8682ac5a379 100644
+index d8ac97029cbfedcb148038f2674623058bbe0a34..5c4aab50b52f9f2a9398dd3e29551a04a0c43ca0 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -576,7 +576,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
@@ -69,34 +69,44 @@ index a0124a3c834e434ab59ba2027613240ad6e4c3d2..ab5c06e08a59243e4f2db8ca0bbcb868
          // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
          const size_t alignment = 128;
          size = alignment * ((size + alignment - 1) / alignment);
-@@ -714,6 +718,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -714,6 +718,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                      max_size >>= 1;
                      err = cuMemAddressReserve(&pool_addr, max_size, 0, 0, 0);
                  }
 +                if (!fatal && err == CUDA_ERROR_OUT_OF_MEMORY) {
++                    max_size = CUDA_POOL_VMM_MAX_SIZE; // the next allocation tries the whole range again
 +                    return nullptr;
 +                }
                  CU_CHECK(err);
                  if (max_size < CUDA_POOL_VMM_MAX_SIZE) {
                      GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: reserved %.2f GiB of virtual memory instead of %.2f GiB\n",
-@@ -721,6 +728,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -721,6 +729,18 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                  }
              }
  
-+            if (!fatal && reserve_size > max_size - pool_size) {
++            // a failed first allocation leaves no address range behind: the destructor unmaps pool_size bytes
++            const auto out_of_memory = [&]() -> void * {
++                if (pool_size == 0) {
++                    CU_CHECK(cuMemAddressFree(pool_addr, max_size));
++                    pool_addr = 0;
++                    max_size  = CUDA_POOL_VMM_MAX_SIZE;
++                }
 +                return nullptr;
++            };
++            if (!fatal && reserve_size > max_size - pool_size) {
++                return out_of_memory();
 +            }
              GGML_ASSERT(pool_size + reserve_size <= max_size);
  
              // allocate more physical memory
-@@ -729,11 +739,20 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+@@ -729,11 +749,20 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
              prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
              prop.location.id = physical_device;
              CUmemGenericAllocationHandle handle;
 -            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
 +            CUresult status = cuMemCreate(&handle, reserve_size, &prop, 0);
 +            if (!fatal && status == CUDA_ERROR_OUT_OF_MEMORY) {
-+                return nullptr;
++                return out_of_memory();
 +            }
 +            CU_CHECK(status);
  
@@ -106,13 +116,13 @@ index a0124a3c834e434ab59ba2027613240ad6e4c3d2..ab5c06e08a59243e4f2db8ca0bbcb868
 +            status = cuMemMap(start_ptr, reserve_size, 0, handle, 0);
 +            if (!fatal && status == CUDA_ERROR_OUT_OF_MEMORY) {
 +                CU_CHECK(cuMemRelease(handle));
-+                return nullptr;
++                return out_of_memory();
 +            }
 +            CU_CHECK(status);
  #if defined(GGML_USE_HIP)
              mappings.push_back({start_ptr, reserve_size});
  #endif
-@@ -836,9 +855,14 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+@@ -836,9 +865,14 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
          GGML_ASSERT(pool_size == 0);
      }
  

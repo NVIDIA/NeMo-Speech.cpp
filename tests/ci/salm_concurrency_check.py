@@ -18,11 +18,11 @@ greedy decoding may pick another word when the batch composition changes.
 """
 import argparse
 import pathlib
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 # name -> extra `nemo-speech transcribe` arguments. "batched" is the default CUDA path.
 VARIANTS = {
@@ -33,13 +33,39 @@ VARIANTS = {
 
 
 # Han and kana are written without spaces, so each character is a token. Other scripts
-# are split into words of letters and digits, with apostrophes kept inside a word.
-_CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
-_TOKEN = re.compile(rf"[{_CJK}]|[^\W_{_CJK}]+(?:'[^\W_{_CJK}]+)*")
+# are split into words of letters, digits and combining marks (the vowel signs of Indic
+# scripts are marks), with apostrophes kept inside a word.
+def _is_cjk(ch: str) -> bool:
+    return "\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff"
 
 
 def words(text: str) -> list[str]:
-    return _TOKEN.findall(text.lower())
+    tokens: list[str] = []
+    word = ""
+    chars = text.lower()
+    for i, ch in enumerate(chars):
+        if _is_cjk(ch):
+            if word:
+                tokens.append(word)
+                word = ""
+            tokens.append(ch)
+        elif unicodedata.category(ch)[0] in "LNM":
+            word += ch
+        elif (
+            ch == "'"
+            and word
+            and i + 1 < len(chars)
+            and unicodedata.category(chars[i + 1])[0] in "LNM"
+            and not _is_cjk(chars[i + 1])
+        ):
+            word += ch
+        else:
+            if word:
+                tokens.append(word)
+            word = ""
+    if word:
+        tokens.append(word)
+    return tokens
 
 
 def edit_distance(a: list[str], b: list[str]) -> int:
