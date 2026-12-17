@@ -60,7 +60,7 @@ reviews:
            function.
         2. Search all other patches/*.patch files for earlier/later patches touching the same
            file, struct, or custom interop API.
-        3. Search src/, server/, and include/ for every caller (including callers that borrow
+        3. Search src/, server/, kernels/, and include/ for every caller (including callers that borrow
            underlying handles directly). Report a caller that uses a patched op or API outside
            a NEMO_SPEECH_GGML_PATCHED guard, because unpatched builds do not have it.
         Apply the same correctness, concurrency, runtime-abort survival, op supports_op

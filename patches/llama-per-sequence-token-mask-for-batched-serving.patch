@@ -10,10 +10,10 @@ per-row gather when only some are, nothing when none are.
 Upstream: candidate.
 
 diff --git a/include/llama.h b/include/llama.h
-index c54678069f588c07f14adfc4a1bc56152e7aca9e..5e8167a427ecc1fc26c2f4ade2fc187fe5ea95bd 100644
+index 6b6c03b13615db8463369cb8af5f1a2e83f5c4ad..7b437efcc9008f573f47c3854e12273d8a3bccf9 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1372,6 +1372,12 @@ extern "C" {
+@@ -1496,6 +1496,12 @@ extern "C" {
      // note: prefer initializing the context with llama_context_params.samplers when possible
      LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
  
@@ -27,20 +27,47 @@ index c54678069f588c07f14adfc4a1bc56152e7aca9e..5e8167a427ecc1fc26c2f4ade2fc187f
      LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
      LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index a76fac0bd4be628c2742fba760eb8243546fa2f9..4bb50af80bcdb5edc8bc016975dde56ac1b8f3bc 100644
+index 4b4d2e535889b74304ebf8b3f427deb747fbe8a2..e8c0545781f9830870da71a60be130641e952620 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2794,6 +2794,8 @@ llm_graph_params llama_context::graph_params(
-         /*.mctx        =*/ mctx,
-         /*.cross       =*/ &cross,
+@@ -3118,6 +3118,8 @@ llm_graph_params llama_context::graph_params(
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
          /*.samplers    =*/ sampling.samplers,
 +        /*.token_mask  =*/ &token_mask,
 +        /*.token_mask_mode =*/ token_mask.mode(ubatch),
          /*.n_outputs   =*/ n_outputs,
          /*.cb          =*/ graph_get_cb(),
          /*.res         =*/ res,
-@@ -4274,6 +4276,32 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
-     return ctx->set_sampler(seq_id, smpl);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c7df283783b44b82d81ce06cc4d0f8282b..3f2f12c8ec0cb7d860b6c899f82e6ce93bef3598 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -285,6 +285,9 @@ public:
+ 
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
++    void set_token_mask(const uint8_t * banned, int32_t n_vocab);
++    void set_seq_token_mask(llama_seq_id seq_id, bool armed);
++
+ private:
+     llm_graph_result * get_gf_res_prev();
+ 
+@@ -382,6 +385,8 @@ private:
+ 
+     sampling_info sampling;
+ 
++    llama_token_mask token_mask;
++
+     // sequence embeddings output (map of [n_embd] vectors)
+     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
+     std::map<llama_seq_id, std::vector<float>> embd_seq;
+diff --git a/src/llama-context.nemo.inc b/src/llama-context.nemo.inc
+index 84118214b5322df0797b7948c99cee91028f473e..dd59ab08c4d78b7efc0036f4f7b8a2080b4b0410 100644
+--- a/src/llama-context.nemo.inc
++++ b/src/llama-context.nemo.inc
+@@ -5,6 +5,32 @@ llama_serving_params llama_get_serving_params(const llama_context * ctx) {
+     return ctx->get_cparams().serving;
  }
  
 +void llama_context::set_token_mask(const uint8_t * banned, int32_t n_vocab) {
@@ -69,93 +96,23 @@ index a76fac0bd4be628c2742fba760eb8243546fa2f9..4bb50af80bcdb5edc8bc016975dde56a
 +    ctx->set_seq_token_mask(seq_id, armed);
 +}
 +
- llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
+ void llama_get_sampled_tokens_ith(llama_context * ctx, const int32_t * idx, int32_t n, llama_token * out) {
      ctx->synchronize();
  
-diff --git a/src/llama-context.h b/src/llama-context.h
-index 9af3c3da2fe1be4443aee31cad3c1eea045fd7e9..270b557a2d496b352f4c9301112a175490086a5a 100644
---- a/src/llama-context.h
-+++ b/src/llama-context.h
-@@ -277,6 +277,9 @@ public:
- 
-     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
- 
-+    void set_token_mask(const uint8_t * banned, int32_t n_vocab);
-+    void set_seq_token_mask(llama_seq_id seq_id, bool armed);
-+
- private:
-     llm_graph_result * get_gf_res_prev();
- 
-@@ -356,6 +359,8 @@ private:
- 
-     sampling_info sampling;
- 
-+    llama_token_mask token_mask;
-+
-     // sequence embeddings output (map of [n_embd] vectors)
-     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
-     std::map<llama_seq_id, std::vector<float>> embd_seq;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3e46ae908 100644
+index 1c7935e54b8f9f640227e3788a4e12d90f6ece75..8baad9f8837d03dc83faacfc28a83e00fadd1e0a 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -19,6 +19,7 @@
- 
- #include <cassert>
- #include <cmath>
-+#include <algorithm>
- #include <cstring>
- #include <numeric>
- #include <sstream>
-@@ -1399,6 +1400,38 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
-     return res;
- }
- 
-+void llm_graph_input_token_mask::set_input(const llama_ubatch * ubatch) {
-+    const int64_t n_vocab = table->ne[0];
-+    GGML_ASSERT((int64_t) mask->bias.size() == n_vocab);
-+    if (!rows) {  // every row armed: the bias alone, broadcast over the rows
-+        ggml_backend_tensor_set(table, mask->bias.data(), 0, ggml_nbytes(table));
-+        return;
-+    }
-+    std::vector<float> host(2*n_vocab, 0.0f);
-+    std::copy(mask->bias.begin(), mask->bias.end(), host.begin() + n_vocab);
-+    ggml_backend_tensor_set(table, host.data(), 0, ggml_nbytes(table));
-+    std::vector<int32_t> sel(rows->ne[0], 0);
-+    int64_t r = 0;
-+    for (uint32_t i = 0; i < ubatch->n_tokens && r < rows->ne[0]; ++i) {
-+        if (!ubatch->output[i]) continue;
-+        const llama_seq_id s = ubatch->seq_id[i][0];
-+        sel[r++] = s >= 0 && (size_t) s < mask->seq_armed.size() && mask->seq_armed[s] ? 1 : 0;
-+    }
-+    ggml_backend_tensor_set(rows, sel.data(), 0, ggml_nbytes(rows));
-+}
-+
-+bool llm_graph_input_token_mask::can_reuse(const llm_graph_params & params) {
-+    // the table shape follows token_mask_mode, which allow_reuse compares; the row selector has one row per output
-+    if (!rows) {
-+        return params.token_mask_mode == 2;
-+    }
-+    int64_t n_out = 0;
-+    for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
-+        n_out += params.ubatch.output[i] != 0;
-+    }
-+    return params.token_mask_mode == 1 && rows->ne[0] == n_out;
-+}
-+
- void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
-     // set the inputs only for the active samplers in the current ubatch
-     std::unordered_set<llama_seq_id> active_samplers;
-@@ -1622,6 +1655,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
-     mctx             (params.mctx),
-     cross            (params.cross),
+@@ -1845,6 +1845,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     h_nextn_dev      (params.h_nextn_dev),
+     h_nextn_src      (params.h_nextn_src),
      samplers         (params.samplers),
 +    token_mask       (params.token_mask),
 +    token_mask_mode  (params.token_mask_mode),
      cb_func          (params.cb),
      res              (params.res),
      ctx0             (res->get_ctx()),
-@@ -4000,6 +4035,27 @@ void llm_graph_context::build_sampling() const {
+@@ -4858,6 +4860,27 @@ void llm_graph_context::build_sampling() const {
      // sampler graphs or full-vocabulary D2H transfers. Only sequences with another sampler (temperature
      // sampling) get their own sampler graph, on their rows only.
      if (n_rows > 0 && cparams.serving.batched) {
@@ -183,7 +140,7 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
          auto is_greedy = [](llama_sampler * sampler) {
              if (std::strcmp(llama_sampler_name(sampler), "chain") == 0) {
                  if (llama_sampler_chain_n(sampler) != 1) return false;
-@@ -4009,7 +4065,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4867,7 +4890,7 @@ void llm_graph_context::build_sampling() const {
              if (name[0] == '+') ++name;
              return std::strcmp(name, "greedy") == 0;
          };
@@ -192,7 +149,7 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
          ggml_set_name(ids, "batched_greedy_argmax");
          ggml_set_output(ids);
          ggml_build_forward_expand(gf, ids);
-@@ -4030,7 +4086,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4888,7 +4911,7 @@ void llm_graph_context::build_sampling() const {
                  sampler->iface->backend_reset(sampler);
              }
              for (uint32_t row : rows) {
@@ -201,11 +158,17 @@ index 4a5a9ba419fa58696ebb0ac0b40a2f50419ae93b..b1bb5c7b04698fe50b71c575af5918d3
                  llama_sampler_data data = { logits_row, nullptr, nullptr, nullptr };
                  sampler->iface->backend_apply(sampler, ctx0, gf, &data);
                  if (data.sampled != nullptr) {
+@@ -5021,3 +5044,5 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
+ 
+     return relative_bucket;
+ }
++
++#include "llama-graph.nemo.inc"
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb89da5f798 100644
+index 3ffa94c6d7565f5763bc3ff262aaace0e112b269..779139af5b7198a3e629cb580d86ef826e10afd5 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -760,6 +760,40 @@ public:
+@@ -850,6 +850,40 @@ public:
      const llama_memory_hybrid_iswa_context * mctx;
  };
  
@@ -246,8 +209,8 @@ index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb8
  class llm_graph_input_sampling : public llm_graph_input_i {
  public:
      llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-@@ -806,6 +840,8 @@ struct llm_graph_params {
-     const llama_cross            * cross;
+@@ -901,6 +935,8 @@ struct llm_graph_params {
+     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
  
      std::map<llama_seq_id, llama_sampler *> samplers;
 +    const llama_token_mask * token_mask;
@@ -255,7 +218,7 @@ index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb8
  
      static bool samplers_equal(
            const std::map<llama_seq_id, llama_sampler *> & lhs,
-@@ -871,6 +907,10 @@ struct llm_graph_params {
+@@ -969,6 +1005,10 @@ struct llm_graph_params {
              return false;
          }
  
@@ -266,8 +229,8 @@ index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb8
          if (samplers.size() > 0) {
              if (!ubatch.data || !other.ubatch.data) {
                  return false;
-@@ -1047,6 +1087,8 @@ struct llm_graph_context {
-     const llama_cross            * cross;
+@@ -1178,6 +1218,8 @@ struct llm_graph_context {
+     ggml_tensor * h_nextn_src;
  
      std::map<llama_seq_id, llama_sampler *> samplers;
 +    const llama_token_mask * token_mask;
@@ -275,3 +238,43 @@ index fc175e92abb4d5f998879256b30ed61e00a4e3f7..f8dac3652aca83670ca6e320099f5eb8
  
      const llm_graph_cb & cb_func;
  
+diff --git a/src/llama-graph.nemo.inc b/src/llama-graph.nemo.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a353c0b60810d1b47893072bf22747b45c8473b
+--- /dev/null
++++ b/src/llama-graph.nemo.inc
+@@ -0,0 +1,34 @@
++// Functions that the NeMo-Speech.cpp patch series adds to llama-graph.cpp,
++// included at the end of that file.
++
++void llm_graph_input_token_mask::set_input(const llama_ubatch * ubatch) {
++    const int64_t n_vocab = table->ne[0];
++    GGML_ASSERT((int64_t) mask->bias.size() == n_vocab);
++    if (!rows) {  // every row armed: the bias alone, broadcast over the rows
++        ggml_backend_tensor_set(table, mask->bias.data(), 0, ggml_nbytes(table));
++        return;
++    }
++    std::vector<float> host(2*n_vocab, 0.0f);
++    std::copy(mask->bias.begin(), mask->bias.end(), host.begin() + n_vocab);
++    ggml_backend_tensor_set(table, host.data(), 0, ggml_nbytes(table));
++    std::vector<int32_t> sel(rows->ne[0], 0);
++    int64_t r = 0;
++    for (uint32_t i = 0; i < ubatch->n_tokens && r < rows->ne[0]; ++i) {
++        if (!ubatch->output[i]) continue;
++        const llama_seq_id s = ubatch->seq_id[i][0];
++        sel[r++] = s >= 0 && (size_t) s < mask->seq_armed.size() && mask->seq_armed[s] ? 1 : 0;
++    }
++    ggml_backend_tensor_set(rows, sel.data(), 0, ggml_nbytes(rows));
++}
++
++bool llm_graph_input_token_mask::can_reuse(const llm_graph_params & params) {
++    // the table shape follows token_mask_mode, which allow_reuse compares; the row selector has one row per output
++    if (!rows) {
++        return params.token_mask_mode == 2;
++    }
++    int64_t n_out = 0;
++    for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
++        n_out += params.ubatch.output[i] != 0;
++    }
++    return params.token_mask_mode == 1 && rows->ne[0] == n_out;
++}

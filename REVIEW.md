@@ -20,7 +20,7 @@ NeMo-Speech.cpp is a C++17 speech runtime (ASR, SpeechLM, diarization, TTS, tran
 Most missed bugs sit outside the changed hunks.
 
 - Read the full function around each change, its callers, and the helpers it calls.
-- Trace state across layers. If a change adds or updates state (counters, timestamps, caches, flags, buffers or backend handles), find every path that reads, writes, resets, copies or borrows it across `src/`, `server/`, `patches/` and `llama.cpp`. Include fallbacks, error paths, concurrent threads and requests, and callers that use underlying streams, graphs or buffers directly and bypass wrapper entry points.
+- Trace state across layers. If a change adds or updates state (counters, timestamps, caches, flags, buffers or backend handles), find every path that reads, writes, resets, copies or borrows it across `src/`, `server/`, `kernels/`, `patches/` and `llama.cpp`. Include fallbacks, error paths, concurrent threads and requests, and callers that use underlying streams, graphs or buffers directly and bypass wrapper entry points.
 - Check parallel and sibling paths for symmetry. When a change fixes a failure, moves a precondition check, or updates behavior in one place, inspect the parallel implementations. Examples: paired model stages, fast path and fallback, streaming and offline, HTTP/WebSocket and gRPC routes, `conversion/` and the C++ model loaders, Linux/macOS and Windows scripts, patched and unpatched ggml. Report siblings that keep the bug or run setup in a different order.
 
 ## Correctness and concurrency
@@ -65,9 +65,19 @@ Give a maintainability comment only when you can point to the code: the helper t
 ## patches/
 
 - Each `.patch` file in `patches/` modifies `llama.cpp` or `ggml` at the pinned commit of the `llama.cpp` submodule, applied in `patches/series` order. Review the patched code as compiled source code, not plain diff text.
-- Inspect the full target function and struct in `llama.cpp/`, search all other `patches/*.patch` files in `patches/series` that touch the same file, struct or API, and check every caller in `src/`, `server/` and `include/`.
+- Inspect the full target function and struct in `llama.cpp/`, search all other `patches/*.patch` files in `patches/series` that touch the same file, struct or API, and check every caller in `src/`, `server/`, `kernels/` and `include/`.
 - If the `llama.cpp/` checkout is empty, fetch `https://raw.githubusercontent.com/ggml-org/llama.cpp/<pin>/<file>`, where `<pin>` is the commit that the `llama.cpp` submodule points to (`git ls-tree HEAD llama.cpp` prints it). If that fails, use the context lines of the patch and the earlier patches that change the same function.
 - Report an op whose `supports_op` or dispatch check accepts a case that the kernel does not handle.
+
+## kernels/
+
+- `kernels/cuda/` holds the project's CUDA custom ops and graph-fusion passes. ggml-cuda calls them through the hooks that `patches/` adds to `ggml-cuda.h` (`ggml_cuda_register_custom_op`, `ggml_cuda_register_fusion_pass`). The kernels use the public ggml headers and the callbacks of `ggml_cuda_custom_op_ctx` only.
+- Report kernel code that includes a ggml-internal header, or that copies a ggml-cuda helper for which the context has a callback.
+- Report a `supports` function that accepts a case that its compute function does not handle.
+- Report a kernel copied from llama.cpp or ggml whose file header does not name its origin, or that `THIRD_PARTY_NOTICES.md` does not list.
+- The allocator reuses buffers, so the output of a fusion can share memory with an input that the fused nodes still read. Report a fusion pass that can overwrite such an input and has no guard for it (the `check_fusion_memory_ranges` callback).
+- `kernels/cpu/` holds the CPU functions of the custom ops that also run on the CPU backend (`ggml_cpu_register_custom_op`). Report a CPU `supports` function that accepts a case that its compute function does not handle.
+- Report an op or a pass that `kernels/cuda/registry.cu` does not list. The registry removes the listed ones when the library that holds the kernels is unloaded.
 
 ## Docs and benchmarks
 

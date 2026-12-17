@@ -9,7 +9,7 @@ target_include_directories(nemo_speech_tts_nanocodec_obj PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../..
     ${CMAKE_CURRENT_SOURCE_DIR}/../../common
 )
-target_link_libraries(nemo_speech_tts_nanocodec_obj PUBLIC ggml)
+target_link_libraries(nemo_speech_tts_nanocodec_obj PUBLIC ggml nemo_speech_cuda_kernels)
 
 set(NANOCODEC_TARGETS
     nemo_speech_tts_nanocodec_obj

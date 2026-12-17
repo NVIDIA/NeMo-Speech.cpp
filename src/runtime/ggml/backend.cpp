@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "custom_ops.h"
 #include "model_logging.h"
 #include "runtime.h"
 
@@ -59,6 +60,7 @@ BackendManager::init_backends() {
 #endif  // GGML_USE_VULKAN
 
     ggml_time_init();
+    nemo_speech::kernels::register_cuda_ops();
 
     // Initialize ggml's process-wide f16 conversion tables.
     {

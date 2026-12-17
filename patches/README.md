@@ -62,6 +62,31 @@ Don't edit patch files by hand. Change the commits and run `export`: CI runs
 `scripts/llama-patches.sh check`, which fails when the files differ from what
 `export` writes.
 
+## Where a change goes
+
+A release of llama.cpp moves the lines around every edit that the series makes
+to an upstream file, and reuses the names and slots that the series borrows.
+Keep both small, in this order of preference:
+
+1. Code that needs only `llama.h`, `llama-serving.h` and ggml's public headers
+   belongs in this repository, not in a patch (the speech-LLM drafters in
+   `src/speechlm/salm_drafter.cpp`).
+2. An operation or a graph fusion that only this project uses is a custom op
+   (`ggml_custom_op_ext`) or a registered fusion pass with its kernels in
+   `kernels/cuda`. An op that also runs on the CPU registers a CPU function
+   for its id (`ggml_cpu_register_custom_op`, `kernels/cpu`). Do not add
+   entries to upstream's op enum, and do not store data in the source slots
+   or parameters of an upstream op. When the op needs a changed copy of an
+   upstream kernel, copy that kernel into `kernels/cuda`, name its origin in
+   the file header and list it in `THIRD_PARTY_NOTICES.md`
+   (`kernels/cuda/ssm_scan_packed.cu`).
+3. A function or type that a patch adds goes in a file the series owns: the
+   `<name>.nemo.inc` file that the upstream file includes at its end, or a
+   new file. `include/llama-serving.h` declares the serving API.
+4. An edit inside an upstream function is the last resort. Call a helper from
+   one line, and do not put that line at the end of a `switch`, a list or a
+   chain of checks, where upstream adds its own lines.
+
 ## Working on the patches
 
 `scripts/llama-patches.sh edit` creates `.deps/llama.cpp-patches`, a worktree of
@@ -101,18 +126,52 @@ conflicts there on purpose: keep both lines in the order that applies, then run
 
 ## Updating llama.cpp
 
+We track `ggml-org/llama.cpp`'s bi-weekly stable releases (`vX.Y.Z` tags).
+
 ```sh
-scripts/llama-patches.sh rebase <commit or tag>   # pins the submodule there
-# resolve conflicts with git in .deps/llama.cpp-patches, build, test
+scripts/llama-patches.sh dry-run                  # preview conflicts against latest vX.Y.Z release
+scripts/llama-patches.sh dry-run master           # or preview against upstream master
+scripts/llama-patches.sh rebase                   # pins llama.cpp to latest vX.Y.Z release (or pass <ref>)
+# resolve conflicts in .deps/llama.cpp-patches (uses zdiff3 markers), build, test
 scripts/llama-patches.sh export
+scripts/llama-patches.sh done
 ```
 
-Patches that upstream has absorbed become empty and are dropped; `export` lists
-what was removed. Update at least monthly: the longer the pin sits, the more the
+`dry-run` leaves a conflicted patch out, so a later patch that changes the same
+files can fail only because that patch is missing. The report marks those; the
+unmarked conflicts are the ones with upstream.
+
+To inspect an in-progress rebase or roll it back cleanly (removing the scratch
+worktree and restoring `llama.cpp` to `HEAD`'s pin):
+
+```sh
+scripts/llama-patches.sh status
+scripts/llama-patches.sh abort
+```
+
+`abort` first ends a rebase that is in progress, as `git rebase --abort` does, so
+conflict resolutions that have not been continued are discarded. After that it
+keeps a worktree that has uncommitted changes or commits that are not in
+`patches/`, as `done` does. `abort --force` discards them.
+
+Patches that upstream has absorbed become empty and are dropped automatically
+during `rebase`; `export` lists what was removed. Aim to update on each
+bi-weekly release (or at least monthly): the longer the pin sits, the more the
 series conflicts.
 
-A clean rebase can still change behavior: when upstream narrows a backend's
-`supports_op`, a patched op silently falls back to the CPU. After an update, run
-`test-backend-ops` and
+A clean rebase can still change behavior, and the unit tests do not see it:
+
+- When upstream narrows a backend's `supports_op`, a patched op, or a node that
+  first-party code builds, silently falls back to the CPU.
+- When upstream gives a meaning to an op's source slot or parameter that a patch
+  also uses, the kernel reads the patch's data as its own.
+
+After an update, run `test-backend-ops` and
 [`check_backend_coverage`](../docs/development/diagnostics.md#backend-coverage),
-and compare outputs against the previous pin.
+and run the models with real weights and compare outputs against the previous
+pin. For the speech-LLM path,
+[`tests/ci/salm_concurrency_check.py`](../tests/ci/salm_concurrency_check.py)
+transcribes different clips one at a time and several at once in each decoder
+configuration; `ctest` registers it as `salm_concurrency` when
+`NEMO_SPEECH_TEST_SALM_MODEL` and `NEMO_SPEECH_TEST_SALM_AUDIO_DIR` are set at
+configure time.

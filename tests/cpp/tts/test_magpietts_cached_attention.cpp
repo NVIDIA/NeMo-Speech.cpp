@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "custom_ops.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 #include "ggml.h"
@@ -98,8 +99,8 @@ masked_split_error(ggml_backend_t backend) {
     ggml_tensor* slot_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kBatch);
     ggml_tensor* cache_state = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kBatch, 2);
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
-    ggml_tensor* output =
-        ggml_fused_attn_cached(ctx, q, k, v, mask, cache, slot_ids, cache_state, cap, scale, true);
+    ggml_tensor* output = nemo_speech::kernels::fused_attn_cached(
+        ctx, q, k, v, mask, cache, slot_ids, cache_state, cap, scale, true);
     ggml_cgraph* graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, output);
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -233,7 +234,7 @@ main() {
         ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kFeatures * kCacheLength, kBatch, 2);
     ggml_tensor* slot_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kBatch);
     ggml_tensor* cache_state = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kBatch, 2);
-    ggml_tensor* output = ggml_fused_attn_cached(
+    ggml_tensor* output = nemo_speech::kernels::fused_attn_cached(
         ctx, q, k, v, nullptr, cache, slot_ids, cache_state, kCacheLength,
         1.0f / std::sqrt(static_cast<float>(kHeadDim)), true);
     ggml_set_output(output);

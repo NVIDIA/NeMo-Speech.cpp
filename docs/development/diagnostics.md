@@ -78,3 +78,31 @@ CPU-fallback ops (none) ✓
 
 Exit code is 0 when no GPU-targeted Session has ops on CPU and nonzero
 otherwise, so scripts can use it as a gate.
+
+## Speech-LLM concurrency check
+
+`tests/ci/salm_concurrency_check.py` runs the speech-LLM with real weights. It
+transcribes a directory of clips one request at a time, then several at once on
+the batched path, with MTP drafting off, and on the upstream llama.cpp path, and
+compares each clip's transcript with its own single-request transcript. It fails
+when a request returns another request's text or a configuration changes the
+output, and names the clips. The unit tests run the engine without weights, so
+only this check covers the decoder paths after a llama.cpp update or a change to
+`patches/`.
+
+The clips must have different content: with one clip repeated, a swapped
+transcript looks correct.
+
+```bash
+python3 tests/ci/salm_concurrency_check.py \
+  --cli build/cuda-speech/bin/nemo-speech \
+  --model NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-IQ4_NL.gguf \
+  --audio-dir clips/
+# --encoder FILE   encoder GGUF, if not next to the decoder
+# --refs DIR       <clip>.txt references: also scores the single-request run
+# --variants LIST  batched,no-mtp,upstream (default: all)
+```
+
+`ctest` registers it as `salm_concurrency` when `NEMO_SPEECH_TEST_SALM_MODEL`
+and `NEMO_SPEECH_TEST_SALM_AUDIO_DIR` (and optionally
+`NEMO_SPEECH_TEST_SALM_ENCODER`) are set at configure time.

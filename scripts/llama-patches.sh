@@ -15,20 +15,34 @@ usage() {
     cat <<'EOF'
 Usage: scripts/llama-patches.sh COMMAND
 
-  edit        Create .deps/llama.cpp-patches: the pinned llama.cpp with one commit
-              per patch. Edit and build against it with
-                -DNEMO_SPEECH_LLAMA_CPP_SOURCE_DIR=$PWD/.deps/llama.cpp-patches
-              and fold changes into a patch with
-                git commit --fixup=<patch commit> && git rebase -i --autosquash <pin>
-  export      Write the worktree's commits back to patches/.
-  rebase REF  Move the series to another llama.cpp commit or tag and pin the
-              submodule there. Resolve any conflicts with git in the worktree,
-              then run export.
-  check       Verify that the series applies to the pinned commit and that
-              exporting it reproduces patches/ byte for byte.
-  diff [REV]  Show a range-diff of patches/ against the series at REV (default
-              HEAD), for reviewing a change to the series.
-  done        Remove the scratch worktree (refuses if it has unexported changes).
+  edit              Create .deps/llama.cpp-patches: the pinned llama.cpp with one
+                    commit per patch. Edit and build against it with
+                      -DNEMO_SPEECH_LLAMA_CPP_SOURCE_DIR=$PWD/.deps/llama.cpp-patches
+                    and fold changes into a patch with
+                      git commit --fixup=<patch commit> && git rebase -i --autosquash <pin>
+  export            Write the worktree's commits back to patches/.
+  rebase [REF]      Move the series to another llama.cpp ref (default:
+                    latest-release, resolving the newest vX.Y.Z tag on origin)
+                    and pin the submodule there. Resolve conflicts in the
+                    worktree with git (rebase --continue), then run export.
+  dry-run [REF]     Preview applying patches/series against an upstream ref
+                    (default: latest-release) without modifying the submodule
+                    or worktree. Exits 0 if clean, 1 if any patch conflicts.
+                    A conflicted patch is left out, so a later patch that
+                    changes the same files can fail only for that reason; the
+                    report marks those.
+  status            Show the pinned llama.cpp commit/tag, patch count, and
+                    scratch worktree / rebase state.
+  abort [--force]   Abort an in-progress rebase, remove the scratch worktree,
+                    and restore llama.cpp to HEAD's committed pin. Keeps a
+                    worktree that has unexported changes unless --force is
+                    passed.
+  check             Verify that the series applies to the pinned commit and that
+                    exporting it reproduces patches/ byte for byte.
+  diff [REV]        Show a range-diff of patches/ against the series at REV
+                    (default: HEAD), for reviewing a change to the series.
+  done [--force]    Remove the scratch worktree (refuses if it has unexported
+                    changes unless --force is passed).
 EOF
 }
 
@@ -51,6 +65,81 @@ llama() {
 
 pin() {
     llama rev-parse HEAD
+}
+
+committed_pin() {
+    git -C "${ROOT}" ls-tree HEAD llama.cpp | awk '{print $3}'
+}
+
+describe_commit() {
+    local sha="$1" tag
+    tag="$(llama describe --tags --exact-match "${sha}" 2>/dev/null || true)"
+    if [ -n "${tag}" ]; then
+        printf '%s (%s)' "${sha:0:12}" "${tag}"
+    else
+        printf '%s' "${sha:0:12}"
+    fi
+}
+
+# upstream_url: canonical upstream URL from .gitmodules (avoids stale local-path
+# origins in linked worktrees), overridable via LLAMA_PATCHES_REMOTE.
+upstream_url() {
+    if [ -n "${LLAMA_PATCHES_REMOTE:-}" ]; then
+        printf '%s' "${LLAMA_PATCHES_REMOTE}"
+        return 0
+    fi
+    local url
+    url="$(git config -f "${ROOT}/.gitmodules" --get submodule.llama.cpp.url 2>/dev/null || true)"
+    printf '%s' "${url:-origin}"
+}
+
+# resolve_latest_release: newest vX.Y.Z stable release tag on upstream.
+resolve_latest_release() {
+    local remote
+    remote="$(upstream_url)"
+    llama ls-remote --tags --refs "${remote}" 'refs/tags/v[0-9]*.[0-9]*.[0-9]*' \
+        | awk '{sub("refs/tags/", "", $2); print $2}' \
+        | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+        | awk '{v=substr($0, 2); split(v, a, "."); printf "%d %d %d %s\n", a[1], a[2], a[3], $0}' \
+        | sort -k1,1n -k2,2n -k3,3n \
+        | tail -n 1 \
+        | awk '{print $4}' \
+        || true # no tag or no network: the caller reports the empty result
+}
+
+# resolve_target REF: resolves REF (or "latest-release") into RESOLVED_REF and
+# RESOLVED_SHA (always dereferenced to a commit SHA, handling annotated tags).
+resolve_target() {
+    local ref="$1" remote
+    remote="$(upstream_url)"
+    RESOLVED_REF="${ref}"
+    if [ "${ref}" = "latest-release" ]; then
+        RESOLVED_REF="$(resolve_latest_release)"
+        [ -n "${RESOLVED_REF}" ] || die "could not resolve latest vX.Y.Z release tag from ${remote}"
+    fi
+    if [ "${RESOLVED_REF}" = "HEAD" ]; then
+        RESOLVED_SHA="$(pin)"
+        return 0
+    fi
+    # Prefer fetching from upstream so moving refs (e.g. master) and newly cut
+    # tags are fresh; fall back to local objects for offline commits/tags.
+    if [[ "${RESOLVED_REF}" =~ ^[0-9a-f]{40}$ ]] \
+        && RESOLVED_SHA="$(llama rev-parse --verify --quiet "${RESOLVED_REF}^{commit}")"; then
+        return 0
+    fi
+    if llama fetch --quiet "${remote}" "${RESOLVED_REF}" 2>/dev/null; then
+        RESOLVED_SHA="$(llama rev-parse 'FETCH_HEAD^{commit}')"
+        return 0
+    fi
+    # A ref that only the submodule's own remote has, for example on a fork.
+    if [ "${remote}" != "origin" ] && llama fetch --quiet origin "${RESOLVED_REF}" 2>/dev/null; then
+        RESOLVED_SHA="$(llama rev-parse 'FETCH_HEAD^{commit}')"
+        return 0
+    fi
+    if RESOLVED_SHA="$(llama rev-parse --verify --quiet "${RESOLVED_REF}^{commit}")"; then
+        return 0
+    fi
+    die "could not resolve ref '${RESOLVED_REF}' from ${remote}, from the submodule's origin or locally"
 }
 
 # series_files DIR: the patches DIR/series lists, in apply order. Every *.patch in
@@ -174,6 +263,39 @@ scratch_series() {
     printf -v "$1" '%s' "${scratch_tree}"
 }
 
+# series_base DIR: the commit that the series in DIR is based on: the submodule's pin or
+# HEAD's committed pin, whichever is nearer. Prints nothing if it is based on neither.
+series_base() {
+    local dir="$1" base n best="" best_n=""
+    for base in "$(pin)" "$(committed_pin)"; do
+        git -C "${dir}" merge-base --is-ancestor "${base}" HEAD 2>/dev/null || continue
+        n="$(git -C "${dir}" rev-list --count "${base}..HEAD")"
+        if [ -z "${best}" ] || [ "${n}" -lt "${best_n}" ]; then
+            best="${base}"
+            best_n="${n}"
+        fi
+    done
+    printf '%s' "${best}"
+}
+
+# unexported DIR BASE: what DIR holds that patches/ does not, or nothing. Removing DIR loses it.
+unexported() {
+    local dir="$1" base="$2" out
+    if [ -n "$(git -C "${dir}" status --porcelain)" ]; then
+        echo "uncommitted changes"
+        return 0
+    fi
+    if [ -z "${base}" ] || ! git -C "${dir}" merge-base --is-ancestor "${base}" HEAD 2>/dev/null; then
+        echo "a series that is not based on the pinned llama.cpp commit"
+        return 0
+    fi
+    out="$(mktemp -d)"
+    write_series "${dir}" "${base}" "${out}"
+    diff -rq "${PATCHES}" "${out}" --exclude='*.md' --exclude='.greptile' >/dev/null \
+        || echo "commits that are not exported to patches/"
+    rm -rf "${out}"
+}
+
 [ -e "${LLAMA}/.git" ] || die "llama.cpp submodule is not initialized; run: git submodule update --init llama.cpp"
 
 case "${1:-}" in
@@ -195,26 +317,215 @@ case "${1:-}" in
         before="$(subjects "${PATCHES}")"
         write_series "${WORK}" "$(pin)" "${PATCHES}"
         after="$(subjects "${PATCHES}")"
-        echo "Wrote $(ls "${PATCHES}"/*.patch | wc -l | tr -d ' ') patches and patches/series."
+        count="$(find "${PATCHES}" -maxdepth 1 -name '*.patch' | wc -l | tr -d ' ')"
+        echo "Wrote ${count} patches and patches/series."
         comm -23 <(printf '%s\n' "${before}") <(printf '%s\n' "${after}") | sed 's/^/  removed: /'
         comm -13 <(printf '%s\n' "${before}") <(printf '%s\n' "${after}") | sed 's/^/  added:   /'
         ;;
     rebase)
-        [ -n "${2:-}" ] || die "usage: scripts/llama-patches.sh rebase REF"
+        target_arg="${2:-latest-release}"
         old="$(pin)"
-        if ! new="$(llama rev-parse --verify --quiet "${2}^{commit}")"; then
-            llama fetch --quiet origin "${2}"
-            new="$(llama rev-parse FETCH_HEAD)"
+        resolve_target "${target_arg}"
+        new="${RESOLVED_SHA}"
+        resume=""
+        if [ "${new}" = "${old}" ]; then
+            # An earlier run has already moved the pin: this is not a completed replay if it stopped for
+            # conflicts, or before the replay started.
+            if [ -d "${WORK}" ]; then
+                work_git_dir="$(git -C "${WORK}" rev-parse --git-dir)"
+                if [ -d "${work_git_dir}/rebase-merge" ] || [ -d "${work_git_dir}/rebase-apply" ]; then
+                    die "the series in ${WORK} is still being rebased onto ${RESOLVED_REF}: resolve the conflicts (git rebase --continue) and run export, or run abort"
+                fi
+                if ! git -C "${WORK}" merge-base --is-ancestor "${new}" HEAD 2>/dev/null; then
+                    old="$(series_base "${WORK}")"
+                    [ -n "${old}" ] || die "the series in ${WORK} is based neither on ${RESOLVED_REF} nor on the committed pin; run abort"
+                    resume=1
+                fi
+            fi
+            if [ -z "${resume}" ]; then
+                echo "llama.cpp is already pinned at ${RESOLVED_REF} (${old:0:12})."
+                exit 0
+            fi
+        fi
+        if [ -z "${resume}" ] && [ "${target_arg}" = "latest-release" ] \
+            && llama merge-base --is-ancestor "${new}" "${old}" 2>/dev/null; then
+            die "pinned commit $(describe_commit "${old}") is already ahead of ${RESOLVED_REF} (${new:0:12}); pass '${RESOLVED_REF}' explicitly to downgrade"
         fi
         [ -d "${WORK}" ] || add_series "${WORK}" "${old}"
         # Pin first, so that export uses the new base once conflicts are resolved.
         llama checkout --quiet --detach "${new}"
-        echo "llama.cpp pinned at ${new}; rebasing the series in ${WORK}."
-        if ! git -C "${WORK}" rebase --quiet --empty=drop --onto "${new}" "${old}"; then
-            echo "Resolve the conflicts in ${WORK} with git (rebase --continue), then run export." >&2
+        echo "llama.cpp pinned at ${RESOLVED_REF} (${new:0:12}); rebasing the series in ${WORK}."
+        if ! git -C "${WORK}" -c merge.conflictStyle=zdiff3 rebase --quiet --empty=drop --onto "${new}" "${old}"; then
+            echo "Resolve conflicts in ${WORK} (git rebase --continue), then run export." >&2
+            echo "To roll back instead: scripts/llama-patches.sh abort" >&2
             exit 1
         fi
         echo "Rebased cleanly. Build and test, then run export."
+        ;;
+    dry-run)
+        target_arg="${2:-latest-release}"
+        old="$(pin)"
+        resolve_target "${target_arg}"
+        new="${RESOLVED_SHA}"
+
+        scratch_tree="$(mktemp -d)/tree"
+        scratch_trees+=("${scratch_tree}")
+        llama worktree add --quiet --detach "${scratch_tree}" "${new}"
+
+        commits_ahead="n/a"
+        if git -C "${scratch_tree}" merge-base --is-ancestor "${old}" "${new}" 2>/dev/null; then
+            commits_ahead="$(git -C "${scratch_tree}" rev-list --count "${old}..${new}")"
+        fi
+
+        target_label="${RESOLVED_REF} (${new:0:12})"
+        if [ "${target_arg}" = "latest-release" ]; then
+            target_label="${RESOLVED_REF} via latest-release (${new:0:12})"
+        fi
+        if [ "${new}" = "${old}" ]; then
+            target_label="${target_label} — already pinned"
+        fi
+
+        total=0
+        clean=0
+        threeway=0
+        upstreamed=0
+        failed=0
+        dependent=0
+        failed_files=" "
+        rows=()
+
+        listing="$(series_files "${PATCHES}")"
+        while IFS= read -r patch; do
+            [ -n "${patch}" ] || continue
+            name="$(basename "${patch}")"
+            total=$((total + 1))
+
+            if git -C "${scratch_tree}" am --quiet "${patch}" >/dev/null 2>&1; then
+                clean=$((clean + 1))
+                rows+=("$(printf '| %2d | `%s` | clean | - |' "${total}" "${name}")")
+            else
+                git -C "${scratch_tree}" am --abort >/dev/null 2>&1 || true
+                if git -C "${scratch_tree}" apply --reverse --check "${patch}" >/dev/null 2>&1; then
+                    upstreamed=$((upstreamed + 1))
+                    rows+=("$(printf '| %2d | `%s` | upstreamed | already in target |' "${total}" "${name}")")
+                elif git -C "${scratch_tree}" am --quiet --3way "${patch}" >/dev/null 2>&1; then
+                    threeway=$((threeway + 1))
+                    rows+=("$(printf '| %2d | `%s` | 3-way | merged cleanly |' "${total}" "${name}")")
+                else
+                    cfiles="$(git -C "${scratch_tree}" diff --name-only --diff-filter=U 2>/dev/null || true)"
+                    if [ -z "${cfiles}" ]; then
+                        cfiles="$(git -C "${scratch_tree}" apply --check "${patch}" 2>&1 \
+                            | sed -n 's/^error: patch failed: \([^:]*\):.*/\1/p' | sort -u || true)"
+                    fi
+                    git -C "${scratch_tree}" am --abort >/dev/null 2>&1 || true
+
+                    # failed_files: every file that an earlier conflicted patch changes. None of
+                    # those changes are in the tree, so a conflict in one of these files can come
+                    # from the missing patch and not from upstream.
+                    overlaps_prior=1
+                    [ -n "${cfiles}" ] || overlaps_prior=0
+                    while IFS= read -r cf; do
+                        [ -n "${cf}" ] || continue
+                        case "${failed_files}" in
+                            *" ${cf} "*) ;;
+                            *) overlaps_prior=0 ;;
+                        esac
+                    done <<< "${cfiles}"
+                    while IFS= read -r cf; do
+                        [ -n "${cf}" ] && failed_files="${failed_files}${cf} "
+                    done <<< "$(git -C "${scratch_tree}" apply --numstat "${patch}" 2>/dev/null | cut -f3)"
+
+                    cfiles_fmt="$(printf '%s\n' "${cfiles}" | awk 'NF {printf "%s%s", (n++ ? ", " : ""), $0}')"
+                    [ -n "${cfiles_fmt}" ] || cfiles_fmt="apply error"
+                    note=""
+                    if [ "${overlaps_prior}" -eq 1 ]; then
+                        note=" (only files that an earlier conflicted patch changes)"
+                        dependent=$((dependent + 1))
+                    fi
+                    failed=$((failed + 1))
+                    rows+=("$(printf '| %2d | `%s` | **CONFLICT** | `%s`%s |' "${total}" "${name}" "${cfiles_fmt}" "${note}")")
+                fi
+            fi
+        done <<< "${listing}"
+
+        cat <<EOF
+Pinned submodule: $(describe_commit "${old}")
+Target ref:       ${target_label}
+Commits ahead:    ${commits_ahead}
+Summary:          ${clean} clean, ${threeway} 3-way, ${upstreamed} upstreamed, ${failed} conflicted (out of ${total} patches)
+                  ${dependent} of the conflicted patches fail only in files that an earlier conflicted patch
+                  changes, and can apply once that patch is resolved.
+
+| # | Patch | Status | Details |
+|---:|---|---|---|
+EOF
+        printf '%s\n' "${rows[@]}"
+        [ "${failed}" -eq 0 ] || exit 1
+        ;;
+    status)
+        c_pin="$(committed_pin)"
+        w_pin="$(pin)"
+        count="$(series_files "${PATCHES}" | wc -l | tr -d ' ')"
+        echo "Pinned (HEAD):    $(describe_commit "${c_pin}")"
+        if [ "${w_pin}" != "${c_pin}" ]; then
+            echo "Submodule HEAD:   $(describe_commit "${w_pin}") (modified; differs from HEAD)"
+        else
+            echo "Submodule HEAD:   $(describe_commit "${w_pin}")"
+        fi
+        echo "Series patches:   ${count}"
+        if [ ! -d "${WORK}" ]; then
+            echo "Scratch worktree: none (${WORK})"
+        else
+            git_dir="$(git -C "${WORK}" rev-parse --git-dir)"
+            if [ -d "${git_dir}/rebase-merge" ]; then
+                msgnum="$(cat "${git_dir}/rebase-merge/msgnum" 2>/dev/null || echo "?")"
+                end="$(cat "${git_dir}/rebase-merge/end" 2>/dev/null || echo "?")"
+                echo "Scratch worktree: rebase in progress (${msgnum}/${end}) at ${WORK}"
+            elif [ -d "${git_dir}/rebase-apply" ]; then
+                echo "Scratch worktree: am/rebase in progress at ${WORK}"
+            else
+                work_commits="$(git -C "${WORK}" rev-list --count "${w_pin}..HEAD" 2>/dev/null || echo "?")"
+                dirty=""
+                if [ -n "$(git -C "${WORK}" status --porcelain)" ]; then
+                    dirty=", uncommitted changes"
+                fi
+                echo "Scratch worktree: active (${work_commits} commits above submodule HEAD${dirty}) at ${WORK}"
+            fi
+        fi
+        ;;
+    abort)
+        force="${2:-}"
+        if [ -n "${force}" ] && [ "${force}" != "--force" ]; then
+            usage >&2
+            exit 2
+        fi
+        c_pin="$(committed_pin)"
+        lost=""
+        if [ -d "${WORK}" ]; then
+            git -C "${WORK}" rebase --abort >/dev/null 2>&1 || true
+            git -C "${WORK}" am --abort >/dev/null 2>&1 || true
+            base="$(series_base "${WORK}")"
+            if [ "${force}" != "--force" ]; then
+                lost="$(unexported "${WORK}" "${base}")"
+            fi
+            if [ -z "${lost}" ]; then
+                llama worktree remove --force "${WORK}"
+                echo "Removed scratch worktree ${WORK}."
+            elif [ "${base}" != "${c_pin}" ]; then
+                # a series on another pin: leave that pin in place for export
+                die "${WORK} has ${lost}; run export, or abort --force to discard it"
+            fi
+        fi
+        if [ "$(pin)" != "${c_pin}" ]; then
+            llama checkout --quiet --detach "${c_pin}"
+            echo "Restored llama.cpp submodule to $(describe_commit "${c_pin}")."
+        else
+            echo "llama.cpp submodule already at $(describe_commit "${c_pin}")."
+        fi
+        [ -z "${lost}" ] || die "kept ${WORK}, which has ${lost}; run export, or abort --force to discard it"
+        if [ -n "$(git -C "${ROOT}" status --porcelain -- patches)" ]; then
+            echo "patches/ has uncommitted changes; if they belong to the aborted update, restore it with: git checkout -- patches"
+        fi
         ;;
     check)
         scratch_series tree "$(pin)"
@@ -239,11 +550,8 @@ case "${1:-}" in
     done)
         [ -d "${WORK}" ] || exit 0
         if [ "${2:-}" != "--force" ]; then
-            out="$(mktemp -d)"
-            scratch_trees+=("${out}/none")
-            write_series "${WORK}" "$(pin)" "${out}"
-            diff -rq "${PATCHES}" "${out}" --exclude='*.md' --exclude='.greptile' >/dev/null \
-                || die "${WORK} has changes that are not exported; run export, or done --force"
+            lost="$(unexported "${WORK}" "$(pin)")"
+            [ -z "${lost}" ] || die "${WORK} has ${lost}; run export, or done --force"
         fi
         llama worktree remove --force "${WORK}"
         ;;

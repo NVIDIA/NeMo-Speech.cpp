@@ -15,10 +15,10 @@ unchanged.
 Upstream: candidate (needs perplexity and KLD numbers on text models).
 
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 55db802c0aeb5fd85de9ed77b4c5fe3dd84b5bd1..b800feb04146957999fc6a02335fab2bf98b25f8 100644
+index 40ffe1e6bfda4797708607684c0de332aec3e06e..47b0e4a0588dc5cd917108bad7d2353b0077221d 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
-@@ -2110,15 +2110,34 @@ size_t quantize_q1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
+@@ -2120,15 +2120,34 @@ size_t quantize_q1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
      return nrow * row_size;
  }
  
