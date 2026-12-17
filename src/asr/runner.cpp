@@ -1295,6 +1295,8 @@ MultiTalkerStreamRunner::MultiTalkerStreamRunner(
     : model_(model), diar_model_(diar_model), decoder_cfg_(cfg.decoder) {
     if (!model)
         throw std::runtime_error("MultiTalkerStreamRunner: null model");
+    if (model->rnnt_config().is_tdt())
+        throw std::invalid_argument("MultiTalkerStreamRunner requires an RNNT decoder");
 
     const int right_ctx = cfg.streaming.resolved_rnnt_right_context(model->is_multitalker());
     if (right_ctx >= 0) {
@@ -1374,6 +1376,8 @@ MultiTalkerStreamRunner::set_request_options(const AsrRequestOptions& opts) {
                 "speaker diarization requested but no diarizer model is loaded "
                 "(start the server with --diar-model)");
         }
+        if (diar_model_->cfg().num_speakers > num_speakers_)
+            throw std::invalid_argument("diarizer speaker count exceeds multitalker ASR capacity");
         DiarGeometry geo = diar_geo_;
         geo.chunk_len = enc_cfg_.cache_chunk_frames;
         geo.chunk_left_context = 0;
@@ -1403,8 +1407,10 @@ MultiTalkerStreamRunner::feed_audio(const float* samples, size_t n_samples) {
         throw std::runtime_error(
             "MultiTalkerStreamRunner: stream invalidated after partial chunk commit; call reset()");
     }
-    if (finalized_)
+    if (finalized_ || n_samples == 0)
         return;
+    if (finalizing_)
+        throw std::runtime_error("cannot feed audio while multitalker finalization is in progress");
     audio_buf_.insert(audio_buf_.end(), samples, samples + n_samples);
     if (diar_)
         diar_->feed_audio(samples, n_samples);
@@ -1499,7 +1505,7 @@ MultiTalkerStreamRunner::ensure_slot(int speaker) {
     auto cache_state = model_->make_cache_state();
     std::vector<float> attn_mask(
         static_cast<size_t>(enc_cfg_.cache_left_ctx + enc_cfg_.cache_chunk_frames), 0.0f);
-    auto head = model_->make_transducer_decoder(decoder_cfg_);
+    auto head = std::make_unique<RnntGreedyDecoder>(model_, decoder_cfg_);
     head->set_request_options(opts_);
     head->set_compute_timestamps(true);
     slot.cache_state = std::move(cache_state);
@@ -1627,23 +1633,38 @@ MultiTalkerStreamRunner::process_one_chunk() {
         slot_rollback.armed = false;
         commit_guard.armed = true;
 
+        const bool interleave_tokens = active_speakers.size() > 1;
+        std::vector<std::pair<int64_t, int>> chunk_tokens;
+        std::vector<int64_t> emission_frames;
         for (size_t i = 0; i < active_speakers.size(); ++i) {
             const int s = active_speakers[i];
             auto& slot = slots_[static_cast<size_t>(s)];
             slot.cache_filled_frames = std::min(slot.cache_filled_frames + out_T, left_ctx);
             if (slot.head && out_T > 0) {
-                auto ids = slot.head->step(
-                    enc_outs[i].data(), model_->rnnt_config().joint_dim, out_T, frame_start);
+                const int joint_dim = model_->rnnt_config().joint_dim;
+                auto ids =
+                    interleave_tokens
+                        ? slot.head->step(
+                              enc_outs[i].data(), joint_dim, out_T, frame_start, emission_frames)
+                        : slot.head->step(enc_outs[i].data(), joint_dim, out_T, frame_start);
                 if (!ids.empty()) {
                     slot.all_tokens.insert(slot.all_tokens.end(), ids.begin(), ids.end());
-                    last_step_new_tokens_.insert(
-                        last_step_new_tokens_.end(), ids.begin(), ids.end());
+                    if (interleave_tokens) {
+                        for (size_t j = 0; j < ids.size(); ++j)
+                            chunk_tokens.emplace_back(emission_frames[j], ids[j]);
+                    } else {
+                        pending_token_ids_.insert(pending_token_ids_.end(), ids.begin(), ids.end());
+                    }
                     const size_t old_size = slot.transcript.size();
                     append_sentencepiece_tokens(slot.transcript, ids, slot.head->vocab());
                     extract_appended_lang_tags(slot.transcript, old_size, detected_languages_);
                 }
             }
         }
+        std::stable_sort(
+            chunk_tokens.begin(), chunk_tokens.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& entry : chunk_tokens) pending_token_ids_.push_back(entry.second);
     }
 
     total_frames_emitted_ += T_enc;
@@ -1792,6 +1813,35 @@ MultiTalkerStreamRunner::mask_pending_mel(int64_t up_to_frame) {
 
 StreamingUpdate
 MultiTalkerStreamRunner::step() {
+    if (finalizing_ && !finalized_)
+        throw std::runtime_error(
+            "retry multitalker finalize() after end-of-stream processing starts");
+    auto update = advance();
+    take_pending_output(update, /*end_of_stream=*/false);
+    return update;
+}
+
+void
+MultiTalkerStreamRunner::take_pending_output(StreamingUpdate& update, bool end_of_stream) {
+    const bool tagged = diar_ || use_external_diar_;
+    for (size_t s = 0; s < slots_.size(); ++s) {
+        auto& slot = slots_[s];
+        if (!slot.head || !slot.head->has_late_punctuation(end_of_stream))
+            continue;
+        if (tagged) {
+            if (update.speaker_punctuation.empty())
+                update.speaker_punctuation.reserve(slots_.size());
+            update.speaker_punctuation.push_back(
+                {static_cast<int32_t>(s + 1), slot.head->take_late_punctuation(end_of_stream)});
+        } else {
+            update.late_punctuation = slot.head->take_late_punctuation(end_of_stream);
+        }
+    }
+    update.new_token_ids = std::exchange(pending_token_ids_, {});
+}
+
+StreamingUpdate
+MultiTalkerStreamRunner::advance() {
     if (broken_) {
         throw std::runtime_error(
             "MultiTalkerStreamRunner: stream invalidated after partial chunk commit; call reset()");
@@ -1822,7 +1872,6 @@ MultiTalkerStreamRunner::step() {
         mask_pending_mel(mask_ready_mel_frames());
     }
 
-    last_step_new_tokens_.clear();
     const int T_enc = enc_cfg_.cache_chunk_frames;
     const bool force_pending = !finalizing_ && force_eou_target_frames_ >= 0;
     while ((!force_pending || total_frames_emitted_ < force_eou_target_frames_) &&
@@ -1843,11 +1892,6 @@ MultiTalkerStreamRunner::step() {
             poll_endpoint(update)) {
             break;
         }
-    }
-    update.new_token_ids = last_step_new_tokens_;
-    for (auto& slot : slots_) {
-        if (slot.allocated && slot.head)
-            update.late_punctuation += slot.head->take_late_punctuation();
     }
     // Hold a pending forced endpoint until every complete chunk buffered at the
     // force request has committed (e.g. while waiting for diarizer probabilities
@@ -1883,10 +1927,18 @@ MultiTalkerStreamRunner::finalize() {
         bound_update_words(update, real_frame_limit());
         return update;
     }
-    if (!tail_flushed_) {
+    if (!tail_padding_added_) {
         finalizing_ = true;
-        if (diar_)
-            diar_->finish();
+        if (diar_) {
+            try {
+                diar_->finish();
+            }
+            catch (...) {
+                // DiarStream::finish() is one-shot. A failed flush cannot be resumed.
+                broken_ = true;
+                throw;
+            }
+        }
 
         if (vad_) {
             const size_t audio_end = audio_base_ + audio_buf_.size();
@@ -1899,9 +1951,7 @@ MultiTalkerStreamRunner::finalize() {
             vad_->flush_timeline();
         }
 
-        auto drained = step();
-        update.new_token_ids = std::move(drained.new_token_ids);
-        update.late_punctuation = std::move(drained.late_punctuation);
+        advance();
 
         const int n_mels = model_->fe_config().n_mels;
         const int sub = enc_cfg_.subsampling_factor;
@@ -1912,14 +1962,14 @@ MultiTalkerStreamRunner::finalize() {
         if (buffered > 0) {
             const size_t flush_pad_frames = static_cast<size_t>(chunk_size_mel + shift_size_mel);
             mel_buf_.resize(mel_buf_.size() + flush_pad_frames * static_cast<size_t>(n_mels), 0.0f);
-            last_step_new_tokens_.clear();
-            while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >=
-                   next_chunk_mel_frames()) {
-                process_one_chunk();
-            }
-            update.new_token_ids.insert(
-                update.new_token_ids.end(), last_step_new_tokens_.begin(),
-                last_step_new_tokens_.end());
+        }
+        tail_padding_added_ = true;
+    }
+    if (!tail_flushed_) {
+        const int n_mels = model_->fe_config().n_mels;
+        while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >=
+               next_chunk_mel_frames()) {
+            process_one_chunk();
         }
         tail_flushed_ = true;
     }
@@ -1935,13 +1985,10 @@ MultiTalkerStreamRunner::finalize() {
         }
     }
     fill_merged_output(update, /*is_final=*/true);
-    for (auto& slot : slots_) {
-        if (slot.allocated && slot.head)
-            update.late_punctuation += slot.head->take_late_punctuation(/*end_of_stream=*/true);
-    }
     update.audio_processed_sec = static_cast<float>(audio_base_ + audio_buf_.size()) /
                                  static_cast<float>(model_->fe_config().sample_rate);
     bound_update_words(update, real_frame_limit());
+    take_pending_output(update, /*end_of_stream=*/true);
     finalized_ = true;
     return update;
 }
@@ -1959,12 +2006,13 @@ MultiTalkerStreamRunner::reset() {
     total_frames_emitted_ = 0;
     finalized_ = false;
     finalizing_ = false;
+    tail_padding_added_ = false;
     tail_flushed_ = false;
     first_chunk_ = true;
     broken_ = false;
     fail_head_finalize_once_slot_ = -1;
     captured_masked_mel_.clear();
-    last_step_new_tokens_.clear();
+    pending_token_ids_.clear();
     detected_languages_.clear();
     if (vad_)
         vad_->reset();

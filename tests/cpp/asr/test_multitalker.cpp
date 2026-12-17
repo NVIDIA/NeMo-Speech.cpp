@@ -1069,9 +1069,15 @@ test_finalize_head_alloc_failure_retry(const std::string& model_path) {
 
     if (!throws<std::bad_alloc>([&] { (void)fault_runner.finalize(); }))
         return fail("expected injected std::bad_alloc on head 1 during first finalize()");
+    if (!throws<std::runtime_error>([&] { fault_runner.feed_audio(audio.data(), audio.size()); }))
+        return fail("end-of-stream retry must reject additional audio");
 
     // Retry finalize(): must flush head 1's trailing word and match baseline.
     const auto retry_fin = fault_runner.finalize();
+    if (base_fin.new_token_ids.empty() || retry_fin.new_token_ids != base_fin.new_token_ids ||
+        retry_fin.audio_processed_sec != base_fin.audio_processed_sec ||
+        !fault_runner.finalize().new_token_ids.empty())
+        return fail("end-of-stream retry must deliver the original drained tokens exactly once");
     size_t retry_spk2_words = 0;
     for (const auto& w : retry_fin.words) {
         if (w.speaker_tag == 2)
@@ -1393,21 +1399,23 @@ test_ensure_slot_failure_rollback(const std::string& model_path) {
             probs_seq[static_cast<size_t>(f) * 4 + 1] = 0.9f;
             probs_seq[static_cast<size_t>(f) * 4 + 2] = 0.9f;
         }
-        runner1.set_external_diar_probs(probs_seq, 4);
-        runner1.feed_audio(one_chunk.data(), one_chunk.size());
-        (void)runner1.step();  // consumes 1 slot (slot 0)
-        if (!runner1.slot_allocated(0) || runner1.slot_allocated(1))
-            return fail("subtest B: expected only slot 0 allocated after chunk 1");
+        const auto audio = tone(6400);
+        std::vector<int> expected;
+        {
+            MultiTalkerStreamRunner control(rnnt, cfg, nullptr);
+            control.set_external_diar_probs(probs_seq, 4);
+            control.feed_audio(audio.data(), audio.size());
+            expected = control.step().new_token_ids;
+        }
 
-        // Occupy 2 more slots on runner2 -> 3 of 4 used (1 free).
-        MultiTalkerStreamRunner runner2(rnnt, cfg, nullptr);
+        // Runner1 commits its first chunk but runs out of slots in the same step.
+        auto runner2 = std::make_unique<MultiTalkerStreamRunner>(rnnt, cfg, nullptr);
         auto probs2 = speaker_activity(2);
-        runner2.set_external_diar_probs(probs2, 4);
-        runner2.feed_audio(one_chunk.data(), one_chunk.size());
-        (void)runner2.step();
-
-        // Now chunk 2 on runner1 needs slots 1 and 2 -> slot 1 acquires 4th slot, slot 2 throws.
-        runner1.feed_audio(one_chunk.data(), one_chunk.size());
+        runner2->set_external_diar_probs(probs2, 4);
+        runner2->feed_audio(one_chunk.data(), one_chunk.size());
+        (void)runner2->step();
+        runner1.set_external_diar_probs(probs_seq, 4);
+        runner1.feed_audio(audio.data(), audio.size());
         if (!throws<std::runtime_error>([&] { (void)runner1.step(); }))
             return fail("subtest B: expected chunk 2 to throw when arena fills on speaker 2");
         if (!runner1.slot_allocated(0))
@@ -1416,13 +1424,49 @@ test_ensure_slot_failure_rollback(const std::string& model_path) {
             return fail("subtest B: mid-chunk slot 1 was not released on failure");
 
         // Runner3 can still claim the 1 free slot.
-        MultiTalkerStreamRunner runner3(rnnt, cfg, nullptr);
-        auto probs1 = speaker_activity(1);
-        runner3.set_external_diar_probs(probs1, 4);
-        runner3.feed_audio(one_chunk.data(), one_chunk.size());
-        (void)runner3.step();
-        if (!runner3.slot_allocated(0))
-            return fail("subtest B: runner3 failed to acquire released 4th slot");
+        {
+            MultiTalkerStreamRunner runner3(rnnt, cfg, nullptr);
+            auto probs1 = speaker_activity(1);
+            runner3.set_external_diar_probs(probs1, 4);
+            runner3.feed_audio(one_chunk.data(), one_chunk.size());
+            (void)runner3.step();
+            if (!runner3.slot_allocated(0))
+                return fail("subtest B: runner3 failed to acquire released 4th slot");
+        }
+        runner2.reset();
+        if (expected.empty() || runner1.step().new_token_ids != expected ||
+            !runner1.step().new_token_ids.empty())
+            return fail("step retry must deliver tokens committed before a later chunk failed");
+    }
+
+    // A short input reaches an encoder chunk only after EOS padding is appended.
+    {
+        const auto audio = tone(1000);
+        const auto probs = speaker_activity(3);
+        StreamingUpdate expected;
+        int expected_chunks = 0;
+        {
+            MultiTalkerStreamRunner control(rnnt, cfg, nullptr);
+            control.set_external_diar_probs(probs, 4);
+            control.feed_audio(audio.data(), audio.size());
+            expected = control.finalize();
+            expected_chunks = control.chunks_processed();
+        }
+        auto blocker = std::make_unique<MultiTalkerStreamRunner>(rnnt, cfg, nullptr);
+        blocker->set_external_diar_probs(speaker_activity(2), 4);
+        blocker->feed_audio(one_chunk.data(), one_chunk.size());
+        (void)blocker->step();
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+        runner.set_external_diar_probs(probs, 4);
+        runner.feed_audio(audio.data(), audio.size());
+        if (!throws<std::runtime_error>([&] { (void)runner.finalize(); }) ||
+            runner.chunks_processed() != 0)
+            return fail("expected arena exhaustion before the first padded chunk committed");
+        blocker.reset();
+        const auto retry = runner.finalize();
+        if (expected_chunks == 0 || runner.chunks_processed() != expected_chunks ||
+            retry.new_token_ids != expected.new_token_ids)
+            return fail("retry must reuse existing EOS padding");
     }
 
     std::fprintf(stdout, "[PASS] test_ensure_slot_failure_rollback\n");

@@ -77,6 +77,7 @@ struct StreamingUpdate {
     // Punctuation for the previous final (Decoder::take_late_punctuation);
     // not part of this update's text.
     std::string late_punctuation;
+    std::vector<SpeakerPunctuation> speaker_punctuation;
 };
 
 // Runner methods are single-threaded. Independent runners may execute
@@ -453,7 +454,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
         CacheAwareEncoder::State cache_state;
         int cache_filled_frames = 0;
         std::vector<float> attn_mask;
-        std::unique_ptr<Decoder> head;
+        std::unique_ptr<RnntGreedyDecoder> head;
         std::vector<int> all_tokens;
         std::string transcript;
     };
@@ -469,6 +470,8 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     int64_t mask_ready_mel_frames() const;
     void mask_pending_mel(int64_t up_to_frame);
     void process_one_chunk();
+    StreamingUpdate advance();
+    void take_pending_output(StreamingUpdate& update, bool end_of_stream);
     bool poll_endpoint(StreamingUpdate& update);
     void fill_merged_output(StreamingUpdate& update, bool is_final);
     void compact_mel_buffer();
@@ -522,10 +525,12 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     int64_t total_frames_emitted_ = 0;
     bool finalized_ = false;
     bool finalizing_ = false;
+    bool tail_padding_added_ = false;
     bool tail_flushed_ = false;
     bool first_chunk_ = true;
     bool broken_ = false;
-    std::vector<int> last_step_new_tokens_;
+    // Committed chunks may precede a failed step; deliver their deltas on retry.
+    std::vector<int> pending_token_ids_;
 };
 
 }  // namespace nemo_speech::asr

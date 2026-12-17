@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <utility>
+
+#include "transcript_word_span.h"
 
 namespace nemo_speech::cli {
 namespace {
@@ -170,8 +173,9 @@ LiveTranscriptPresenter::finish() {
 }
 
 bool
-LiveTranscriptPresenter::attach_late_punctuation(const std::string& punctuation) {
-    if (!pending_turn_valid_ || punctuation.empty())
+LiveTranscriptPresenter::attach_late_punctuation(const std::string& punctuation, int speaker) {
+    if (!pending_turn_valid_ || punctuation.empty() ||
+        (speaker > 0 && pending_turn_.speaker != speaker))
         return false;
     pending_turn_.text += punctuation;
     return true;
@@ -186,6 +190,31 @@ LiveDiarizationBuffer::attach_late_punctuation(const std::string& punctuation) {
     if (!alternative.words.empty())
         alternative.words.back().word += punctuation;
     return true;
+}
+
+bool
+LiveDiarizationBuffer::attach_late_punctuation(const asr::SpeakerPunctuation& punctuation) {
+    if (punctuation.text.empty())
+        return false;
+    for (auto final = pending_.rbegin(); final != pending_.rend(); ++final) {
+        auto& alternative = final->alternatives.front();
+        auto& words = alternative.words;
+        const auto last = std::find_if(words.rbegin(), words.rend(), [&](const asr::Word& word) {
+            return word.speaker_tag == punctuation.speaker_tag;
+        });
+        if (last == words.rend())
+            continue;
+        auto spell = [](const asr::Word& word) -> const std::string& {
+            return word.display.empty() ? word.word : word.display;
+        };
+        text::insert_transcript_suffix(
+            alternative.transcript, words.begin(), std::prev(last.base()), spell, punctuation.text);
+        last->word += punctuation.text;
+        if (!last->display.empty())
+            last->display += punctuation.text;
+        return true;
+    }
+    return false;
 }
 
 void

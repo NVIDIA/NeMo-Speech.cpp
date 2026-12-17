@@ -668,6 +668,14 @@ def convert(
         with open(files["config"], "r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
 
+        spk_kernel_type_raw = cfg.get("spk_kernel_type")
+        spk_kernel_type = str(spk_kernel_type_raw or "").strip()
+        if spk_kernel_type_raw and spk_kernel_type != "ff":
+            raise ValueError(
+                f"Unsupported multitalker spk_kernel_type={spk_kernel_type!r}; "
+                f"only 'ff' is supported"
+            )
+
         sd = load_state_dict(files["weights"])
         print(f"[convert] state_dict has {len(sd)} tensors")
 
@@ -749,25 +757,19 @@ def convert(
                     raise ValueError("TDT model has no decoding.durations metadata")
 
         # ---- Multitalker speaker kernel config ----
-        spk_kernel_type_raw = cfg.get("spk_kernel_type")
         spk_kernel_layers_raw = cfg.get("spk_kernel_layers") or []
         has_spk_tensors = any(k.startswith(("spk_kernels.", "bg_spk_kernels.")) for k in sd.keys())
         multitalker_enabled = (
-            bool(spk_kernel_layers_raw) or bool(spk_kernel_type_raw) or has_spk_tensors
+            bool(spk_kernel_layers_raw) or bool(spk_kernel_type) or has_spk_tensors
         )
-        spk_kernel_type = ""
         spk_kernel_layers: list[int] = []
         add_bg_spk_kernel = False
         num_speakers = 4
         if multitalker_enabled:
             if head_type != "rnnt" or not cache_supported:
                 raise ValueError("Multitalker conversion requires a cache-aware RNNT encoder")
-            spk_kernel_type = str(spk_kernel_type_raw or "").strip()
-            if spk_kernel_type != "ff":
-                raise ValueError(
-                    f"Unsupported multitalker spk_kernel_type={spk_kernel_type!r}; "
-                    f"only 'ff' is supported"
-                )
+            if not spk_kernel_type:
+                raise ValueError("Multitalker conversion requires spk_kernel_type='ff'")
             spk_kernel_layers = sorted(set(int(x) for x in spk_kernel_layers_raw))
             if not spk_kernel_layers:
                 raise ValueError("Multitalker model has empty spk_kernel_layers")
@@ -778,9 +780,16 @@ def convert(
                         f"[0, {n_layers}]"
                     )
             add_bg_spk_kernel = bool(cfg.get("add_bg_spk_kernel", False))
-            num_speakers = int(cfg.get("num_speakers", 4) or 4)
+            num_speakers = int(cfg.get("num_speakers", 4))
             if num_speakers <= 0:
                 raise ValueError(f"Invalid multitalker num_speakers={num_speakers}")
+            prefixes = ("spk_kernels", "bg_spk_kernels") if add_bg_spk_kernel else ("spk_kernels",)
+            for prefix in prefixes:
+                for layer_idx in spk_kernel_layers:
+                    for suffix in ("0.weight", "0.bias", "3.weight", "3.bias"):
+                        name = f"{prefix}.{layer_idx}.{suffix}"
+                        if name not in sd:
+                            raise ValueError(f"Missing multitalker tensor {name}")
 
         print(
             f"[convert] d_model={d_model} n_layers={n_layers} n_heads={n_heads} "

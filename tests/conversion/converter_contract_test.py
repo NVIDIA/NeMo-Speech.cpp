@@ -211,9 +211,17 @@ class ConverterContractTest(unittest.TestCase):
                 self.assertEqual(tensors[f"{name}.weight"].tensor_type, GGMLQuantizationType.Q8_0)
                 self.assertEqual(tensors[f"{name}.bias"].tensor_type, GGMLQuantizationType.F32)
 
+            (root / "model_config.yaml").write_text(
+                yaml.safe_dump(dict(config, spk_kernel_type="conv")), encoding="utf-8"
+            )
+            with mock.patch("conversion.asr.load_state_dict") as load_weights:
+                with self.assertRaisesRegex(ValueError, "Unsupported multitalker spk_kernel_type"):
+                    convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+                load_weights.assert_not_called()
+
             non_streaming = dict(config["encoder"], att_context_style="regular")
             failures = (
-                (dict(config, spk_kernel_type="conv"), "Unsupported multitalker spk_kernel_type"),
+                (dict(config, num_speakers=0), "Invalid multitalker num_speakers=0"),
                 (dict(config, encoder=non_streaming), "requires a cache-aware RNNT"),
             )
             for invalid, message in failures:
@@ -225,6 +233,19 @@ class ConverterContractTest(unittest.TestCase):
                         io.StringIO()
                     ):
                         convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+
+            (root / "model_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+            for missing in ("spk_kernels.0.0.bias", "bg_spk_kernels.1.3.weight"):
+                with self.subTest(missing=missing):
+                    incomplete = dict(state_dict)
+                    del incomplete[missing]
+                    torch.save(incomplete, root / "model_weights.ckpt")
+                    with mock.patch("conversion.asr.GGUFWriter") as writer:
+                        with self.assertRaisesRegex(
+                            ValueError, f"Missing multitalker tensor {missing}"
+                        ):
+                            convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+                        writer.assert_not_called()
 
     def test_asr_unmapped_tensor_raises(self) -> None:
         for name in (

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -595,7 +596,9 @@ RecognitionStream::build_result_(const StreamingUpdate& u, bool is_final) const 
             if (std::find(tag_words.begin(), tag_words.end(), w.word) == tag_words.end())
                 words.push_back(w);
         alt.transcript = recognizer_->postproc().apply(
-            transcript, opts_, want_off ? &words : nullptr, postproc_language);
+            transcript, opts_,
+            (want_off || (tag_speakers && runner_->emits_speaker_tags())) ? &words : nullptr,
+            postproc_language);
         alt.confidence = confidence;
         alt.language_codes.assign(langs.begin(), langs.end());
         if (want_off) {
@@ -682,6 +685,9 @@ RecognitionStream::next() {
         pending_cohort_target_ > 0 ? pending_cohort_target_ : current_batch_cohort_target());
     auto u = runner_->step();
     late_punctuation_ += u.late_punctuation;
+    speaker_punctuation_.insert(
+        speaker_punctuation_.end(), std::make_move_iterator(u.speaker_punctuation.begin()),
+        std::make_move_iterator(u.speaker_punctuation.end()));
     if (u.is_final) {
         flush_diar_deficit_(u);
         last_processed_sec_ = std::max(last_processed_sec_, u.audio_processed_sec);
@@ -695,6 +701,7 @@ RecognitionStream::next() {
                 static_cast<int64_t>(last_start_sec / diar_->seconds_per_frame()));
         }
         result.late_punctuation = std::exchange(late_punctuation_, {});
+        result.speaker_punctuation = std::exchange(speaker_punctuation_, {});
         return result;
     }
     // Deliver an interim only when this step advanced the audio cursor (decoded
@@ -708,6 +715,7 @@ RecognitionStream::next() {
         pending_cohort_target_ = 0;
         auto result = build_result_(u, /*is_final=*/false);
         result.late_punctuation = std::exchange(late_punctuation_, {});
+        result.speaker_punctuation = std::exchange(speaker_punctuation_, {});
         return result;
     }
     pending_cohort_target_ = 0;
@@ -752,6 +760,10 @@ RecognitionStream::finish() {
         result.audio_processed =
             static_cast<float>(static_cast<double>(input_samples_) / input_sample_rate_);
     result.late_punctuation = std::exchange(late_punctuation_, {}) + u.late_punctuation;
+    result.speaker_punctuation = std::exchange(speaker_punctuation_, {});
+    result.speaker_punctuation.insert(
+        result.speaker_punctuation.end(), std::make_move_iterator(u.speaker_punctuation.begin()),
+        std::make_move_iterator(u.speaker_punctuation.end()));
     return result;
 }
 

@@ -360,8 +360,11 @@ test_rnnt_emission_and_blank() {
     // Each vector is one speculative joint pass over the remaining frames.
     eng.rounds = {{0, blank, blank}, {blank, blank, 1}, {2}, {blank}};
     std::vector<float> enc(3 * 4, 0.0f);
-    auto ids = dec.step(enc.data(), 4, 3, /*frame_offset=*/10);
+    std::vector<int64_t> frames = {-1};
+    auto ids = dec.step(enc.data(), 4, 3, /*frame_offset=*/10, frames);
     check(ids == std::vector<int>({0, 1, 2}), "rnnt: scripted emission sequence");
+    check(
+        frames == std::vector<int64_t>({10, 12, 12}), "rnnt: emission frames align with token IDs");
     check(dec.last_emit_frame() == 12, "rnnt: last_emit_frame = last emitting frame");
     check(eng.predictor_calls == 4, "rnnt: predictor runs only initially and after emits");
     check(eng.joint_calls == 4, "rnnt: joint consumes blank runs in vectorized rounds");

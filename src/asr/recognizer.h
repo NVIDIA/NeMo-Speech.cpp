@@ -222,6 +222,7 @@ class RecognitionStream {
     bool interim_words_ = false;
     // Late punctuation from steps that returned no Result; sent with the next.
     std::string late_punctuation_;
+    std::vector<SpeakerPunctuation> speaker_punctuation_;
 };
 
 // A speech-LLM decoder GGUF names its encoder file (speech encoder and CTC timestamp head) in
