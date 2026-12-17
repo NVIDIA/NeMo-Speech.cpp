@@ -151,7 +151,8 @@ main(int argc, char** argv) {
         return 1;
     }
 
-    nemo_speech_asr_recognition_options opt = nemo_speech_asr_recognition_options_default();
+    nemo_speech_asr_recognition_options opt;
+    nemo_speech_asr_recognition_options_init(&opt, sizeof(opt));
     opt.enable_word_time_offsets = salm_encoder == NULL; /* SALM timestamps need a CTC adapter */
     if (translate_to) {
         /* The Canary smoke fixture is English. Missing source language must fail. */

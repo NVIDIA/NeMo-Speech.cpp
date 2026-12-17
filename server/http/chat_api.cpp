@@ -13,9 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
-#include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <exception>
 #include <iostream>
 #include <map>
@@ -41,6 +39,8 @@
 #include "audio_ingest.h"
 #include "base64.h"
 #include "errors.h"
+#include "json_writer.h"
+#include "speechlm_json.h"
 #include "subtitles.h"
 #endif
 
@@ -649,233 +649,9 @@ string_struct(
 }
 
 // ------------------------------------------------------------------------------------------------
-// JSON output: fixed field order, string escaping and float formatting.
+// JSON output.
 
-// Moves `digits` x 10^exponent (first digit before the point) one unit in the last digit up or
-// down, keeping the digit count.
-void
-step_last_digit(std::string& digits, int& exponent, bool up) {
-    size_t i = digits.size();
-    while (i-- > 0) {
-        if (up ? digits[i] != '9' : digits[i] != '0') {
-            digits[i] = static_cast<char>(digits[i] + (up ? 1 : -1));
-            break;
-        }
-        digits[i] = up ? '0' : '9';
-    }
-    if (up && digits[0] == '0') {  // 9.99 -> 1.00 x 10
-        digits[0] = '1';
-        ++exponent;
-    } else if (!up && digits[0] == '0') {  // 1.00 -> 9.99 / 10
-        digits.assign(digits.size(), '9');
-        --exponent;
-    }
-}
-
-// The fewest significant digits that read back as `magnitude` (finite, positive), the closest of
-// them if several do, and the decimal exponent of the first: the digits std::to_chars chooses.
-// Floating-point std::to_chars needs libstdc++ from GCC 11; the Linux release image builds with
-// GCC 9. snprintf and strtod round correctly on every supported C library.
-void
-shortest_digits(double magnitude, std::string& digits, int& exponent) {
-    char text[40];
-    for (int precision = 0; precision < 17; ++precision) {
-        std::snprintf(text, sizeof(text), "%.*e", precision, magnitude);
-        const char* e = std::strchr(text, 'e');
-        digits.assign(1, text[0]);
-        if (precision > 0)
-            digits.append(text + 2, static_cast<size_t>(e - text - 2));
-        exponent = std::atoi(e + 1);
-        const double nearest = std::strtod(text, nullptr);
-        if (nearest == magnitude)
-            break;
-        // The values that read back as `magnitude` extend further to one side at powers of two,
-        // so the next digit string on the far side can read back when the nearest does not.
-        std::string candidate = digits;
-        int candidate_exponent = exponent;
-        step_last_digit(candidate, candidate_exponent, nearest < magnitude);
-        std::string candidate_text(1, candidate[0]);
-        if (precision > 0)
-            candidate_text += text[1] + candidate.substr(1);  // text[1]: the locale's radix
-        candidate_text += "e" + std::to_string(candidate_exponent);
-        if (std::strtod(candidate_text.c_str(), nullptr) == magnitude) {
-            digits = candidate;
-            exponent = candidate_exponent;
-            break;
-        }
-    }
-    while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
-}
-
-// Shortest round-trip digits, decimal notation with a fractional part in [1e-5, 1e16), exponent
-// outside
-// ("1e16", "1.5e-7").
-std::string
-format_double(double value) {
-    if (!std::isfinite(value))
-        return "null";
-    if (value == 0.0)
-        return std::signbit(value) ? "-0.0" : "0.0";
-    const double magnitude = std::fabs(value);
-    std::string digits;
-    int exponent = 0;
-    shortest_digits(magnitude, digits, exponent);
-    std::string text = value < 0 ? "-" : "";
-    if (magnitude >= 1e16 || magnitude < 1e-5) {
-        text += digits[0];
-        if (digits.size() > 1)
-            text += "." + digits.substr(1);
-        return text + "e" + std::to_string(exponent);
-    }
-    if (exponent < 0)
-        return text + "0." + std::string(static_cast<size_t>(-exponent - 1), '0') + digits;
-    const size_t integer_digits = static_cast<size_t>(exponent) + 1;
-    if (digits.size() <= integer_digits)
-        return text + digits + std::string(integer_digits - digits.size(), '0') + ".0";
-    return text + digits.substr(0, integer_digits) + "." + digits.substr(integer_digits);
-}
-
-class JsonWriter {
-   public:
-    JsonWriter& begin_object() { return open('{'); }
-    JsonWriter& end_object() { return close('}'); }
-    JsonWriter& begin_array() { return open('['); }
-    JsonWriter& end_array() { return close(']'); }
-
-    JsonWriter& key(std::string_view name) {
-        separate();
-        escape(name);
-        out_ += ':';
-        after_key_ = true;
-        return *this;
-    }
-    JsonWriter& string(std::string_view value) {
-        separate();
-        escape(value);
-        return *this;
-    }
-    JsonWriter& number(double value) {
-        separate();
-        out_ += format_double(value);
-        return *this;
-    }
-    JsonWriter& integer(int64_t value) {
-        separate();
-        out_ += std::to_string(value);
-        return *this;
-    }
-    JsonWriter& boolean(bool value) {
-        separate();
-        out_ += value ? "true" : "false";
-        return *this;
-    }
-    JsonWriter& null() {
-        separate();
-        out_ += "null";
-        return *this;
-    }
-    std::string take() { return std::move(out_); }
-
-   private:
-    JsonWriter& open(char c) {
-        separate();
-        out_ += c;
-        first_.push_back(true);
-        return *this;
-    }
-    JsonWriter& close(char c) {
-        out_ += c;
-        first_.pop_back();
-        return *this;
-    }
-    void separate() {
-        if (after_key_) {
-            after_key_ = false;
-            return;
-        }
-        if (!first_.empty()) {
-            if (!first_.back())
-                out_ += ',';
-            first_.back() = false;
-        }
-    }
-    // Invalid UTF-8 becomes U+FFFD so the body stays valid JSON.
-    void escape(std::string_view value) {
-        static const char* hex = "0123456789abcdef";
-        out_ += '"';
-        for (size_t i = 0; i < value.size();) {
-            const auto c = static_cast<unsigned char>(value[i]);
-            if (c < 0x80) {
-                switch (c) {
-                    case '"':
-                        out_ += "\\\"";
-                        break;
-                    case '\\':
-                        out_ += "\\\\";
-                        break;
-                    case '\b':
-                        out_ += "\\b";
-                        break;
-                    case '\f':
-                        out_ += "\\f";
-                        break;
-                    case '\n':
-                        out_ += "\\n";
-                        break;
-                    case '\r':
-                        out_ += "\\r";
-                        break;
-                    case '\t':
-                        out_ += "\\t";
-                        break;
-                    default:
-                        if (c < 0x20) {
-                            out_ += "\\u00";
-                            out_ += hex[c >> 4];
-                            out_ += hex[c & 15];
-                        } else {
-                            out_ += static_cast<char>(c);
-                        }
-                }
-                ++i;
-                continue;
-            }
-            const size_t length = utf8_length(value, i);
-            if (length == 0) {
-                out_ += "\xEF\xBF\xBD";
-                ++i;
-            } else {
-                out_.append(value.substr(i, length));
-                i += length;
-            }
-        }
-        out_ += '"';
-    }
-    static size_t utf8_length(std::string_view s, size_t i) {
-        const auto b = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
-        const unsigned char lead = b(i);
-        size_t length = lead >= 0xC2 && lead <= 0xDF   ? 2
-                        : lead >= 0xE0 && lead <= 0xEF ? 3
-                        : lead >= 0xF0 && lead <= 0xF4 ? 4
-                                                       : 0;
-        if (length == 0 || i + length > s.size())
-            return 0;
-        uint32_t cp = lead & (length == 2 ? 0x1F : length == 3 ? 0x0F : 0x07);
-        for (size_t k = 1; k < length; ++k) {
-            if ((b(i + k) & 0xC0) != 0x80)
-                return 0;
-            cp = (cp << 6) | (b(i + k) & 0x3F);
-        }
-        if ((length == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
-            (length == 4 && (cp < 0x10000 || cp > 0x10FFFF)))
-            return 0;
-        return length;
-    }
-
-    std::string out_;
-    std::vector<bool> first_;
-    bool after_key_ = false;
-};
+using JsonWriter = json::Writer;
 
 std::string
 error_body(const ApiError& error) {
@@ -1382,44 +1158,22 @@ wait_for_client(
 // ------------------------------------------------------------------------------------------------
 // Rendering.
 
-constexpr const char* kCanonicalWordVersion = "nemo-ctc-sot-v1";
-
-void
-write_word(JsonWriter& json, const asr::SpeechLmWord& word) {
-    json.begin_object();
-    json.key("word").string(word.word);
-    json.key("word_index").integer(word.word_index);
-    json.key("start").number(word.start);
-    json.key("end").number(word.end);
-    if (word.speaker >= 0)
-        json.key("speaker").string("spk:" + std::to_string(word.speaker));
-    if (word.speaker_slot >= 0)
-        json.key("speaker_slot").integer(word.speaker_slot);
-    if (word.speaker_confidence >= 0.0f)
-        json.key("speaker_confidence").number(word.speaker_confidence);
-    json.end_object();
-}
-
 // The `transcription` object of a completion: the verbose_json fields of /v1/audio/transcriptions
-// (task, language, duration, text, words, segments) plus the alignment and speaker details.
+// (task, language, duration, text, words, segments) plus the alignment and speaker details. Words
+// carry no display forms; the timestamp fields come only with word_timestamps, and the words and
+// speaker fields only with an alignment.
 void
 write_payload(
     JsonWriter& json, const ValidatedRequest& request, const asr::SpeechLmDetails& details,
     const std::vector<subtitle::WordCue>& cues, const std::string* subtitles = nullptr) {
     const bool aligned = details.alignment_status == "aligned";
     json.begin_object();
-    json.key("schema_version").string("1");
-    json.key("task").string("transcribe");
-    json.key("transcript_origin")
-        .string(details.transcript_origin.empty() ? "llm" : details.transcript_origin);
-    json.key("language").string(details.language);
-    json.key("duration").number(details.duration_seconds);
-    json.key("text").string(details.text);
+    asr::write_speechlm_summary(json, details, "transcribe");
     json.key("segments").begin_array().end_array();
     if (request.word_timestamps) {
         json.key("words").begin_array();
         if (aligned)
-            for (const auto& word : details.words) write_word(json, word);
+            for (const auto& word : details.words) asr::write_speechlm_word(json, word, false);
         json.end_array();
         json.key("subtitle_cues").begin_array();
         for (const auto& cue : cues) {
@@ -1436,35 +1190,10 @@ write_payload(
         json.key("status").string(aligned ? "aligned" : "unavailable");
         if (!details.transcript_origin.empty() && details.transcript_origin != "llm")
             json.key("transcript_origin").string(details.transcript_origin);
-        json.key("model");
-        details.alignment_model.empty() ? json.null() : json.string(details.alignment_model);
-        json.key("canonical_word_version").string(kCanonicalWordVersion);
-        if (details.frame_stride_seconds > 0.0)
-            json.key("frame_stride_seconds").number(details.frame_stride_seconds);
-        json.key("failure_reason");
-        details.failure_reason.empty() ? json.null() : json.string(details.failure_reason);
+        asr::write_speechlm_alignment_fields(json, details);
         json.end_object();
-        if (aligned) {  // the diarization products come with an alignment
-            json.key("diarization_timestamps").begin_array();
-            for (const auto& segment : details.diarization) {
-                json.begin_object();
-                json.key("speaker").integer(segment.speaker);
-                json.key("start").number(segment.start);
-                json.key("end").number(segment.end);
-                json.end_object();
-            }
-            json.end_array();
-            if (details.diarization_frame_seconds > 0.0)
-                json.key("diarization_frame_seconds").number(details.diarization_frame_seconds);
-            json.key("speaker_word_timestamps").begin_object();
-            for (const auto& [label, words] :
-                 details.speaker_words) {  // std::map: labels in byte order
-                json.key(label).begin_array();
-                for (const auto& word : words) write_word(json, word);
-                json.end_array();
-            }
-            json.end_object();
-        }
+        if (aligned)  // the diarization products come with an alignment
+            asr::write_speechlm_speakers(json, details, false);
         if (subtitles && request.subtitle_format) {
             json.key("subtitles").begin_object();
             json.key("format").string(*request.subtitle_format);

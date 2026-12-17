@@ -38,6 +38,10 @@ add_executable(test_endpointer test_endpointer.cpp)
 target_link_libraries(test_endpointer PRIVATE nemo_speech_asr)
 add_test(NAME endpointer_policy COMMAND test_endpointer)
 
+add_executable(test_speechlm_json test_speechlm_json.cpp)
+target_link_libraries(test_speechlm_json PRIVATE nemo_speech_asr)
+add_test(NAME speechlm_json COMMAND test_speechlm_json)
+
 add_executable(test_postproc test_postproc.cpp)
 target_link_libraries(test_postproc PRIVATE nemo_speech_asr Threads::Threads)
 add_test(NAME asr_postprocessing COMMAND test_postproc)
@@ -116,8 +120,32 @@ if(NEMO_SPEECH_TEST_AED_MODEL)
     set_tests_properties(asr_c_smoke_aed PROPERTIES TIMEOUT 600)
 endif()
 
+# Audio, rendering, advanced config, cancellation, introspection, bulk words, interim control
+# and live diarization through the C ABI; with model arguments it also recognizes.
+add_executable(asr_c_extended ${CMAKE_SOURCE_DIR}/tests/c/asr_c_extended.c)
+target_link_libraries(asr_c_extended PRIVATE nemo_speech_asr_c)
+target_compile_definitions(asr_c_extended PRIVATE NEMO_SPEECH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+if(UNIX)
+    target_link_libraries(asr_c_extended PRIVATE m)
+endif()
+if(GGML_CUDA)
+    target_link_libraries(asr_c_extended PRIVATE CUDA::cuda_driver)
+endif()
+add_test(NAME asr_c_extended COMMAND asr_c_extended)
+
 add_executable(asr_c_dlopen ${CMAKE_SOURCE_DIR}/tests/c/asr_c_dlopen.c)
 target_link_libraries(asr_c_dlopen PRIVATE ${CMAKE_DL_LIBS})
+add_dependencies(asr_c_dlopen nemo_speech_asr_c)
+add_test(NAME asr_c_dlopen COMMAND asr_c_dlopen $<TARGET_FILE:nemo_speech_asr_c>)
+
+# Binaries built against earlier headers: the by-value nemo_speech_asr_recognition_options_default()
+# they call returns their (shorter) layout and writes nothing past it.
+add_executable(test_asr_c_abi_compat test_asr_c_abi_compat.cpp)
+target_link_libraries(test_asr_c_abi_compat PRIVATE nemo_speech_asr_c)
+if(GGML_CUDA)
+    target_link_libraries(test_asr_c_abi_compat PRIVATE CUDA::cuda_driver)
+endif()
+add_test(NAME asr_c_abi_compat COMMAND test_asr_c_abi_compat)
 
 # Skinny-Q8 dispatch (the skinny-Q8 ggml patch) must give the same bits before and after a weight is
 # repacked. The kernel exists only in the patched CUDA ggml. Skips itself (exit 77) without a GPU.

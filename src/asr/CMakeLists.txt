@@ -85,6 +85,8 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(nemo_speech_asr_c SHARED c_api.cpp)
 target_link_libraries(nemo_speech_asr_c PRIVATE nemo_speech_asr)
+# nemo_speech/runtime.h (device enumeration, build info), exported by every C ABI lib.
+target_link_libraries(nemo_speech_asr_c PRIVATE nemo_speech_runtime_c_api)
 # SALM selection (nemo_speech_asr_salm_config). nemo_speech_speechlm is defined later
 # (src/speechlm, which needs this ASR library); CMake resolves the target at generation.
 if(NEMO_SPEECH_BUILD_SPEECHLM)

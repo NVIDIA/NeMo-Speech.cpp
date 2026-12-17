@@ -48,12 +48,15 @@ class AudioLimitError : public AudioError {
     explicit AudioLimitError(const std::string& message) : AudioError(400, message) {}
 };
 
+// Rate of the decoded samples: the rate of the ASR and diarization models.
+inline constexpr uint32_t kTargetRate = 16000;
+
 // Longest upload the servers accept.
 inline constexpr double kMaxUploadSeconds = 3600.0;
 
 struct IngestOptions {
     // Cap on 16 kHz samples; SIZE_MAX disables.
-    size_t max_samples = static_cast<size_t>(kMaxUploadSeconds) * 16000;
+    size_t max_samples = static_cast<size_t>(kMaxUploadSeconds) * kTargetRate;
     // Duration limit in seconds; 0 disables.
     double max_duration_seconds = kMaxUploadSeconds;
     // Fewest 16 kHz samples (two 10 ms mel frames).

@@ -96,7 +96,8 @@ main(int argc, char** argv) {
         return 2;
     }
 
-    nemo_speech_asr_recognition_options opts = nemo_speech_asr_recognition_options_default();
+    nemo_speech_asr_recognition_options opts;
+    nemo_speech_asr_recognition_options_init(&opts, sizeof(opts));
     opts.enable_word_time_offsets = word_times;
     opts.enable_automatic_punctuation = true;
     opts.language_code = language.empty() ? nullptr : language.c_str();

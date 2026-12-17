@@ -17,7 +17,6 @@
 namespace nemo_speech::audio {
 namespace {
 
-constexpr uint32_t kTargetRate = 16000;
 constexpr uint16_t kPcm = 1;
 constexpr uint16_t kAlaw = 6;
 constexpr uint16_t kMulaw = 7;

@@ -108,7 +108,9 @@ main(int argc, char** argv) {
         return 2;
     }
 
-    nemo_speech_asr_backend_config asr_backend{sizeof(asr_backend), gpu};
+    nemo_speech_asr_backend_config asr_backend{};
+    asr_backend.size = sizeof(asr_backend);
+    asr_backend.gpu = gpu;
     nemo_speech_asr_model_config asr_model{sizeof(asr_model), args[0], nullptr};
     nemo_speech_asr_recognizer_config asr_config{};
     asr_config.size = sizeof(asr_config);
@@ -119,7 +121,8 @@ main(int argc, char** argv) {
         std::fprintf(stderr, "ASR initialization failed: %s\n", nemo_speech_asr_last_error());
         return 1;
     }
-    nemo_speech_asr_recognition_options asr_options = nemo_speech_asr_recognition_options_default();
+    nemo_speech_asr_recognition_options asr_options;
+    nemo_speech_asr_recognition_options_init(&asr_options, sizeof(asr_options));
     asr_options.language_code = args[6];
     asr_options.enable_automatic_punctuation = true;
     nemo_speech_asr_result* asr_result = nullptr;

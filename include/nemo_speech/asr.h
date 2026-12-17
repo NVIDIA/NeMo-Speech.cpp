@@ -11,8 +11,12 @@
 // Compatibility (v1):
 //   - Exported symbols: only nemo_speech_asr_*.
 //   - Config structs are append-only and start with `size`; a function tolerates
-//     a smaller `size` by defaulting the missing tail fields. Subsystem configs
-//     are referenced by optional pointer (NULL = defaults).
+//     a smaller `size` by defaulting the missing tail fields. A new field starts at
+//     or past the previous release's sizeof (a reserved member fills its tail
+//     padding), so `size` tells the layouts apart. Subsystem configs
+//     are referenced by optional pointer (NULL = defaults). A struct that grows is
+//     filled through a size-aware function (nemo_speech_asr_recognition_options_init),
+//     not returned by value, which would write past a caller's older, smaller struct.
 //   - Status enum values and result accessors are append-only.
 //   - Breaking changes require a new SONAME / v2 symbols.
 #ifndef NEMO_SPEECH_ASR_H
@@ -62,7 +66,9 @@ typedef enum nemo_speech_asr_decoder_kind {
 
 typedef struct nemo_speech_asr_backend_config {
     size_t size;
-    int32_t gpu;  // -1 = CPU
+    int32_t gpu;       // -1 = CPU
+    int32_t reserved;  // unused; keeps the fields below past the first release's sizeof
+    int32_t threads;   // CPU backend threads; <= 0 = default (min(8, hardware threads))
 } nemo_speech_asr_backend_config;
 
 typedef struct nemo_speech_asr_model_config {
@@ -131,6 +137,9 @@ typedef struct nemo_speech_asr_diar_config {
     int32_t fifo_frames;
     int32_t spkcache_frames;
     int32_t update_period_frames;
+    // Geometry preset, as nemo_speech_diar_model_config.preset; NULL/"" = the model's
+    // low-latency default. The frame fields above override it.
+    const char* preset;
 } nemo_speech_asr_diar_config;
 
 // Transparent dynamic batching across concurrent recognition calls. A single
@@ -183,9 +192,32 @@ typedef struct nemo_speech_asr_recognizer_config {
     const nemo_speech_asr_diar_config* diar;
     const nemo_speech_asr_batching_config* batching;
     const nemo_speech_asr_salm_config* salm;  // NULL = not SALM
+    // Advanced configuration, applied in this order: library defaults, config_file, the
+    // subsystem structs above (a non-NULL struct overrides the file for the fields it
+    // carries), overrides. Keys are those of docs/asr/configuration.md.
+    const char* config_file;       // YAML in the CLI/server format; only its asr: section is read
+    const char* const* overrides;  // "key=value" strings; the "asr." key prefix is optional
+    size_t override_count;
 } nemo_speech_asr_recognizer_config;
 
 // ---- Per-request options ----
+
+// Cancels requests that reference it. Thread-safe. nemo_speech_asr_recognize_f32 and
+// nemo_speech_asr_streaming_recognize read the token from their options once, when they start, and
+// keep their own reference to its state: the token must stay valid until that call returns, and
+// may be destroyed after that while a stream created with it is still in use (cancelling it first
+// still reaches the stream). Speech-LLM requests stop while queued or decoding; streams report
+// NEMO_SPEECH_ASR_ERROR_CANCELLED from their next call.
+typedef struct nemo_speech_asr_cancel_token nemo_speech_asr_cancel_token;
+
+typedef enum nemo_speech_asr_task {
+    NEMO_SPEECH_ASR_TASK_TRANSCRIBE = 0,
+    NEMO_SPEECH_ASR_TASK_TRANSLATE = 1,  // speech translation (speech-LLM recognizers)
+} nemo_speech_asr_task;
+
+// Speech-LLM response text as it is generated: the pieces add up to the transcript. Called
+// from a decoder thread; it must return quickly.
+typedef void (*nemo_speech_asr_text_callback)(const char* text, size_t length, void* user_data);
 
 typedef struct nemo_speech_asr_speech_context {
     size_t size;
@@ -198,6 +230,8 @@ typedef struct nemo_speech_asr_recognition_options {
     size_t size;
     const char* request_id;     // echoed by transports; not used for state
     const char* language_code;  // prompt selection; Canary requires an explicit language
+    // Streaming: also return interim results. A struct from a header without interim_words
+    // (below) always gets interims, as those releases did.
     bool interim_results;
     bool enable_word_time_offsets;      // SALM: requires the CTC timestamp head (encoder file)
     bool enable_automatic_punctuation;  // SALM keeps the model's own punctuation either way
@@ -219,15 +253,39 @@ typedef struct nemo_speech_asr_recognition_options {
     // loaded Sortformer model (four speakers for V2, eight for supported V3).
     bool enable_speaker_diarization;
     int32_t max_speaker_count;
-    // Speech translation target ("de", "fr", ...) for models that translate natively (Canary);
-    // NULL/"" or the source language = transcription. Other models reject a different target.
+    // Speech translation target ("de", "fr", ...). Models that translate natively (Canary):
+    // NULL/"" or the source language = transcription. Speech-LLM (SALM): the target of task
+    // TRANSLATE; NULL/"" = English. Other models reject a different target.
     const char* target_language;
+    // Interim results also carry word timings (when requested) and speaker tags.
+    bool interim_words;
+    const nemo_speech_asr_cancel_token* cancel_token;  // NULL = never cancelled
+    // Speech-LLM (SALM) requests; other backends ignore these fields.
+    nemo_speech_asr_task task;
+    // Replaces the served instruction text (" <|audio|>" is appended when absent; no language
+    // hint is added). NULL/"" = the served prompt.
+    const char* instructions;
+    float temperature;  // 0 = greedy; up to 1 (other values: INVALID_ARGUMENT)
+    bool has_seed;      // seed applies only when set
+    uint64_t seed;
+    nemo_speech_asr_text_callback on_text;  // NULL = none
+    void* on_text_user_data;
 } nemo_speech_asr_recognition_options;
 
-// Zero-initialized structs with `size` set to the current sizeof, holding the
-// library's defaults.
-NEMO_SPEECH_ASR_API nemo_speech_asr_recognition_options
-nemo_speech_asr_recognition_options_default(void);
+// Fills the first `size` bytes of `options` with the library defaults and sets
+// options->size = size; pass sizeof(*options). The defaults are zero except
+// interim_results = true (as Riva's library and clients) and max_alternatives = 1; a
+// zeroed struct asks for finals only. INVALID_ARGUMENT for a NULL `options` or a `size`
+// below sizeof(size_t).
+//
+// Replaces nemo_speech_asr_recognition_options_default(), which returned the struct by
+// value: the library still exports it for binaries built against earlier headers, and it
+// returns their layout (the fields through max_speaker_count).
+NEMO_SPEECH_ASR_API nemo_speech_asr_status
+nemo_speech_asr_recognition_options_init(nemo_speech_asr_recognition_options* options, size_t size);
+
+// A zero-initialized struct with `size` set to the current sizeof, holding the library's
+// defaults.
 NEMO_SPEECH_ASR_API nemo_speech_asr_salm_config nemo_speech_asr_salm_config_default(void);
 
 // ---- Recognizer ----
@@ -320,6 +378,119 @@ NEMO_SPEECH_ASR_API const char* nemo_speech_asr_result_language_code(
     const nemo_speech_asr_result* result, size_t alt, size_t i);
 
 NEMO_SPEECH_ASR_API void nemo_speech_asr_result_destroy(nemo_speech_asr_result* result);
+
+// ---- Introspection ----
+
+typedef struct nemo_speech_asr_recognizer_info {
+    size_t size;
+    int32_t sample_rate;  // model input rate (audio of any 8-96 kHz rate is resampled)
+    bool supports_streaming;
+    bool supports_word_timestamps;
+    bool supports_speaker_diarization;
+    bool supports_translation;   // NEMO_SPEECH_ASR_TASK_TRANSLATE
+    bool supports_instructions;  // instructions / temperature / seed
+} nemo_speech_asr_recognizer_info;
+
+// Fills the fields `info->size` covers.
+NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_get_info(
+    const nemo_speech_asr_recognizer* recognizer, nemo_speech_asr_recognizer_info* info);
+NEMO_SPEECH_ASR_API const char* nemo_speech_asr_model_name(
+    const nemo_speech_asr_recognizer* recognizer);
+// Language codes the model takes as language_code.
+NEMO_SPEECH_ASR_API size_t
+nemo_speech_asr_language_count(const nemo_speech_asr_recognizer* recognizer);
+NEMO_SPEECH_ASR_API const char* nemo_speech_asr_language(
+    const nemo_speech_asr_recognizer* recognizer, size_t i);
+// Target languages of NEMO_SPEECH_ASR_TASK_TRANSLATE.
+NEMO_SPEECH_ASR_API size_t
+nemo_speech_asr_translation_language_count(const nemo_speech_asr_recognizer* recognizer);
+NEMO_SPEECH_ASR_API const char* nemo_speech_asr_translation_language(
+    const nemo_speech_asr_recognizer* recognizer, size_t i);
+// Build lazy graph shapes and streaming state so the first request is not slow.
+NEMO_SPEECH_ASR_API nemo_speech_asr_status
+nemo_speech_asr_warmup(nemo_speech_asr_recognizer* recognizer);
+// Keys, aliases and descriptions of every advanced configuration key (static storage).
+NEMO_SPEECH_ASR_API const char* nemo_speech_asr_config_help(void);
+
+// ---- Cancellation ----
+
+NEMO_SPEECH_ASR_API nemo_speech_asr_status
+nemo_speech_asr_cancel_token_create(nemo_speech_asr_cancel_token** out);
+NEMO_SPEECH_ASR_API void nemo_speech_asr_cancel_token_cancel(nemo_speech_asr_cancel_token* token);
+NEMO_SPEECH_ASR_API bool nemo_speech_asr_cancel_token_is_cancelled(
+    const nemo_speech_asr_cancel_token* token);
+NEMO_SPEECH_ASR_API void nemo_speech_asr_cancel_token_destroy(nemo_speech_asr_cancel_token* token);
+
+// ---- More result accessors ----
+
+// Interim stability estimate (proto stability); 0 for finals.
+NEMO_SPEECH_ASR_API float nemo_speech_asr_result_stability(const nemo_speech_asr_result* result);
+// Streaming: sentence punctuation emitted after the previous final's endpoint. Append it to
+// that final; it is not part of this result's transcript.
+NEMO_SPEECH_ASR_API const char* nemo_speech_asr_result_late_punctuation(
+    const nemo_speech_asr_result* result);
+
+// One word, for bulk reads and rendering. Strings filled by nemo_speech_asr_result_words
+// are owned by the result.
+typedef struct nemo_speech_asr_word {
+    const char* text;
+    // The word as running text and subtitles show it (a Chinese, Japanese or Thai character
+    // keeps the punctuation around it); never NULL, equals text when there is no separate form.
+    const char* display;
+    const char* language_code;  // "" unless language detection tagged the word
+    int32_t start_time;         // ms
+    int32_t end_time;           // ms
+    float confidence;
+    int32_t speaker_tag;  // 1-based; 0 = untagged
+    bool joins_previous;  // the word follows the previous one without a space
+} nemo_speech_asr_word;
+
+// All words of alternative `alt` in one call. Two-call pattern: out = NULL returns the
+// count; then pass a buffer of at least *count elements. `word_size` is
+// sizeof(nemo_speech_asr_word) as the caller compiled it (the array stride); fields
+// beyond it are not written, so the struct can grow.
+NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_result_words(
+    const nemo_speech_asr_result* result, size_t alt, nemo_speech_asr_word* out, size_t capacity,
+    size_t word_size, size_t* count);
+
+// Speech-LLM details as a JSON object (schema_version, task, language, duration, text,
+// words, word_timestamp_alignment, diarization_timestamps, speaker_word_timestamps,
+// unaligned_words, warnings, usage), with the field names of the HTTP API's transcription
+// object. "" for other backends.
+NEMO_SPEECH_ASR_API const char* nemo_speech_asr_result_details_json(
+    const nemo_speech_asr_result* result);
+
+// ---- Live diarization ----
+// A streaming final carries the speaker tags known when it is returned; the diarizer can
+// still revise words before stable_speaker_time. Keep recent finals and refresh them until
+// their words end before that time.
+
+// Audio time (s) before which speaker labels no longer change; 0 without diarization.
+NEMO_SPEECH_ASR_API nemo_speech_asr_status
+nemo_speech_asr_stream_stable_speaker_time(const nemo_speech_asr_stream* stream, double* seconds);
+// Retag the top alternative's words of a result from this stream with the current labels.
+NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_stream_refresh_speakers(
+    const nemo_speech_asr_stream* stream, nemo_speech_asr_result* result);
+
+// ---- Rendering ----
+
+typedef enum nemo_speech_asr_render_format {
+    // Plain text, one paragraph per speaker turn with "Speaker N: " before tagged turns.
+    NEMO_SPEECH_ASR_RENDER_SPEAKER_TURNS = 0,
+    NEMO_SPEECH_ASR_RENDER_SRT = 1,
+    NEMO_SPEECH_ASR_RENDER_VTT = 2,
+} nemo_speech_asr_render_format;
+
+// Render words (e.g. the words of every final of a stream, in order) the way the CLI and
+// the HTTP transcription API do: subtitle cues of up to two lines that prefer sentence,
+// clause and pause boundaries and never span a speaker change. `fallback_text` is shown as
+// one cue spanning `audio_ms` when there are no words. Two-call pattern: *length receives
+// the byte length (excluding the terminator); `out` is written, NUL-terminated, when
+// capacity > *length.
+NEMO_SPEECH_ASR_API nemo_speech_asr_status nemo_speech_asr_render(
+    const nemo_speech_asr_word* words, size_t word_count, size_t word_size,
+    nemo_speech_asr_render_format format, const char* fallback_text, int32_t audio_ms, char* out,
+    size_t capacity, size_t* length);
 
 // ---- Misc ----
 

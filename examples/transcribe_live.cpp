@@ -195,7 +195,8 @@ main(int argc, char** argv) {
     std::fprintf(stderr, "[transcribe_live] model loaded (%s)\n", nemo_speech_asr_version());
 
     // Interim results so partial transcripts stream as you speak.
-    nemo_speech_asr_recognition_options opts = nemo_speech_asr_recognition_options_default();
+    nemo_speech_asr_recognition_options opts;
+    nemo_speech_asr_recognition_options_init(&opts, sizeof(opts));
     opts.interim_results = true;
     opts.enable_speaker_diarization = diar_model != nullptr;
 

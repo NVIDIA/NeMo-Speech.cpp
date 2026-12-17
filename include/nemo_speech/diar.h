@@ -46,6 +46,9 @@ typedef struct nemo_speech_diar_model_config {
     int32_t fifo_frames;
     int32_t spkcache_frames;
     int32_t update_period_frames;
+    // Transparent dynamic batching of concurrent streams and offline jobs on this model
+    // (same struct and semantics as the ASR recognizer's). NULL = off.
+    const nemo_speech_asr_batching_config* batching;
 } nemo_speech_diar_model_config;
 
 // Segment postprocessing (NeMo ts_vad semantics: onset/offset hysteresis ->

@@ -14,6 +14,11 @@
 #if defined(HAVE_NEMO_SPEECH_TTS)
 #include "nemo_speech/tts.h"
 #endif
+#if defined(HAVE_NEMO_SPEECH_ASR) || defined(HAVE_NEMO_SPEECH_DIAR) || \
+    defined(HAVE_NEMO_SPEECH_NMT) || defined(HAVE_NEMO_SPEECH_TTS)
+#define HAVE_NEMO_SPEECH_RUNTIME 1
+#include "nemo_speech/runtime.h"
+#endif
 
 int
 main(void) {
@@ -43,6 +48,15 @@ main(void) {
         return 1;
     }
     printf("TTS: %s\n", tts_version);
+#endif
+#if defined(HAVE_NEMO_SPEECH_RUNTIME)
+    /* Any installed C ABI library answers the runtime queries. */
+    const char* build_info = nemo_speech_build_info();
+    if (build_info == NULL || build_info[0] != '{' || nemo_speech_device_count() == 0) {
+        fprintf(stderr, "installed runtime queries returned no build info or devices\n");
+        return 1;
+    }
+    printf("Build: %s\n", build_info);
 #endif
     return 0;
 }
