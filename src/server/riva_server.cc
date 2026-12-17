@@ -5,9 +5,7 @@
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/health_check_service_interface.h>
 
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -20,6 +18,7 @@
 #include <thread>
 #include <utility>
 
+#include "device_name.h"
 #include "engine_registry.h"
 #include "grpc_asr.h"
 #include "model_logging.h"
@@ -41,48 +40,25 @@
 
 namespace {
 
-enum class ServiceEnablement {
-    Auto = -1,
-    Off = 0,
-    On = 1,
-};
-
-ServiceEnablement
-parse_enablement(const std::string& key, const std::string& value) {
-    std::string normalized = value;
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    if (normalized == "auto") {
-        return ServiceEnablement::Auto;
-    }
-    return nemo_speech::common::detail::to_bool(key, value) ? ServiceEnablement::On
-                                                            : ServiceEnablement::Off;
-}
-
 struct AsrServerConfig {
-    ServiceEnablement enabled = ServiceEnablement::Auto;
+    int enabled = -1;  // auto (-1), off (0) or on (1)
     nemo_speech::asr::RecognizerConfig recognizer;
 
     void Register(nemo_speech::common::ParameterParser& parser) {
-        parser.Register(
-            "enabled",
-            [this](const std::string& value) { enabled = parse_enablement("asr.enabled", value); },
-            "Enable ASR service: auto, true, or false");
+        parser.RegisterEngineSwitch(
+            "enabled", &enabled, "Enable ASR service: auto, true, or false");
         recognizer.Register(parser);
     }
 };
 
 #if defined(NEMO_SPEECH_BUILD_TTS)
 struct TtsServerConfig {
-    ServiceEnablement enabled = ServiceEnablement::Auto;
+    int enabled = -1;  // auto (-1), off (0) or on (1)
     nemo_speech::tts::MagpieTtsServerConfig server;
 
     void Register(nemo_speech::common::ParameterParser& parser) {
-        parser.Register(
-            "enabled",
-            [this](const std::string& value) { enabled = parse_enablement("tts.enabled", value); },
-            "Enable TTS service: auto, true, or false");
+        parser.RegisterEngineSwitch(
+            "enabled", &enabled, "Enable TTS service: auto, true, or false");
         server.Register(parser);
     }
 };
@@ -90,23 +66,15 @@ struct TtsServerConfig {
 
 #if defined(NEMO_SPEECH_BUILD_NMT)
 struct NmtServerConfig {
-    ServiceEnablement enabled = ServiceEnablement::Auto;
+    int enabled = -1;  // auto (-1), off (0) or on (1)
     nemo_speech::nmt::TranslatorConfig translator;
 
     // The first GPU when the build has a GPU backend, else the CPU, as serve and translate.
-    NmtServerConfig() {
-#if defined(NEMO_SPEECH_SERVER_GPU_BACKEND)
-        translator.backend.gpu = 0;
-#else
-        translator.backend.gpu = -1;
-#endif
-    }
+    NmtServerConfig() { translator.backend.gpu = nemo_speech::runtime::default_gpu_index(); }
 
     void Register(nemo_speech::common::ParameterParser& parser) {
-        parser.Register(
-            "enabled",
-            [this](const std::string& value) { enabled = parse_enablement("nmt.enabled", value); },
-            "Enable NMT service: auto, true, or false");
+        parser.RegisterEngineSwitch(
+            "enabled", &enabled, "Enable NMT service: auto, true, or false");
         translator.Register(parser);
     }
 };
@@ -157,17 +125,10 @@ nmt_configured(const NmtServerConfig& cfg) {
 }
 #endif
 
+// An engine switch (-1 auto, 0 off, 1 on): auto follows whether the service is configured.
 bool
-enabled(ServiceEnablement setting, bool configured) {
-    switch (setting) {
-        case ServiceEnablement::Auto:
-            return configured;
-        case ServiceEnablement::Off:
-            return false;
-        case ServiceEnablement::On:
-            return true;
-    }
-    return false;
+enabled(int setting, bool configured) {
+    return setting < 0 ? configured : setting > 0;
 }
 
 void
@@ -399,16 +360,8 @@ main(int argc, char** argv) {
         std::cerr << "[riva_server] loading NanoCodec model: " << cfg.tts.server.runtime.codec_model
                   << "\n";
         try {
-            nemo_speech::tts::SynthesizerConfig synthesizer_config;
-            synthesizer_config.runtime = std::move(cfg.tts.server.runtime);
-            synthesizer_config.tokenizer_model_dir = std::move(cfg.tts.server.tokenizer_model_dir);
-            synthesizer_config.text_normalizer_model_dir = std::move(cfg.tts.server.tn_model_dir);
-            synthesizer_config.tokenizer = cfg.tts.server.tokenizer_config;
-            synthesizer_config.default_language_code =
-                std::move(cfg.tts.server.default_language_code);
-            synthesizer_config.default_voice_name = std::move(cfg.tts.server.default_voice_name);
-            synthesizer =
-                std::make_shared<nemo_speech::tts::Synthesizer>(std::move(synthesizer_config));
+            synthesizer = std::make_shared<nemo_speech::tts::Synthesizer>(
+                nemo_speech::tts::to_synthesizer_config(cfg.tts.server));
             if (cfg.tts.server.warmup) {
                 std::cerr << "[riva_server] warming up TTS\n";
                 synthesizer->warmup(cfg.tts.server.warmup_text, cfg.tts.server.warmup_steps);

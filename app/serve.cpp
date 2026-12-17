@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -67,20 +66,6 @@ optional_model(
                              : resolve_model_file(reference, role, description, with_encoder)))
         .string();
 }
-
-#if defined(NEMO_SPEECH_CLI_ASR) || defined(NEMO_SPEECH_CLI_NMT) || \
-    defined(NEMO_SPEECH_CLI_TTS) || defined(NEMO_SPEECH_CLI_S2S)
-int
-parse_enablement(const std::string& key, const std::string& value) {
-    std::string normalized = value;
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    if (normalized == "auto")
-        return -1;
-    return nemo_speech::common::detail::to_bool(key, value) ? 1 : 0;
-}
-#endif
 
 void
 validate_compiled_feature_options(int argc, char** argv) {
@@ -156,12 +141,9 @@ run_server(int argc, char** argv) {
     int tts_enabled = -1;
 #endif
 #if defined(NEMO_SPEECH_CLI_S2S)
-    std::string voicechat_model_dir;
     int voicechat_enabled = -1;
-    int voicechat_gpu = default_gpu_index();
-    int voicechat_max_streams = nemo_speech::s2s::S2SPipelineConfig::kDefaultMaxStreams;
-    bool voicechat_verbose = false;
-    nemo_speech::s2s::S2SPipelineConfig voicechat_tuning;
+    nemo_speech::s2s::VoiceChatServerConfig voicechat;
+    voicechat.gpu = default_gpu_index();
 #endif
     nemo_speech::common::ParameterParser parser;
     parser.Register(
@@ -226,55 +208,26 @@ run_server(int argc, char** argv) {
     parser.Register("http", server_config.chat);  // http.chat.*
 #if defined(NEMO_SPEECH_CLI_ASR)
     parser.Register("asr", asr_config);
-    parser.Register(
-        "asr.enabled",
-        [&](const std::string& value) { asr_enabled = parse_enablement("asr.enabled", value); },
-        "Enable ASR: auto, true, or false");
+    parser.RegisterEngineSwitch("asr.enabled", &asr_enabled, "Enable ASR: auto, true, or false");
 #endif
 #if defined(NEMO_SPEECH_CLI_DIAR)
     parser.Register("diar", diar_config);
 #endif
 #if defined(NEMO_SPEECH_CLI_NMT)
     parser.Register("nmt", nmt_config);
-    parser.Register(
-        "nmt.enabled",
-        [&](const std::string& value) { nmt_enabled = parse_enablement("nmt.enabled", value); },
-        "Enable NMT: auto, true, or false");
+    parser.RegisterEngineSwitch("nmt.enabled", &nmt_enabled, "Enable NMT: auto, true, or false");
 #endif
 #if defined(NEMO_SPEECH_CLI_TTS)
     parser.Register("tts", tts_config);
-    parser.Register(
-        "tts.enabled",
-        [&](const std::string& value) { tts_enabled = parse_enablement("tts.enabled", value); },
-        "Enable TTS: auto, true, or false");
+    parser.RegisterEngineSwitch("tts.enabled", &tts_enabled, "Enable TTS: auto, true, or false");
     parser.Register(
         "tts.preempt", &server_config.preempt_tts,
         "Cancel older HTTP TTS synthesis when a newer request arrives");
 #endif
 #if defined(NEMO_SPEECH_CLI_S2S)
-    parser.Register(
-        "s2s.enabled",
-        [&](const std::string& value) {
-            voicechat_enabled = parse_enablement("s2s.enabled", value);
-        },
-        "Enable VoiceChat: auto, true, or false");
-    parser.Register(
-        "s2s.model_dir", &voicechat_model_dir, "Converted VoiceChat model-version directory");
-    parser.Register(
-        "s2s.gpu",
-        [&](const std::string& value) { voicechat_gpu = parse_int(value, "s2s.gpu", -1, 1024); },
-        "VoiceChat CUDA GPU index (VoiceChat does not run on the CPU)");
-    parser.Register(
-        "s2s.max_streams",
-        [&](const std::string& value) {
-            voicechat_max_streams = parse_int(
-                value, "s2s.max_streams", 1,
-                nemo_speech::s2s::S2SPipelineConfig::max_streams_limit());
-        },
-        "Maximum resident VoiceChat conversations (at most " +
-            std::to_string(nemo_speech::s2s::S2SPipelineConfig::max_streams_limit()) + ")");
-    parser.Register("s2s.verbose", &voicechat_verbose, "Enable verbose GGML/llama.cpp logging");
-    parser.Register("s2s", voicechat_tuning);
+    parser.RegisterEngineSwitch(
+        "s2s.enabled", &voicechat_enabled, "Enable VoiceChat: auto, true, or false");
+    parser.Register("s2s", voicechat);
     parser.Register(
         "s2s.max_session_seconds",
         [&](const std::string& value) {
@@ -384,10 +337,9 @@ run_server(int argc, char** argv) {
 #endif
 #if defined(NEMO_SPEECH_CLI_S2S)
         else if (arg == "--s2s-model-dir")
-            voicechat_model_dir = value(i, arg);
+            voicechat.model_dir = value(i, arg);
         else if (arg == "--s2s-max-streams")
-            voicechat_max_streams = parse_int(
-                value(i, arg), arg, 1, nemo_speech::s2s::S2SPipelineConfig::max_streams_limit());
+            voicechat.tuning.max_streams = parse_int(value(i, arg), arg, 1, 1024);
 #endif
         else if (!arg.empty() && arg.front() == '-') {
             bool consumed = false;
@@ -550,32 +502,33 @@ run_server(int argc, char** argv) {
     }
 #endif
 #if defined(NEMO_SPEECH_CLI_S2S)
-    const bool voicechat_requested = voicechat_enabled > 0 || !voicechat_model_dir.empty();
+    const bool voicechat_requested = voicechat_enabled > 0 || !voicechat.model_dir.empty();
     const auto voicechat_path =
         voicechat_enabled == 0 ? std::string() : resolve("VoiceChat model", [&] {
             return optional_model(
-                voicechat_model_dir, "", "VoiceChat model directory", voicechat_requested, true);
+                voicechat.model_dir, "", "VoiceChat model directory", voicechat_requested, true);
         });
     if (!voicechat_path.empty()) {
         if (device_set)
-            voicechat_gpu = gpu;
+            voicechat.gpu = gpu;
         // The VoiceChat graphs run on CUDA alone: refuse the CPU and other backends before any
         // model loads, instead of aborting at the first conversation step.
         try {
             ggml_runtime::load_dynamic_backends();
-            nemo_speech::s2s::require_cuda_device(voicechat_gpu);
+            nemo_speech::s2s::require_cuda_device(voicechat.gpu);
         }
         catch (const std::invalid_argument& error) {
             validation_errors.push_back(std::string("VoiceChat: ") + error.what());
         }
         if (!http_threads_set)
-            server_config.threads = std::max(server_config.threads, voicechat_max_streams + 2);
-        else if (server_config.threads < voicechat_max_streams) {
+            server_config.threads =
+                std::max(server_config.threads, voicechat.tuning.max_streams + 2);
+        else if (server_config.threads < voicechat.tuning.max_streams) {
             std::fprintf(
                 stderr,
                 "warning: HTTP worker count (%d) is below s2s.max_streams (%d); "
                 "concurrent WebSocket sessions will be limited by HTTP workers\n",
-                server_config.threads, voicechat_max_streams);
+                server_config.threads, voicechat.tuning.max_streams);
         }
     }
 #endif
@@ -630,8 +583,8 @@ run_server(int argc, char** argv) {
 #if defined(NEMO_SPEECH_CLI_S2S)
     if (!voicechat_path.empty()) {
         auto config = nemo_speech::s2s::voicechat_config_from_model_dir(
-            voicechat_path, voicechat_gpu, voicechat_max_streams, voicechat_tuning);
-        config.verbose = cli_verbose() || voicechat_verbose;
+            voicechat_path, voicechat.gpu, voicechat.tuning.max_streams, voicechat.tuning);
+        config.verbose = cli_verbose() || voicechat.verbose;
         engines.load_voicechat(std::move(config));
     }
 #endif
@@ -670,14 +623,7 @@ run_server(int argc, char** argv) {
         }
         tts_config.runtime.magpie_model = magpie_path;
         tts_config.runtime.verbose = cli_verbose();
-        nemo_speech::tts::SynthesizerConfig config;
-        config.runtime = tts_config.runtime;
-        config.tokenizer_model_dir = tts_config.tokenizer_model_dir;
-        config.text_normalizer_model_dir = tts_config.tn_model_dir;
-        config.tokenizer = tts_config.tokenizer_config;
-        config.default_language_code = tts_config.default_language_code;
-        config.default_voice_name = tts_config.default_voice_name;
-        engines.load_tts(std::move(config));
+        engines.load_tts(nemo_speech::tts::to_synthesizer_config(tts_config));
     }
     // The HTTP server owns request handling, so carry the existing TTS
     // benchmark switch across from the TTS server configuration.

@@ -370,6 +370,44 @@ if(NEMO_SPEECH_BUILD_NMT OR NEMO_SPEECH_BUILD_S2S OR NEMO_SPEECH_BUILD_SPEECHLM)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 
+# Process-wide runtime queries of the C ABI (include/nemo_speech/runtime.h): device
+# enumeration and build info. Every C ABI library links this PRIVATE, which
+# compiles the one implementation file into it, so any of them answers. The build
+# description is one generated header, so they all report the same build.
+foreach(_nemo_speech_flag
+        NEMO_SPEECH_BUILD_ASR NEMO_SPEECH_BUILD_DIAR NEMO_SPEECH_BUILD_TTS
+        NEMO_SPEECH_BUILD_NMT NEMO_SPEECH_BUILD_SPEECHLM NEMO_SPEECH_BUILD_S2S
+        GGML_CUDA GGML_VULKAN GGML_METAL GGML_BLAS NEMO_SPEECH_GGML_PATCHED
+        NEMO_SPEECH_WITH_FLASHLIGHT NEMO_SPEECH_WITH_NORM
+        NEMO_SPEECH_TTS_WITH_JA NEMO_SPEECH_TTS_WITH_ZH)
+    if(${_nemo_speech_flag})
+        set(${_nemo_speech_flag}_JSON true)
+    else()
+        set(${_nemo_speech_flag}_JSON false)
+    endif()
+endforeach()
+configure_file(cmake/nemo_speech_build_info.h.in
+    "${CMAKE_BINARY_DIR}/generated/nemo_speech_build_info.h" @ONLY)
+# Device names over the backends of this build (src/runtime/device_name.h), for the CLI and
+# riva_server.
+add_library(nemo_speech_device_names INTERFACE)
+target_include_directories(nemo_speech_device_names INTERFACE
+    "${CMAKE_BINARY_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/src/runtime")
+add_library(nemo_speech_runtime_c_api INTERFACE)
+target_sources(nemo_speech_runtime_c_api INTERFACE
+    "${CMAKE_SOURCE_DIR}/src/runtime/c_api_runtime.cpp")
+target_include_directories(nemo_speech_runtime_c_api INTERFACE
+    "${CMAKE_BINARY_DIR}/generated"
+    "${CMAKE_SOURCE_DIR}/include")
+target_compile_definitions(nemo_speech_runtime_c_api INTERFACE NEMO_SPEECH_RUNTIME_BUILD)
+# The runtime archive for ggml_runtime::load_dynamic_backends (it brings ggml); the CUDA
+# runtime to keep the calling thread's device across the device memory queries.
+target_link_libraries(nemo_speech_runtime_c_api INTERFACE nemo_speech_runtime_ggml)
+if(GGML_CUDA)
+    target_link_libraries(nemo_speech_runtime_c_api INTERFACE CUDA::cudart)
+endif()
+
 add_subdirectory(src/runtime/ggml)
 add_subdirectory(src/common)
 add_subdirectory(src/batching)
@@ -436,12 +474,21 @@ if(NEMO_SPEECH_BUILD_TOOLS)
     add_subdirectory(tools)
 endif()
 
+if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR OR
+   NEMO_SPEECH_BUILD_NMT OR NEMO_SPEECH_BUILD_TTS OR NEMO_SPEECH_BUILD_S2S)
+    install(FILES include/nemo_speech/runtime.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nemo_speech)
+endif()
 if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR)
-    install(FILES include/nemo_speech/asr.h
+    install(FILES include/nemo_speech/asr.h include/nemo_speech/audio.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nemo_speech)
 endif()
 if(NEMO_SPEECH_BUILD_DIAR)
     install(FILES include/nemo_speech/diar.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nemo_speech)
+endif()
+if(NEMO_SPEECH_BUILD_S2S)
+    install(FILES include/nemo_speech/s2s.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/nemo_speech)
 endif()
 if(NEMO_SPEECH_BUILD_NMT)
