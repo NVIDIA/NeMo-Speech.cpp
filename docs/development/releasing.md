@@ -45,7 +45,8 @@ release.
 
 Pull requests that change release packaging (the workflow, the release
 Dockerfile and packagers, the dependency build scripts, the CMake files that
-link the bundled dependencies, or the model smoke test)
+link the bundled dependencies, the CUDA architectures in
+`cmake/cuda_architectures.txt`, or the model smoke test)
 run the workflow as a dry run once copy-pr-bot mirrors them to a
 `pull-request/<number>` branch. Run the workflow manually with
 `dry-run` to build and check everything without publishing.

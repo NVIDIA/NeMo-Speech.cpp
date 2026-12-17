@@ -264,30 +264,9 @@ if ($vk) { $env:VULKAN_SDK = $vk }
 # --- 2. Import the MSVC dev environment (arch-specific vcvars) ------------------
 # cl.exe is always needed: it is nvcc's only supported CUDA host compiler on
 # Windows, even when clang-cl compiles the C/C++.
-$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-if (-not (Test-Path $vswhere)) { throw "vswhere not found; install VS 2022 Build Tools (VC++ workload)." }
-$vcToolset = if ($TargetArch -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' }
-             else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
-$vsVersionRange = if ($VsVersion) { @('-version', $VsVersion) } else { @() }
-$vsPath = & $vswhere -latest -products * @vsVersionRange -requires $vcToolset -property installationPath
-if (-not $vsPath) { throw "No VS install with the C++ toolset for $TargetArch found." }
+$vsPath = & (Join-Path $PSScriptRoot 'import-msvc-env.ps1') -Architecture $TargetArch -VsVersion $VsVersion
 # vcpkg picks the newest Visual Studio on its own; its libraries must come from the same STL.
 if ($VsVersion) { $env:VCPKG_VISUAL_STUDIO_PATH = $vsPath }
-$vcvarsBat = if ($HostArch -eq 'ARM64' -and $TargetArch -eq 'x64') {
-    'vcvarsarm64_x64.bat'
-} elseif ($HostArch -ne 'ARM64' -and $TargetArch -eq 'arm64') {
-    'vcvarsamd64_arm64.bat'
-} elseif ($TargetArch -eq 'arm64') {
-    'vcvarsarm64.bat'
-} else {
-    'vcvars64.bat'
-}
-$vcvars = Join-Path $vsPath "VC\Auxiliary\Build\$vcvarsBat"
-if (-not (Test-Path $vcvars)) { throw "$vcvarsBat not found at $vcvars" }
-Write-Host "==> importing MSVC env from $vsPath ($vcvarsBat)"
-cmd /c "`"$vcvars`" >NUL 2>&1 && set" | ForEach-Object {
-    if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($matches[1])" -Value $matches[2] }
-}
 
 foreach ($tool in 'git', 'cl', 'cmake', 'ninja') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool not on PATH after env setup." }

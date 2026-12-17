@@ -4,6 +4,8 @@
 patches/**/*.patch text eol=lf -whitespace
 # Shell scripts must stay LF so they run under bash / Git Bash on Windows.
 *.sh text eol=lf
+# Read with sed under Git Bash on Windows (.github/workflows/python-wheels.yml).
+cmake/cuda_architectures.txt text eol=lf
 src/tts/tokenizer/mandarin_data/pinyin_phrases.tsv filter=lfs diff=lfs merge=lfs -text
 src/tts/tokenizer/mandarin_data/pinyin_chars.tsv filter=lfs diff=lfs merge=lfs -text
 src/tts/tokenizer/mandarin_data/jieba.dict.utf8 filter=lfs diff=lfs merge=lfs -text

@@ -107,10 +107,13 @@ FROM portable-base AS sentencepiece-dependency
 
 WORKDIR /work
 COPY scripts/build_sentencepiece_static.sh /work/scripts/build_sentencepiece_static.sh
+COPY cmake/sentencepiece.cmake /work/cmake/sentencepiece.cmake
+COPY cmake/sentencepiece /work/cmake/sentencepiece
 
 # SentencePiece is a core ASR dependency. Build the repository's pinned static
-# revision once per target architecture and share it across every release
-# backend instead of relying on a package from the portable base image.
+# revision (cmake/sentencepiece.cmake) once per target architecture and share it
+# across every release backend instead of relying on a package from the portable
+# base image.
 RUN scripts/build_sentencepiece_static.sh
 
 FROM portable-base AS itn-dependency
@@ -211,16 +214,18 @@ COPY --from=itn-dependency /work/.deps/itn /work/.deps/itn
 
 # Build metadata for the reported version (nightly.<sha> for nightly builds).
 ARG VERSION_METADATA=
-# The default architectures match the default CUDA 12.8 image; CUDA 13 builds
-# (sm_110, sm_121) pass CUDA_ARCH.
+# The default architectures (cmake/cuda_architectures.txt) match the default
+# CUDA 12.8 image; CUDA 13 builds (sm_110, sm_121) pass CUDA_ARCH.
 RUN set -eux; \
     cuda_arch="${CUDA_ARCH}"; \
     if [ -z "$cuda_arch" ]; then \
         case "${TARGETARCH}" in \
-            amd64) cuda_arch='75-real;80-virtual;86-real;89-real;120a-real' ;; \
-            arm64) cuda_arch='87-real;87-virtual' ;; \
+            amd64) cuda_arch_set=x86_64 ;; \
+            arm64) cuda_arch_set=jetson-orin ;; \
             *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 2 ;; \
         esac; \
+        cuda_arch="$(sed -n "s/^${cuda_arch_set}=//p" cmake/cuda_architectures.txt)"; \
+        test -n "$cuda_arch"; \
     fi; \
     scripts/configure.sh cuda-server \
         -DGGML_NATIVE=OFF \

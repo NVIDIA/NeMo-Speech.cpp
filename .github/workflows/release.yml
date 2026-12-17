@@ -68,7 +68,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           RELEASE_PATHS: >-
-            ^(\.github/workflows/release\.yml|docker/Dockerfile\.release-linux|scripts/build_itn_deps\.sh|scripts/build_sentencepiece_static\.sh|scripts/release/|scripts/windows/(build|package-release|install-build-prerequisites)\.ps1|CMakeLists\.txt|src/(asr|common)/CMakeLists\.txt|tests/ci/model_smoke\.py)
+            ^(\.github/workflows/release\.yml|docker/Dockerfile\.release-linux|scripts/build_itn_deps\.sh|scripts/build_sentencepiece_static\.sh|cmake/sentencepiece|cmake/cuda_architectures\.txt|scripts/release/|scripts/windows/(build|package-release|install-build-prerequisites|import-msvc-env)\.ps1|CMakeLists\.txt|src/(asr|common)/CMakeLists\.txt|tests/ci/model_smoke\.py)
         run: |
           set -euo pipefail
           declared="$(sed -n 's/^NEMO_SPEECH_VERSION:[[:space:]]*//p' VERSION)"
@@ -163,6 +163,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # cuda_arch_set: a name in cmake/cuda_architectures.txt.
         include:
           - { arch: x86_64, runner: ubuntu-24.04, platform: linux/amd64, backend: cpu, artifact_backend: cpu, target: artifact }
           - { arch: x86_64, runner: ubuntu-24.04, platform: linux/amd64, backend: vulkan, artifact_backend: vulkan, target: artifact }
@@ -173,7 +174,7 @@ jobs:
             artifact_backend: cuda
             target: cuda-artifact
             cuda_image: nvcr.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
-            cuda_arch: "75-real;80-virtual;86-real;89-real;120a-real"
+            cuda_arch_set: x86_64
           - { arch: aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64, backend: cpu, artifact_backend: cpu, target: artifact }
           - { arch: aarch64, runner: ubuntu-24.04-arm, platform: linux/arm64, backend: vulkan, artifact_backend: vulkan, target: artifact }
           - arch: aarch64
@@ -183,7 +184,7 @@ jobs:
             artifact_backend: cuda12
             target: cuda-artifact
             cuda_image: nvcr.io/nvidia/cuda:12.8.1-devel-ubuntu24.04
-            cuda_arch: "87-real;87-virtual"
+            cuda_arch_set: jetson-orin
           - arch: aarch64
             runner: ${{ vars.RELEASE_LINUX_ARM64_CUDA_RUNNER || 'ubuntu-24.04-arm' }}
             platform: linux/arm64
@@ -191,7 +192,7 @@ jobs:
             artifact_backend: cuda13
             target: cuda-artifact
             cuda_image: nvcr.io/nvidia/cuda:13.0.0-devel-ubuntu24.04
-            cuda_arch: "110a-real;121a-real;110-virtual"
+            cuda_arch_set: jetson-thor-dgx-spark
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -217,7 +218,7 @@ jobs:
           BACKEND: ${{ matrix.backend }}
           ARTIFACT_BACKEND: ${{ matrix.artifact_backend }}
           CUDA_IMAGE: ${{ matrix.cuda_image }}
-          CUDA_ARCH: ${{ matrix.cuda_arch }}
+          CUDA_ARCH_SET: ${{ matrix.cuda_arch_set }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           VERSION_METADATA: ${{ needs.prepare.outputs.version_metadata }}
         run: |
@@ -226,7 +227,12 @@ jobs:
                 --build-arg "RELEASE_VERSION=$RELEASE_VERSION" --build-arg "JOBS=$(nproc)"
                 --build-arg "VERSION_METADATA=$VERSION_METADATA")
           if [ "$BACKEND" = cuda ]; then
-            args+=(--build-arg "CUDA_IMAGE=$CUDA_IMAGE" --build-arg "CUDA_ARCH=$CUDA_ARCH")
+            cuda_arch="$(sed -n "s/^$CUDA_ARCH_SET=//p" cmake/cuda_architectures.txt)"
+            if [ -z "$cuda_arch" ]; then
+              echo "::error::no CUDA architecture set $CUDA_ARCH_SET in cmake/cuda_architectures.txt"
+              exit 1
+            fi
+            args+=(--build-arg "CUDA_IMAGE=$CUDA_IMAGE" --build-arg "CUDA_ARCH=$cuda_arch")
           fi
           docker buildx build --platform "$PLATFORM" -f docker/Dockerfile.release-linux \
             --target "$TARGET" "${args[@]}" \
@@ -382,6 +388,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # cuda_arch_set: a name in cmake/cuda_architectures.txt.
         include:
           - { arch: x64, artifact_arch: x86_64, backend: cpu, runner: windows-2022 }
           - { arch: x64, artifact_arch: x86_64, backend: vulkan, runner: windows-2022 }
@@ -389,7 +396,7 @@ jobs:
             artifact_arch: x86_64
             backend: cuda
             runner: ${{ vars.RELEASE_WINDOWS_CUDA_RUNNER || 'windows-2022' }}
-            cuda_arch: "75-real;80-virtual;86-real;89-real;120a-real"
+            cuda_arch_set: x86_64
           # Arm64 Windows without an NVIDIA GPU, built natively on the hosted arm64 runner so
           # the smoke test runs on Arm64. No GGML_CPU_ARM_ARCH: ggml checks Arm features at
           # compile time, so the baseline stays plain ARMv8.0, which every Arm64 device has.
@@ -400,7 +407,7 @@ jobs:
             artifact_arch: aarch64
             backend: cuda
             runner: ${{ vars.RELEASE_WINDOWS_CUDA_RUNNER || 'windows-2022' }}
-            cuda_arch: "121a-real"
+            cuda_arch_set: rtx-spark
             cmake_args: "-DGGML_CPU_ARM_ARCH=armv8.6-a+fp16"
     steps:
       - name: Checkout repository
@@ -472,7 +479,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           BACKEND: ${{ matrix.backend }}
-          CUDA_ARCH: ${{ matrix.cuda_arch }}
+          CUDA_ARCH_SET: ${{ matrix.cuda_arch_set }}
           EXTRA_CMAKE_ARGS: ${{ matrix.cmake_args }}
           VERSION_METADATA: ${{ needs.prepare.outputs.version_metadata }}
         run: |
@@ -485,7 +492,11 @@ jobs:
           }
           if ($env:EXTRA_CMAKE_ARGS) { $arguments.CMakeArgs += $env:EXTRA_CMAKE_ARGS -split ' ' }
           # CUDA archives carry NVIDIA's cuBLAS and cuBLASLt (package-release.ps1).
-          if ($env:BACKEND -eq 'cuda') { $arguments.CudaArch = $env:CUDA_ARCH }
+          if ($env:BACKEND -eq 'cuda') {
+            $sets = ConvertFrom-StringData (Get-Content -Raw cmake\cuda_architectures.txt)
+            $arguments.CudaArch = $sets[$env:CUDA_ARCH_SET]
+            if (-not $arguments.CudaArch) { throw "no CUDA architecture set $env:CUDA_ARCH_SET in cmake\cuda_architectures.txt" }
+          }
           scripts\windows\build.ps1 @arguments
 
       - name: Save vcpkg binaries

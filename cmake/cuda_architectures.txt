@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# CUDA architectures (CMAKE_CUDA_ARCHITECTURES) of the published CUDA builds, one NAME=LIST per
+# line: the release archives (.github/workflows/release.yml, docker/Dockerfile.release-linux) and
+# the nemo-speech-cpp-cu12/-cu13 wheels (.github/workflows/python-wheels.yml) refer to a NAME.
+# For the same set in a local build:
+#   -DCMAKE_CUDA_ARCHITECTURES="$(sed -n 's/^x86_64=//p' cmake/cuda_architectures.txt)"
+
+# Turing to Blackwell GPUs on x86_64 Linux and Windows (CUDA 12.8 and 13.0)
+x86_64=75-real;80-virtual;86-real;89-real;120a-real
+# Jetson Orin (Linux aarch64, CUDA 12)
+jetson-orin=87-real;87-virtual
+# Jetson Thor and DGX Spark (Linux aarch64, CUDA 13)
+jetson-thor-dgx-spark=110a-real;121a-real;110-virtual
+# RTX Spark (Windows on Arm, CUDA 13.4)
+rtx-spark=121a-real

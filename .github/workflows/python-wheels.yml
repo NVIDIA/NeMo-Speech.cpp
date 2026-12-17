@@ -1,0 +1,414 @@
+name: Python wheels
+
+# Builds the Python packages (pyproject.toml) with cibuildwheel, tests every wheel, and publishes:
+#
+#   nemo-speech-cpp       CPU (Metal on macOS arm64): Linux x86_64/aarch64, macOS, Windows x64
+#   nemo-speech-cpp-cu12  CUDA 12.8: Linux x86_64, Windows x64
+#   nemo-speech-cpp-cu13  CUDA 13.0: Linux x86_64/aarch64, Windows x64
+#
+# Wheel tags cannot express CUDA, so each CUDA major is its own project, made from pyproject.toml
+# by scripts/python/cuda_variant.py. All three install the nemo_speech_cpp module. The CUDA wheels
+# carry no CUDA libraries: they depend on NVIDIA's pip packages for the CUDA runtime and cuBLAS
+# (nemo_speech_cpp/_native.py loads them), so a system needs only the GPU driver.
+#
+#   push of a vX.Y.Z tag -> release X.Y.Z to PyPI: the sdist (nemo-speech-cpp) and all wheels
+#   nightly schedule     -> X.Y.(Z+1).devYYYYMMDD wheels, when main changed in the last day, as
+#                           assets of the python-nightly GitHub release with a pip index of the
+#                           newest ones (KEEP in the nightly job) on GitHub Pages (whl/nightly/);
+#                           PyPI's storage quota is not meant for daily builds
+#   workflow_dispatch    -> dry run (build and test only) or a nightly
+#   pull request         -> dry run when it changes the Python package, the C ABI or the build
+#                           (pull-request/N branches pushed by copy-pr-bot, as in release.yml)
+#
+# CPU backends use portable instruction sets (GGML_NATIVE=OFF); the CUDA architectures are the
+# release archives' (cmake/cuda_architectures.txt). Each platform builds a cp312 stable-ABI wheel
+# (CPython 3.12+), a cp311 wheel and a free-threaded cp314t wheel. Wheels are tested on the CPU
+# (the runners have no GPU; Linux CUDA wheels load the toolkit's driver stub, Windows CUDA wheels
+# are not tested).
+#
+# Setup outside this file:
+# - PyPI: the three projects belong to the NVIDIA organization (200 MB file limit; a CUDA wheel
+#   is ~110 MB) and each trusts this repository and workflow python-wheels.yml in its own
+#   environment: "pypi" (nemo-speech-cpp), "pypi-cu12", "pypi-cu13" (trusted publishing, no
+#   token). Give the three GitHub environments required reviewers and allow only v* tags.
+#   Artifacts are named dist-<project>--<platform>, so each publish job downloads only its own.
+# - GitHub Pages: enabled with "GitHub Actions" as the source; environment "github-pages".
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["pull-request/[0-9]+"]
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "dry-run builds and tests without publishing"
+        type: choice
+        options: [dry-run, nightly]
+        default: dry-run
+
+concurrency:
+  group: python-wheels-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve version
+    if: github.repository == 'NVIDIA/NeMo-Speech.cpp'
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.version.outputs.channel }}
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve channel and version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          declared="$(sed -n 's/^NEMO_SPEECH_VERSION:[[:space:]]*//p' VERSION)"
+          build=true
+          case "$EVENT:$GITHUB_REF" in
+            push:refs/tags/*)
+              if [ "$GITHUB_REF_NAME" != "v$declared" ]; then
+                echo "::error::tag $GITHUB_REF_NAME does not match VERSION ($declared)"
+                exit 1
+              fi
+              channel=release
+              version="$declared"
+              ;;
+            push:refs/heads/pull-request/*)
+              channel=dry-run
+              version="$declared"
+              git fetch --quiet origin main
+              if ! git diff --name-only origin/main...HEAD | grep -qE \
+                  '^(python/|scripts/python/|scripts/windows/import-msvc-env\.ps1|pyproject\.toml|include/|cmake/|CMakeLists\.txt|src/[a-z]+/c_api|src/common/parameter_parser|\.github/workflows/python-wheels\.yml)'; then
+                build=false
+                echo "::notice::no Python packaging changes; skipping"
+              fi
+              ;;
+            *)
+              channel="${INPUT_CHANNEL:-nightly}"
+              if [ "$EVENT" = schedule ]; then channel=nightly; fi
+              if [ "$channel" = nightly ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+                echo "::error::nightly can only be published from main"
+                exit 1
+              fi
+              if [ "$channel" = nightly ]; then
+                # The next patch version's development release, so pip --pre prefers it over
+                # the latest release.
+                IFS=. read -r major minor patch <<< "${declared%%[-+]*}"
+                version="$major.$minor.$((patch + 1)).dev$(date -u +%Y%m%d)"
+                if [ "$EVENT" = schedule ] && [ -z "$(git rev-list -n 1 --since='25 hours ago' HEAD)" ]; then
+                  build=false
+                  echo "::notice::main has not changed since the last nightly; skipping"
+                fi
+              else
+                version="$declared"
+              fi
+              ;;
+          esac
+          {
+            echo "channel=$channel"
+            echo "version=$version"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "Python package $version ($channel): build=$build"
+
+  wheels:
+    name: Wheels ${{ matrix.project }} ${{ matrix.platform }}
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        # project: the PyPI project; cuda_arch_set: a name in cmake/cuda_architectures.txt.
+        include:
+          - { project: nemo-speech-cpp, platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { project: nemo-speech-cpp, platform: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { project: nemo-speech-cpp, platform: macos-arm64, runner: macos-15 }
+          - { project: nemo-speech-cpp, platform: macos-x86_64, runner: macos-15-intel }
+          - { project: nemo-speech-cpp, platform: windows-x64, runner: windows-2025 }
+          - project: nemo-speech-cpp-cu12
+            platform: linux-x86_64
+            runner: ubuntu-24.04
+            cuda: "12.8.1"
+            cuda_arch_set: x86_64
+          - project: nemo-speech-cpp-cu13
+            platform: linux-x86_64
+            runner: ubuntu-24.04
+            cuda: "13.0.0"
+            cuda_arch_set: x86_64
+          - project: nemo-speech-cpp-cu13
+            platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            cuda: "13.0.0"
+            cuda_arch_set: jetson-thor-dgx-spark
+          - project: nemo-speech-cpp-cu12
+            platform: windows-x64
+            runner: windows-2025
+            cuda: "12.8.1"
+            cuda_arch_set: x86_64
+          - project: nemo-speech-cpp-cu13
+            platform: windows-x64
+            runner: windows-2025
+            cuda: "13.0.0"
+            cuda_arch_set: x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Initialize submodules
+        shell: bash
+        run: git submodule update --init --depth 1 llama.cpp third_party/cpp-httplib
+
+      - name: Set the nightly version
+        if: needs.prepare.outputs.channel == 'nightly'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          echo "NEMO_SPEECH_VERSION: $VERSION" > python/nightly-version.txt
+          echo "NEMO_SPEECH_PYTHON_NIGHTLY=1" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        # cuda_variant.py reads pyproject.toml with tomllib (Python 3.11+).
+        if: matrix.cuda
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Make the CUDA package
+        if: matrix.cuda
+        shell: bash
+        env:
+          PROJECT: ${{ matrix.project }}
+          CUDA: ${{ matrix.cuda }}
+          CUDA_ARCH_SET: ${{ matrix.cuda_arch_set }}
+        run: |
+          set -euo pipefail
+          made="$(python scripts/python/cuda_variant.py "$CUDA" | tr -d '\r')"
+          if [ "$made" != "$PROJECT" ]; then
+            echo "::error::CUDA $CUDA makes $made, not $PROJECT"
+            exit 1
+          fi
+          CUDA_ARCH="$(sed -n "s/^$CUDA_ARCH_SET=//p" cmake/cuda_architectures.txt)"
+          if [ -z "$CUDA_ARCH" ]; then
+            echo "::error::no CUDA architecture set $CUDA_ARCH_SET in cmake/cuda_architectures.txt"
+            exit 1
+          fi
+          major="${CUDA%%.*}"
+          # Linux: the toolkit goes into the manylinux container; auditwheel leaves the CUDA
+          # libraries to NVIDIA's packages and the driver; tests load the driver stub.
+          {
+            echo "CIBW_BEFORE_ALL_LINUX=bash {project}/scripts/python/install-cuda-manylinux.sh $CUDA"
+            echo "CIBW_ENVIRONMENT_LINUX=CMAKE_ARGS=\"-DGGML_NATIVE=OFF -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH\" PATH=\"/usr/local/cuda/bin:\$PATH\" CUDACXX=/usr/local/cuda/bin/nvcc CCACHE_DIR=/tmp/ccache CCACHE_BASEDIR=/project CCACHE_NOHASHDIR=true"
+            echo "CIBW_REPAIR_WHEEL_COMMAND_LINUX=auditwheel repair -w {dest_dir} {wheel} --exclude libcuda.so.1 --exclude libcudart.so.$major --exclude libcublas.so.$major --exclude libcublasLt.so.$major"
+            echo "CIBW_TEST_COMMAND_LINUX=LD_LIBRARY_PATH=/opt/cuda-driver-stub pytest {project}/python/tests -q -p no:cacheprovider --import-mode=importlib"
+            echo "NEMO_SPEECH_CMAKE_CUDA_ARGS=-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH"
+          } >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Windows ]; then
+            # A CUDA DLL needs the driver (nvcuda.dll) to load, and the runner has none.
+            echo "CIBW_TEST_SKIP=*" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install the CUDA toolkit (Windows)
+        if: matrix.cuda && runner.os == 'Windows'
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          cuda: ${{ matrix.cuda }}
+          method: network
+
+      - name: Import the MSVC environment (Windows CUDA)
+        # nvcc needs cl.exe; the CUDA build uses Ninja in the MSVC environment, as
+        # scripts/windows/build.ps1 does for the release archives.
+        if: matrix.cuda && runner.os == 'Windows'
+        shell: pwsh
+        run: scripts\windows\import-msvc-env.ps1 -Architecture x64 -GitHubEnv
+
+      - name: Configure vcpkg (Windows)
+        # Windows has no SentencePiece source fallback; take it from vcpkg as the release
+        # archives do (scripts/windows/build.ps1).
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          root="$(cygpath -m "$VCPKG_INSTALLATION_ROOT")"
+          args="-DGGML_NATIVE=OFF -DCMAKE_TOOLCHAIN_FILE=$root/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DVCPKG_MANIFEST_FEATURES=asr"
+          generator=""
+          if [ -n "${NEMO_SPEECH_CMAKE_CUDA_ARGS:-}" ]; then
+            args="$args $NEMO_SPEECH_CMAKE_CUDA_ARGS"
+            generator="CMAKE_GENERATOR=Ninja "
+          fi
+          echo "CIBW_ENVIRONMENT_WINDOWS=${generator}CMAKE_ARGS=\"$args\"" >> "$GITHUB_ENV"
+
+      - name: Build and test wheels
+        uses: pypa/cibuildwheel@d16cc544083d96996f923fc4b318fee3cb14b34e # v3.4.1
+        env:
+          CIBW_ENVIRONMENT_PASS_LINUX: NEMO_SPEECH_PYTHON_NIGHTLY
+        with:
+          output-dir: wheelhouse
+
+      - name: Upload wheels
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist-${{ matrix.project }}--${{ matrix.platform }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true' && needs.prepare.outputs.channel != 'nightly'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Initialize submodules
+        run: git submodule update --init --depth 1 llama.cpp third_party/cpp-httplib
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build the sdist
+        run: |
+          python -m pip install --upgrade build
+          python -m build --sdist --outdir dist .
+
+      - name: Build and test a wheel from the sdist
+        run: |
+          python -m pip install "$(ls dist/*.tar.gz)" pytest
+          python -m pytest python/tests -q -p no:cacheprovider --import-mode=importlib
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist-nemo-speech-cpp--sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    # One job and environment per PyPI project: PyPI accepts a pending trusted publisher only
+    # once per (repository, workflow, environment).
+    name: Publish ${{ matrix.project }} to PyPI
+    needs: [prepare, wheels, sdist]
+    if: needs.prepare.outputs.channel == 'release'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: nemo-speech-cpp, environment: pypi }
+          - { project: nemo-speech-cpp-cu12, environment: pypi-cu12 }
+          - { project: nemo-speech-cpp-cu13, environment: pypi-cu13 }
+    environment:
+      name: ${{ matrix.environment }}
+      url: https://pypi.org/project/${{ matrix.project }}/${{ needs.prepare.outputs.version }}/
+    permissions:
+      id-token: write  # trusted publishing and attestations
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          # "--" ends the project name: dist-nemo-speech-cpp--* is not dist-nemo-speech-cpp-cu12--*.
+          pattern: dist-${{ matrix.project }}--*
+          merge-multiple: true
+
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+
+  nightly:
+    name: Publish nightly wheels
+    needs: [prepare, wheels]
+    if: needs.prepare.outputs.channel == 'nightly'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # assets of the python-nightly release
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      RELEASE: python-nightly
+      KEEP: "14"  # nightly versions in the index; older ones are deleted from the release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Download wheels
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Upload to the python-nightly release
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE" > /dev/null 2>&1; then
+            gh release create "$RELEASE" --prerelease --latest=false --target "$GITHUB_SHA" \
+              --title "Python nightly wheels" \
+              --notes "Nightly wheels of nemo-speech-cpp, nemo-speech-cpp-cu12 and nemo-speech-cpp-cu13 from main. Install with pip install --pre PACKAGE --extra-index-url https://nvidia.github.io/NeMo-Speech.cpp/whl/nightly/ (docs/python.md)."
+          fi
+          gh release upload "$RELEASE" dist/*.whl --clobber
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Write the index and prune old wheels
+        run: |
+          set -euo pipefail
+          id="$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" --jq .id)"
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" \
+            --jq '.[] | {name, url: .browser_download_url, digest}' > assets.jsonl
+          python -m pip install packaging
+          python scripts/python/wheel_index.py --assets assets.jsonl --keep "$KEEP" \
+            --out site/whl/nightly --prune prune.txt
+          while read -r name; do
+            gh release delete-asset "$RELEASE" "$name" --yes
+          done < prune.txt
+
+      - name: Upload the index
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  pages:
+    name: Deploy the nightly index
+    needs: nightly
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}whl/nightly/
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
