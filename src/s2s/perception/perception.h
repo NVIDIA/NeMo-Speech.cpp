@@ -25,6 +25,8 @@ class S2SPerception {
     int rnnt_dim() const { return model_->rnnt_config().joint_dim; }
     int sample_rate() const { return sample_rate_; }
     int subsampling() const { return subsampling_; }
+    // Input samples per encoder frame: the feature hop times the subsampling factor.
+    int frame_samples() const { return frame_samples_; }
     int feat_in() const { return feat_in_; }
 
     // One stateless window encode. audio: float32 mono @16k.
@@ -45,7 +47,8 @@ class S2SPerception {
     asr::BatchMetrics frontend_batch_metrics() const { return model_->fe().batch_metrics(); }
 
    private:
-    int d_model_ = 0, d_proj_ = 0, sample_rate_ = 0, subsampling_ = 0, feat_in_ = 0;
+    int d_model_ = 0, d_proj_ = 0, sample_rate_ = 0, subsampling_ = 0, frame_samples_ = 0,
+        feat_in_ = 0;
     std::unique_ptr<asr::RnntModel> model_;
 };
 

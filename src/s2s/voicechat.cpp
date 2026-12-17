@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -15,14 +16,16 @@
 namespace nemo_speech::s2s {
 
 VoiceChatConfig
-voicechat_config_from_model_dir(const std::string& model_dir, int gpu, int max_streams) {
+voicechat_config_from_model_dir(
+    const std::string& model_dir, int gpu, int max_streams, const S2SPipelineConfig& tuning) {
     if (model_dir.empty())
         throw std::invalid_argument("S2S model directory must not be empty");
-    if (max_streams < 1)
-        throw std::invalid_argument("S2S max_streams must be positive");
-
     VoiceChatConfig config;
     config.gpu = gpu;
+    config.pipeline = tuning;
+    config.pipeline.max_streams = max_streams;
+    config.pipeline.validate();
+
     config.pipeline.perception_gguf = model_dir + "/perception.gguf";
     config.pipeline.llm_gguf = model_dir + "/nano-v2-vllm/nano-v2-llm.gguf";
     config.pipeline.llm_aux_gguf = model_dir + "/llm_aux.gguf";
@@ -31,8 +34,23 @@ voicechat_config_from_model_dir(const std::string& model_dir, int gpu, int max_s
     config.pipeline.tts_prompt_gguf = model_dir + "/eartts_vllm/tts_prompt.gguf";
     config.pipeline.codec_gguf = model_dir + "/codec.gguf";
     config.pipeline.rnnt_vocab_json = model_dir + "/rnnt_tokenizer/vocab.json";
-    config.pipeline.max_streams = max_streams;
     return config;
+}
+
+void
+require_cuda_device(int gpu) {
+    const std::string why = "VoiceChat runs on an NVIDIA GPU with CUDA; ";
+    if (gpu < 0)
+        throw std::invalid_argument(why + "this request selected the CPU");
+    const ggml_backend_dev_t dev = ggml_runtime::gpu_device(gpu);
+    if (!dev)
+        throw std::invalid_argument(why + "this process has no GPU " + std::to_string(gpu));
+    const ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char* backend = reg ? ggml_backend_reg_name(reg) : "";
+    if (std::strcmp(backend, "CUDA") != 0)
+        throw std::invalid_argument(
+            why + "GPU " + std::to_string(gpu) + " is " + ggml_backend_dev_name(dev) + " (" +
+            backend + " backend)");
 }
 
 struct VoiceChat::Impl {
@@ -101,7 +119,7 @@ VoiceChat::output_sample_rate() const {
 
 int
 VoiceChat::samples_per_step() const {
-    return config().steps_per_call * config().samples_per_chunk;
+    return config().steps_per_call * S2SPipelineConfig::kSamplesPerChunk;
 }
 
 }  // namespace nemo_speech::s2s

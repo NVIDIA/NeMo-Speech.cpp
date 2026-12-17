@@ -10,7 +10,8 @@ model-version directory. `s2s.model_dir` enables the runtime automatically;
 |---|---:|---|
 | `s2s.enabled` | `auto` | Enablement policy: `auto`, `true`, or `false` |
 | `s2s.model_dir` | empty | Converted model-version directory |
-| `s2s.max_streams` | `32` | Maximum number of resident conversation states |
+| `s2s.gpu` | `0` | CUDA GPU index; the CPU (`-1`, `--device cpu`) and GPUs of other backends are refused |
+| `s2s.max_streams` | `32` | Maximum number of resident conversation states (at most 127) |
 | `s2s.verbose` | `false` | Emit detailed GGML and llama.cpp diagnostics |
 
 `nemo-speech serve` also accepts `--s2s-model-dir` and
@@ -27,6 +28,10 @@ s2s:
 ```bash
 nemo-speech serve --config config/voicechat.yaml
 ```
+
+The speech backbone reserves two llama.cpp sequences per conversation and two
+for the voice prompt; a llama.cpp context holds at most 256, so
+`s2s.max_streams` is at most 127.
 
 `s2s.max_streams` is a state-reservation ceiling, not a throughput target,
 and doubles as the server's only concurrent-session admission control.
@@ -64,6 +69,24 @@ history can expose it. Header-capable clients should send
 scope-limited token from a trusted backend instead of receiving the configured
 server key.
 
+## Sampling and turn-taking settings
+
+The `s2s.*` tuning keys (`s2s.temperature`, `s2s.top_p`,
+`s2s.force_turn_taking_threshold`, the `s2s.rnnt_*` turn-taking keys, and
+others) are declared with their descriptions in `S2SPipelineConfig::Register()`
+(`src/s2s/pipeline.h`). Each output covers
+`s2s.steps_per_call` model steps of 80 ms (1280 samples at 16 kHz, fixed by
+the model).
+
+`nemo-speech serve` reads them like every other key: from the `s2s:` section
+of its YAML file, from `NEMO_SPEECH_<KEY>` variables
+(`NEMO_SPEECH_S2S_TEMPERATURE=0.7` sets `s2s.temperature`,
+`NEMO_SPEECH_S2S_MAX_STREAMS=8` sets `s2s.max_streams`), and from
+`--s2s.KEY VALUE` options. The unprefixed
+variables of earlier releases (`LLM_TEMPERATURE`, `LLM_TOP_P`,
+`MAX_TOOL_TOKENS`, `RNNT_*`, `S2S_MAX_STREAMS`, and similar) no longer
+override the configuration.
+
 ## Runtime environment variables
 
 | Variable | Default | Description |
@@ -71,7 +94,6 @@ server key.
 | `S2S_BATCH_QUEUE_DELAY_US` | `1000` | Maximum internal stage batching delay |
 | `S2S_INGRESS_COHORT_DELAY_US` | `2000` | Initial stream-cohort collection delay |
 | `S2S_TTS_SEED` | `0` | Acoustic-token sampling seed; nonzero values enable reproducible sampling |
-| `S2S_MAX_STREAMS` | configured value | Override the resident-stream ceiling |
 | `S2S_DEBUG_TIMING` | unset | Emit per-stage timing diagnostics |
 
 Environment variables are optional. Start with defaults and change batching

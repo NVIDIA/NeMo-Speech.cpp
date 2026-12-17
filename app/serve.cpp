@@ -159,8 +159,9 @@ run_server(int argc, char** argv) {
     std::string voicechat_model_dir;
     int voicechat_enabled = -1;
     int voicechat_gpu = default_gpu_index();
-    int voicechat_max_streams = 32;
+    int voicechat_max_streams = nemo_speech::s2s::S2SPipelineConfig::kDefaultMaxStreams;
     bool voicechat_verbose = false;
+    nemo_speech::s2s::S2SPipelineConfig voicechat_tuning;
 #endif
     nemo_speech::common::ParameterParser parser;
     parser.Register(
@@ -262,14 +263,18 @@ run_server(int argc, char** argv) {
     parser.Register(
         "s2s.gpu",
         [&](const std::string& value) { voicechat_gpu = parse_int(value, "s2s.gpu", -1, 1024); },
-        "VoiceChat backend index; -1 selects CPU");
+        "VoiceChat CUDA GPU index (VoiceChat does not run on the CPU)");
     parser.Register(
         "s2s.max_streams",
         [&](const std::string& value) {
-            voicechat_max_streams = parse_int(value, "s2s.max_streams", 1, 1024);
+            voicechat_max_streams = parse_int(
+                value, "s2s.max_streams", 1,
+                nemo_speech::s2s::S2SPipelineConfig::max_streams_limit());
         },
-        "Maximum resident VoiceChat conversations");
+        "Maximum resident VoiceChat conversations (at most " +
+            std::to_string(nemo_speech::s2s::S2SPipelineConfig::max_streams_limit()) + ")");
     parser.Register("s2s.verbose", &voicechat_verbose, "Enable verbose GGML/llama.cpp logging");
+    parser.Register("s2s", voicechat_tuning);
     parser.Register(
         "s2s.max_session_seconds",
         [&](const std::string& value) {
@@ -381,7 +386,8 @@ run_server(int argc, char** argv) {
         else if (arg == "--s2s-model-dir")
             voicechat_model_dir = value(i, arg);
         else if (arg == "--s2s-max-streams")
-            voicechat_max_streams = parse_int(value(i, arg), arg, 1, 1024);
+            voicechat_max_streams = parse_int(
+                value(i, arg), arg, 1, nemo_speech::s2s::S2SPipelineConfig::max_streams_limit());
 #endif
         else if (!arg.empty() && arg.front() == '-') {
             bool consumed = false;
@@ -553,6 +559,15 @@ run_server(int argc, char** argv) {
     if (!voicechat_path.empty()) {
         if (device_set)
             voicechat_gpu = gpu;
+        // The VoiceChat graphs run on CUDA alone: refuse the CPU and other backends before any
+        // model loads, instead of aborting at the first conversation step.
+        try {
+            ggml_runtime::load_dynamic_backends();
+            nemo_speech::s2s::require_cuda_device(voicechat_gpu);
+        }
+        catch (const std::invalid_argument& error) {
+            validation_errors.push_back(std::string("VoiceChat: ") + error.what());
+        }
         if (!http_threads_set)
             server_config.threads = std::max(server_config.threads, voicechat_max_streams + 2);
         else if (server_config.threads < voicechat_max_streams) {
@@ -615,7 +630,7 @@ run_server(int argc, char** argv) {
 #if defined(NEMO_SPEECH_CLI_S2S)
     if (!voicechat_path.empty()) {
         auto config = nemo_speech::s2s::voicechat_config_from_model_dir(
-            voicechat_path, voicechat_gpu, voicechat_max_streams);
+            voicechat_path, voicechat_gpu, voicechat_max_streams, voicechat_tuning);
         config.verbose = cli_verbose() || voicechat_verbose;
         engines.load_voicechat(std::move(config));
     }
