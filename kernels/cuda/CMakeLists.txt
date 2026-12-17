@@ -9,17 +9,27 @@ set(NEMO_SPEECH_CUDA_KERNEL_SOURCES
     custom_ops.cpp
 )
 
+# CPU functions of the custom ops that have one.
+if(NEMO_SPEECH_GGML_PATCHED)
+    list(APPEND NEMO_SPEECH_CUDA_KERNEL_SOURCES
+        ${CMAKE_SOURCE_DIR}/kernels/cpu/fused_attention.cpp
+    )
+endif()
+
 if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     find_package(CUDAToolkit QUIET)
     if(CUDAToolkit_FOUND)
         enable_language(CUDA)
         list(APPEND NEMO_SPEECH_CUDA_KERNEL_SOURCES
+            conformer_conv.cu
             conv1d_fused.cu
             fastconformer_fusions.cu
             fused_attention.cu
+            gemm_epilogue.cu
             nanocodec_ops.cu
             registry.cu
             serving_ops.cu
+            stft.cu
             voicechat_fusions.cu
         )
     endif()
@@ -43,12 +53,18 @@ target_link_libraries(nemo_speech_cuda_kernels PUBLIC ggml)
 
 if(NEMO_SPEECH_GGML_PATCHED)
     target_compile_definitions(nemo_speech_cuda_kernels PRIVATE NEMO_SPEECH_GGML_PATCHED=1)
+    # ggml_cpu_register_custom_op
+    if(TARGET ggml-cpu)
+        target_link_libraries(nemo_speech_cuda_kernels PRIVATE ggml-cpu)
+    endif()
 endif()
 
 if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED AND CUDAToolkit_FOUND)
     target_compile_definitions(nemo_speech_cuda_kernels PRIVATE NEMO_SPEECH_CUDA_KERNELS_ENABLED=1)
     target_include_directories(nemo_speech_cuda_kernels PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-    target_link_libraries(nemo_speech_cuda_kernels PRIVATE CUDA::cudart CUDA::cuda_driver)
+    # cuBLAS: the tensor-core attention, the pointwise convolution and the GEMM epilogue multiply
+    # with the backend's handle.
+    target_link_libraries(nemo_speech_cuda_kernels PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
     set_target_properties(nemo_speech_cuda_kernels PROPERTIES
         CUDA_STANDARD 17
         CUDA_STANDARD_REQUIRED ON

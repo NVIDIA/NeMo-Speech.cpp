@@ -458,8 +458,8 @@ try_fuse_norm_mul_add_cast(
             cast_supported && cast->src[0] == add && norm->src[0]->type == GGML_TYPE_F32 &&
             norm->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
             add->type == GGML_TYPE_F32 && gamma != nullptr && beta != nullptr &&
-            gamma->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 &&
-            ggml_nelements(gamma) == norm->ne[0] && ggml_nelements(beta) == norm->ne[0] &&
+            gamma->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && ggml_is_vector(gamma) &&
+            gamma->ne[0] == norm->ne[0] && ggml_is_vector(beta) && beta->ne[0] == norm->ne[0] &&
             ggml_is_contiguous(gamma) && ggml_is_contiguous(beta) && ggml_is_contiguous(mul) &&
             ggml_is_contiguous(add) && ggml_is_contiguous(cast) && ggml_are_same_shape(norm, cast);
         const int out_node = i + 3;
@@ -505,13 +505,13 @@ try_fuse_norm_mul_add_cast(
         const ggml_tensor* beta = add->src[0] == mul   ? add->src[1]
                                   : add->src[1] == mul ? add->src[0]
                                                        : nullptr;
-        const bool eligible = norm->src[0]->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
-                              mul->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
-                              gamma != nullptr && beta != nullptr && gamma->type == GGML_TYPE_F32 &&
-                              beta->type == GGML_TYPE_F32 && ggml_nelements(gamma) == ncols &&
-                              ggml_nelements(beta) == ncols && ggml_is_contiguous(gamma) &&
-                              ggml_is_contiguous(beta) && ggml_is_contiguous(mul) &&
-                              ggml_is_contiguous(add) && ggml_are_same_shape(norm, add);
+        const bool eligible =
+            norm->src[0]->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
+            mul->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 && gamma != nullptr &&
+            beta != nullptr && gamma->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 &&
+            ggml_is_vector(gamma) && gamma->ne[0] == ncols && ggml_is_vector(beta) &&
+            beta->ne[0] == ncols && ggml_is_contiguous(gamma) && ggml_is_contiguous(beta) &&
+            ggml_is_contiguous(mul) && ggml_is_contiguous(add) && ggml_are_same_shape(norm, add);
         const int out_node = i + 2;
         if (eligible && ctx->check_fusion_memory_ranges(cgraph, i, 3, &out_node, 1)) {
             const ggml_tensor* norm_src = norm->src[0];

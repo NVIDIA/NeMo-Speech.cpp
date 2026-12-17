@@ -75,6 +75,7 @@ Give a maintainability comment only when you can point to the code: the helper t
 - Report kernel code that includes a ggml-internal header, or that copies a ggml-cuda helper for which the context has a callback.
 - Report a `supports` function that accepts a case that its compute function does not handle.
 - The allocator reuses buffers, so the output of a fusion can share memory with an input that the fused nodes still read. Report a fusion pass that can overwrite such an input and has no guard for it (the `check_fusion_memory_ranges` callback).
+- `kernels/cpu/` holds the CPU functions of the custom ops that also run on the CPU backend (`ggml_cpu_register_custom_op`). Report a CPU `supports` function that accepts a case that its compute function does not handle.
 - Report an op or a pass that `kernels/cuda/registry.cu` does not list. The registry removes the listed ones when the library that holds the kernels is unloaded.
 
 ## Docs and benchmarks

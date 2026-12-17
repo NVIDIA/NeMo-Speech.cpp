@@ -27,7 +27,7 @@ add_test(NAME audio_ingest COMMAND test_audio_ingest)
 
 if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_cuda_gemm_epilogue common/test_cuda_gemm_epilogue.cpp)
-    target_link_libraries(test_cuda_gemm_epilogue PRIVATE ggml CUDA::cuda_driver)
+    target_link_libraries(test_cuda_gemm_epilogue PRIVATE ggml nemo_speech_cuda_kernels CUDA::cuda_driver)
     add_test(NAME cuda_gemm_epilogue COMMAND test_cuda_gemm_epilogue)
     set_tests_properties(cuda_gemm_epilogue PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120

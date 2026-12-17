@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "custom_ops.h"
 #include "nvtx_utils.h"
 
 namespace nemo_speech::asr {
@@ -356,7 +357,7 @@ class AedNetwork::Root final : public ggml_runtime::Module {
             ggml_tensor* q = heads_of(linear(s, ctx, layer(l, "first_sub_layer.query_net"), h));
             ggml_tensor* k = heads_of(linear(s, ctx, layer(l, "first_sub_layer.key_net"), h));
             ggml_tensor* v = heads_of(linear(s, ctx, layer(l, "first_sub_layer.value_net"), h));
-            ggml_tensor* att = ggml_fused_attn_cached(
+            ggml_tensor* att = nemo_speech::kernels::fused_attn_cached(
                 ctx, q, k, v, nullptr, net_.self_->arena(l), lane_slots, self_meta,
                 net_.self_->config().cache_len, scale, true);
             x = ggml_add(
@@ -367,7 +368,7 @@ class AedNetwork::Root final : public ggml_runtime::Module {
             // that row from the softmax.
             h = layer_norm(s, ctx, layer(l, "layer_norm_2"), x);
             q = heads_of(linear(s, ctx, layer(l, "second_sub_layer.query_net"), h));
-            att = ggml_fused_attn_cached(
+            att = nemo_speech::kernels::fused_attn_cached(
                 ctx, q, q, q, cross_mask, net_.cross_->arena(l), cross_lanes, cross_meta,
                 net_.cross_capacity_, scale, true);
             x = ggml_add(

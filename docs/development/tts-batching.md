@@ -78,7 +78,7 @@ With `--tts.sampling-backend=auto`, sampling follows the local transformer's
 backend in both fused and graph steps. `--tts.sampling-backend=cpu` uses CPU
 sampling. A CPU local transformer always uses CPU sampling, even when
 `--tts.sampling-backend=cuda` is set. The graph decoder's cached attention uses
-`ggml_fused_attn_cached`, which also has a CPU implementation.
+`fused_attn_cached` (`kernels/cuda/custom_ops.h`), which also has a CPU implementation.
 
 Graph steps keep the projection matrix width fixed as requests join and finish.
 The request count changes the number of matrix products in the batch, so seeded

@@ -495,7 +495,10 @@ conv1d_fused_get_scratch(int device, cudaStream_t stream) {
     if (!sc.partials) {
         NEMO_CUDA_CHECK(cudaMalloc(&sc.partials, CF_SCRATCH_FLOATS * sizeof(float)));
         NEMO_CUDA_CHECK(cudaMalloc(&sc.counters, CF_MAX_TILES * sizeof(int)));
-        NEMO_CUDA_CHECK(cudaMemset(sc.counters, 0, CF_MAX_TILES * sizeof(int)));
+        // On the stream that uses them: a cudaMemset on the legacy default stream is not ordered
+        // against ggml's non-blocking streams, so a first launch on a busy GPU could read the
+        // counters before they were zeroed.
+        NEMO_CUDA_CHECK(cudaMemsetAsync(sc.counters, 0, CF_MAX_TILES * sizeof(int), stream));
         NEMO_CUDA_CHECK(cudaFuncSetAttribute(
             conv1d_fused_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
         NEMO_CUDA_CHECK(cudaFuncSetAttribute(

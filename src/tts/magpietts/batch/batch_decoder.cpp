@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "custom_ops.h"
 #include "graph.h"
 #include "nvtx_utils.h"
 
@@ -137,7 +138,7 @@ class MagpieBatchDecoder::Module final : public ggml_runtime::Module {
             ggml_tensor* v = split_heads(static_cast<size_t>(2 * E) * element);
             auto arena = tc_model->get_tensor_by_name(cache_.name(il));
 #if defined(NEMO_SPEECH_GGML_PATCHED)
-            ggml_tensor* heads = ggml_fused_attn_cached(
+            ggml_tensor* heads = nemo_speech::kernels::fused_attn_cached(
                 ctx, q, k, v, nullptr, arena.tensor, lane_slots.tensor, cache_meta.tensor,
                 cache_len_, 1.0f / std::sqrt(static_cast<float>(d_head)), true);
 #else

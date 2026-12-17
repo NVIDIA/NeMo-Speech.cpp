@@ -73,8 +73,10 @@ Keep both small, in this order of preference:
    `src/speechlm/salm_drafter.cpp`).
 2. An operation or a graph fusion that only this project uses is a custom op
    (`ggml_custom_op_ext`) or a registered fusion pass with its kernels in
-   `kernels/cuda`. Do not add entries to upstream's op enum, and do not store
-   data in the source slots or parameters of an upstream op.
+   `kernels/cuda`. An op that also runs on the CPU registers a CPU function
+   for its id (`ggml_cpu_register_custom_op`, `kernels/cpu`). Do not add
+   entries to upstream's op enum, and do not store data in the source slots
+   or parameters of an upstream op.
 3. A function or type that a patch adds goes in a file the series owns: the
    `<name>.nemo.inc` file that the upstream file includes at its end, or a
    new file. `include/llama-serving.h` declares the serving API.

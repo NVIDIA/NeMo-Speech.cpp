@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "custom_ops.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -151,6 +152,8 @@ test_residual_layer_norm(ggml_backend_t gpu, LayerNormCase variant, bool cast) {
 int
 main() {
     ggml_backend_load_all();
+    // the projection fusion is a registered pass
+    nemo_speech::kernels::register_cuda_ops();
     ggml_backend_t gpu = ggml_backend_init_by_name("CUDA0", nullptr);
     if (!gpu) {
         std::fprintf(stderr, "no CUDA backend available; skipping\n");

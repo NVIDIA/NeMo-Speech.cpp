@@ -11,7 +11,13 @@ namespace nemo_speech::kernels {
 #if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
 void register_cuda_ops_impl();
 void unregister_cuda_ops_impl();
+#endif
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+void register_cpu_ops_impl();
+void unregister_cpu_ops_impl();
+#endif
 
+#if defined(NEMO_SPEECH_GGML_PATCHED)
 namespace {
 
 // These kernels are linked statically, so each library that uses them registers its own copy with
@@ -23,7 +29,10 @@ struct Registration {
 
     ~Registration() {
         if (done.load()) {
+#if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
             unregister_cuda_ops_impl();
+#endif
+            unregister_cpu_ops_impl();
         }
     }
 };
@@ -35,9 +44,12 @@ Registration g_registration;
 
 void
 register_cuda_ops() {
-#if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
+#if defined(NEMO_SPEECH_GGML_PATCHED)
     std::call_once(g_registration.once, []() {
+#if defined(NEMO_SPEECH_CUDA_KERNELS_ENABLED)
         register_cuda_ops_impl();
+#endif
+        register_cpu_ops_impl();
         g_registration.done.store(true);
     });
 #endif
@@ -58,10 +70,12 @@ fused_attention_impl(
     GGML_ASSERT(q->nb[0] == ggml_type_size(q->type));
     GGML_ASSERT(k->nb[0] == ggml_type_size(k->type));
     GGML_ASSERT(v->nb[0] == ggml_type_size(v->type));
+    GGML_ASSERT(k->type == v->type);
     const bool relative = p != nullptr;
     GGML_ASSERT(relative == (bias_u != nullptr));
     GGML_ASSERT(relative == (bias_v != nullptr));
     if (relative) {
+        GGML_ASSERT(p->type == k->type);
         GGML_ASSERT(p->nb[0] == ggml_type_size(p->type));
         GGML_ASSERT(ggml_is_contiguous(bias_u));
         GGML_ASSERT(ggml_is_contiguous(bias_v));
@@ -140,6 +154,14 @@ fused_relpos_attn(
     struct ggml_tensor* mask, float scale, bool merge_heads) {
     return fused_attention_impl(
         ctx, q, k, v, p, bias_u, bias_v, mask, nullptr, nullptr, nullptr, 0, scale, merge_heads);
+}
+
+void
+fused_attn_set_tensor_cores(struct ggml_tensor* a, bool enable) {
+    GGML_ASSERT(ggml_custom_op_ext_id(a) == kOpFusedAttn);
+    // the payload lives in the node's op_params
+    auto* params = static_cast<FusedAttnParams*>(const_cast<void*>(ggml_custom_op_ext_params(a)));
+    params->tensor_cores = enable ? 1 : 0;
 }
 
 struct ggml_tensor*
@@ -256,6 +278,113 @@ conv1d_fused_grouped(
     return ggml_custom_op_ext(
         ctx, GGML_TYPE_F32, t_out, static_cast<int64_t>(cout) * groups, 1, 1, args, 7,
         kOpConv1dFused, &params, sizeof(params));
+}
+
+struct ggml_tensor*
+conformer_conv_dw(
+    struct ggml_context* ctx, struct ggml_tensor* x, struct ggml_tensor* valid,
+    struct ggml_tensor* w, struct ggml_tensor* dw_bias, struct ggml_tensor* mean,
+    struct ggml_tensor* var, struct ggml_tensor* gamma, struct ggml_tensor* beta,
+    struct ggml_tensor* eps, enum ggml_type type) {
+    register_cuda_ops();
+
+    const int64_t C = x->ne[0] / 2;
+    const int64_t K = w->ne[0];
+    GGML_ASSERT(
+        x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == 2 * C && x->ne[3] == 1);
+    GGML_ASSERT(w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16);
+    GGML_ASSERT(ggml_is_contiguous(w) && ggml_nelements(w) == K * C && K % 2 == 1);
+    GGML_ASSERT(
+        valid == nullptr || (valid->type == GGML_TYPE_F32 && ggml_is_contiguous(valid) &&
+                             ggml_nelements(valid) == x->ne[1] * x->ne[2]));
+    struct ggml_tensor* per_channel[] = {dw_bias, mean, var, gamma, beta};
+    for (int i = 0; i < 5; ++i) {
+        GGML_ASSERT(
+            per_channel[i] == nullptr
+                ? i == 0
+                : per_channel[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(per_channel[i]) &&
+                      ggml_nelements(per_channel[i]) == C);
+    }
+    GGML_ASSERT(eps->type == GGML_TYPE_F32 && ggml_nelements(eps) == 1);
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16);
+
+    struct ggml_tensor* args[9] = {x, valid, w, dw_bias, mean, var, gamma, beta, eps};
+    return ggml_custom_op_ext(
+        ctx, type, C, x->ne[1], x->ne[2], 1, args, 9, kOpConformerConvDw, nullptr, 0);
+}
+
+struct ggml_tensor*
+conv_stem(
+    struct ggml_context* ctx, struct ggml_tensor* x, struct ggml_tensor* w,
+    struct ggml_tensor* bias, struct ggml_tensor* mask) {
+    register_cuda_ops();
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[2] == 1);
+    GGML_ASSERT((w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16) && ggml_is_contiguous(w));
+    GGML_ASSERT(w->ne[0] == 3 && w->ne[1] == 3 && w->ne[2] == 1);
+    const int64_t C = w->ne[3];
+    const int64_t OW = (x->ne[0] - 1) / 2 + 1;
+    const int64_t OH = (x->ne[1] - 1) / 2 + 1;
+    GGML_ASSERT(
+        bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == C);
+    GGML_ASSERT(
+        mask == nullptr || (mask->type == GGML_TYPE_F32 && ggml_is_contiguous(mask) &&
+                            ggml_nelements(mask) == OH * x->ne[3]));
+
+    struct ggml_tensor* args[4] = {x, w, bias, mask};
+    return ggml_custom_op_ext(
+        ctx, GGML_TYPE_F32, OW, OH, C, x->ne[3], args, 4, kOpConvStem, nullptr, 0);
+}
+
+struct ggml_tensor*
+conv_pointwise(
+    struct ggml_context* ctx, struct ggml_tensor* x, struct ggml_tensor* w,
+    struct ggml_tensor* bias, struct ggml_tensor* mask) {
+    register_cuda_ops();
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT((w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16) && ggml_is_contiguous(w));
+    const int64_t C = x->ne[2];
+    const int64_t O = ggml_nelements(w) / C;
+    GGML_ASSERT(ggml_nelements(w) == C * O);
+    GGML_ASSERT(
+        bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == O);
+    GGML_ASSERT(
+        mask == nullptr || (mask->type == GGML_TYPE_F32 && ggml_is_contiguous(mask) &&
+                            ggml_nelements(mask) == x->ne[1] * x->ne[3]));
+
+    struct ggml_tensor* args[4] = {x, w, bias, mask};
+    return ggml_custom_op_ext(
+        ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], O, x->ne[3], args, 4, kOpConvPointwise, nullptr, 0);
+}
+
+struct ggml_tensor*
+stft_power(
+    struct ggml_context* ctx, struct ggml_tensor* x, struct ggml_tensor* window, int hop, int p0,
+    StftAlgo algo) {
+    register_cuda_ops();
+
+    const int64_t n_fft = ggml_nelements(window);
+    GGML_ASSERT(
+        x->type == GGML_TYPE_F32 && window->type == GGML_TYPE_F32 && ggml_is_contiguous(window));
+    GGML_ASSERT(x->nb[0] == sizeof(float) && x->ne[1] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(n_fft >= 2 && hop > 0 && p0 >= 0);
+    const bool pow2 = (n_fft & (n_fft - 1)) == 0;
+    if (algo == kStftAlgoAuto) {
+        algo = pow2 ? kStftAlgoRadix2 : kStftAlgoBluestein;
+    }
+    // radix-2 up to 4096 points; Bluestein (a 2^k >= 2N - 1 transform in shared memory) up to 2048
+    GGML_ASSERT(
+        algo == kStftAlgoRadix2 ? pow2 && n_fft <= 4096
+                                : algo == kStftAlgoBluestein && n_fft <= 2048);
+    const int64_t n_frames = (x->ne[0] + 2 * p0 - n_fft) / hop + 1;
+    GGML_ASSERT(n_frames > 0);
+
+    struct ggml_tensor* args[2] = {x, window};
+    const StftPowerParams params{hop, p0, static_cast<int32_t>(algo)};
+    return ggml_custom_op_ext(
+        ctx, GGML_TYPE_F32, n_fft / 2 + 1, n_frames, x->ne[2], 1, args, 2, kOpStftPower, &params,
+        sizeof(params));
 }
 
 #endif  // defined(NEMO_SPEECH_GGML_PATCHED)

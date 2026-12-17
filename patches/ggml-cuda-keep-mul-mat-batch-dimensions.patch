@@ -6,26 +6,22 @@ Keep MagpieTTS's fixed-width products independent in cuBLAS, even with one matri
 Upstream: candidate (add a backend test that compares tagged products across batch sizes).
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 6547cb6295159d4be841bf78a3d5508a889acbe9..8569e5a12af177d33d393813347bb83bd87e5aec 100644
+index 8a8f4238d87203d42fb844e13ac18183637877f5..cdd9421cffce3b90b4b33cf9e8a001b9f261e4ea 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -452,8 +452,9 @@ extern "C" {
- 
-     // op hint
+@@ -283,6 +283,7 @@ extern "C" {
      enum ggml_op_hint {
--        GGML_HINT_NONE             = 0,
--        GGML_HINT_SRC0_IS_HADAMARD = 1,
-+        GGML_HINT_NONE                  = 0,
-+        GGML_HINT_SRC0_IS_HADAMARD      = 1,
+         GGML_HINT_NONE             = 0,
+         GGML_HINT_SRC0_IS_HADAMARD = 1,
 +        GGML_HINT_KEEP_BATCH_DIMENSIONS = 2,
      };
  
      // model file types
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fa2c219a704c3f93f70cc899ef14d503ba77d0b3..a1892156f0178fc81b6ad9b05d41bdb7724be567 100644
+index 0b07efe398a2f6dac89e71247f175acfdfcdfe68..91a227378812dbc7340470e0f049d49595e59010 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1611,6 +1611,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2047,6 +2047,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      const int64_t r2 = ne12/ne02;
      const int64_t r3 = ne13/ne03;
  
@@ -33,7 +29,7 @@ index fa2c219a704c3f93f70cc899ef14d503ba77d0b3..a1892156f0178fc81b6ad9b05d41bdb7
      const bool flatten_shared_weight =
          ne02 == 1 && ne03 == 1 && ne12*ne13 > 1 && s12 == ne11*s11 && s13 == ne12*s12;
  
-@@ -1631,14 +1632,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+@@ -2067,14 +2068,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
      // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
      // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
      //     probably because the internal kernel selection logic is suboptimal.
@@ -44,14 +40,14 @@ index fa2c219a704c3f93f70cc899ef14d503ba77d0b3..a1892156f0178fc81b6ad9b05d41bdb7
                      ne01, ne11, ne10,
                      (const float *) alpha, (const float *) src0_ptr, s01,
                                             (const float *) src1_ptr, s11,
-                     (const float *) beta,  (float       *)  dst_ptr, ne0));
+                     (const float *) beta,  (float       *)  dst_ptr, ldc));
 -    } else if (ne12 == 1 && ne13 == 1) {
 +    } else if (!keep_batch && ne12 == 1 && ne13 == 1) {
          CUBLAS_CHECK(
              cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                      ne01, ne11, ne10,
-@@ -1647,7 +1648,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
-                     beta,   dst_ptr, cu_data_type,   ne0,
+@@ -2083,7 +2084,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                     beta,   dst_ptr, cu_data_type,   ldc,
                      cu_compute_type,
                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 -    } else if (flatten_shared_weight) {
@@ -59,8 +55,8 @@ index fa2c219a704c3f93f70cc899ef14d503ba77d0b3..a1892156f0178fc81b6ad9b05d41bdb7
          // A single shared weight matrix broadcast over contiguous outer activation
          // dimensions is one large GEMM, not a collection of independent skinny
          // GEMMs. [K,T,B,D] and [K,T*B*D] have identical storage order; likewise
-@@ -1662,7 +1663,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
-                     beta,   dst_ptr, cu_data_type,   ne0,
+@@ -2098,7 +2099,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+                     beta,   dst_ptr, cu_data_type,   ldc,
                      cu_compute_type,
                      CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 -    } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
@@ -68,61 +64,68 @@ index fa2c219a704c3f93f70cc899ef14d503ba77d0b3..a1892156f0178fc81b6ad9b05d41bdb7
          // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
          const int64_t sma = ne02 == 1 ? s03 : s02;
          const int64_t smb = ne12 == 1 ? s13 : s12;
-@@ -1976,12 +1977,18 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+@@ -2619,12 +2620,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
          return;
      }
      // Small batches of thin F32 weights (the MoE router): split-K GEMV instead of mul_mat_f's few blocks.
 -    if (!bad_padding_clear && ggml_cuda_thin_f32_gemv_supported(ctx, src0, src1, dst)) {
-+    if (hint != GGML_HINT_KEEP_BATCH_DIMENSIONS && !bad_padding_clear &&
-+        ggml_cuda_thin_f32_gemv_supported(ctx, src0, src1, dst)) {
++    const bool keep_batch = ggml_get_op_params_i32(dst, 1) == GGML_HINT_KEEP_BATCH_DIMENSIONS;
++    if (!keep_batch && !bad_padding_clear && ggml_cuda_thin_f32_gemv_supported(ctx, src0, src1, dst)) {
          ggml_cuda_thin_f32_gemv(ctx, src0, src1, dst);
          return;
      }
  
--    if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
+-    if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
 +    // A product tagged to keep its batch dimensions must give the same result for every batch
 +    // count. cuBLAS may choose a different kernel for a different batch count (Thor sends every
 +    // F16/F32 product there), so use the vector kernel, which computes each matrix alike.
-+    const bool keep_batch_mmvf = hint == GGML_HINT_KEEP_BATCH_DIMENSIONS &&
-+        ggml_cuda_mmvf_supported(src0->type, src0->ne, src0->nb, ne11);
-+    if (keep_batch_mmvf || ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
-         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
++    const bool keep_batch_mmvf = keep_batch && ggml_cuda_mmvf_supported(src0, ne11);
++    if (keep_batch_mmvf || ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
+         // The custom vector kernel can be used over batched cuBLAS GEMM.
          // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
          ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
 diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
-index ddb4895df364f97100de2e508f7bb512f0aad215..fb57008905d48a93169c0c9b7e6c3ac37bb3c10b 100644
+index df00f991e3b2e017d4e0acdba4df836c289bb106..bd9b597265b6d1c29ccad43efb90c926b9a37c16 100644
 --- a/ggml/src/ggml-cuda/mmvf.cu
 +++ b/ggml/src/ggml-cuda/mmvf.cu
-@@ -797,8 +797,11 @@ void ggml_cuda_op_mul_mat_vec_f(
+@@ -874,12 +874,15 @@ void ggml_cuda_op_mul_mat_vec_f(
      GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
  }
  
--bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0_ne, const size_t * src0_nb, int64_t ne11) {
+-bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, int64_t ne11) {
++bool ggml_cuda_mmvf_supported(const ggml_tensor * src0, int64_t ne11) {
+     const ggml_type type = src0->type;
+     const int64_t * src0_ne = src0->ne;
+     const size_t * src0_nb = src0->nb;
+ 
 -    if (src0_ne[0] % 2 != 0) {
-+bool ggml_cuda_mmvf_supported(enum ggml_type type, const int64_t * src0_ne, const size_t * src0_nb, int64_t ne11) {
-+    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
++    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16 && type != GGML_TYPE_F8_E4M3) {
 +        return false;
 +    }
 +    if (ne11 > MMVF_MAX_BATCH_SIZE || src0_ne[0] % 2 != 0) {
          return false;
      }
  
-@@ -813,6 +816,13 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
-             return false;
-         }
+@@ -891,6 +894,17 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size,
+     if (!ggml_cuda_is_aligned(src0, 2*ts)) {
+         return false;
      }
 +    return true;
 +}
 +
-+bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0_ne, const size_t * src0_nb, int64_t ne11) {
-+    if (!ggml_cuda_mmvf_supported(type, src0_ne, src0_nb, /*ne11 =*/ 1)) {
++bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, int64_t ne11) {
++    const ggml_type type = src0->type;
++    const int64_t * src0_ne = src0->ne;
++    const size_t * src0_nb = src0->nb;
++
++    if (!ggml_cuda_mmvf_supported(src0, /*ne11 =*/ 1)) {
 +        return false;
 +    }
  
      // Thor's tcgen05 paths are provided by CUDA libraries today; avoid ggml's warp-level vector kernels there.
      const bool prefer_cublas_tcgen05 = thor_mma_available(cc);
 diff --git a/ggml/src/ggml-cuda/mmvf.cuh b/ggml/src/ggml-cuda/mmvf.cuh
-index a50f7c02180132079f81baa5a63d886b795f52c1..6b0c160bc4db2d2c1e06db869abb4dca9e3e935b 100644
+index 5a2477b079b2685f40ad55f958ce92d7f9c5f24d..605bf00261a238f68dcc60a5e15b3a67d3cc7d68 100644
 --- a/ggml/src/ggml-cuda/mmvf.cuh
 +++ b/ggml/src/ggml-cuda/mmvf.cuh
 @@ -11,4 +11,7 @@ void ggml_cuda_op_mul_mat_vec_f(
@@ -130,6 +133,6 @@ index a50f7c02180132079f81baa5a63d886b795f52c1..6b0c160bc4db2d2c1e06db869abb4dca
      const int64_t src1_padded_row_size, cudaStream_t stream);
  
 +// Whether MMVF can compute this product at all, whatever the device would prefer.
-+bool ggml_cuda_mmvf_supported(enum ggml_type type, const int64_t * src0_ne, const size_t * src0_nb, int64_t ne11);
++bool ggml_cuda_mmvf_supported(const ggml_tensor * src0, int64_t ne11);
 +
- bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0_ne, const size_t * src0_nb, int64_t ne11);
+ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, int64_t ne11);

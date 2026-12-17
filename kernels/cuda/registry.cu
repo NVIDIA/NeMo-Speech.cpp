@@ -23,6 +23,10 @@ struct FusionPass {
 constexpr CustomOp kCustomOps[] = {
     {kOpFusedAttn, fused_attention_supports, fused_attention_compute},
     {kOpConv1dFused, conv1d_fused_supports, conv1d_fused_compute},
+    {kOpConformerConvDw, conformer_conv_dw_supports, conformer_conv_dw_compute},
+    {kOpConvStem, conv_stem_supports, conv_stem_compute},
+    {kOpConvPointwise, conv_pointwise_supports, conv_pointwise_compute},
+    {kOpStftPower, stft_power_supports, stft_power_compute},
     // built by the patched ggml, ids in ggml.h
     {GGML_NEMO_OP_BUILD_KQ_MASK, kq_mask_supports, kq_mask_compute},
     {GGML_NEMO_OP_SSM_GATE_NORM, ssm_gate_norm_supports, ssm_gate_norm_compute},
@@ -37,6 +41,7 @@ constexpr FusionPass kFusionPasses[] = {
     {kFusionSiluTo16, try_fuse_silu_to_16},
     {kFusionNormMulAddCast, try_fuse_norm_mul_add_cast},
     {kFusionBiasRoundBf16, try_fuse_bias_round_bf16},
+    {kFusionGemmEpilogue, try_fuse_gemm_epilogue},
 };
 
 }  // namespace

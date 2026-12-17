@@ -34,17 +34,41 @@
         }                                                                        \
     } while (0)
 
+// cuBLAS status check for the kernels that multiply with the backend's handle
+// (ggml_cuda_custom_op_ctx::cublas_handle). Include <cublas_v2.h> to use it.
+#define NEMO_CUBLAS_CHECK(err)                                                                     \
+    do {                                                                                           \
+        cublasStatus_t err_ = (err);                                                               \
+        if (err_ != CUBLAS_STATUS_SUCCESS) {                                                       \
+            std::fprintf(                                                                          \
+                stderr, "cuBLAS error %d at %s:%d\n", static_cast<int>(err_), __FILE__, __LINE__); \
+            GGML_ABORT("cuBLAS error");                                                            \
+        }                                                                                          \
+    } while (0)
+
 namespace nemo_speech::kernels {
 
 template <typename T>
 class PoolAlloc {
    public:
+    explicit PoolAlloc(const ggml_cuda_custom_op_ctx* ctx)
+        : ctx_(ctx), ptr_(nullptr), actual_size_(0) {}
+
     PoolAlloc(const ggml_cuda_custom_op_ctx* ctx, size_t num_elements)
         : ctx_(ctx), ptr_(nullptr), actual_size_(0) {
         if (num_elements > 0) {
             ptr_ = static_cast<T*>(
                 ctx_->pool_alloc(ctx_->pool, num_elements * sizeof(T), &actual_size_));
         }
+    }
+
+    // Allocate after construction. Returns nullptr, without aborting, when the device is out of
+    // memory.
+    T* try_alloc(size_t num_elements) {
+        GGML_ASSERT(ptr_ == nullptr);
+        ptr_ = static_cast<T*>(
+            ctx_->pool_alloc_try(ctx_->pool, num_elements * sizeof(T), &actual_size_));
+        return ptr_;
     }
 
     ~PoolAlloc() {
@@ -102,6 +126,22 @@ bool conv1d_fused_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
 
+bool conformer_conv_dw_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void conformer_conv_dw_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool conv_stem_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void conv_stem_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool conv_pointwise_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void conv_pointwise_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool stft_power_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void stft_power_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
 bool kq_mask_supports(const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void kq_mask_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
 
@@ -126,6 +166,8 @@ int try_fuse_silu_to_16(
 int try_fuse_norm_mul_add_cast(
     const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgraph* cgraph, int node_idx);
 int try_fuse_bias_round_bf16(
+    const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgraph* cgraph, int node_idx);
+int try_fuse_gemm_epilogue(
     const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgraph* cgraph, int node_idx);
 
 }  // namespace nemo_speech::kernels

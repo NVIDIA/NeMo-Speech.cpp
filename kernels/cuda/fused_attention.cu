@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+#include <cublas_v2.h>
+
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -1267,6 +1269,160 @@ fused_attention_kernel(
     ctx[(size_t)b * o_sb + (size_t)i * o_si + (size_t)h * o_sh + d] = c * inv;
 }
 
+// Offline relative-position attention on tensor cores (opt-in through
+// fused_attn_set_tensor_cores). The scalar kernels above re-read every K/V/P
+// row once per query, which dominates full-context encoders at hundreds of frames.
+// Here the three products run as cuBLAS GEMMs (F16 operands, F32 accumulation):
+//   AC[b,h] = (q+u) K^T            [q, kv] per (b, h)
+//   BD[h]   = (q+v) P^T            [B*q, kv+q-1] per head (P is shared by the batch)
+//   ctx     = softmax(scale*(AC + relshift(BD)) + mask) V
+// and one kernel applies the relative shift, scale, mask and softmax.
+
+// Qu [b][h][i][d] and Qv [h][b][i][d] in F16, so both GEMMs run as strided batches. With F32
+// K/V (strided views of a fused QKV projection), row i of K and V is gathered into contiguous
+// F16 [b][h][j][d] in the same pass.
+static __global__ void
+relpos_tc_prep_q(
+    const float* __restrict__ Q, const float* __restrict__ bu, const float* __restrict__ bv,
+    half* __restrict__ Qu, half* __restrict__ Qv, const float* __restrict__ K,
+    const float* __restrict__ V, half* __restrict__ K16, half* __restrict__ V16, int dk, int q_len,
+    int n_head, int batch, long q_sq, long q_sh, long q_sb, long k_sj, long k_sh, long k_sb,
+    long v_sj, long v_sh, long v_sb) {
+    const int i = blockIdx.x, h = blockIdx.y, b = blockIdx.z;
+    const float* Qr = Q + (size_t)b * q_sb + (size_t)h * q_sh + (size_t)i * q_sq;
+    const size_t row = ((size_t)b * n_head + h) * q_len + i;
+    for (int d = threadIdx.x; d < dk; d += blockDim.x) {
+        const float x = Qr[d];
+        Qu[row * dk + d] = __float2half(x + bu[h * dk + d]);
+        Qv[(((size_t)h * batch + b) * q_len + i) * dk + d] = __float2half(x + bv[h * dk + d]);
+        if (K16) {
+            K16[row * dk + d] =
+                __float2half(K[(size_t)b * k_sb + (size_t)h * k_sh + (size_t)i * k_sj + d]);
+            V16[row * dk + d] =
+                __float2half(V[(size_t)b * v_sb + (size_t)h * v_sh + (size_t)i * v_sj + d]);
+        }
+    }
+}
+
+static __device__ __forceinline__ float
+relpos_tc_block_reduce(float x, float* red, bool is_max) {
+    for (int off = 16; off > 0; off >>= 1) {
+        const float y = __shfl_xor_sync(0xffffffff, x, off);
+        x = is_max ? fmaxf(x, y) : x + y;
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    __syncthreads();
+    if (lane == 0) {
+        red[warp] = x;
+    }
+    __syncthreads();
+    x = lane < nw ? red[lane] : (is_max ? -INFINITY : 0.0f);
+    for (int off = 16; off > 0; off >>= 1) {
+        const float y = __shfl_xor_sync(0xffffffff, x, off);
+        x = is_max ? fmaxf(x, y) : x + y;
+    }
+    return x;
+}
+
+// One block per (query, b*n_head + h) row: scores = scale*(AC + BD[(q-1)+j-i]) + mask,
+// written back as F16 softmax probabilities for the PV GEMM.
+static __global__ void
+relpos_tc_softmax(
+    const float* __restrict__ AC, const float* __restrict__ BD, const float* __restrict__ mask,
+    half* __restrict__ probs, int q_len, int kv, int n_pos, int n_head, int batch, float scale,
+    long m_sq, long m_sb) {
+    __shared__ float red[32];
+    const int i = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int b = bh / n_head, h = bh % n_head;
+    const float* ac = AC + ((size_t)bh * q_len + i) * kv;
+    const float* bd = BD + (((size_t)h * batch + b) * q_len + i) * n_pos + (q_len - 1 - i);
+    const float* mb = mask ? mask + (size_t)b * m_sb + (size_t)i * m_sq : nullptr;
+    half* out = probs + ((size_t)bh * q_len + i) * kv;
+
+    float m = -INFINITY;
+    for (int j = threadIdx.x; j < kv; j += blockDim.x) {
+        m = fmaxf(m, (ac[j] + bd[j]) * scale + (mb ? mb[j] : 0.0f));
+    }
+    m = relpos_tc_block_reduce(m, red, true);
+    float s = 0.0f;
+    for (int j = threadIdx.x; j < kv; j += blockDim.x) {
+        s += __expf((ac[j] + bd[j]) * scale + (mb ? mb[j] : 0.0f) - m);
+    }
+    const float inv = 1.0f / relpos_tc_block_reduce(s, red, false);
+    for (int j = threadIdx.x; j < kv; j += blockDim.x) {
+        out[j] = __float2half(__expf((ac[j] + bd[j]) * scale + (mb ? mb[j] : 0.0f) - m) * inv);
+    }
+}
+
+// Returns false, with nothing written, when the temporaries do not fit on the device: the caller
+// then runs the per-query kernels.
+static bool
+relpos_attention_tensor_cores(
+    const struct ggml_cuda_custom_op_ctx* ctx, const float* Q, const void* K_in, const void* V_in,
+    bool kv_f32, const half* P, const float* bu, const float* bv, const float* mask, float* dst,
+    int dk, int q_len, int kv, int n_head, int batch, float scale, long q_sq, long q_sh, long q_sb,
+    long k_sj, long k_sh, long k_sb, long v_sj, long v_sh, long v_sb, long p_sr, long p_sh,
+    long o_si, long o_sh, long o_sb, long m_sq, long m_sb) {
+    using nemo_speech::kernels::PoolAlloc;
+    cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+    const int n_pos = kv + q_len - 1;
+    const size_t rows = (size_t)batch * n_head * q_len;
+
+    PoolAlloc<half> qu(ctx), qv(ctx);
+    PoolAlloc<float> ac(ctx), bd(ctx);
+    PoolAlloc<half> probs(ctx), k16(ctx), v16(ctx);
+    if (!qu.try_alloc(rows * dk) || !qv.try_alloc(rows * dk) || !ac.try_alloc(rows * kv) ||
+        !bd.try_alloc(rows * n_pos) || !probs.try_alloc(rows * kv) ||
+        (kv_f32 && (!k16.try_alloc(rows * dk) || !v16.try_alloc(rows * dk)))) {
+        return false;
+    }
+    cublasHandle_t handle = static_cast<cublasHandle_t>(ctx->cublas_handle(ctx->backend));
+    const half* K = (const half*)K_in;
+    const half* V = (const half*)V_in;
+
+    relpos_tc_prep_q<<<dim3(q_len, n_head, batch), 128, 0, stream>>>(
+        Q, bu, bv, qu.get(), qv.get(), kv_f32 ? (const float*)K_in : nullptr,
+        kv_f32 ? (const float*)V_in : nullptr, kv_f32 ? k16.get() : nullptr,
+        kv_f32 ? v16.get() : nullptr, dk, q_len, n_head, batch, q_sq, q_sh, q_sb, k_sj, k_sh, k_sb,
+        v_sj, v_sh, v_sb);
+    NEMO_CUDA_CHECK(cudaGetLastError());
+    if (kv_f32) {
+        K = k16.get();
+        V = v16.get();
+        k_sj = v_sj = dk;
+        k_sh = v_sh = (long)kv * dk;
+    }
+
+    const float one = 1.0f, zero = 0.0f;
+    // AC: column-major [kv, q] = K^T(kv x dk) * Qu(dk x q), one batch entry per (b, h).
+    NEMO_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, kv, q_len, dk, &one, K, CUDA_R_16F, (int)k_sj, k_sh,
+        qu.get(), CUDA_R_16F, dk, (long long)q_len * dk, &zero, ac.get(), CUDA_R_32F, kv,
+        (long long)q_len * kv, batch * n_head, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    // BD: column-major [n_pos, batch*q] = P^T * Qv per head.
+    NEMO_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, n_pos, batch * q_len, dk, &one, P, CUDA_R_16F, (int)p_sr,
+        p_sh, qv.get(), CUDA_R_16F, dk, (long long)batch * q_len * dk, &zero, bd.get(), CUDA_R_32F,
+        n_pos, (long long)batch * q_len * n_pos, n_head, CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    relpos_tc_softmax<<<dim3(q_len, batch * n_head), 128, 0, stream>>>(
+        ac.get(), bd.get(), mask, probs.get(), q_len, kv, n_pos, n_head, batch, scale, m_sq, m_sb);
+    NEMO_CUDA_CHECK(cudaGetLastError());
+
+    // ctx: column-major [dk, q] = V(dk x kv) * probs(kv x q), written in place at the output
+    // strides.
+    for (int b = 0; b < batch; ++b) {
+        NEMO_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+            handle, CUBLAS_OP_N, CUBLAS_OP_N, dk, q_len, kv, &one, V + (size_t)b * n_head * v_sh,
+            CUDA_R_16F, (int)v_sj, v_sh, probs.get() + (size_t)b * n_head * q_len * kv, CUDA_R_16F,
+            kv, (long long)q_len * kv, &zero, dst + (size_t)b * o_sb, CUDA_R_32F, (int)o_si, o_sh,
+            n_head, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    return true;
+}
+
 namespace nemo_speech::kernels {
 
 bool
@@ -1275,8 +1431,10 @@ fused_attention_supports(
     (void)device;
     (void)cc;
     (void)highest_compiled_arch;
-    return op->src[0] != nullptr &&
-           (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0;  // d_k power of two
+    return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
+           (op->src[0]->ne[0] & (op->src[0]->ne[0] - 1)) == 0 &&  // d_k power of two
+           op->src[1]->type == op->src[2]->type &&
+           (op->src[3] == nullptr || op->src[3]->type == op->src[1]->type);
 }
 
 void
@@ -1376,8 +1534,9 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     const long cache_sj = (long)d_k * n_head;
     const long cache_ss = cached ? (long)(kv_cache->nb[1] / sizeof(float)) : 0;
     const long cache_sp = cached ? (long)(kv_cache->nb[2] / sizeof(float)) : 0;
-    const long p_sr = relative ? (long)(p->nb[1] / ke) : 0;
-    const long p_sh = relative ? (long)(p->nb[2] / ke) : 0;
+    const size_t pe = relative ? ggml_type_size(p->type) : ke;
+    const long p_sr = relative ? (long)(p->nb[1] / pe) : 0;
+    const long p_sh = relative ? (long)(p->nb[2] / pe) : 0;
     const size_t oe = ggml_type_size(dst->type);
     const long o_si = (long)(dst->nb[1] / oe), o_sh = (long)(dst->nb[2] / oe),
                o_sb = (long)(dst->nb[3] / oe);
@@ -1412,6 +1571,22 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
                 k_sj, k_sh, k_sb, v_sj, v_sh, v_sb);
         }
     };
+
+    // Offline relative attention over contiguous F16 K/V on tensor cores (opt-in).
+    const bool kv_f32 = k->type == GGML_TYPE_F32;
+    const bool use_tensor_cores =
+        params.tensor_cores != 0 && relative && !cached && p->type == GGML_TYPE_F16 && q_len > 1 &&
+        kv_len == q_len &&
+        (kv_f32 || (k_sj == d_k && k_sb == k_sh * n_head && v_sj == d_k && v_sb == v_sh * n_head));
+    if (use_tensor_cores &&
+        relpos_attention_tensor_cores(
+            ctx, (const float*)q->data, k->data, v->data, kv_f32, (const half*)p->data,
+            (const float*)bias_u->data, (const float*)bias_v->data,
+            mask ? (const float*)mask->data : nullptr, (float*)dst->data, d_k, q_len, kv_len,
+            n_head, batch, scale, q_sq, q_sh, q_sb, k_sj, k_sh, k_sb, v_sj, v_sh, v_sb, p_sr, p_sh,
+            o_si, o_sh, o_sb, m_sq, m_sb)) {
+        return;
+    }
 
     const bool use_cached_q1_warp64 = !relative && cached && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) &&
                                       ctx->warp_size == 32 && d_k == 64 && q_len == 1;

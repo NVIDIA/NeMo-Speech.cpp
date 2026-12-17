@@ -31,7 +31,7 @@ token-by-token decoding.
 | `async_worker.h` | `AsyncWorker<Job, Result>`: the thread behind an asynchronous prefill (`prefillsAsync`): jobs in order, results collected by `collectPrefills`. |
 | `blocking.h` | `submit_and_wait`: a blocking call over the asynchronous submit, used by server threads. |
 | `slot_pool.h` | `SlotPool`: slots `[0, max_slots)` plus a reserved dummy slot that pads a step to its bucket. `LaneLayout`: lanes per slot, planar by lane kind (MagpieTTS CFG uses 2, Canary 1). `bucket_for` / `normalize_buckets`: fixed graph shapes. |
-| `slot_ring_cache.*` | `SlotRingCache`: per-lane circular self-attention caches, and the step inputs for `ggml_fused_attn_cached`. |
+| `slot_ring_cache.*` | `SlotRingCache`: per-lane circular self-attention caches, and the step inputs for `fused_attn_cached`. |
 | `slot_memory.*` | `SlotMemory`: per-slot cross-attention memory (e.g. MagpieTTS's text), gathered per step with `ggml_get_rows`. |
 | `stream_stage.*` | `StreamStage`: a batched streaming stage after the decoder steps (Phonon's Mimi codec): requests push the frames their steps produce, one thread decodes many streams per call through an `ICodecBackend` and hands each stream's output to its `StreamSink`. |
 
@@ -171,9 +171,9 @@ Outside full FP32 the encoder's CUDA graph also changes shape (`EncoderConfig`):
 shift/mask/softmax kernel; `f16_activations` feeds F16-weight projections F16
 inputs, which lets ggml-cuda fuse each projection's GEMM with its bias and SiLU
 or residual add (and the LayerNorm after a residual add); `fused_conv_module`
-runs the convolution module from GLU to SiLU as one op (`ggml_conformer_conv_dw`);
-`fused_subsampling` runs the subsampler's first stage (`ggml_conv_stem`) and its
-1x1 convolutions (`ggml_conv_pointwise`) as single ops.
+runs the convolution module from GLU to SiLU as one op (`conformer_conv_dw`);
+`fused_subsampling` runs the subsampler's first stage (`conv_stem`) and its
+1x1 convolutions (`conv_pointwise`) as single ops.
 
 ## K/V cache layout
 
@@ -193,7 +193,7 @@ SlotMemory:                [row_dim * capacity, layers, slots]   (one tensor for
   into a second `SlotRingCache`), so cross attention runs on the same cached-attention
   op as self attention.
 - **Step inputs.** Each step passes `lane_slots` and `cache_meta` (ring heads, then
-  valid lengths). `ggml_fused_attn_cached` attends the newest `valid` rows plus the
+  valid lengths). `fused_attn_cached` attends the newest `valid` rows plus the
   new one, and appends the new K/V at `ring_head`. The caller then calls
   `advance(slot)`. Slot state is read-only outside these calls.
 - **Cross-attention memory** (`SlotMemory`) is copied per slot (`copy` + `setLength`)
@@ -202,8 +202,9 @@ SlotMemory:                [row_dim * capacity, layers, slots]   (one tensor for
 - **Dummy slot.** The last slot of each pads a step to the bucket size, with one zero
   row; `bind` sets it up.
 
-The CPU and CUDA forwards of `ggml_fused_attn_cached` come from the project's
-ggml patches, so batched decoders need `NEMO_SPEECH_GGML_PATCHED`.
+The CPU and CUDA forwards of `fused_attn_cached` are first-party kernels
+(`kernels/`), registered through the custom-op hooks of the project's ggml
+patches, so batched decoders need `NEMO_SPEECH_GGML_PATCHED`.
 
 ## Adding a model
 
