@@ -15,6 +15,8 @@
 
 namespace nemo_speech::tts {
 
+struct MagpieTtsServerConfig;  // magpietts/config.h
+
 struct SynthesizerConfig {
     MagpieRuntimeConfig runtime;
     std::string tokenizer_model_dir;
@@ -23,6 +25,9 @@ struct SynthesizerConfig {
     std::string default_language_code = "en-US";
     std::string default_voice_name;
 };
+
+// The synthesizer settings of a parsed tts: configuration section (CLI, servers and C ABI).
+SynthesizerConfig to_synthesizer_config(MagpieTtsServerConfig config);
 
 struct SynthesisRequest {
     std::string text;
@@ -72,9 +77,12 @@ class Synthesizer {
     PreparedSynthesis prepare(const SynthesisRequest& request) const;
     SynthesisResult synthesize(const PreparedSynthesis& request, const PcmCallback& callback = {});
     SynthesisResult synthesize(const SynthesisRequest& request, const PcmCallback& callback = {});
+    // Pre-tokenized text as one chunk; the speaker is resolved as for text (options.speaker,
+    // else voice_name, else the default).
     SynthesisResult synthesize_tokens(
-        const std::vector<int32_t>& tokens, const MagpieSynthesisOptions& options = {},
-        int output_sample_rate = 0, const PcmCallback& callback = {});
+        std::vector<int32_t> tokens, const MagpieSynthesisOptions& options = {},
+        const std::string& voice_name = {}, int output_sample_rate = 0,
+        const PcmCallback& callback = {});
 
     // Initialize lazy runtime state through the normal synthesis path.
     SynthesisResult warmup(const std::string& text, int steps = -1);
@@ -89,7 +97,11 @@ class Synthesizer {
     bool text_normalization_enabled() const;
 
    private:
+    // `requested` (0 = the model rate) after checking it is in [8000, model rate].
+    int checked_output_rate(int requested) const;
     int resolve_speaker(const std::string& voice_name) const;
+    // `speaker` when >= 0, else `voice_name` (empty = the default voice); range-checked.
+    int request_speaker(int speaker, const std::string& voice_name) const;
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

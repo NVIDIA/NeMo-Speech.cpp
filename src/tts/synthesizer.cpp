@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "audio_resampler.h"
+#include "magpietts/config.h"
 #include "tts/preproc/text_normalizer.h"
 
 namespace nemo_speech::tts {
@@ -36,19 +37,29 @@ join(const std::vector<T>& values, const char* separator) {
     return out.str();
 }
 
+// Adds text preparation to the runtime's timings; the rates follow from the output audio.
 void
 add_preparation_timing(MagpieSynthesisStats& stats, const PreparedSynthesis& request) {
     stats.tokenizer_ms = request.tokenizer_ms;
     const double preparation_ms = request.normalizer_ms + request.tokenizer_ms;
     stats.elapsed_s += preparation_ms / 1000.0;
-    stats.rtf = stats.audio_s > 0.0 ? stats.elapsed_s / stats.audio_s : 0.0;
-    stats.rtfx = stats.elapsed_s > 0.0 ? stats.audio_s / stats.elapsed_s : 0.0;
     stats.e2e_ttfa_ms += preparation_ms;
     stats.ttfa_ms = stats.e2e_ttfa_ms;
-    stats.e2e_rtfx = stats.rtfx;
 }
 
 }  // namespace
+
+SynthesizerConfig
+to_synthesizer_config(MagpieTtsServerConfig config) {
+    SynthesizerConfig out;
+    out.runtime = std::move(config.runtime);
+    out.tokenizer_model_dir = std::move(config.tokenizer_model_dir);
+    out.text_normalizer_model_dir = std::move(config.tn_model_dir);
+    out.tokenizer = std::move(config.tokenizer_config);
+    out.default_language_code = std::move(config.default_language_code);
+    out.default_voice_name = std::move(config.default_voice_name);
+    return out;
+}
 
 struct Synthesizer::Impl {
     explicit Impl(SynthesizerConfig config)
@@ -128,6 +139,26 @@ Synthesizer::resolve_speaker(const std::string& voice_name) const {
     throw std::invalid_argument("unknown voice_name '" + voice_name + "'");
 }
 
+int
+Synthesizer::request_speaker(int speaker, const std::string& voice_name) const {
+    if (speaker < 0)
+        speaker = resolve_speaker(voice_name.empty() ? impl_->default_voice_name : voice_name);
+    if (speaker < 0 || speaker >= speaker_count())
+        throw std::invalid_argument("speaker is outside the model speaker range");
+    return speaker;
+}
+
+int
+Synthesizer::checked_output_rate(int requested) const {
+    const int rate = requested == 0 ? sample_rate() : requested;
+    if (rate < 8000 || rate > sample_rate()) {
+        throw std::invalid_argument(
+            "output sample rate must be between 8000 and the model rate (" +
+            std::to_string(sample_rate()) + ") Hz, or be 0 (auto)");
+    }
+    return rate;
+}
+
 PreparedSynthesis
 Synthesizer::prepare(const SynthesisRequest& request) const {
     if (request.text.empty())
@@ -135,13 +166,7 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
     if (!impl_->tokenizer) {
         throw std::invalid_argument("text synthesis requires a tokenizer model directory");
     }
-    const int output_rate =
-        request.output_sample_rate == 0 ? sample_rate() : request.output_sample_rate;
-    if (output_rate < 8000 || output_rate > sample_rate()) {
-        throw std::invalid_argument(
-            "output sample rate must be between 8000 and the model rate (" +
-            std::to_string(sample_rate()) + ") Hz, or be 0 (auto)");
-    }
+    const int output_rate = checked_output_rate(request.output_sample_rate);
 
     PreparedSynthesis prepared;
     prepared.metadata.original_text = request.text;
@@ -149,12 +174,7 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
         request.language_code.empty() ? impl_->default_language_code : request.language_code;
     prepared.metadata.sample_rate = output_rate;
     prepared.options = request.options;
-    if (prepared.options.speaker < 0) {
-        prepared.options.speaker = resolve_speaker(
-            request.voice_name.empty() ? impl_->default_voice_name : request.voice_name);
-    }
-    if (prepared.options.speaker < 0 || prepared.options.speaker >= speaker_count())
-        throw std::invalid_argument("speaker is outside the model speaker range");
+    prepared.options.speaker = request_speaker(request.options.speaker, request.voice_name);
     prepared.metadata.speaker = prepared.options.speaker;
 
     const auto tokenizer_start = std::chrono::steady_clock::now();
@@ -238,6 +258,7 @@ Synthesizer::synthesize(const PreparedSynthesis& request, const PcmCallback& cal
         }
     }
     add_preparation_timing(result.stats, request);
+    // The rates count the delivered (possibly resampled) audio and the preparation time.
     result.stats.sample_rate = output_rate;
     result.stats.samples_written = result.output_samples;
     result.stats.audio_s =
@@ -257,30 +278,22 @@ Synthesizer::synthesize(const SynthesisRequest& request, const PcmCallback& call
 
 SynthesisResult
 Synthesizer::synthesize_tokens(
-    const std::vector<int32_t>& tokens, const MagpieSynthesisOptions& options,
-    int output_sample_rate, const PcmCallback& callback) {
+    std::vector<int32_t> tokens, const MagpieSynthesisOptions& options,
+    const std::string& voice_name, int output_sample_rate, const PcmCallback& callback) {
     if (tokens.empty())
         throw std::invalid_argument("text token list is empty");
-    const int output_rate = output_sample_rate == 0 ? sample_rate() : output_sample_rate;
-    if (output_rate < 8000 || output_rate > sample_rate()) {
-        throw std::invalid_argument(
-            "output sample rate must be between 8000 and the model rate (" +
-            std::to_string(sample_rate()) + ") Hz, or be 0 (auto)");
-    }
+    const int output_rate = checked_output_rate(output_sample_rate);
     PreparedSynthesis prepared;
-    prepared.tokens = tokens;
-    prepared.token_chunks.push_back(tokens);
     prepared.options = options;
-    if (prepared.options.speaker < 0)
-        prepared.options.speaker = impl_->default_speaker;
-    if (prepared.options.speaker < 0 || prepared.options.speaker >= speaker_count())
-        throw std::invalid_argument("speaker is outside the model speaker range");
+    prepared.options.speaker = request_speaker(options.speaker, voice_name);
     prepared.metadata.processed_text = join(tokens, " ");
     prepared.metadata.tokenizer_name = "pretokenized";
     prepared.metadata.speaker = prepared.options.speaker;
     prepared.metadata.sample_rate = output_rate;
     prepared.metadata.token_count = tokens.size();
     prepared.metadata.chunk_count = 1;
+    // synthesize() reads only the chunks; `tokens` is not kept a second time.
+    prepared.token_chunks.push_back(std::move(tokens));
     return synthesize(prepared, callback);
 }
 

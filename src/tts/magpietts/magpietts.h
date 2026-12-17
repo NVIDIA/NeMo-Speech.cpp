@@ -170,20 +170,6 @@ class MagpieStreamingRuntime {
     std::unique_ptr<Impl> impl_;
 };
 
-using magpie_stream_runtime = MagpieStreamingRuntime;
-
-bool magpie_stream_runtime_init(
-    magpie_stream_runtime*& runtime, const std::string& magpie_model,
-    const std::string& codec_model, magpietts_uma_mode uma_mode, bool magpie_cpu, bool codec_cpu);
-void magpie_stream_runtime_free(magpie_stream_runtime* runtime);
-int magpie_stream_runtime_sample_rate(const magpie_stream_runtime* runtime);
-int magpie_stream_runtime_speaker_count(const magpie_stream_runtime* runtime);
-std::vector<std::string> magpie_stream_runtime_speaker_names(const magpie_stream_runtime* runtime);
-bool magpie_stream_runtime_synthesize(
-    magpie_stream_runtime* runtime, magpie_stream_params& params,
-    const std::vector<int32_t>& tokens, const magpie_pcm_callback& pcm_callback,
-    stream_run_metrics& metrics);
-
 const char* magpie_longform_mode_name(magpie_longform_mode mode);
 bool parse_magpie_longform_mode(const std::string& value, magpie_longform_mode& mode);
 

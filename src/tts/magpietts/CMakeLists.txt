@@ -54,6 +54,8 @@ target_link_libraries(nemo_speech_tts PRIVATE nemo_speech_batching_kv)
 # Stable C ABI (nemo_speech_tts_*) and the in-tree C++ API share one implementation
 # library. Aliases preserve existing target names without producing extra DSOs.
 target_compile_definitions(nemo_speech_tts PRIVATE NEMO_SPEECH_TTS_BUILD)
+# nemo_speech/runtime.h (device enumeration, build info), exported by every C ABI lib.
+target_link_libraries(nemo_speech_tts PRIVATE nemo_speech_runtime_c_api)
 set_target_properties(nemo_speech_tts PROPERTIES SOVERSION 1)
 if(UNIX AND NOT APPLE)
     target_link_options(nemo_speech_tts PRIVATE

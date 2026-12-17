@@ -4,6 +4,7 @@
 // Every exported function is noexcept in spirit: exceptions become a status plus
 // a thread-local last-error string. No C++ types or exceptions cross the ABI.
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,18 +15,39 @@
 #include <utility>
 #include <vector>
 
+#include "c_abi.h"
+#include "magpietts/config.h"
 #include "nemo_speech/tts.h"
+#include "parameter_parser.h"
 #include "synthesizer.h"
 
 namespace tts_core = nemo_speech::tts;
+namespace common = nemo_speech::common;
 
+// Introspection values are cached at create time so returned pointers stay valid
+// for the life of the handle.
 struct nemo_speech_tts_synthesizer {
+    // Unique for the life of the process (unlike the handle address, which a later
+    // synthesizer may reuse); prepared handles record it to check their owner.
+    uint64_t id = 0;
     std::unique_ptr<tts_core::Synthesizer> synthesizer;
     std::vector<std::string> speaker_names;
+    std::vector<std::string> languages;
+    std::string model_name;
+    std::string default_language_code;
+    std::string warmup_text;
+    int warmup_steps = -1;
     int sample_rate = 0;
 };
 
+struct nemo_speech_tts_prepared {
+    uint64_t owner_id = 0;  // nemo_speech_tts_synthesizer::id
+    nemo_speech::tts::PreparedSynthesis prepared;
+};
+
 namespace {
+
+std::atomic<uint64_t> g_next_synthesizer_id{1};
 
 thread_local std::string g_last_error;
 
@@ -33,12 +55,6 @@ void
 set_last_error(const std::string& m) {
     g_last_error = m;
 }
-
-// A field is present iff the caller's struct `size` covers it (append-only ABI:
-// a caller compiled against an older header sends a smaller size; missing tail
-// fields keep their library defaults).
-#define HAS_FIELD(ptr, type, member) \
-    ((ptr) != nullptr && (ptr)->size >= offsetof(type, member) + sizeof(((type*)nullptr)->member))
 
 std::string
 str_or_empty(const char* s) {
@@ -128,17 +144,27 @@ runtime_config_defaults() {
     return tts_core::MagpieRuntimeConfig{};
 }
 
-tts_core::MagpieRuntimeConfig
-to_config(const nemo_speech_tts_synthesizer_config* c) {
-    tts_core::MagpieRuntimeConfig cfg = runtime_config_defaults();
-    if (!c)
-        return cfg;
+// Apply one typed string field: NULL keeps the current (default or config_file) value.
+void
+assign_if_set(std::string& field, const char* value) {
+    if (value)
+        field = value;
+}
+
+// The typed C structs, applied over the registered server config.
+void
+apply_typed(const nemo_speech_tts_synthesizer_config* c, tts_core::MagpieTtsServerConfig& srv) {
+    tts_core::MagpieRuntimeConfig& cfg = srv.runtime;
     if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, model) && c->model) {
         const auto* m = c->model;
         if (HAS_FIELD(m, nemo_speech_tts_model_config, magpie_model))
-            cfg.magpie_model = str_or_empty(m->magpie_model);
+            assign_if_set(cfg.magpie_model, m->magpie_model);
         if (HAS_FIELD(m, nemo_speech_tts_model_config, codec_model))
-            cfg.codec_model = str_or_empty(m->codec_model);
+            assign_if_set(cfg.codec_model, m->codec_model);
+        if (HAS_FIELD(m, nemo_speech_tts_model_config, tokenizer_model_dir))
+            assign_if_set(srv.tokenizer_model_dir, m->tokenizer_model_dir);
+        if (HAS_FIELD(m, nemo_speech_tts_model_config, text_normalizer_model_dir))
+            assign_if_set(srv.tn_model_dir, m->text_normalizer_model_dir);
     }
     if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, runtime) && c->runtime) {
         const auto* r = c->runtime;
@@ -199,35 +225,42 @@ to_config(const nemo_speech_tts_synthesizer_config* c) {
     }
     if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, max_batch_size) && c->max_batch_size > 0)
         cfg.max_batch_size = c->max_batch_size;
-    return cfg;
-}
-
-std::string
-tokenizer_dir_of(const nemo_speech_tts_synthesizer_config* c) {
-    if (!c || !HAS_FIELD(c, nemo_speech_tts_synthesizer_config, model) || !c->model)
-        return {};
-    const auto* m = c->model;
-    if (!HAS_FIELD(m, nemo_speech_tts_model_config, tokenizer_model_dir))
-        return {};
-    return str_or_empty(m->tokenizer_model_dir);
-}
-
-tts_core::SynthesizerConfig
-synthesizer_config_of(const nemo_speech_tts_synthesizer_config* c) {
-    tts_core::SynthesizerConfig cfg;
-    cfg.runtime = to_config(c);
-    cfg.tokenizer_model_dir = tokenizer_dir_of(c);
-    if (c && HAS_FIELD(c, nemo_speech_tts_synthesizer_config, model) && c->model) {
-        const auto* model = c->model;
-        if (HAS_FIELD(model, nemo_speech_tts_model_config, text_normalizer_model_dir)) {
-            cfg.text_normalizer_model_dir = str_or_empty(model->text_normalizer_model_dir);
-        }
-    }
     if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, default_language_code))
-        cfg.default_language_code = str_or_empty(c->default_language_code);
+        assign_if_set(srv.default_language_code, c->default_language_code);
     if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, default_voice_name))
-        cfg.default_voice_name = str_or_empty(c->default_voice_name);
-    return cfg;
+        assign_if_set(srv.default_voice_name, c->default_voice_name);
+}
+
+// The tts: section exactly as the CLI and servers register it, so their YAML
+// files load unchanged. The servers' own switches (tts.enabled, tts.preempt) are
+// validated and ignored, as are server-only keys inside the config struct
+// (tts.benchmark, tts.warmup-enabled).
+void
+register_config(common::ParameterParser& parser, tts_core::MagpieTtsServerConfig& srv) {
+    parser.Register("tts", srv);
+    common::RegisterIgnoredEngineSwitch(parser, "tts");
+    parser.Register(
+        "tts.preempt",
+        [](const std::string& v) { (void)common::detail::to_bool("tts.preempt", v); },
+        "HTTP server request preemption; ignored by the library", {}, true);
+}
+
+// Library defaults, then config_file's tts: section, then the typed structs, then
+// overrides.
+tts_core::MagpieTtsServerConfig
+server_config_of(const nemo_speech_tts_synthesizer_config* c) {
+    tts_core::MagpieTtsServerConfig srv;
+    if (!c)
+        return srv;
+    common::ParameterParser parser;
+    register_config(parser, srv);
+    if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, config_file) && c->config_file &&
+        *c->config_file)
+        parser.ApplyYaml(c->config_file, {"tts"});
+    apply_typed(c, srv);
+    if (HAS_FIELD(c, nemo_speech_tts_synthesizer_config, override_count))
+        parser.ApplyOverrides("tts", c->overrides, c->override_count);
+    return srv;
 }
 
 tts_core::MagpieSynthesisOptions
@@ -336,6 +369,17 @@ copy_stats(nemo_speech_tts_synthesis_stats* stats_out, const tts_core::MagpieSyn
     std::memcpy(stats_out, &tmp, n);
 }
 
+tts_core::SynthesisRequest
+request_of(const nemo_speech_tts_synthesis_options* options, const char* text) {
+    tts_core::SynthesisRequest request;
+    request.text = str_or_empty(text);
+    request.language_code = language_of(options);
+    request.voice_name = voice_of(options);
+    request.output_sample_rate = output_rate_of(options);
+    request.options = to_options(options);
+    return request;
+}
+
 tts_core::Synthesizer::PcmCallback
 make_callback(nemo_speech_tts_pcm_callback callback, void* user_data) {
     if (!callback)
@@ -370,6 +414,27 @@ guard(F&& f) {
         set_last_error("unknown error");
         return NEMO_SPEECH_TTS_ERROR_RUNTIME;
     }
+}
+
+// The part of text, token and prepared synthesis after the handles are checked: validates
+// stats_out, runs `synthesize` (which returns a tts_core::SynthesisResult), reports a cancelled
+// run, and copies the stats.
+template <class F>
+nemo_speech_tts_status
+run_synthesis(nemo_speech_tts_synthesis_stats* stats_out, F&& synthesize) {
+    if (!validate_stats_out(stats_out)) {
+        set_last_error("stats_out.size must be at least sizeof(size_t)");
+        return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
+    }
+    return guard([&] {
+        const tts_core::SynthesisResult result = synthesize();
+        if (result.cancelled) {
+            set_last_error("synthesis cancelled");
+            return NEMO_SPEECH_TTS_ERROR_CANCELLED;
+        }
+        copy_stats(stats_out, result.stats);
+        return NEMO_SPEECH_TTS_OK;
+    });
 }
 
 }  // namespace
@@ -439,7 +504,8 @@ nemo_speech_tts_create(
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
     *out = nullptr;
     return guard([&] {
-        tts_core::SynthesizerConfig synthesizer_config = synthesizer_config_of(cfg);
+        const tts_core::MagpieTtsServerConfig srv = server_config_of(cfg);
+        tts_core::SynthesizerConfig synthesizer_config = tts_core::to_synthesizer_config(srv);
         if (synthesizer_config.runtime.magpie_model.empty()) {
             set_last_error("synthesizer config: model.magpie_model is required");
             return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
@@ -449,9 +515,15 @@ nemo_speech_tts_create(
             return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
         }
         auto h = std::make_unique<nemo_speech_tts_synthesizer>();
+        h->id = g_next_synthesizer_id.fetch_add(1, std::memory_order_relaxed);
         h->synthesizer = std::make_unique<tts_core::Synthesizer>(std::move(synthesizer_config));
         h->speaker_names = h->synthesizer->speaker_names();
         h->sample_rate = h->synthesizer->sample_rate();
+        h->languages = h->synthesizer->supported_language_codes();
+        h->model_name = h->synthesizer->model_name();
+        h->default_language_code = h->synthesizer->default_language_code();
+        h->warmup_text = srv.warmup_text;
+        h->warmup_steps = srv.warmup_steps;
 
         *out = h.release();
         return NEMO_SPEECH_TTS_OK;
@@ -480,6 +552,49 @@ nemo_speech_tts_speaker_name(const nemo_speech_tts_synthesizer* synthesizer, siz
     return synthesizer->speaker_names[i].c_str();
 }
 
+const char*
+nemo_speech_tts_model_name(const nemo_speech_tts_synthesizer* synthesizer) {
+    return synthesizer ? synthesizer->model_name.c_str() : "";
+}
+
+const char*
+nemo_speech_tts_default_language_code(const nemo_speech_tts_synthesizer* synthesizer) {
+    return synthesizer ? synthesizer->default_language_code.c_str() : "";
+}
+
+int32_t
+nemo_speech_tts_default_speaker(const nemo_speech_tts_synthesizer* synthesizer) {
+    return synthesizer ? synthesizer->synthesizer->default_speaker() : -1;
+}
+
+size_t
+nemo_speech_tts_language_count(const nemo_speech_tts_synthesizer* synthesizer) {
+    return synthesizer ? synthesizer->languages.size() : 0;
+}
+
+const char*
+nemo_speech_tts_language(const nemo_speech_tts_synthesizer* synthesizer, size_t i) {
+    if (!synthesizer || i >= synthesizer->languages.size())
+        return "";
+    return synthesizer->languages[i].c_str();
+}
+
+bool
+nemo_speech_tts_text_normalization_enabled(const nemo_speech_tts_synthesizer* synthesizer) {
+    return synthesizer && synthesizer->synthesizer->text_normalization_enabled();
+}
+
+nemo_speech_tts_status
+nemo_speech_tts_warmup(nemo_speech_tts_synthesizer* synthesizer, const char* text) {
+    if (!synthesizer)
+        return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
+    return guard([&] {
+        synthesizer->synthesizer->warmup(
+            text ? std::string(text) : synthesizer->warmup_text, synthesizer->warmup_steps);
+        return NEMO_SPEECH_TTS_OK;
+    });
+}
+
 nemo_speech_tts_status
 nemo_speech_tts_synthesize_text(
     nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_synthesis_options* options,
@@ -487,25 +602,9 @@ nemo_speech_tts_synthesize_text(
     nemo_speech_tts_synthesis_stats* stats_out) {
     if (!synthesizer)
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
-    if (!validate_stats_out(stats_out)) {
-        set_last_error("stats_out.size must be at least sizeof(size_t)");
-        return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
-    }
-    return guard([&] {
-        tts_core::SynthesisRequest request;
-        request.text = str_or_empty(text);
-        request.language_code = language_of(options);
-        request.voice_name = voice_of(options);
-        request.output_sample_rate = output_rate_of(options);
-        request.options = to_options(options);
-        const tts_core::SynthesisResult result =
-            synthesizer->synthesizer->synthesize(request, make_callback(callback, user_data));
-        if (result.cancelled) {
-            set_last_error("synthesis cancelled");
-            return NEMO_SPEECH_TTS_ERROR_CANCELLED;
-        }
-        copy_stats(stats_out, result.stats);
-        return NEMO_SPEECH_TTS_OK;
+    return run_synthesis(stats_out, [&] {
+        return synthesizer->synthesizer->synthesize(
+            request_of(options, text), make_callback(callback, user_data));
     });
 }
 
@@ -516,31 +615,114 @@ nemo_speech_tts_synthesize_tokens(
     void* user_data, nemo_speech_tts_synthesis_stats* stats_out) {
     if (!synthesizer)
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
-    if (!validate_stats_out(stats_out)) {
-        set_last_error("stats_out.size must be at least sizeof(size_t)");
+    return run_synthesis(stats_out, [&] {
+        if (!tokens || token_count == 0)
+            throw std::invalid_argument("text token list is empty");
+        return synthesizer->synthesizer->synthesize_tokens(
+            std::vector<int32_t>(tokens, tokens + token_count), to_options(options),
+            voice_of(options), output_rate_of(options), make_callback(callback, user_data));
+    });
+}
+
+nemo_speech_tts_status
+nemo_speech_tts_prepare_text(
+    nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_synthesis_options* options,
+    const char* text, nemo_speech_tts_prepared** out) {
+    if (!synthesizer || !out)
         return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
-    }
+    *out = nullptr;
     return guard([&] {
-        if (!tokens || token_count == 0) {
-            set_last_error("text token list is empty");
-            return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
-        }
-        const std::vector<int32_t> input(tokens, tokens + token_count);
-        const tts_core::SynthesisResult result = synthesizer->synthesizer->synthesize_tokens(
-            input, to_options(options), output_rate_of(options),
-            make_callback(callback, user_data));
-        if (result.cancelled) {
-            set_last_error("synthesis cancelled");
-            return NEMO_SPEECH_TTS_ERROR_CANCELLED;
-        }
-        copy_stats(stats_out, result.stats);
+        auto p = std::make_unique<nemo_speech_tts_prepared>();
+        p->owner_id = synthesizer->id;
+        p->prepared = synthesizer->synthesizer->prepare(request_of(options, text));
+        *out = p.release();
         return NEMO_SPEECH_TTS_OK;
     });
+}
+
+nemo_speech_tts_status
+nemo_speech_tts_synthesize_prepared(
+    nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_prepared* prepared,
+    nemo_speech_tts_pcm_callback callback, void* user_data,
+    nemo_speech_tts_synthesis_stats* stats_out) {
+    if (!synthesizer || !prepared)
+        return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
+    if (prepared->owner_id != synthesizer->id) {
+        set_last_error("prepared request belongs to a different synthesizer");
+        return NEMO_SPEECH_TTS_ERROR_INVALID_ARGUMENT;
+    }
+    return run_synthesis(stats_out, [&] {
+        return synthesizer->synthesizer->synthesize(
+            prepared->prepared, make_callback(callback, user_data));
+    });
+}
+
+void
+nemo_speech_tts_prepared_destroy(nemo_speech_tts_prepared* prepared) {
+    delete prepared;
+}
+
+const char*
+nemo_speech_tts_prepared_text(const nemo_speech_tts_prepared* prepared) {
+    return prepared ? prepared->prepared.metadata.original_text.c_str() : "";
+}
+
+const char*
+nemo_speech_tts_prepared_processed_text(const nemo_speech_tts_prepared* prepared) {
+    return prepared ? prepared->prepared.metadata.processed_text.c_str() : "";
+}
+
+const char*
+nemo_speech_tts_prepared_language_code(const nemo_speech_tts_prepared* prepared) {
+    return prepared ? prepared->prepared.metadata.language_code.c_str() : "";
+}
+
+const char*
+nemo_speech_tts_prepared_tokenizer_name(const nemo_speech_tts_prepared* prepared) {
+    return prepared ? prepared->prepared.metadata.tokenizer_name.c_str() : "";
+}
+
+int32_t
+nemo_speech_tts_prepared_speaker(const nemo_speech_tts_prepared* prepared) {
+    return prepared ? prepared->prepared.metadata.speaker : -1;
+}
+
+size_t
+nemo_speech_tts_prepared_token_count(const nemo_speech_tts_prepared* prepared) {
+    return prepared ? prepared->prepared.tokens.size() : 0;
+}
+
+const int32_t*
+nemo_speech_tts_prepared_tokens(const nemo_speech_tts_prepared* prepared) {
+    return prepared && !prepared->prepared.tokens.empty() ? prepared->prepared.tokens.data()
+                                                          : nullptr;
+}
+
+size_t
+nemo_speech_tts_prepared_chunk_count(const nemo_speech_tts_prepared* prepared) {
+    return prepared ? prepared->prepared.token_chunks.size() : 0;
 }
 
 const char*
 nemo_speech_tts_last_error(void) {
     return g_last_error.c_str();
+}
+
+const char*
+nemo_speech_tts_config_help(void) {
+    // Built once (thread-safe static init) from the same registration create() uses.
+    static const std::string help = [] {
+        try {
+            tts_core::MagpieTtsServerConfig srv;
+            common::ParameterParser parser;
+            register_config(parser, srv);
+            return parser.Help();
+        }
+        catch (...) {
+            return std::string();
+        }
+    }();
+    return help.c_str();
 }
 
 #ifndef NEMO_SPEECH_VERSION_STR

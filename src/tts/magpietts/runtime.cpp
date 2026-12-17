@@ -14,7 +14,6 @@
 #include "batch/batch_engine.h"
 #include "magpietts.h"
 #include "model_logging.h"
-#include "token_utils.h"
 
 namespace nemo_speech::tts {
 namespace {
@@ -183,15 +182,6 @@ class MagpieTtsRuntime::Impl {
     int text_vocab_size() const { return text_vocab_size_; }
 
     MagpieSynthesisStats synthesize(
-        const std::vector<int32_t>& tokens, const MagpieSynthesisOptions& options,
-        const MagpieTtsRuntime::PcmCallback& pcm_callback) {
-        if (tokens.empty()) {
-            throw std::invalid_argument("text token list is empty");
-        }
-        return synthesize_impl({tokens}, tokens, options, pcm_callback);
-    }
-
-    MagpieSynthesisStats synthesize(
         const std::vector<std::vector<int32_t>>& token_chunks,
         const MagpieSynthesisOptions& options, const MagpieTtsRuntime::PcmCallback& pcm_callback) {
         if (token_chunks.empty()) {
@@ -202,27 +192,17 @@ class MagpieTtsRuntime::Impl {
                 throw std::invalid_argument("text token chunk list contains an empty chunk");
             }
         }
-        return synthesize_impl(
-            token_chunks, flatten_token_chunks(token_chunks), options, pcm_callback);
-    }
-
-    MagpieSynthesisStats synthesize_impl(
-        const std::vector<std::vector<int32_t>>& token_chunks, const std::vector<int32_t>& tokens,
-        const MagpieSynthesisOptions& options, const MagpieTtsRuntime::PcmCallback& pcm_callback) {
-        validate_text_tokens(tokens, text_vocab_size_);
+        for (const auto& chunk : token_chunks) validate_text_tokens(chunk, text_vocab_size_);
         // Serial synthesis owns the single workspace; the batching engine takes concurrent calls.
         std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
         if (!batch_) {
             lock.lock();
         }
 
+        // The chunks go to the stream runtime directly; its token fields stay empty.
         magpie_stream_params params;
         params.magpie_model = config_.magpie_model;
         params.codec_model = config_.codec_model;
-        params.tokens = tokens;
-        params.token_chunks = token_chunks;
-        params.warmup_tokens = tokens;
-        params.warmup_token_chunks = token_chunks;
         params.speaker = options.speaker >= 0 ? options.speaker : config_.speaker;
         params.threads = config_.threads;
         params.codec_threads = config_.codec_threads > 0 ? config_.codec_threads : params.threads;
@@ -367,13 +347,6 @@ MagpieTtsRuntime::tokenizer_profile() const {
 int
 MagpieTtsRuntime::text_vocab_size() const {
     return impl_->text_vocab_size();
-}
-
-MagpieSynthesisStats
-MagpieTtsRuntime::synthesize(
-    const std::vector<int32_t>& tokens, const MagpieSynthesisOptions& options,
-    const PcmCallback& pcm_callback) {
-    return impl_->synthesize(tokens, options, pcm_callback);
 }
 
 MagpieSynthesisStats

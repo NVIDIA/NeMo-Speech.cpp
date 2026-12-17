@@ -137,9 +137,7 @@ class MagpieTtsRuntime {
     const std::string& tokenizer_profile() const;
     int text_vocab_size() const;
 
-    MagpieSynthesisStats synthesize(
-        const std::vector<int32_t>& tokens, const MagpieSynthesisOptions& options,
-        const PcmCallback& pcm_callback);
+    // Each chunk is synthesized in order (long-form text); none may be empty.
     MagpieSynthesisStats synthesize(
         const std::vector<std::vector<int32_t>>& token_chunks,
         const MagpieSynthesisOptions& options, const PcmCallback& pcm_callback);

@@ -2560,53 +2560,6 @@ MagpieStreamingRuntime::createBatchEngine(const MagpieBatchConfig& config, std::
     return engine;
 }
 
-bool
-magpie_stream_runtime_init(
-    magpie_stream_runtime*& runtime, const std::string& magpie_model,
-    const std::string& codec_model, magpietts_uma_mode uma_mode, bool magpie_cpu, bool codec_cpu) {
-    runtime = new magpie_stream_runtime();
-    if (!runtime->load(magpie_model, codec_model, uma_mode, magpie_cpu, codec_cpu)) {
-        magpie_stream_runtime_free(runtime);
-        runtime = nullptr;
-        return false;
-    }
-    return true;
-}
-
-void
-magpie_stream_runtime_free(magpie_stream_runtime* runtime) {
-    if (!runtime) {
-        return;
-    }
-    delete runtime;
-}
-
-int
-magpie_stream_runtime_sample_rate(const magpie_stream_runtime* runtime) {
-    return runtime ? runtime->sampleRate() : 0;
-}
-
-int
-magpie_stream_runtime_speaker_count(const magpie_stream_runtime* runtime) {
-    return runtime ? runtime->speakerCount() : 0;
-}
-
-std::vector<std::string>
-magpie_stream_runtime_speaker_names(const magpie_stream_runtime* runtime) {
-    return runtime ? runtime->speakerNames() : std::vector<std::string>();
-}
-
-bool
-magpie_stream_runtime_synthesize(
-    magpie_stream_runtime* runtime, magpie_stream_params& params,
-    const std::vector<int32_t>& tokens, const magpie_pcm_callback& pcm_callback,
-    stream_run_metrics& metrics) {
-    if (!runtime) {
-        return false;
-    }
-    return runtime->synthesize(params, tokens, pcm_callback, metrics);
-}
-
 const char*
 magpie_longform_mode_name(magpie_longform_mode mode) {
     switch (mode) {

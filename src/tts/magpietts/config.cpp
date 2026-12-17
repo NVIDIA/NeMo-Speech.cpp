@@ -183,6 +183,7 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
     register_negated_bool(
         p, "no-stateful-codec", &c.use_stateful_codec, "tts.no-stateful-codec",
         "Disable fast layer-state codec");
+    p.Register("magpie-cpu", &c.magpie_cpu, "Force the Magpie decoder onto CPU backend");
     p.Register("codec-cpu", &c.codec_cpu, "Force NanoCodec decoder onto CPU backend");
     p.Register("flush-partial-chunk", &c.flush_partial_chunk, "Emit a final partial codec chunk");
     p.Register("verbose", &c.verbose, "Print detailed Magpie/NanoCodec logs", {"--verbose"});

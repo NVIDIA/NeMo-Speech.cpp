@@ -12,14 +12,19 @@
 #include <string>
 #include <vector>
 
+#include "c_abi.h"
+#include "langpairs.h"
 #include "nemo_speech/nmt.h"
-#include "nmt_types.h"   // nmt::Translation
+#include "nmt_types.h"  // nmt::Translation
+#include "parameter_parser.h"
 #include "translator.h"  // nmt::Translator + nmt::TranslatorConfig
 
 namespace nmt_core = nemo_speech::nmt;
+namespace common = nemo_speech::common;
 
 struct nemo_speech_nmt_translator {
     std::unique_ptr<nmt_core::Translator> impl;
+    std::string model_name;  // cached at create; returned pointers stay valid
 };
 struct nemo_speech_nmt_result {
     std::vector<nmt_core::Translation> translations;
@@ -33,20 +38,15 @@ set_last_error(const std::string& m) {
     g_last_error = m;
 }
 
-// A field is present iff the caller's struct `size` covers it (append-only ABI).
-#define HAS_FIELD(ptr, type, member) \
-    ((ptr) != nullptr && (ptr)->size >= offsetof(type, member) + sizeof(((type*)nullptr)->member))
-
 std::string
 str_or_empty(const char* s) {
     return s ? std::string(s) : std::string();
 }
 
-nmt_core::TranslatorConfig
-to_config(const nemo_speech_nmt_translator_config* c) {
-    nmt_core::TranslatorConfig cfg;  // library defaults
-    if (!c)
-        return cfg;
+// The typed C structs, applied over `cfg` (defaults or config_file values). A numeric field of 0
+// keeps that value; any other value is applied, and the translator rejects those out of range.
+void
+apply_typed(const nemo_speech_nmt_translator_config* c, nmt_core::TranslatorConfig& cfg) {
     if (HAS_FIELD(c, nemo_speech_nmt_translator_config, backend) && c->backend) {
         const auto* b = c->backend;
         if (HAS_FIELD(b, nemo_speech_nmt_backend_config, gpu))
@@ -54,22 +54,47 @@ to_config(const nemo_speech_nmt_translator_config* c) {
     }
     if (HAS_FIELD(c, nemo_speech_nmt_translator_config, model) && c->model) {
         const auto* m = c->model;
-        if (HAS_FIELD(m, nemo_speech_nmt_model_config, path))
-            cfg.model.path = str_or_empty(m->path);
-        if (HAS_FIELD(m, nemo_speech_nmt_model_config, n_ctx) && m->n_ctx > 0)
+        if (HAS_FIELD(m, nemo_speech_nmt_model_config, path) && m->path)
+            cfg.model.path = m->path;
+        if (HAS_FIELD(m, nemo_speech_nmt_model_config, n_ctx) && m->n_ctx != 0)
             cfg.model.n_ctx = m->n_ctx;
     }
     if (HAS_FIELD(c, nemo_speech_nmt_translator_config, generation) && c->generation) {
         const auto* g = c->generation;
         if (HAS_FIELD(g, nemo_speech_nmt_generation_config, max_new_tokens) &&
-            g->max_new_tokens > 0)
+            g->max_new_tokens != 0)
             cfg.generation.max_new_tokens = g->max_new_tokens;
     }
     if (HAS_FIELD(c, nemo_speech_nmt_translator_config, pool) && c->pool) {
         const auto* p = c->pool;
-        if (HAS_FIELD(p, nemo_speech_nmt_pool_config, contexts) && p->contexts > 0)
+        if (HAS_FIELD(p, nemo_speech_nmt_pool_config, contexts) && p->contexts != 0)
             cfg.pool.contexts = p->contexts;
     }
+}
+
+// The nmt: section exactly as the CLI and servers register it, so their YAML
+// files load unchanged.
+void
+register_config(common::ParameterParser& parser, nmt_core::TranslatorConfig& cfg) {
+    parser.Register("nmt", cfg);
+    common::RegisterIgnoredEngineSwitch(parser, "nmt");
+}
+
+// Library defaults, then config_file's nmt: section, then the typed structs, then
+// overrides.
+nmt_core::TranslatorConfig
+to_config(const nemo_speech_nmt_translator_config* c) {
+    nmt_core::TranslatorConfig cfg;  // library defaults
+    if (!c)
+        return cfg;
+    common::ParameterParser parser;
+    register_config(parser, cfg);
+    if (HAS_FIELD(c, nemo_speech_nmt_translator_config, config_file) && c->config_file &&
+        *c->config_file)
+        parser.ApplyYaml(c->config_file, {"nmt"});
+    apply_typed(c, cfg);
+    if (HAS_FIELD(c, nemo_speech_nmt_translator_config, override_count))
+        parser.ApplyOverrides("nmt", c->overrides, c->override_count);
     return cfg;
 }
 
@@ -116,6 +141,7 @@ nemo_speech_nmt_create(
         }
         auto h = std::make_unique<nemo_speech_nmt_translator>();
         h->impl = std::make_unique<nmt_core::Translator>(std::move(tc));
+        h->model_name = h->impl->model_name();
         *out = h.release();
         return NEMO_SPEECH_NMT_OK;
     });
@@ -124,6 +150,28 @@ nemo_speech_nmt_create(
 void
 nemo_speech_nmt_destroy(nemo_speech_nmt_translator* translator) {
     delete translator;
+}
+
+const char*
+nemo_speech_nmt_model_name(const nemo_speech_nmt_translator* translator) {
+    return translator ? translator->model_name.c_str() : "";
+}
+
+size_t
+nemo_speech_nmt_language_pair_count(void) {
+    return nmt_core::langpairs::supported_pairs().size();
+}
+
+const char*
+nemo_speech_nmt_language_pair_source(size_t i) {
+    const auto& pairs = nmt_core::langpairs::supported_pairs();
+    return i < pairs.size() ? pairs[i].first.c_str() : "";
+}
+
+const char*
+nemo_speech_nmt_language_pair_target(size_t i) {
+    const auto& pairs = nmt_core::langpairs::supported_pairs();
+    return i < pairs.size() ? pairs[i].second.c_str() : "";
 }
 
 nemo_speech_nmt_status
@@ -172,6 +220,23 @@ nemo_speech_nmt_result_destroy(nemo_speech_nmt_result* result) {
 const char*
 nemo_speech_nmt_last_error(void) {
     return g_last_error.c_str();
+}
+
+const char*
+nemo_speech_nmt_config_help(void) {
+    // Built once (thread-safe static init) from the same registration create() uses.
+    static const std::string help = [] {
+        try {
+            nmt_core::TranslatorConfig cfg;
+            common::ParameterParser parser;
+            register_config(parser, cfg);
+            return parser.Help();
+        }
+        catch (...) {
+            return std::string();
+        }
+    }();
+    return help.c_str();
 }
 
 #ifndef NEMO_SPEECH_VERSION_STR

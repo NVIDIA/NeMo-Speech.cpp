@@ -94,15 +94,7 @@ make_synthesizer_config(
         }
     }
     parsed.runtime.verbose = cli_verbose();
-
-    nemo_speech::tts::SynthesizerConfig config;
-    config.runtime = parsed.runtime;
-    config.tokenizer_model_dir = parsed.tokenizer_model_dir;
-    config.text_normalizer_model_dir = parsed.tn_model_dir;
-    config.tokenizer = parsed.tokenizer_config;
-    config.default_language_code = parsed.default_language_code;
-    config.default_voice_name = parsed.default_voice_name;
-    return config;
+    return nemo_speech::tts::to_synthesizer_config(std::move(parsed));
 }
 
 void

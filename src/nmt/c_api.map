@@ -2,10 +2,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 /* Linker version script for the C ABI shared library: export only the public
-   nemo_speech_nmt_* symbols; hide everything else (the linked-in C++ implementation). */
+   nemo_speech_nmt_* symbols and the shared runtime queries (nemo_speech/runtime.h);
+   hide everything else (the linked-in C++ implementation). */
 {
     global:
         nemo_speech_nmt_*;
+        nemo_speech_device_*;
+        nemo_speech_build_info;
     local:
         *;
 };

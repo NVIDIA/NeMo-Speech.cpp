@@ -40,6 +40,8 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(nemo_speech_nmt_c SHARED c_api.cpp)
 target_link_libraries(nemo_speech_nmt_c PRIVATE nemo_speech_nmt)
+# nemo_speech/runtime.h (device enumeration, build info), exported by every C ABI lib.
+target_link_libraries(nemo_speech_nmt_c PRIVATE nemo_speech_runtime_c_api)
 target_include_directories(nemo_speech_nmt_c PUBLIC
     $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)

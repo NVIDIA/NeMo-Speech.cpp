@@ -134,6 +134,19 @@ endif()
 
 add_executable(tts_c_dlopen ${CMAKE_SOURCE_DIR}/tests/c/tts_c_dlopen.c)
 target_link_libraries(tts_c_dlopen PRIVATE ${CMAKE_DL_LIBS})
+add_dependencies(tts_c_dlopen nemo_speech_tts_c)
+add_test(NAME tts_c_dlopen COMMAND tts_c_dlopen $<TARGET_FILE:nemo_speech_tts_c>)
+
+# Advanced config (config_file/overrides) without a model; introspection, warmup and
+# prepare/synthesize when NEMO_SPEECH_TEST_{TTS_MODEL,CODEC_MODEL,TOKENIZER_DIR} are set.
+add_executable(test_tts_c_api test_tts_c_api.cpp)
+target_link_libraries(test_tts_c_api PRIVATE nemo_speech_tts_c)
+target_compile_definitions(test_tts_c_api PRIVATE NEMO_SPEECH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+if(GGML_CUDA)
+    target_link_libraries(test_tts_c_api PRIVATE CUDA::cuda_driver)
+endif()
+add_test(NAME tts_c_api COMMAND test_tts_c_api)
+set_tests_properties(tts_c_api PROPERTIES TIMEOUT 600)
 
 add_executable(test_tokenizer_single_chars test_tokenizer_single_chars.cpp)
 target_link_libraries(test_tokenizer_single_chars PRIVATE nemo_speech_tts_tokenizer)

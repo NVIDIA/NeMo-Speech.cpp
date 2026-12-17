@@ -190,6 +190,7 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 | `tts.threads` | `--threads` | `8` | CPU threads for Magpie + codec, capped at the detected hardware thread count. `0` uses all detected hardware threads, with a minimum of one thread. Use the dotted key with HTTP, where `--threads` controls request workers. |
 | `tts.max-batch-size` | - | `1` | concurrent requests that share batched decoder steps. Values above 1 require patched ggml and the decoder KV cache. Use 1 on unpatched builds (see [TTS in-flight batching](../development/tts-batching.md)) |
 | `tts.codec-threads` | - | `0` | codec CPU threads; `0` = use `threads` |
+| `tts.magpie-cpu` | - | `false` | force the Magpie decoder onto CPU (with `tts.codec-cpu`, `tts.lt-backend: cpu` and `tts.sampling-backend: cpu`, runs fully on CPU) |
 | `tts.lt-backend` | - | `auto` | local-transformer backend: `auto`/`cpu`/`cuda` |
 | `tts.lt-fp32` | `--tts.local-transformer-fp32` | `false` | run the local transformer in FP32 |
 | `tts.sampling-backend` | - | `auto` | `auto` follows the local transformer's backend in serial and batching modes. `cpu` forces CPU sampling. A CPU local transformer always uses CPU sampling, even with `cuda`; a `cuda` request then prints a notice. |

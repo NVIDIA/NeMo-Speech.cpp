@@ -12,6 +12,12 @@
 //     tolerate smaller input structs by defaulting missing tail fields.
 //   - Status enum values are append-only.
 //   - Breaking changes require a new SONAME / v2 symbols.
+//   - Strings returned by accessors are owned by the handle they were read from
+//     and stay valid until that handle is destroyed; an out-of-range index
+//     returns "" (never NULL).
+//
+// Device enumeration and build information live in nemo_speech/runtime.h; this
+// library exports those functions too.
 #ifndef NEMO_SPEECH_TTS_H
 #define NEMO_SPEECH_TTS_H
 
@@ -34,6 +40,7 @@ extern "C" {
 #endif
 
 typedef struct nemo_speech_tts_synthesizer nemo_speech_tts_synthesizer;
+typedef struct nemo_speech_tts_prepared nemo_speech_tts_prepared;
 
 typedef enum nemo_speech_tts_status {
     NEMO_SPEECH_TTS_OK = 0,
@@ -104,14 +111,24 @@ typedef struct nemo_speech_tts_runtime_config {
     bool lt_fp32;
 } nemo_speech_tts_runtime_config;
 
+// String fields below (and in nemo_speech_tts_model_config) are applied only when
+// non-NULL, so a NULL keeps the value from config_file. A non-NULL `runtime`
+// struct sets every field it covers; pass NULL to keep config_file values.
 typedef struct nemo_speech_tts_synthesizer_config {
     size_t size;
     const nemo_speech_tts_model_config* model;
     const nemo_speech_tts_runtime_config* runtime;
-    const char* default_language_code;  // NULL/"" = en-US
+    const char* default_language_code;  // NULL = config_file or en-US; "" = en-US
     const char* default_voice_name;     // speaker name, model.name, or numeric index
     // Concurrent requests sharing decoder steps. 0 or 1 synthesizes one request at a time.
     int32_t max_batch_size;
+    // Advanced configuration, applied in this order: library defaults, config_file, the
+    // subsystem structs above, overrides.
+    const char* config_file;       // YAML in the CLI/server format; only its tts: section is read
+                                   // (NULL = none)
+    const char* const* overrides;  // "key=value" strings; keys as in docs/tts/configuration.md,
+                                   // the "tts." prefix optional
+    size_t override_count;
 } nemo_speech_tts_synthesizer_config;
 
 // ---- Per-request options ----
@@ -201,6 +218,31 @@ nemo_speech_tts_speaker_count(const nemo_speech_tts_synthesizer* synthesizer);
 NEMO_SPEECH_TTS_API const char* nemo_speech_tts_speaker_name(
     const nemo_speech_tts_synthesizer* synthesizer, size_t i);
 
+// Model introspection. Strings are owned by the synthesizer.
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_model_name(
+    const nemo_speech_tts_synthesizer* synthesizer);
+// Language used when a request leaves language_code empty.
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_default_language_code(
+    const nemo_speech_tts_synthesizer* synthesizer);
+// Speaker used when a request sets neither speaker nor voice_name.
+NEMO_SPEECH_TTS_API int32_t
+nemo_speech_tts_default_speaker(const nemo_speech_tts_synthesizer* synthesizer);
+// Language codes the tokenizer accepts (0 when created without tokenizer_model_dir).
+NEMO_SPEECH_TTS_API size_t
+nemo_speech_tts_language_count(const nemo_speech_tts_synthesizer* synthesizer);
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_language(
+    const nemo_speech_tts_synthesizer* synthesizer, size_t i);
+// True when a text normalizer (model.text_normalizer_model_dir) is active.
+NEMO_SPEECH_TTS_API bool nemo_speech_tts_text_normalization_enabled(
+    const nemo_speech_tts_synthesizer* synthesizer);
+
+// Initialize lazy runtime state (CUDA graphs, codec workers) by synthesizing a
+// short text and discarding the audio. NULL text uses the configured warmup text
+// (tts.warmup-text, default "Hello from Magpie T T S."), capped at tts.warmup-steps
+// decoder frames. Requires model.tokenizer_model_dir.
+NEMO_SPEECH_TTS_API nemo_speech_tts_status
+nemo_speech_tts_warmup(nemo_speech_tts_synthesizer* synthesizer, const char* text);
+
 // Synthesize raw text through the native Magpie tokenizer. The synthesizer must
 // have been created with model.tokenizer_model_dir.
 NEMO_SPEECH_TTS_API nemo_speech_tts_status nemo_speech_tts_synthesize_text(
@@ -208,11 +250,57 @@ NEMO_SPEECH_TTS_API nemo_speech_tts_status nemo_speech_tts_synthesize_text(
     const char* text, nemo_speech_tts_pcm_callback callback, void* user_data,
     nemo_speech_tts_synthesis_stats* stats_out);
 
-// Synthesize pre-tokenized Magpie text tokens as a single chunk.
+// Synthesize pre-tokenized Magpie text tokens as a single chunk. The speaker comes from
+// options->speaker or options->voice_name as for text; language_code is not used.
 NEMO_SPEECH_TTS_API nemo_speech_tts_status nemo_speech_tts_synthesize_tokens(
     nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_synthesis_options* options,
     const int32_t* tokens, size_t token_count, nemo_speech_tts_pcm_callback callback,
     void* user_data, nemo_speech_tts_synthesis_stats* stats_out);
+
+// ---- Prepare / synthesize split ----
+//
+// nemo_speech_tts_prepare_text runs text normalization and tokenization and
+// resolves the request options (language, speaker, sampling overrides, output
+// sample rate) without generating audio, so callers can inspect what will be
+// spoken. The prepared handle is immutable and reusable: synthesizing it twice
+// with a fixed seed yields the same audio. It may only be synthesized by the
+// synthesizer that prepared it, and is released with nemo_speech_tts_prepared_destroy
+// (independently of the synthesizer). Requires model.tokenizer_model_dir.
+
+NEMO_SPEECH_TTS_API nemo_speech_tts_status nemo_speech_tts_prepare_text(
+    nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_synthesis_options* options,
+    const char* text, nemo_speech_tts_prepared** out);
+
+NEMO_SPEECH_TTS_API nemo_speech_tts_status nemo_speech_tts_synthesize_prepared(
+    nemo_speech_tts_synthesizer* synthesizer, const nemo_speech_tts_prepared* prepared,
+    nemo_speech_tts_pcm_callback callback, void* user_data,
+    nemo_speech_tts_synthesis_stats* stats_out);
+
+NEMO_SPEECH_TTS_API void nemo_speech_tts_prepared_destroy(nemo_speech_tts_prepared* prepared);
+
+// Prepared accessors (memory owned by the prepared handle; valid until destroy).
+// Original input text.
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_prepared_text(
+    const nemo_speech_tts_prepared* prepared);
+// Text after normalization and sentence chunking (chunks joined by a space).
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_prepared_processed_text(
+    const nemo_speech_tts_prepared* prepared);
+// Resolved language code and the tokenizer that handled it.
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_prepared_language_code(
+    const nemo_speech_tts_prepared* prepared);
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_prepared_tokenizer_name(
+    const nemo_speech_tts_prepared* prepared);
+// Resolved speaker index.
+NEMO_SPEECH_TTS_API int32_t
+nemo_speech_tts_prepared_speaker(const nemo_speech_tts_prepared* prepared);
+// Magpie text tokens for the whole input (all chunks, concatenated).
+NEMO_SPEECH_TTS_API size_t
+nemo_speech_tts_prepared_token_count(const nemo_speech_tts_prepared* prepared);
+NEMO_SPEECH_TTS_API const int32_t* nemo_speech_tts_prepared_tokens(
+    const nemo_speech_tts_prepared* prepared);
+// Number of sentence chunks synthesized in sequence (longform).
+NEMO_SPEECH_TTS_API size_t
+nemo_speech_tts_prepared_chunk_count(const nemo_speech_tts_prepared* prepared);
 
 // ---- Misc ----
 
@@ -220,6 +308,10 @@ NEMO_SPEECH_TTS_API nemo_speech_tts_status nemo_speech_tts_synthesize_tokens(
 // thread. Valid until the next nemo_speech_tts_* call on the same thread.
 NEMO_SPEECH_TTS_API const char* nemo_speech_tts_last_error(void);
 NEMO_SPEECH_TTS_API const char* nemo_speech_tts_version(void);
+
+// Every key accepted by config_file and overrides, with a one-line description,
+// in the CLI --help format. Static storage; valid for the life of the process.
+NEMO_SPEECH_TTS_API const char* nemo_speech_tts_config_help(void);
 
 #ifdef __cplusplus
 }  // extern "C"
