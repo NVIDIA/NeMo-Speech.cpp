@@ -36,12 +36,15 @@ NMT auto-enables when `nmt.model.path` is set; force with `nmt.enabled`.
 
 | key | default | meaning |
 |---|---|---|
-| `nmt.backend.gpu` | `0` (`-1` on CPU-only builds) | GPU device index, `-1` for CPU; alias `--gpu` / `-g` |
+| `nmt.backend.gpu` | `0` (`-1` on CPU-only builds) | GPU device index (the model runs on that GPU alone), `-1` for CPU; alias `--gpu` / `-g` |
 | `nmt.model.path` | (none) | path to the Riva-Translate GGUF |
 | `nmt.model.n_ctx` | `1024` | decode context length in tokens (model max `8192`) |
 | `nmt.generation.max_new_tokens` | `256` | cap per input text |
 | `nmt.pool.contexts` | `1` | concurrent decode contexts (one request per context) |
 | `nmt.verbose` | `false` | verbose llama.cpp logs for direct/gRPC use; use global `--verbose` with `nemo-speech` |
+
+`n_ctx`, `max_new_tokens` and `contexts` must be at least `1`; loading fails with an
+invalid-argument error otherwise.
 
 ## Memory and concurrency
 

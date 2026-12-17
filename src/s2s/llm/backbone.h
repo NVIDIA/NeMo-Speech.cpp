@@ -24,7 +24,10 @@ namespace nemo_speech::s2s {
 
 class LLMBackbone {
    public:
-    explicit LLMBackbone(const std::string& gguf_path, int max_streams = 1);
+    // Loads onto `gpu` alone (nullptr = the CPU).
+    LLMBackbone(const std::string& gguf_path, int max_streams, ggml_backend_dev_t gpu);
+    // llama.cpp sequences of the context for `max_streams` conversations: one each.
+    static constexpr int64_t sequences_for(int64_t max_streams) { return max_streams; }
     ~LLMBackbone();
 
     LLMBackbone(const LLMBackbone&) = delete;

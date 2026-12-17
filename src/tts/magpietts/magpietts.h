@@ -130,6 +130,7 @@ struct stream_run_metrics {
     double inter_chunk_min_value_ms() const;
 };
 
+// Returning false cancels: synthesis stops early and synthesize() returns true (not a failure).
 using magpie_pcm_callback = std::function<bool(const std::vector<uint8_t>&)>;
 
 class MagpieStreamingRuntime {

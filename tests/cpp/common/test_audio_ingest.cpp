@@ -12,8 +12,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,6 +23,31 @@
 #include "audio_ingest.h"
 
 namespace audio = nemo_speech::audio;
+
+namespace {
+
+// The largest single allocation while track_allocations is set (operator new below).
+bool track_allocations = false;
+size_t largest_allocation = 0;
+
+}  // namespace
+
+void*
+operator new(std::size_t size) {
+    if (track_allocations && size > largest_allocation)
+        largest_allocation = size;
+    if (void* p = std::malloc(size ? size : 1))
+        return p;
+    throw std::bad_alloc();
+}
+void
+operator delete(void* p) noexcept {
+    std::free(p);
+}
+void
+operator delete(void* p, std::size_t) noexcept {
+    std::free(p);
+}
 
 namespace {
 
@@ -454,6 +481,49 @@ compressed_limit_tests() {
     check(o.ok && o.audio.samples.size() == 2 * 16000, "a local 8-bit WAV decodes whole");
 }
 
+// PCM16 and G.711 WAV and raw input over the limits are rejected before they are decoded: with a
+// 1 s limit (a local file: no sample cap), a minute of audio allocates nothing near its length.
+void
+limit_before_decoding_tests() {
+    auto second = audio::IngestOptions::local_file();
+    second.max_duration_seconds = 1;
+    const std::string minute_pcm16 = wav16(1, 16000, std::vector<int16_t>(60 * 16000));
+    const std::string minute_mulaw =
+        wav_with_format(7, 8, 2, 8000, std::string(60 * 8000 * 2, '\x55'));
+    const std::string minute_raw(60 * 16000 * 2, '\0');
+    const auto bounded = [](const std::string& label, auto&& run) {
+        largest_allocation = 0;
+        track_allocations = true;
+        const Outcome o = run();
+        track_allocations = false;
+        check(
+            !o.ok && o.limit && o.message == "audio is 60.0 s, the limit is 1 s" &&
+                largest_allocation < 64 * 1024,
+            label + " over the duration limit is rejected before decoding (largest allocation " +
+                std::to_string(largest_allocation) + " bytes)");
+    };
+    bounded("PCM16 WAV", [&] { return decode(minute_pcm16, second); });
+    bounded("stereo mu-law WAV", [&] { return decode(minute_mulaw, second); });
+    bounded("raw PCM16", [&] {
+        Outcome o;
+        try {
+            audio::decode_raw(
+                minute_raw.data(), minute_raw.size(), audio::RawEncoding::Pcm16, 16000, 1, second);
+            o.ok = true;
+        }
+        catch (const audio::AudioLimitError& e) {
+            o.limit = true;
+            o.message = e.what();
+        }
+        catch (const audio::AudioError& e) {
+            o.message = e.what();
+        }
+        return o;
+    });
+    const auto o = decode(wav16(1, 16000, std::vector<int16_t>(16000)), second);
+    check(o.ok && o.audio.samples.size() == 16000, "a WAV at the duration limit decodes");
+}
+
 void
 float_path_tests() {
     {
@@ -693,6 +763,7 @@ main(int argc, char** argv) {
         return dump(argc, argv);
     integer_wav_tests();
     compressed_limit_tests();
+    limit_before_decoding_tests();
     float_path_tests();
     format_tests();
     raw_tests();

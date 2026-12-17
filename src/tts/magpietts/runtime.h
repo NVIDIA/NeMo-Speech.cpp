@@ -121,6 +121,7 @@ struct MagpieSynthesisStats {
 
 class MagpieTtsRuntime {
    public:
+    // Returning false cancels: synthesize() stops early and returns without throwing.
     using PcmCallback = std::function<bool(const std::string&)>;
 
     explicit MagpieTtsRuntime(MagpieRuntimeConfig config);

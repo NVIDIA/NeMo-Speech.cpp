@@ -527,6 +527,8 @@ struct stream_audio_outputs {
     uint64_t samples_written = 0;
     stream_run_metrics* metrics = nullptr;
     std::function<bool(const std::vector<uint8_t>&)> pcm_callback;
+    // The callback returned false: the caller cancelled. Synthesis stops without an error.
+    std::atomic<bool> cancelled{false};
 
     bool write_audio(const std::vector<float>& audio) {
         const ggml_nvtx::range nvtx_range("magpietts_stream_audio_write");
@@ -541,7 +543,7 @@ struct stream_audio_outputs {
         }
 
         if (pcm_callback && !pcm_callback(bytes)) {
-            fprintf(stderr, "failed to write PCM callback output\n");
+            cancelled.store(true, std::memory_order_relaxed);
             return false;
         }
 
@@ -930,7 +932,7 @@ struct codec_stream_worker {
         }
 
         std::lock_guard<std::mutex> lock(mutex);
-        if (failed && !error.empty()) {
+        if (failed && !error.empty() && !outputs.cancelled.load(std::memory_order_relaxed)) {
             fprintf(stderr, "codec worker failed: %s\n", error.c_str());
         }
         return !failed;
@@ -2207,7 +2209,8 @@ class MagpieRequestRunner {
                 const auto& frame = codec_frames[(size_t)lane];
                 if (!code_writer_.write_frame(frame) ||
                     !codec_worker_->write_frame(frame, !engine_mode_)) {
-                    fprintf(stderr, "failed to write streamed codec frame\n");
+                    if (!outputs_.cancelled.load(std::memory_order_relaxed))
+                        fprintf(stderr, "failed to write streamed codec frame\n");
                     if (!engine_mode_)
                         codec_worker_->join();
                     return StepStatus::Failed;
@@ -2536,9 +2539,11 @@ MagpieStreamingRuntime::synthesize(
     if (!impl_->workspace) {
         impl_->workspace = std::make_unique<MagpieStreamingWorkspace>(impl_->magpie, impl_->codec);
     }
-    return stream_magpie_to_audio(
+    const bool completed = stream_magpie_to_audio(
         impl_->magpie, impl_->codec, *impl_->workspace, params, token_chunks, outputs, metrics,
         run_label, write_codes);
+    // The codec worker has been joined; a stop requested by the callback is not a failure.
+    return completed || outputs.cancelled.load(std::memory_order_relaxed);
 }
 
 std::unique_ptr<MagpieBatchEngine>

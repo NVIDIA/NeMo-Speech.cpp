@@ -15,6 +15,7 @@
 // across prefill_pair()/step_pair() calls.
 #pragma once
 
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -26,7 +27,11 @@ namespace nemo_speech::s2s {
 
 class EarTTSBackbone {
    public:
-    explicit EarTTSBackbone(const std::string& gguf_path, int max_streams = 1);
+    // Loads onto `gpu` alone (nullptr = the CPU).
+    EarTTSBackbone(const std::string& gguf_path, int max_streams, ggml_backend_dev_t gpu);
+    // llama.cpp sequences of the context for `max_streams` conversations: the voice-prompt
+    // template pair plus a cond/uncond pair each.
+    static constexpr int64_t sequences_for(int64_t max_streams) { return 2 * (max_streams + 1); }
     ~EarTTSBackbone();
 
     EarTTSBackbone(const EarTTSBackbone&) = delete;

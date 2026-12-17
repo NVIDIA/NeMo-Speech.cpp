@@ -3,6 +3,7 @@
 #include "runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <mutex>
@@ -115,6 +116,19 @@ validate_config(const MagpieRuntimeConfig& config) {
 #endif
 }
 
+// Token IDs index the text embedding rows; an out-of-range ID aborts in ggml_get_rows on CPU.
+void
+validate_text_tokens(const std::vector<int32_t>& tokens, int text_vocab_size) {
+    for (const int32_t token : tokens) {
+        if (token < 0 || token >= text_vocab_size) {
+            throw std::invalid_argument(
+                "text token " + std::to_string(token) +
+                " is outside the model text vocabulary [0, " + std::to_string(text_vocab_size - 1) +
+                "]");
+        }
+    }
+}
+
 }  // namespace
 
 class MagpieTtsRuntime::Impl {
@@ -195,6 +209,7 @@ class MagpieTtsRuntime::Impl {
     MagpieSynthesisStats synthesize_impl(
         const std::vector<std::vector<int32_t>>& token_chunks, const std::vector<int32_t>& tokens,
         const MagpieSynthesisOptions& options, const MagpieTtsRuntime::PcmCallback& pcm_callback) {
+        validate_text_tokens(tokens, text_vocab_size_);
         // Serial synthesis owns the single workspace; the batching engine takes concurrent calls.
         std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
         if (!batch_) {
@@ -239,16 +254,24 @@ class MagpieTtsRuntime::Impl {
         params.longform_mode = to_internal(config_.longform_mode);
 
         stream_run_metrics metrics;
+        // The callback returned false: the caller cancelled. Synthesis stops without an error,
+        // on the serial path and in the batching engine alike.
+        std::atomic<bool> cancelled{false};
         const magpie_pcm_callback pcm = [&](const std::vector<uint8_t>& bytes) {
             if (!pcm_callback || bytes.empty()) {
                 return true;
             }
-            return pcm_callback(
-                std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+            if (!pcm_callback(
+                    std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()))) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            return true;
         };
         if (batch_) {
             std::string error;
-            if (!batch_->synthesize(params, token_chunks, pcm, metrics, "riva_tts", &error)) {
+            if (!batch_->synthesize(params, token_chunks, pcm, metrics, "riva_tts", &error) &&
+                !cancelled.load(std::memory_order_relaxed)) {
                 throw std::runtime_error(
                     "MagpieTTS synthesis failed" + (error.empty() ? std::string() : ": " + error));
             }

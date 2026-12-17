@@ -82,7 +82,8 @@ struct DecodedAudio {
 //   400 "malformed WAV: <reason>", "invalid audio: <reason>",
 //       "audio is shorter than one feature frame (320 samples at 16 kHz)",
 //       AudioLimitError "audio exceeds configured limit", "audio is <d> s, the limit is <limit> s"
-//       (FLAC and MP3 decoding stops at the limit, so a small upload cannot expand past it)
+//       (WAV and raw input over the limits is rejected before it is decoded, and FLAC and MP3
+//       decoding stops at the limit, so a small upload cannot expand past it)
 //   422 "invalid or unsupported audio file" (undecodable), "audio must be non-empty"
 //       (no samples), "unsupported audio format: ..." (a container or WAV encoding this build does
 //       not decode).

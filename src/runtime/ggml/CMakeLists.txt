@@ -32,6 +32,10 @@ target_include_directories(nemo_speech_runtime_ggml PRIVATE
 )
 
 target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${GGML_DEPENDENCIES})
+# load_dynamic_backends() finds its own library with dladdr in GGML_BACKEND_DL builds.
+if(GGML_BACKEND_DL)
+    target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 # Consumers use the patched operations only when patches/ was applied; runtime.h
 # derives NEMO_SPEECH_CUDA_FAST_PATHS from this and GGML_USE_CUDA.

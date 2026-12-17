@@ -37,6 +37,21 @@ keep_skinny_q8_weights_separate() {
     set_environment_default("GGML_SKINNY_Q8_INPLACE", "0");
 }
 
+ggml_backend_dev_t
+gpu_device(int ordinal) {
+    if (ordinal < 0)
+        return nullptr;
+    for (size_t i = 0, gpu = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)
+            continue;
+        if (gpu++ == static_cast<size_t>(ordinal))
+            return dev;
+    }
+    return nullptr;
+}
+
 BackendManager::BackendManager(Params params) {
     nemo_speech::common::ensure_ggml_logging();
     this->params = params;
@@ -85,31 +100,17 @@ BackendManager::init_backends() {
         gpu_backend = borrowed_gpu_backend_;
         GGMLF_LOG_INFO("Using borrowed GPU backend: %s\n", ggml_backend_name(gpu_backend));
     } else if (params.use_gpu) {
-        int idx = 0;
-        for (int i = 0; i < dev_count; i++) {
-            ggml_backend_dev_t dev_cur = ggml_backend_dev_get(i);
-            GGMLF_LOG_INFO("Device %d: %s\n", i, ggml_backend_dev_name(dev_cur));
-            const auto dev_type = ggml_backend_dev_type(dev_cur);
-            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU ||
-                dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                // Register buffer types only for the selected device.
-                if (idx == params.gpu_device_idx) {
-                    dev = dev_cur;
-                    auto* buft = ggml_backend_dev_buffer_type(dev);
-                    if (buft) {
-                        buft_list.emplace_back(dev, buft);
-                    }
-                }
-
-                if (++idx > params.gpu_device_idx) {
-                    break;
-                }
-            }
-        }
+        for (size_t i = 0; i < dev_count; i++)
+            GGMLF_LOG_INFO("Device %zu: %s\n", i, ggml_backend_dev_name(ggml_backend_dev_get(i)));
+        dev = gpu_device(params.gpu_device_idx);
         if (dev == nullptr) {
             throw std::runtime_error(
                 "use_gpu=true but no matching GPU device found (gpu_device_idx=" +
                 std::to_string(params.gpu_device_idx) + ")");
+        }
+        // Register buffer types only for the selected device.
+        if (auto* buft = ggml_backend_dev_buffer_type(dev)) {
+            buft_list.emplace_back(dev, buft);
         }
         GGMLF_LOG_INFO("Using GPU backend: %s\n", ggml_backend_dev_name(dev));
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);

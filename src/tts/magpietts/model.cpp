@@ -13,9 +13,11 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
+#include "../../runtime/ggml/runtime.h"  // ggml_runtime::load_dynamic_backends
 #include "decoder.h"
 #include "encoder.h"
 #include "graph.h"
@@ -561,12 +563,12 @@ format_i32_list(const std::vector<int32_t>& values) {
     return out.str();
 }
 
+// Throws std::runtime_error, which MagpieModel::load reports as a failed load.
 static ggml_tensor*
 require_tensor(const magpietts_model& model, const std::string& name) {
     ggml_tensor* t = ggml_get_tensor(model.ctx, name.c_str());
     if (!t) {
-        fprintf(stderr, "missing tensor: %s\n", name.c_str());
-        std::exit(1);
+        throw std::runtime_error("missing tensor: " + name);
     }
     return t;
 }
@@ -589,10 +591,10 @@ load_transformer(
     tr.has_cross = has_cross;
     tr.n_cross_head = n_cross_head;
     tr.n_cross_dhead = n_cross_dhead;
-    tr.norm_out = ggml_get_tensor(model.ctx, (std::string(prefix) + ".norm_out.weight").c_str());
-    if (!tr.norm_out && std::string(prefix) != "local_transformer") {
-        fprintf(stderr, "missing tensor: %s\n", (std::string(prefix) + ".norm_out.weight").c_str());
-        std::exit(1);
+    if (std::string(prefix) == "local_transformer") {
+        tr.norm_out = ggml_get_tensor(model.ctx, "local_transformer.norm_out.weight");
+    } else {
+        tr.norm_out = require_tensor(model, std::string(prefix) + ".norm_out.weight");
     }
     tr.pos_emb = require_tensor(model, std::string(prefix) + ".position_embeddings.weight");
     tr.layers.resize(n_layer);
@@ -679,7 +681,14 @@ MagpieModel::operator=(MagpieModel&& other) noexcept {
 bool
 MagpieModel::load(
     const std::string& fname, magpietts_uma_mode uma_mode, bool force_cpu, bool verbose) {
-    if (!magpietts_model_load_impl(fname, *this, uma_mode, force_cpu, verbose)) {
+    bool loaded = false;
+    try {
+        loaded = magpietts_model_load_impl(fname, *this, uma_mode, force_cpu, verbose);
+    }
+    catch (const std::exception& e) {  // a malformed GGUF fails the load, not the process
+        fprintf(stderr, "failed to load MagpieTTS GGUF %s: %s\n", fname.c_str(), e.what());
+    }
+    if (!loaded) {
         reset();
         return false;
     }
@@ -869,9 +878,22 @@ magpietts_model_load_impl(
             h.audio_codebooks, h.frame_stacking_factor, stored_stacked_codebooks);
         return false;
     }
+    // Text token IDs index the embedding rows. The runtime range-checks request tokens against
+    // text_vocab_size, so a table of another size would let an ID past it reach ggml_get_rows.
+    const ggml_tensor* text_embedding = ggml_get_tensor(model.ctx, "text_embedding.weight");
+    if (!text_embedding) {
+        fprintf(stderr, "missing tensor: text_embedding.weight\n");
+        return false;
+    }
+    if (text_embedding->ne[1] != h.text_vocab_size) {
+        fprintf(
+            stderr, "text_embedding.weight has %lld rows but magpietts.text_vocab_size is %d\n",
+            static_cast<long long>(text_embedding->ne[1]), h.text_vocab_size);
+        return false;
+    }
 
     model.cuda_unified_memory = force_cpu ? false : magpietts_configure_unified_memory(uma_mode);
-    ggml_backend_load_all();
+    ggml_runtime::load_dynamic_backends();
     if (!force_cpu) {
         model.backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
         if (!model.backend) {

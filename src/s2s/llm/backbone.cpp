@@ -11,16 +11,14 @@
 
 namespace nemo_speech::s2s {
 
-LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams) {
+LLMBackbone::LLMBackbone(const std::string& gguf_path, int max_streams, ggml_backend_dev_t gpu) {
     ensure_llama_backend();
 
     if (max_streams < 1)
         throw std::invalid_argument("LLMBackbone: max_streams must be positive");
-    n_seq_max_ = max_streams;
+    n_seq_max_ = static_cast<int>(sequences_for(max_streams));
 
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 999;
-    model_ = llama_model_load_from_file(gguf_path.c_str(), mp);
+    model_ = load_backbone_model(gguf_path, gpu);
     if (!model_) {
         throw std::runtime_error("LLMBackbone: failed to load model from " + gguf_path);
     }
