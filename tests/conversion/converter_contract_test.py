@@ -178,25 +178,17 @@ class ConverterContractTest(unittest.TestCase):
             "spk_kernel_layers": [0, 1],
             "add_bg_spk_kernel": True,
         }
-        state_dict = {
-            "encoder.layers.0.feed_forward1.linear1.weight": w,
-            "spk_kernels.0.0.weight": w,
-            "spk_kernels.0.0.bias": b,
-            "spk_kernels.0.3.weight": w,
-            "spk_kernels.0.3.bias": b,
-            "bg_spk_kernels.0.0.weight": w,
-            "bg_spk_kernels.0.0.bias": b,
-            "bg_spk_kernels.0.3.weight": w,
-            "bg_spk_kernels.0.3.bias": b,
-            "spk_kernels.1.0.weight": w,
-            "spk_kernels.1.0.bias": b,
-            "spk_kernels.1.3.weight": w,
-            "spk_kernels.1.3.bias": b,
-            "bg_spk_kernels.1.0.weight": w,
-            "bg_spk_kernels.1.0.bias": b,
-            "bg_spk_kernels.1.3.weight": w,
-            "bg_spk_kernels.1.3.bias": b,
-        }
+        state_dict = {"encoder.layers.0.feed_forward1.linear1.weight": w}
+        kernels = [
+            f"{prefix}.{layer}.{projection}"
+            for prefix in ("spk_kernels", "bg_spk_kernels")
+            for layer in (0, 1)
+            for projection in (0, 3)
+        ]
+        for name in kernels:
+            state_dict[f"{name}.weight"] = w
+            state_dict[f"{name}.bias"] = b
+
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             torch.save(state_dict, root / "model_weights.ckpt")
@@ -205,51 +197,46 @@ class ConverterContractTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 convert_asr(root, output, "rnnt", "q8_0")
             reader = GGUFReader(output)
-            self.assertTrue(reader.fields["asr.multitalker.enabled"].contents())
-            self.assertEqual(reader.fields["asr.multitalker.spk_kernel_type"].contents(), "ff")
-            self.assertEqual(reader.fields["asr.multitalker.spk_kernel_layers"].contents(), [0, 1])
-            self.assertTrue(reader.fields["asr.multitalker.add_bg_spk_kernel"].contents())
-            self.assertEqual(reader.fields["asr.multitalker.num_speakers"].contents(), 4)
+            metadata = {
+                "enabled": True,
+                "spk_kernel_type": "ff",
+                "spk_kernel_layers": [0, 1],
+                "add_bg_spk_kernel": True,
+                "num_speakers": 4,
+            }
+            for key, value in metadata.items():
+                self.assertEqual(reader.fields[f"asr.multitalker.{key}"].contents(), value, key)
             tensors = {t.name: t for t in reader.tensors}
-            for prefix in ("spk_kernels", "bg_spk_kernels"):
-                for layer in (0, 1):
-                    for idx in (0, 3):
-                        self.assertEqual(
-                            tensors[f"{prefix}.{layer}.{idx}.weight"].tensor_type,
-                            GGMLQuantizationType.Q8_0,
-                        )
-                        self.assertEqual(
-                            tensors[f"{prefix}.{layer}.{idx}.bias"].tensor_type,
-                            GGMLQuantizationType.F32,
-                        )
+            for name in kernels:
+                self.assertEqual(tensors[f"{name}.weight"].tensor_type, GGMLQuantizationType.Q8_0)
+                self.assertEqual(tensors[f"{name}.bias"].tensor_type, GGMLQuantizationType.F32)
 
-            # Unknown spk_kernel_type must fail fast.
-            bad_cfg = dict(config, spk_kernel_type="conv")
-            (root / "model_config.yaml").write_text(yaml.safe_dump(bad_cfg), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Unsupported multitalker spk_kernel_type"):
-                with redirect_stdout(io.StringIO()):
-                    convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+            non_streaming = dict(config["encoder"], att_context_style="regular")
+            failures = (
+                (dict(config, spk_kernel_type="conv"), "Unsupported multitalker spk_kernel_type"),
+                (dict(config, encoder=non_streaming), "requires a cache-aware RNNT"),
+            )
+            for invalid, message in failures:
+                with self.subTest(message=message):
+                    (root / "model_config.yaml").write_text(yaml.safe_dump(invalid), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, message), redirect_stdout(io.StringIO()):
+                        convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
 
     def test_asr_unmapped_tensor_raises(self) -> None:
-        self.assertIsNone(remap_for_rnnt("preprocessor.featurizer.fb"))
-        self.assertIsNone(remap_for_rnnt("encoder.pos_enc.pe"))
-        self.assertIsNone(remap_for_rnnt("aux_ctc.decoder.decoder_layers.0.weight"))
-        self.assertIsNone(remap_for_rnnt("aux_ctc.decoder.decoder_layers.0.bias"))
-        self.assertIsNone(remap_for_rnnt("decoder.decoder_layers.0.weight"))
-        self.assertIsNone(remap_for_rnnt("decoder.decoder_layers.0.bias"))
-        self.assertIsNone(remap_for_ctc("aux_ctc.decoder.decoder_layers.0.weight"))
-        self.assertEqual(
-            remap_for_ctc("decoder.decoder_layers.0.weight"),
+        for name in (
+            "preprocessor.featurizer.fb",
+            "encoder.pos_enc.pe",
+            "aux_ctc.decoder.decoder_layers.0.weight",
+            "aux_ctc.decoder.decoder_layers.0.bias",
             "decoder.decoder_layers.0.weight",
-        )
-        self.assertEqual(
-            remap_for_rnnt("spk_kernels.0.0.weight"),
-            "spk_kernels.0.0.weight",
-        )
-        self.assertEqual(
-            remap_for_rnnt("bg_spk_kernels.0.3.bias"),
-            "bg_spk_kernels.0.3.bias",
-        )
+            "decoder.decoder_layers.0.bias",
+        ):
+            self.assertIsNone(remap_for_rnnt(name), name)
+        self.assertIsNone(remap_for_ctc("aux_ctc.decoder.decoder_layers.0.weight"))
+        ctc_head = "decoder.decoder_layers.0.weight"
+        self.assertEqual(remap_for_ctc(ctc_head), ctc_head)
+        for name in ("spk_kernels.0.0.weight", "bg_spk_kernels.0.3.bias"):
+            self.assertEqual(remap_for_rnnt(name), name)
         self.assertEqual(
             remap_for_rnnt("decoder.prediction.dec_rnn.lstm.weight_ih_l0"),
             "decoder.prediction.dec_rnn.lstm.ih_l0.weight",

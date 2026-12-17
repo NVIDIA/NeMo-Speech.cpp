@@ -760,6 +760,8 @@ def convert(
         add_bg_spk_kernel = False
         num_speakers = 4
         if multitalker_enabled:
+            if head_type != "rnnt" or not cache_supported:
+                raise ValueError("Multitalker conversion requires a cache-aware RNNT encoder")
             spk_kernel_type = str(spk_kernel_type_raw or "").strip()
             if spk_kernel_type != "ff":
                 raise ValueError(

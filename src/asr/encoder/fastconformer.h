@@ -262,18 +262,20 @@ class ConformerFF : public ggml_runtime::Module {
 class SpeakerKernelModule : public ggml_runtime::Module {
    public:
     SpeakerKernelModule(const std::string& name, int d_model, bool use_bias = true);
-    ~SpeakerKernelModule();
 
     void define_tensors(ggml_runtime::Session* session) override;
     ggml_runtime::TensorBag build_graph(
         ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
         ggml_runtime::TensorContainer* tc) override;
     void set_data(ggml_runtime::Session* session) override;
+    ggml_runtime::ggml_bf_tensor add_residual(
+        ggml_runtime::Session* session, ggml_runtime::ggml_bf_tensor x,
+        ggml_runtime::TensorContainer* tc, ggml_tensor* mask, bool default_active);
 
    private:
     std::string name_;
-    ggml_runtime::Linear* linear1_;
-    ggml_runtime::Linear* linear2_;
+    ggml_runtime::Linear linear1_;
+    ggml_runtime::Linear linear2_;
 };
 
 // Conformer convolution module (pointwise + GLU + depthwise + norm + pointwise).

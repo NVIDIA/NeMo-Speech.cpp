@@ -428,7 +428,6 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     bool slot_allocated(int slot) const;
     const std::vector<float>& mel_buffer() const { return mel_buf_; }
     int64_t mel_masked_until() const { return mel_masked_until_; }
-    bool is_broken() const { return broken_; }
     // Test hook: throw std::bad_alloc once before flushing `slot`'s decoder head
     // inside finalize() to simulate a trailing-word allocation failure.
     void set_fail_head_finalize_once(int slot) { fail_head_finalize_once_slot_ = slot; }

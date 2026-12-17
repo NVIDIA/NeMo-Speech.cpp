@@ -1414,30 +1414,20 @@ MultiTalkerStreamRunner::next_chunk_mel_frames() const {
 int
 MultiTalkerStreamRunner::count_buffered_complete_chunks() const {
     const int n_mels = model_->fe_config().n_mels;
-    const int sub = enc_cfg_.subsampling_factor;
-    const int R = enc_cfg_.cache_right_ctx;
-    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
-    int buffered = static_cast<int>((mel_buf_.size() - mel_offset_) / static_cast<size_t>(n_mels));
+    const int chunk =
+        pre_encode_cache_size_ + enc_cfg_.subsampling_factor * enc_cfg_.cache_chunk_frames;
+    const int shift =
+        enc_cfg_.subsampling_factor * (enc_cfg_.cache_chunk_frames - cache_drop_size_);
+    int buffered = static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels);
     int count = 0;
-    bool first = first_chunk_;
-    while (true) {
-        const int need = first ? enc_cfg_.cache_first_chunk_mel_frames()
-                               : pre_encode_cache_size_ + sub * (1 + R);
-        if (buffered < need)
-            break;
+    if (first_chunk_) {
+        const int first = enc_cfg_.cache_first_chunk_mel_frames();
+        if (buffered < first)
+            return 0;
         ++count;
-        if (first) {
-            first = false;
-            if (need < pre_encode_cache_size_) {
-                buffered += (pre_encode_cache_size_ - need);
-            } else {
-                buffered -= (need - pre_encode_cache_size_);
-            }
-        } else {
-            buffered -= shift_size_mel;
-        }
+        buffered += pre_encode_cache_size_ - first;
     }
-    return count;
+    return count + (buffered >= chunk ? 1 + (buffered - chunk) / shift : 0);
 }
 
 int64_t
@@ -1477,38 +1467,24 @@ MultiTalkerStreamRunner::diar_ready_for_frame(int64_t end_frame) const {
 
 float
 MultiTalkerStreamRunner::diar_prob(int64_t frame, int speaker) const {
-    if (frame < 0 || speaker < 0)
+    if (frame < 0 || speaker < 0 || (!use_external_diar_ && !diar_))
         return 0.0f;
-    const int64_t d_start = asr_to_diar_frame_floor(frame);
-    const int64_t d_end = std::max(d_start + 1, asr_to_diar_frame_floor(frame + 1));
-    if (use_external_diar_) {
-        if (speaker >= external_diar_speakers_)
-            return 0.0f;
-        const int64_t n =
-            static_cast<int64_t>(external_diar_probs_.size()) / external_diar_speakers_;
-        if (d_start >= n)
-            return 0.0f;
-        const int64_t clamped_end = std::min(d_end, n);
-        double sum = 0.0;
-        for (int64_t d = d_start; d < clamped_end; ++d) {
-            sum += external_diar_probs_[static_cast<size_t>(d * external_diar_speakers_ + speaker)];
-        }
-        return static_cast<float>(sum / static_cast<double>(clamped_end - d_start));
-    }
-    if (!diar_ || speaker >= diar_->num_speakers())
+    const auto& probs = use_external_diar_ ? external_diar_probs_ : diar_->frame_probs();
+    const int speakers = use_external_diar_ ? external_diar_speakers_ : diar_->num_speakers();
+    if (speaker >= speakers)
         return 0.0f;
-    const int64_t base = diar_->frame_probs_base();
-    const int64_t total = diar_->n_frames();
-    const int64_t clamped_start = std::max(d_start, base);
-    const int64_t clamped_end = std::min(d_end, total);
-    if (clamped_start >= clamped_end)
+    const int64_t base = use_external_diar_ ? 0 : diar_->frame_probs_base();
+    const int64_t limit = base + static_cast<int64_t>(probs.size()) / speakers;
+    const int64_t start = asr_to_diar_frame_floor(frame);
+    const int64_t end = std::max(start + 1, asr_to_diar_frame_floor(frame + 1));
+    const int64_t lo = std::max(start, base);
+    const int64_t hi = std::min(end, limit);
+    if (lo >= hi)
         return 0.0f;
-    const auto& probs = diar_->frame_probs();
     double sum = 0.0;
-    for (int64_t d = clamped_start; d < clamped_end; ++d) {
-        sum += probs[static_cast<size_t>((d - base) * diar_->num_speakers() + speaker)];
-    }
-    return static_cast<float>(sum / static_cast<double>(clamped_end - clamped_start));
+    for (int64_t d = lo; d < hi; ++d)
+        sum += probs[static_cast<size_t>((d - base) * speakers + speaker)];
+    return static_cast<float>(sum / static_cast<double>(hi - lo));
 }
 
 void
@@ -1573,7 +1549,7 @@ MultiTalkerStreamRunner::process_one_chunk() {
     } commit_guard{broken_};
 
     if (active_speakers.empty()) {
-        // 0 active speakers: skip encoder/decoder step and preserve per-speaker caches.
+        // An empty chunk advances the clock without changing speaker caches.
         ++chunks_skipped_silence_;
     } else {
         const float* mel_ptr = mel_buf_.data() + mel_offset_;
@@ -1586,39 +1562,29 @@ MultiTalkerStreamRunner::process_one_chunk() {
             std::vector<int> acquired;
             bool armed = true;
             ~SlotRollbackGuard() {
-                if (!armed)
-                    return;
-                for (int s : acquired) {
-                    auto& slot = slots[static_cast<size_t>(s)];
-                    slot.allocated = false;
-                    slot.cache_state = CacheAwareEncoder::State{};
-                    slot.cache_filled_frames = 0;
-                    slot.attn_mask.clear();
-                    slot.head.reset();
+                if (armed) {
+                    for (int speaker : acquired)
+                        slots[static_cast<size_t>(speaker)] = SpeakerSlot{};
                 }
             }
-        } slot_rollback{slots_, {}, true};
-
+        } slot_rollback{slots_, {}};
         for (size_t i = 0; i < active_speakers.size(); ++i) {
             const int s = active_speakers[i];
-            const bool was_allocated = slots_[static_cast<size_t>(s)].allocated;
-            ensure_slot(s);
-            if (!was_allocated)
-                slot_rollback.acquired.push_back(s);
             auto& slot = slots_[static_cast<size_t>(s)];
-            const int kv_len = static_cast<int>(slot.attn_mask.size());
-            const int offset = std::max(0, left_ctx - slot.cache_filled_frames);
-            for (int k = 0; k < kv_len; ++k) {
-                slot.attn_mask[static_cast<size_t>(k)] = (k < offset) ? -1e9f : 0.0f;
+            if (!slot.allocated) {
+                // Record ownership before acquiring the slot so bookkeeping can fail safely.
+                slot_rollback.acquired.push_back(s);
+                ensure_slot(s);
             }
+            const int offset = std::max(0, left_ctx - slot.cache_filled_frames);
+            const auto boundary = slot.attn_mask.begin() + offset;
+            std::fill(slot.attn_mask.begin(), boundary, -1e9f);
+            std::fill(boundary, slot.attn_mask.end(), 0.0f);
 
             auto& targets = spk_target_bufs[i];
             targets.resize(static_cast<size_t>(2) * T_enc, 0.0f);
             if (!use_diar) {
-                for (int t = 0; t < T_enc; ++t) {
-                    targets[static_cast<size_t>(2 * t + 0)] = 1.0f;
-                    targets[static_cast<size_t>(2 * t + 1)] = 0.0f;
-                }
+                for (int t = 0; t < T_enc; ++t) targets[static_cast<size_t>(2 * t)] = 1.0f;
             } else {
                 // binary_diar_preds = true: threshold probabilities at 0.5.
                 for (int t = 0; t < T_enc; ++t) {
@@ -1636,12 +1602,11 @@ MultiTalkerStreamRunner::process_one_chunk() {
                 }
             }
 
-            CacheAwareEncoder::BatchItem item;
+            auto& item = batch_items.emplace_back();
             item.state = &slot.cache_state;
             item.mel = mel_ptr;
             item.attn_mask = slot.attn_mask.data();
             item.spk_targets = targets.data();
-            batch_items.push_back(item);
         }
 
         std::vector<std::vector<float>> enc_outs;
@@ -1665,11 +1630,10 @@ MultiTalkerStreamRunner::process_one_chunk() {
             if (slot.head && out_T > 0) {
                 auto ids = slot.head->step(
                     enc_outs[i].data(), model_->rnnt_config().joint_dim, out_T, frame_start);
-                for (int id : ids) {
-                    slot.all_tokens.push_back(id);
-                    last_step_new_tokens_.push_back(id);
-                }
                 if (!ids.empty()) {
+                    slot.all_tokens.insert(slot.all_tokens.end(), ids.begin(), ids.end());
+                    last_step_new_tokens_.insert(
+                        last_step_new_tokens_.end(), ids.begin(), ids.end());
                     const size_t old_size = slot.transcript.size();
                     append_sentencepiece_tokens(slot.transcript, ids, slot.head->vocab());
                     extract_appended_lang_tags(slot.transcript, old_size, detected_languages_);

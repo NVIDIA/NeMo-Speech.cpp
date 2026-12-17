@@ -333,20 +333,13 @@ ConformerFF::set_data(ggml_runtime::Session* session) {
 }
 
 SpeakerKernelModule::SpeakerKernelModule(const std::string& name, int d_model, bool use_bias)
-    : name_(name) {
-    linear1_ = new ggml_runtime::Linear(name_ + ".0", d_model, d_model, use_bias);
-    linear2_ = new ggml_runtime::Linear(name_ + ".3", d_model, d_model, use_bias);
-}
-
-SpeakerKernelModule::~SpeakerKernelModule() {
-    delete linear1_;
-    delete linear2_;
-}
+    : name_(name), linear1_(name + ".0", d_model, d_model, use_bias),
+      linear2_(name + ".3", d_model, d_model, use_bias) {}
 
 void
 SpeakerKernelModule::define_tensors(ggml_runtime::Session* session) {
-    linear1_->define_tensors(session);
-    linear2_->define_tensors(session);
+    linear1_.define_tensors(session);
+    linear2_.define_tensors(session);
 }
 
 ggml_runtime::TensorBag
@@ -360,7 +353,7 @@ SpeakerKernelModule::build_graph(
         auto cast = ggml_cast(bf_ctx.ctx, in.tensor, GGML_TYPE_BF16);
         input_tensors.set_first_tensor(ggml_runtime::ggml_bf_tensor(cast, in.buft));
     }
-    auto out_bag = linear1_->build_graph(session, input_tensors, session_tensor_container);
+    auto out_bag = linear1_.build_graph(session, input_tensors, session_tensor_container);
     auto h = out_bag.get_tensor(0);
     auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(h.buft);
     auto act = ggml_relu(bf_ctx.ctx, h.tensor);
@@ -369,13 +362,29 @@ SpeakerKernelModule::build_graph(
         act = ggml_cast(bf_ctx.ctx, act, GGML_TYPE_BF16);
     }
     out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(act, bf_ctx.buft));
-    return linear2_->build_graph(session, out_bag, session_tensor_container);
+    return linear2_.build_graph(session, out_bag, session_tensor_container);
 }
 
 void
 SpeakerKernelModule::set_data(ggml_runtime::Session* session) {
-    linear1_->set_data(session);
-    linear2_->set_data(session);
+    linear1_.set_data(session);
+    linear2_.set_data(session);
+}
+
+ggml_runtime::ggml_bf_tensor
+SpeakerKernelModule::add_residual(
+    ggml_runtime::Session* session, ggml_runtime::ggml_bf_tensor x,
+    ggml_runtime::TensorContainer* tc, ggml_tensor* mask, bool default_active) {
+    auto* ctx = tc->get_ctx_of_buffer_type(x.buft).ctx;
+    auto* input = x.tensor;
+    if (mask)
+        input = ggml_mul(ctx, input, mask);
+    else if (!default_active)
+        input = ggml_scale(ctx, input, 0.0f);
+    ggml_runtime::TensorBag bag;
+    bag.add_tensor(ggml_runtime::ggml_bf_tensor(input, x.buft));
+    const auto residual = build_graph(session, std::move(bag), tc).get_tensor(0);
+    return ggml_runtime::ggml_bf_tensor(ggml_add(ctx, x.tensor, residual.tensor), x.buft);
 }
 
 ConformerConv::ConformerConv(
@@ -1479,36 +1488,18 @@ FastConformerEncoder::apply_speaker_kernel(
     int layer_idx, ggml_runtime::Session* session, ggml_runtime::TensorBag& x_bag,
     ggml_runtime::TensorContainer* tc, ggml_tensor* m_spk, ggml_tensor* m_bg) {
     if (!cfg_.speaker_kernel.enabled || layer_idx < 0 ||
-        layer_idx >= static_cast<int>(spk_kernels_.size())) {
+        layer_idx >= static_cast<int>(spk_kernels_.size()))
         return;
-    }
-    SpeakerKernelModule* fg = spk_kernels_[static_cast<size_t>(layer_idx)];
-    if (fg == nullptr) {
+    const size_t layer = static_cast<size_t>(layer_idx);
+    auto* foreground = spk_kernels_[layer];
+    if (!foreground)
         return;
-    }
-    auto x = x_bag.get_tensor(0);
-    auto bf_ctx = tc->get_ctx_of_buffer_type(x.buft);
 
-    // Sequential residual injection (matching NeMo's Multitalker Conformer):
-    //   x1 = x + f_spk(x * m_spk)
-    //   x2 = x1 + f_bg(x1 * m_bg)  [when add_bg_spk_kernel == true]
-    ggml_tensor* x_spk_in = (m_spk != nullptr) ? ggml_mul(bf_ctx.ctx, x.tensor, m_spk) : x.tensor;
-    ggml_runtime::TensorBag spk_in;
-    spk_in.add_tensor(ggml_runtime::ggml_bf_tensor(x_spk_in, x.buft));
-    auto f_spk = fg->build_graph(session, spk_in, tc).get_tensor(0);
-    ggml_tensor* x1 = ggml_add(bf_ctx.ctx, x.tensor, f_spk.tensor);
-
-    ggml_tensor* x_out = x1;
-    SpeakerKernelModule* bg = bg_spk_kernels_[static_cast<size_t>(layer_idx)];
-    if (cfg_.speaker_kernel.add_bg_spk_kernel && bg != nullptr) {
-        ggml_tensor* x_bg_in =
-            (m_bg != nullptr) ? ggml_mul(bf_ctx.ctx, x1, m_bg) : ggml_scale(bf_ctx.ctx, x1, 0.0f);
-        ggml_runtime::TensorBag bg_in;
-        bg_in.add_tensor(ggml_runtime::ggml_bf_tensor(x_bg_in, x.buft));
-        auto f_bg = bg->build_graph(session, bg_in, tc).get_tensor(0);
-        x_out = ggml_add(bf_ctx.ctx, x1, f_bg.tensor);
-    }
-    x_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(x_out, x.buft));
+    // NeMo applies the background kernel to the foreground-adjusted activation.
+    auto result = foreground->add_residual(session, x_bag.get_tensor(0), tc, m_spk, true);
+    if (auto* background = bg_spk_kernels_[layer])
+        result = background->add_residual(session, result, tc, m_bg, false);
+    x_bag.set_first_tensor(result);
 }
 
 ggml_runtime::TensorBag

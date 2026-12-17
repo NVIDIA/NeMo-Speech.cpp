@@ -1453,6 +1453,8 @@ AsrModel::load(
     }
 
     c.enc_cfg = load_encoder_cfg(loader, c.ns);
+    if (c.enc_cfg.speaker_kernel.enabled && (head != HeadKind::Rnnt || !c.enc_cfg.cache_supported))
+        throw std::runtime_error("Multitalker GGUF requires a cache-aware RNNT encoder");
     c.fe_cfg = load_fe_cfg(loader, c.ns);
     // Cache-aware GGUFs produced before the frontend-geometry metadata was
     // introduced still originate from NeMo FilterbankFeatures. Recover its
