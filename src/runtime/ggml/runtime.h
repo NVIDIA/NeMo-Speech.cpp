@@ -265,6 +265,10 @@ void keep_cuda_graphs_resident();
 // in-place copy races with llama.cpp's multi-stream scheduler in the same process.
 void keep_skinny_q8_weights_separate();
 
+// GPU `ordinal` among the registered discrete and integrated GPUs, in registry order: the device
+// that Params::gpu_device_idx selects. nullptr when there is no such GPU.
+ggml_backend_dev_t gpu_device(int ordinal);
+
 // Registers the ggml backends built as loadable libraries (GGML_BACKEND_DL) before devices
 // are enumerated or chosen; call it instead of ggml_backend_load_all(), which also loads
 // every file named like a backend in the current working directory and so runs code from

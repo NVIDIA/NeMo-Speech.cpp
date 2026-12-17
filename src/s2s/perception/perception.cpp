@@ -21,6 +21,7 @@ S2SPerception::S2SPerception(
     d_proj_ = model_->s2s_projection_dim();
     sample_rate_ = model_->sample_rate();
     subsampling_ = model_->subsampling_factor();
+    frame_samples_ = subsampling_ * model_->fe().hop_length();
     feat_in_ = model_->encoder_config().feat_in;
 }
 

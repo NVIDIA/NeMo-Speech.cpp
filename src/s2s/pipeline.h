@@ -6,7 +6,9 @@
 // conversation's state. process_chunk() advances one 160 ms input step.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -23,8 +25,10 @@
 #include "eartts/sampler.h"
 #include "llm/backbone.h"
 #include "llm/heads.h"
+#include "parameter_parser.h"
 #include "perception/perception.h"
 #include "runtime.h"
+#include "utf8_text.h"
 
 namespace nemo_speech::s2s {
 
@@ -38,16 +42,24 @@ struct S2SPipelineConfig {
     std::string codec_gguf;
     std::string rnnt_vocab_json;  // rnnt_tokenizer/vocab.json (JSON string array)
 
+    // Model geometry, not a tuning key: the perception encoder emits one frame per 80 ms at
+    // 16 kHz and each model step consumes one frame. S2SPipeline checks the loaded model.
+    static constexpr int kSamplesPerChunk = 1280;
+    // The longest perception input, 5.6 s at 16 kHz: max_chunks_for_inference x
+    // kSamplesPerChunk must not exceed it.
+    static constexpr int kMaxWindowSamples = 89600;
+    static constexpr int kDefaultMaxStreams = 32;
+
     // Resource reservation ceiling, not an expected throughput value.
-    int max_streams = 32;
+    int max_streams = kDefaultMaxStreams;
     int steps_per_call = 2;             // MODEL_STEPS_PER_CALL
-    int samples_per_chunk = 1280;       // 80 ms @ 16 kHz
     int max_chunks_for_inference = 70;  // 5.6 s perception window
     int max_steps = 5000;               // upper bound; clamped to EarTTS position capacity
-    float user_channel_weight = 1.0f;
-    float text_channel_weight = 1.0f;
-    float function_channel_weight = 2.0f;
-    float guidance_scale = 0.2f;
+    // NaN = the model's value (its GGUF metadata).
+    float user_channel_weight = NAN;
+    float text_channel_weight = NAN;
+    float function_channel_weight = NAN;
+    float guidance_scale = NAN;
     float top_p = 1.0f;
     float temperature = 0.0f;  // 0 => greedy
     float repetition_penalty = 1.0f;
@@ -79,15 +91,100 @@ struct S2SPipelineConfig {
     // TTS generation guards.
     bool tts_force_silence_on_pad = true;
     float tts_pad_tail_ratio = 3.0f;
+
+    // Tuning keys (s2s.<name>); the model file paths come from the model directory.
+    void Register(common::ParameterParser& p) {
+        p.Register(
+            "steps_per_call", &steps_per_call,
+            "Model steps (" + std::to_string(kSamplesPerChunk) + " samples at 16 kHz) per output");
+        p.Register(
+            "max_chunks_for_inference", &max_chunks_for_inference,
+            "Perception window in model steps (at most " + std::to_string(kMaxWindowSamples) +
+                " samples)");
+        p.Register("max_steps", &max_steps, "Longest conversation in model steps");
+        p.Register(
+            "user_channel_weight", &user_channel_weight,
+            "User channel embedding weight (default: the model's)");
+        p.Register(
+            "text_channel_weight", &text_channel_weight,
+            "Text channel embedding weight (default: the model's)");
+        p.Register(
+            "function_channel_weight", &function_channel_weight,
+            "Function-call channel embedding weight (default: the model's)");
+        p.Register(
+            "guidance_scale", &guidance_scale,
+            "Classifier-free guidance scale (default: the model's)");
+        p.Register("top_p", &top_p, "Nucleus sampling threshold");
+        p.Register("temperature", &temperature, "Sampling temperature (0 = greedy)");
+        p.Register("repetition_penalty", &repetition_penalty, "Repetition penalty");
+        p.Register("max_tool_tokens", &max_tool_tokens, "Longest tool call in tokens");
+        p.Register(
+            "fn_call_timeout_frames", &fn_call_timeout_frames,
+            "Frames (80 ms) to wait for a function response");
+        p.Register(
+            "force_turn_taking_threshold", &force_turn_taking_threshold,
+            "Frames of user silence that force the agent's turn");
+        p.Register("rnnt_eos_silence_frames", &rnnt_eos_silence_frames, "End-of-speech silence");
+        p.Register(
+            "rnnt_fc_interrupt_frames", &rnnt_fc_interrupt_frames,
+            "Frames before speech interrupts a pending function call");
+        p.Register("rnnt_display_gate_frames", &rnnt_display_gate_frames, "ASR display gate");
+        p.Register(
+            "rnnt_display_fallback_clear_frames", &rnnt_display_fallback_clear_frames,
+            "Frames before a stale ASR display clears");
+        p.Register(
+            "rnnt_display_max_symbols", &rnnt_display_max_symbols, "ASR display symbols per frame");
+        p.Register("rnnt_max_symbols", &rnnt_max_symbols, "RNN-T symbols per frame");
+        p.Register(
+            "rnnt_punct_bias_enabled", &rnnt_punct_bias_enabled, "Bias RNN-T toward punctuation");
+        p.Register(
+            "rnnt_punct_bias_increment", &rnnt_punct_bias_increment, "Punctuation bias step");
+        p.Register(
+            "rnnt_punct_bias_min_silence_frames", &rnnt_punct_bias_min_silence_frames,
+            "Silence before the punctuation bias applies");
+        p.Register("rnnt_bou_min_frames", &rnnt_bou_min_frames, "Beginning-of-utterance frames");
+        p.Register(
+            "rnnt_bou_min_frames_first_turn", &rnnt_bou_min_frames_first_turn,
+            "Beginning-of-utterance frames on the first turn");
+        p.Register("rnnt_barge_in_frames", &rnnt_barge_in_frames, "Frames of speech to barge in");
+        p.Register("rnnt_density_alpha", &rnnt_density_alpha, "Token density smoothing");
+        p.Register("rnnt_density_threshold", &rnnt_density_threshold, "Token density threshold");
+        p.Register("rnnt_density_low_min", &rnnt_density_low_min, "Low-density frames to reset");
+        p.Register("rnnt_noise_reset_frames", &rnnt_noise_reset_frames, "Noise reset frames");
+        p.Register("rnnt_tts_ratio_cap", &rnnt_tts_ratio_cap, "Agent speech to user text cap");
+        p.Register("rnnt_tts_min_tokens", &rnnt_tts_min_tokens, "Minimum agent tokens");
+        p.Register(
+            "rnnt_max_agent_response_frames", &rnnt_max_agent_response_frames,
+            "Longest agent response in frames (0 = no cap)");
+        p.Register(
+            "tts_force_silence_on_pad", &tts_force_silence_on_pad, "Silence audio on pad tokens");
+        p.Register("tts_pad_tail_ratio", &tts_pad_tail_ratio, "Pad tail ratio");
+    }
+
+    // Throws std::invalid_argument for a step geometry process_chunk() cannot run (it must fit
+    // the longest perception window), for more streams than the backbones hold and for
+    // non-finite weights.
+    void validate() const;
+    // The most streams the backbones hold: each reserves sequences of one llama.cpp context per
+    // stream, and a context has at most llama_max_parallel_sequences().
+    static int max_streams_limit();
+
+    // The perception window of the process_chunk() call at decoder step `step`, in frames: the
+    // newest min(step + steps_per_call, max_chunks_for_inference) frames of the audio. The call's
+    // model steps read its last steps_per_call rows: step + k reads window_row(step, k).
+    int window_frames(int step) const {
+        return std::min(step + steps_per_call, max_chunks_for_inference);
+    }
+    int window_row(int step, int k) const { return window_frames(step) - steps_per_call + k; }
 };
 
 // One processed chunk's outputs (mirrors the Triton output tensors).
 struct S2SChunkResult {
     bool skipped = false;       // start placeholder or not-enough-audio
-    std::string text;           // agent text delta (specials rendered literal)
+    std::string text;           // agent text delta (whole UTF-8 characters; specials literal)
     std::string asr_text;       // RNN-T transcript delta
     std::string function_text;  // sanitized tool-call JSON, emitted once
-    std::vector<float> audio;   // 22050 Hz; empty when skipped
+    std::vector<float> audio;   // at S2SPipeline::output_sample_rate(); empty when skipped
 };
 
 class S2SPipeline;
@@ -109,7 +206,7 @@ class S2SStream {
     std::vector<uint8_t> tts_force_silence;  // [max_steps]
     std::vector<int32_t> audio_tokens;       // [max_steps * Q]
     int decoder_global_step = 0;
-    int audio_chunk_idx = 0;
+    common::Utf8Stream agent_text;  // token pieces can end inside a character
 
     // TTS stream state.
     bool tts_started = false;
@@ -196,11 +293,11 @@ class S2SPipeline {
     void end_stream(S2SStream& st);
 
     // Startup warmup: runs a throwaway zero-audio conversation through all
-    // perception buckets so per-shape graph captures and cuDNN JIT happen
-    // before the first real stream.
+    // perception buckets a conversation reaches within max_steps, so per-shape
+    // graph captures and cuDNN JIT happen before the first real stream.
     void warmup();
 
-    // Process one 160 ms input chunk (steps_per_call * samples_per_chunk
+    // Process one 160 ms input chunk (steps_per_call * kSamplesPerChunk
     // samples @ 16 kHz). function_response: tool result to inject ("" =
     // none). Mirrors model.py infer() for a single sequence.
     S2SChunkResult process_chunk(
@@ -213,14 +310,11 @@ class S2SPipeline {
     class LLMStepBatcher;
     class TTSStepBatcher;
 
-    void llm_step(
-        S2SStream& st, const float* encoded_audio /*[F, d_proj]*/, int n_frames,
-        int step_offset = 0);
+    // The current step on row `row` of the perception outputs (S2SPipelineConfig::window_row).
+    void llm_step(S2SStream& st, const float* encoded_audio /*[F, d_proj]*/, int row);
     void tts_step(S2SStream& st);
-    void rnnt_eou_step(
-        S2SStream& st, const float* asr_emb /*[F, joint_dim]*/, int n_frames, int step_offset);
-    void rnnt_display_step(
-        S2SStream& st, const float* asr_emb /*[F, joint_dim]*/, int n_frames, int step_offset);
+    void rnnt_eou_step(S2SStream& st, const float* asr_emb /*[F, joint_dim]*/, int row);
+    void rnnt_display_step(S2SStream& st, const float* asr_emb /*[F, joint_dim]*/, int row);
     void apply_rnnt_turn_taking(S2SStream& st);
     void append_rnnt_display_output(
         S2SStream& st, bool agent_bos_fired, bool force_publish = false, bool close_turn = false);

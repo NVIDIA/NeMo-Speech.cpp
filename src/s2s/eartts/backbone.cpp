@@ -10,12 +10,11 @@
 
 namespace nemo_speech::s2s {
 
-EarTTSBackbone::EarTTSBackbone(const std::string& gguf_path, int max_streams) {
+EarTTSBackbone::EarTTSBackbone(
+    const std::string& gguf_path, int max_streams, ggml_backend_dev_t gpu) {
     ensure_llama_backend();
 
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 999;
-    model_ = llama_model_load_from_file(gguf_path.c_str(), mp);
+    model_ = load_backbone_model(gguf_path, gpu);
     if (!model_) {
         throw std::runtime_error("EarTTSBackbone: failed to load model from " + gguf_path);
     }
@@ -31,8 +30,7 @@ EarTTSBackbone::EarTTSBackbone(const std::string& gguf_path, int max_streams) {
     n_embd_ = llama_model_n_embd(model_);
     if (max_streams < 1)
         throw std::invalid_argument("EarTTSBackbone: max_streams must be positive");
-    // Two reserved template rows plus cond+uncond for every live stream.
-    n_seq_max_ = 2 * (max_streams + 1);
+    n_seq_max_ = static_cast<int>(sequences_for(max_streams));
 
     llama_context_params cp = llama_context_default_params();
     // n_ctx is the TOTAL KV pool shared by all sequences: 4500 positions each.

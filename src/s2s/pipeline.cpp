@@ -15,6 +15,8 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "errors.h"  // asr::ResourceExhausted
+
 namespace gr = ggml_runtime;
 using Json = nlohmann::ordered_json;
 
@@ -39,6 +41,15 @@ bf16_round_vec(float* v, size_t n) {
 }
 
 namespace {
+
+// Perception input lengths (1.0 / 2.0 / 3.5 / 5.6 s at 16 kHz): process_chunk() pads each window
+// up to one of them, so the perception graphs see at most four shapes.
+constexpr size_t kMaxPerceptionWindow = S2SPipelineConfig::kMaxWindowSamples;
+constexpr size_t kPerceptionBuckets[] = {16000, 32000, 56000, kMaxPerceptionWindow};
+
+// TTS classifier-free guidance when neither the caller nor the model (an older conversion) sets
+// it.
+constexpr float kDefaultGuidanceScale = 0.2f;
 
 // Strip "<TOOL_ACK_MESSAGES>...</TOOL_ACK_MESSAGES>" from the prompt;
 // returns the stripped prompt and the inner JSON (or "").
@@ -521,6 +532,50 @@ class S2SPipeline::TTSStepBatcher {
     asr::MicroBatcher<int, Request, uint8_t> queue_;
 };
 
+int
+S2SPipelineConfig::max_streams_limit() {
+    const auto sequences = static_cast<int64_t>(llama_max_parallel_sequences());
+    const auto fits = [sequences](int64_t streams) {
+        return LLMBackbone::sequences_for(streams) <= sequences &&
+               EarTTSBackbone::sequences_for(streams) <= sequences;
+    };
+    int64_t streams = sequences;  // a stream takes at least one sequence
+    while (streams > 0 && !fits(streams)) --streams;
+    return static_cast<int>(streams);
+}
+
+void
+S2SPipelineConfig::validate() const {
+    auto fail = [](const std::string& what) { throw std::invalid_argument("s2s." + what); };
+    // Before any model loads: past the limit, the backbone contexts fail only after the
+    // perception and LLM weights are on the GPU.
+    if (const int limit = max_streams_limit(); max_streams < 1 || max_streams > limit)
+        fail(
+            "max_streams must be between 1 and " + std::to_string(limit) +
+            ": the backbones' llama.cpp contexts hold at most " +
+            std::to_string(llama_max_parallel_sequences()) + " sequences");
+    if (steps_per_call < 1)
+        fail("steps_per_call must be at least 1");
+    if (max_chunks_for_inference < steps_per_call)
+        fail("max_chunks_for_inference must be at least steps_per_call");
+    if (static_cast<int64_t>(max_chunks_for_inference) * kSamplesPerChunk >
+        static_cast<int64_t>(kMaxPerceptionWindow))
+        fail(
+            "max_chunks_for_inference must be at most " +
+            std::to_string(kMaxPerceptionWindow / kSamplesPerChunk) + " (" +
+            std::to_string(kMaxPerceptionWindow) + " samples, the longest perception window)");
+    if (max_steps < 1)
+        fail("max_steps must be at least 1");
+    const std::pair<const char*, float> weights[] = {
+        {"user_channel_weight", user_channel_weight},
+        {"text_channel_weight", text_channel_weight},
+        {"function_channel_weight", function_channel_weight},
+        {"guidance_scale", guidance_scale}};
+    for (const auto& [name, value] : weights)
+        if (std::isinf(value))  // NaN = the model's value
+            fail(std::string(name) + " must be finite");
+}
+
 S2SStream::~S2SStream() {
     extract_cancelled = true;
     inject_cancelled = true;
@@ -530,61 +585,14 @@ S2SStream::~S2SStream() {
 
 S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
     : cfg_(cfg), bm_(&bm) {
+    // The settings come from the caller alone (the s2s.* keys; `serve` also maps
+    // NEMO_SPEECH_S2S_<KEY> variables onto them), so the environment cannot override them.
+    cfg_.validate();
+    // Batching delays are process tuning, not keys.
     auto env_int = [](const char* name, int current) {
         const char* value = std::getenv(name);
         return value ? std::atoi(value) : current;
     };
-    auto env_float = [](const char* name, float current) {
-        const char* value = std::getenv(name);
-        return value ? std::strtof(value, nullptr) : current;
-    };
-    auto env_bool = [](const char* name, bool current) {
-        const char* value = std::getenv(name);
-        if (!value)
-            return current;
-        const std::string v(value);
-        return v != "0" && v != "false" && v != "False" && v != "no";
-    };
-    cfg_.top_p = env_float("LLM_TOP_P", cfg_.top_p);
-    cfg_.temperature = env_float("LLM_TEMPERATURE", cfg_.temperature);
-    cfg_.repetition_penalty = env_float("LLM_REPETITION_PENALTY", cfg_.repetition_penalty);
-    cfg_.max_tool_tokens = env_int("MAX_TOOL_TOKENS", cfg_.max_tool_tokens);
-    cfg_.rnnt_eos_silence_frames = env_int("RNNT_EOS_SILENCE_FRAMES", cfg_.rnnt_eos_silence_frames);
-    cfg_.rnnt_fc_interrupt_frames =
-        env_int("RNNT_FC_INTERRUPT_FRAMES", cfg_.rnnt_fc_interrupt_frames);
-    cfg_.rnnt_display_gate_frames =
-        env_int("RNNT_DISPLAY_GATE_FRAMES", cfg_.rnnt_display_gate_frames);
-    cfg_.rnnt_display_fallback_clear_frames =
-        env_int("RNNT_DISPLAY_FALLBACK_CLEAR_FRAMES", cfg_.rnnt_display_fallback_clear_frames);
-    cfg_.rnnt_display_max_symbols =
-        env_int("RNNT_DISPLAY_MAX_SYMBOLS", cfg_.rnnt_display_max_symbols);
-    cfg_.rnnt_max_symbols = env_int("RNNT_MAX_SYMBOLS", cfg_.rnnt_max_symbols);
-    cfg_.rnnt_punct_bias_enabled =
-        env_bool("RNNT_PUNCT_BIAS_ENABLED", cfg_.rnnt_punct_bias_enabled);
-    cfg_.rnnt_punct_bias_increment =
-        env_float("RNNT_PUNCT_BIAS_INCREMENT", cfg_.rnnt_punct_bias_increment);
-    cfg_.rnnt_punct_bias_min_silence_frames =
-        env_int("RNNT_PUNCT_BIAS_MIN_SILENCE_FRAMES", cfg_.rnnt_punct_bias_min_silence_frames);
-    cfg_.rnnt_bou_min_frames = env_int("RNNT_BOU_MIN_FRAMES", cfg_.rnnt_bou_min_frames);
-    cfg_.rnnt_bou_min_frames_first_turn =
-        env_int("RNNT_BOU_MIN_FRAMES_FIRST_TURN", cfg_.rnnt_bou_min_frames_first_turn);
-    cfg_.rnnt_barge_in_frames = env_int("RNNT_BARGE_IN_FRAMES", cfg_.rnnt_barge_in_frames);
-    cfg_.rnnt_density_alpha = env_float("RNNT_DENSITY_ALPHA", cfg_.rnnt_density_alpha);
-    cfg_.rnnt_density_threshold = env_float("RNNT_DENSITY_THRESHOLD", cfg_.rnnt_density_threshold);
-    cfg_.rnnt_density_low_min = env_int("RNNT_DENSITY_LOW_MIN", cfg_.rnnt_density_low_min);
-    cfg_.rnnt_noise_reset_frames = env_int("RNNT_NOISE_RESET_FRAMES", cfg_.rnnt_noise_reset_frames);
-    cfg_.rnnt_tts_ratio_cap = env_float("RNNT_TTS_RATIO_CAP", cfg_.rnnt_tts_ratio_cap);
-    cfg_.rnnt_tts_min_tokens = env_int("RNNT_TTS_MIN_TOKENS", cfg_.rnnt_tts_min_tokens);
-    if (const char* value = std::getenv("RNNT_MAX_AGENT_RESPONSE_SEC")) {
-        const float seconds = std::strtof(value, nullptr);
-        cfg_.rnnt_max_agent_response_frames = seconds > 0 ? static_cast<int>(seconds / 0.08f) : 0;
-    }
-    cfg_.tts_force_silence_on_pad =
-        env_bool("S2S_INFERENCE_FORCE_SPEECH_SILENCE_ON_PAD", cfg_.tts_force_silence_on_pad);
-    cfg_.tts_pad_tail_ratio = env_float("S2S_TTS_PAD_TAIL_RATIO", cfg_.tts_pad_tail_ratio);
-    cfg_.max_streams = env_int("S2S_MAX_STREAMS", cfg_.max_streams);
-    if (cfg_.max_streams < 1)
-        throw std::invalid_argument("S2SPipeline: max_streams must be positive");
 
     batching_cfg_.enabled = cfg_.max_streams > 1;
     batching_cfg_.max_batch_size = cfg_.max_streams;
@@ -596,9 +604,19 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
     batching_cfg_.state_arena_slots = cfg_.max_streams * 2;
 
     perception_ = std::make_unique<S2SPerception>(bm, cfg.perception_gguf, batching_cfg_);
+    if (perception_->sample_rate() != 16000 ||
+        perception_->frame_samples() != S2SPipelineConfig::kSamplesPerChunk)
+        throw std::runtime_error(
+            "S2SPipeline: the perception model emits a frame per " +
+            std::to_string(perception_->frame_samples()) + " samples at " +
+            std::to_string(perception_->sample_rate()) + " Hz; VoiceChat steps are " +
+            std::to_string(S2SPipelineConfig::kSamplesPerChunk) + " samples at 16000 Hz");
     llm_heads_ = std::make_unique<LLMHeads>(bm, cfg.llm_aux_gguf);
-    llm_ = std::make_unique<LLMBackbone>(cfg.llm_gguf, cfg_.max_streams);
-    tts_ = std::make_unique<EarTTSBackbone>(cfg.tts_backbone_gguf, cfg_.max_streams);
+    // The llama.cpp backbones run on the GPU the perception and side networks use.
+    const ggml_backend_t gpu_backend = bm.gpu_backend_handle();
+    const ggml_backend_dev_t gpu = gpu_backend ? ggml_backend_get_device(gpu_backend) : nullptr;
+    llm_ = std::make_unique<LLMBackbone>(cfg.llm_gguf, cfg_.max_streams, gpu);
+    tts_ = std::make_unique<EarTTSBackbone>(cfg.tts_backbone_gguf, cfg_.max_streams, gpu);
     // Embedder and sampler share the side-network GGUF (~500 MB) via one loader.
     auto side_loader = std::make_shared<ggml_runtime::GGUFLoader>(cfg.tts_side_gguf);
     tts_embedder_ = std::make_unique<EarTTSEmbedder>(bm, side_loader);
@@ -606,11 +624,17 @@ S2SPipeline::S2SPipeline(gr::BackendManager& bm, const S2SPipelineConfig& cfg)
     tts_prompt_ = std::make_unique<EarTTSPrompt>(cfg.tts_prompt_gguf);
     codec_ = std::make_unique<S2SCodec>(bm, cfg.codec_gguf);
 
-    cfg_.user_channel_weight = llm_heads_->user_channel_weight();
-    cfg_.text_channel_weight = llm_heads_->text_channel_weight();
-    cfg_.function_channel_weight = llm_heads_->function_channel_weight();
-    if (tts_sampler_->has_default_guidance())
-        cfg_.guidance_scale = tts_sampler_->default_guidance();
+    // Settings the caller left unset (NaN) take the model's values.
+    auto or_model = [](float& value, float model) {
+        if (std::isnan(value))
+            value = model;
+    };
+    or_model(cfg_.user_channel_weight, llm_heads_->user_channel_weight());
+    or_model(cfg_.text_channel_weight, llm_heads_->text_channel_weight());
+    or_model(cfg_.function_channel_weight, llm_heads_->function_channel_weight());
+    or_model(
+        cfg_.guidance_scale, tts_sampler_->has_default_guidance() ? tts_sampler_->default_guidance()
+                                                                  : kDefaultGuidanceScale);
 
     // Every conversation uses the same immutable voice prompt. Decode it once
     // into reserved llama sequence rows; new streams clone the exact KV state.
@@ -722,7 +746,7 @@ S2SPipeline::create_stream(int64_t seq_id) {
     int active = active_streams_.load(std::memory_order_relaxed);
     do {
         if (active >= cfg_.max_streams)
-            throw std::runtime_error("S2SPipeline: maximum concurrent streams reached");
+            throw asr::ResourceExhausted("S2SPipeline: maximum concurrent streams reached");
     } while (!active_streams_.compare_exchange_weak(
         active, active + 1, std::memory_order_acq_rel, std::memory_order_relaxed));
 
@@ -933,20 +957,14 @@ S2SPipeline::sample_text_token(const float* logits, S2SStream& st) const {
 // Per-step engines
 // ---------------------------------------------------------------------------
 void
-S2SPipeline::llm_step(S2SStream& st, const float* encoded_audio, int n_frames, int step_offset) {
+S2SPipeline::llm_step(S2SStream& st, const float* encoded_audio, int row) {
     const int t = st.decoder_global_step;
     if (t >= cfg_.max_steps) {
         st.steps_exhausted = true;
         return;
     }
     const int H = llm_heads_->hidden_size();
-    const int max_idx = cfg_.max_chunks_for_inference - 1;
-    int audio_idx = st.audio_chunk_idx;
-    if (audio_idx >= max_idx)
-        audio_idx = max_idx - (cfg_.steps_per_call - 1) + step_offset;
-    audio_idx = std::max(0, std::min(audio_idx, std::min(max_idx, n_frames - 1)));
-    const float* audio_row = encoded_audio + static_cast<size_t>(audio_idx) * H;
-    llm_step_batcher_->run(st, audio_row, t, audio_idx);
+    llm_step_batcher_->run(st, encoded_audio + static_cast<size_t>(row) * H, t, row);
 }
 
 void
@@ -1067,16 +1085,11 @@ S2SPipeline::append_rnnt_display_output(
 }
 
 void
-S2SPipeline::rnnt_display_step(S2SStream& st, const float* asr_emb, int n_frames, int step_offset) {
+S2SPipeline::rnnt_display_step(S2SStream& st, const float* asr_emb, int row) {
     if (st.steps_exhausted || asr_emb == nullptr || rnnt_vocab_.empty())
         return;
     const auto& rc = perception_->rnnt_config();
-    const int max_idx = cfg_.max_chunks_for_inference - 1;
-    int audio_idx = st.audio_chunk_idx;
-    if (audio_idx >= max_idx)
-        audio_idx = max_idx - (cfg_.steps_per_call - 1) + step_offset;
-    audio_idx = std::max(0, std::min(audio_idx, std::min(max_idx, n_frames - 1)));
-    const float* frame = asr_emb + static_cast<size_t>(audio_idx) * rc.joint_dim;
+    const float* frame = asr_emb + static_cast<size_t>(row) * rc.joint_dim;
     auto& state = st.rnnt_display;
     RnntDecodeScope decode_scope(perception_->rnnt_engine());
 
@@ -1140,16 +1153,11 @@ S2SPipeline::rnnt_display_step(S2SStream& st, const float* asr_emb, int n_frames
 }
 
 void
-S2SPipeline::rnnt_eou_step(S2SStream& st, const float* asr_emb, int n_frames, int step_offset) {
+S2SPipeline::rnnt_eou_step(S2SStream& st, const float* asr_emb, int row) {
     if (st.steps_exhausted || asr_emb == nullptr)
         return;
     const auto& rc = perception_->rnnt_config();
-    const int max_idx = cfg_.max_chunks_for_inference - 1;
-    int audio_idx = st.audio_chunk_idx;
-    if (audio_idx >= max_idx)
-        audio_idx = max_idx - (cfg_.steps_per_call - 1) + step_offset;
-    audio_idx = std::max(0, std::min(audio_idx, std::min(max_idx, n_frames - 1)));
-    const float* frame = asr_emb + static_cast<size_t>(audio_idx) * rc.joint_dim;
+    const float* frame = asr_emb + static_cast<size_t>(row) * rc.joint_dim;
     auto& state = st.rnnt_eou;
     RnntDecodeScope decode_scope(perception_->rnnt_engine());
 
@@ -1423,16 +1431,15 @@ S2SPipeline::parse_function_tokens(
 
 void
 S2SPipeline::sync_audio_buffer_to_step(S2SStream& st) {
-    const size_t want =
-        static_cast<size_t>(st.decoder_global_step + cfg_.steps_per_call) * cfg_.samples_per_chunk;
+    const size_t want = static_cast<size_t>(st.decoder_global_step + cfg_.steps_per_call) *
+                        S2SPipelineConfig::kSamplesPerChunk;
     if (st.audio_buffer.size() < want)
         st.audio_buffer.resize(want, 0.0f);
 }
 
 void
 S2SPipeline::fast_extract_tool_tokens(S2SStream& st) {
-    const int H = llm_heads_->hidden_size();
-    std::vector<float> dummy(static_cast<size_t>(cfg_.max_chunks_for_inference) * H, 0.0f);
+    const std::vector<float> zeros(static_cast<size_t>(llm_heads_->hidden_size()), 0.0f);
     for (int iter = 0; iter < cfg_.max_tool_tokens; iter++) {
         // Barge-in only stops this fast-path attempt. Keep the accumulated
         // request and WaitingForRequest state so the next chunk can retry.
@@ -1444,10 +1451,9 @@ S2SPipeline::fast_extract_tool_tokens(S2SStream& st) {
             reset_fn_call_state(st);
             break;
         }
-        llm_step(st, dummy.data(), cfg_.max_chunks_for_inference, 0);
+        llm_step(st, zeros.data(), 0);
         const int t = st.decoder_global_step;
         const int32_t fn_token = static_cast<int32_t>(st.function_tokens[t]);
-        st.audio_chunk_idx = std::min(st.audio_chunk_idx + 1, cfg_.max_chunks_for_inference - 1);
         st.decoder_global_step++;
 
         if (fn_token == eotc_id_) {
@@ -1485,8 +1491,7 @@ S2SPipeline::fast_extract_tool_tokens(S2SStream& st) {
 
 void
 S2SPipeline::fast_inject_response_tokens(S2SStream& st) {
-    const int H = llm_heads_->hidden_size();
-    std::vector<float> dummy(static_cast<size_t>(cfg_.max_chunks_for_inference) * H, 0.0f);
+    const std::vector<float> zeros(static_cast<size_t>(llm_heads_->hidden_size()), 0.0f);
     while (st.fn_state == S2SStream::FnState::ProcessResponse) {
         if (st.inject_cancelled || st.decoder_global_step >= cfg_.max_steps) {
             if (st.decoder_global_step >= cfg_.max_steps)
@@ -1495,8 +1500,7 @@ S2SPipeline::fast_inject_response_tokens(S2SStream& st) {
                 reset_fn_call_state(st);
             break;
         }
-        llm_step(st, dummy.data(), cfg_.max_chunks_for_inference, 0);
-        st.audio_chunk_idx = std::min(st.audio_chunk_idx + 1, cfg_.max_chunks_for_inference - 1);
+        llm_step(st, zeros.data(), 0);
         st.decoder_global_step++;
     }
     sync_audio_buffer_to_step(st);
@@ -1531,13 +1535,16 @@ S2SPipeline::decode_outputs(S2SStream& st, S2SChunkResult& out, int completed_st
     const int start_idx = std::max(0, end_idx - completed_steps);
     const int Q = codec_->config().n_quantizers;
 
-    // Text: drop pads, render specials literally.
+    // Text: drop pads, render specials literally. The byte-level vocabulary can split a character
+    // across tokens, and so across outputs: each output carries the characters it completes.
+    std::string text;
     for (int i = start_idx; i < end_idx; i++) {
         const int32_t tok = static_cast<int32_t>(st.text_tokens[i]);
         if (tok == pad_id_)
             continue;
-        out.text += llm_->ids_to_text(&tok, 1);
+        text += llm_->ids_to_text(&tok, 1);
     }
+    out.text = st.agent_text.push(text);
 
     // Function tokens of this chunk -> state machine + sanitized payload.
     std::vector<int32_t> fn_toks;
@@ -1575,10 +1582,13 @@ S2SPipeline::warmup() {
     auto st = create_stream(/*seq_id=*/0);
     try {
         prefill_system_prompt(*st, "You are a helpful voice assistant.");
-        const int chunk = cfg_.steps_per_call * cfg_.samples_per_chunk;
+        const int chunk = cfg_.steps_per_call * S2SPipelineConfig::kSamplesPerChunk;
         std::vector<float> zeros(chunk, 0.0f);
+        // Past the longest window, so every perception bucket and the rolling window run, but
+        // within the step budget: no conversation gets further, and a chunk past it throws.
         const int n_chunks = cfg_.max_chunks_for_inference / cfg_.steps_per_call + 5;
-        for (int i = 0; i < n_chunks; i++) process_chunk(*st, zeros.data(), chunk, "");
+        for (int i = 0; i < n_chunks && !st->steps_exhausted; i++)
+            process_chunk(*st, zeros.data(), chunk, "");
     }
     catch (...) {
         end_stream(*st);
@@ -1634,8 +1644,8 @@ S2SPipeline::process_chunk(
     }
 
     // Realtime gate.
-    const size_t min_samples =
-        static_cast<size_t>(st.decoder_global_step + cfg_.steps_per_call) * cfg_.samples_per_chunk;
+    const size_t min_samples = static_cast<size_t>(st.decoder_global_step + cfg_.steps_per_call) *
+                               S2SPipelineConfig::kSamplesPerChunk;
     if (st.audio_buffer.size() < min_samples) {
         out.skipped = true;
         return out;
@@ -1652,17 +1662,16 @@ S2SPipeline::process_chunk(
     const int cohort_size = ingress_batch_coordinator_->arrive(expected_streams);
     asr::ScopedBatchCohort batch_cohort(cohort_size);
 
-    // Window: last min(min_samples, max) samples, padded UP to one of four
+    // Window: the newest window_frames() frames, padded UP to one of four
     // fixed buckets (1.0 / 2.0 / 3.5 / 5.6 s) so the perception Sessions see
     // at most 4 input shapes — without this every chunk is a fresh shape and
     // each step pays a full graph rebuild + warmup (multi-second stalls).
     // Mirrors PerceptionGGMLAdapter's S2S_AUDIO_BUCKETS behavior.
-    const size_t max_samples =
-        static_cast<size_t>(cfg_.max_chunks_for_inference) * cfg_.samples_per_chunk;
-    const size_t window = std::min(min_samples, max_samples);
-    static const size_t kBuckets[] = {16000, 32000, 56000, 89600};
-    size_t bucket = kBuckets[3];
-    for (size_t b : kBuckets)
+    const int call_step = st.decoder_global_step;
+    const size_t window = static_cast<size_t>(cfg_.window_frames(call_step)) *
+                          S2SPipelineConfig::kSamplesPerChunk;  // <= kMaxPerceptionWindow
+    size_t bucket = kMaxPerceptionWindow;
+    for (size_t b : kPerceptionBuckets)
         if (window <= b) {
             bucket = b;
             break;
@@ -1673,8 +1682,8 @@ S2SPipeline::process_chunk(
         window * sizeof(float));
 
     // Perception over the bucketed window. Frames produced for the zero
-    // padding are sliced off so audio_chunk_idx indexing matches the real
-    // audio (mirrors the adapter's output slice).
+    // padding are sliced off so the window rows index the real audio
+    // (mirrors the adapter's output slice).
     std::vector<float> encoded, asr_emb;
     int n_frames = 0;
     {
@@ -1692,9 +1701,9 @@ S2SPipeline::process_chunk(
     }
     bf16_round_vec(encoded.data(), encoded.size());
     // Keep only the frames corresponding to the real window: one encoder
-    // frame per 1280 samples.
+    // frame per kSamplesPerChunk samples.
     const int real_frames =
-        std::min<int>(n_frames, static_cast<int>(window / cfg_.samples_per_chunk));
+        std::min<int>(n_frames, static_cast<int>(window / S2SPipelineConfig::kSamplesPerChunk));
     n_frames = real_frames;
     if (n_frames <= 0) {
         out.skipped = true;
@@ -1712,20 +1721,21 @@ S2SPipeline::process_chunk(
     double t_llm = 0, t_tts = 0, t_rnnt = 0;
     int completed_steps = 0;
     for (int step = 0; step < cfg_.steps_per_call; step++) {
+        // Every consumer of this step reads the frame of the same window row.
+        const int row = std::min(cfg_.window_row(call_step, step), n_frames - 1);
         auto t0 = clk::now();
-        llm_step(st, encoded.data(), n_frames, step);
+        llm_step(st, encoded.data(), row);
         t_llm += ms_since(t0);
         if (st.steps_exhausted)
             break;
         t0 = clk::now();
-        rnnt_eou_step(st, asr_emb.data(), n_frames, step);
+        rnnt_eou_step(st, asr_emb.data(), row);
         apply_rnnt_turn_taking(st);
-        rnnt_display_step(st, asr_emb.data(), n_frames, step);
+        rnnt_display_step(st, asr_emb.data(), row);
         t_rnnt += ms_since(t0);
         t0 = clk::now();
         tts_step(st);
         t_tts += ms_since(t0);
-        st.audio_chunk_idx = std::min(st.audio_chunk_idx + 1, cfg_.max_chunks_for_inference - 1);
         st.decoder_global_step++;
         completed_steps++;
         if (st.decoder_global_step >= cfg_.max_steps) {

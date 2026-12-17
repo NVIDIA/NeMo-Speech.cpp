@@ -18,74 +18,6 @@ constexpr char32_t kSpaces[] = {0x9,    0xa,    0xb,    0xc,    0xd,    0x1c,   
                                 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
                                 0x2028, 0x2029, 0x202f, 0x205f, 0x3000};
 
-constexpr char32_t kReplacement = 0xFFFD;
-
-// Decode one code point at s[i] (maximal-subpart rule). Returns the number of bytes consumed (>=
-// 1); `cp` is kReplacement for an invalid or truncated sequence.
-size_t
-decode_one(std::string_view s, size_t i, char32_t& cp) {
-    const auto b0 = static_cast<unsigned char>(s[i]);
-    if (b0 < 0x80) {
-        cp = b0;
-        return 1;
-    }
-    size_t len = 0;
-    unsigned char lo = 0x80, hi = 0xBF;  // allowed range of the second byte
-    if (b0 >= 0xC2 && b0 <= 0xDF) {
-        len = 2;
-    } else if (b0 == 0xE0) {
-        len = 3, lo = 0xA0;
-    } else if ((b0 >= 0xE1 && b0 <= 0xEC) || b0 == 0xEE || b0 == 0xEF) {
-        len = 3;
-    } else if (b0 == 0xED) {
-        len = 3, hi = 0x9F;
-    } else if (b0 == 0xF0) {
-        len = 4, lo = 0x90;
-    } else if (b0 >= 0xF1 && b0 <= 0xF3) {
-        len = 4;
-    } else if (b0 == 0xF4) {
-        len = 4, hi = 0x8F;
-    } else {
-        cp = kReplacement;
-        return 1;
-    }
-    char32_t value = len == 2 ? (b0 & 0x1F) : len == 3 ? (b0 & 0x0F) : (b0 & 0x07);
-    for (size_t k = 1; k < len; ++k) {
-        if (i + k >= s.size()) {
-            cp = kReplacement;
-            return k;
-        }
-        const auto b = static_cast<unsigned char>(s[i + k]);
-        const unsigned char l = k == 1 ? lo : 0x80, h = k == 1 ? hi : 0xBF;
-        if (b < l || b > h) {
-            cp = kReplacement;
-            return k;
-        }
-        value = (value << 6) | (b & 0x3F);
-    }
-    cp = value;
-    return len;
-}
-
-void
-append_utf8(std::string& out, char32_t cp) {
-    if (cp < 0x80) {
-        out += static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        out += static_cast<char>(0xC0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xE0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    }
-}
-
 // Byte range [begin, end) of `text` without leading (lead) / trailing (trail) Python whitespace.
 std::string_view
 strip_view(std::string_view text, bool lead, bool trail) {
@@ -93,7 +25,7 @@ strip_view(std::string_view text, bool lead, bool trail) {
     if (lead) {
         while (begin < end) {
             char32_t cp;
-            const size_t n = decode_one(text, begin, cp);
+            const size_t n = common::utf8_decode(text, begin, cp);
             if (!py_isspace(cp))
                 break;
             begin += n;
@@ -106,7 +38,7 @@ strip_view(std::string_view text, bool lead, bool trail) {
                    end - start < 4)
                 --start;
             char32_t cp;
-            const size_t n = decode_one(text, start, cp);
+            const size_t n = common::utf8_decode(text, start, cp);
             if (start + n != end || !py_isspace(cp))
                 break;
             end = start;
@@ -118,31 +50,6 @@ strip_view(std::string_view text, bool lead, bool trail) {
 int64_t
 py_ceil(double x) {
     return static_cast<int64_t>(std::ceil(x));
-}
-
-// Lead byte `c` of a multi-byte UTF-8 sequence: the sequence length (0 when `c` cannot start
-// one) and the allowed range of the first continuation byte.
-size_t
-utf8_lead(unsigned char c, unsigned char& lo, unsigned char& hi) {
-    lo = 0x80;
-    hi = 0xBF;
-    if (c >= 0xC2 && c <= 0xDF)
-        return 2;
-    if (c >= 0xE0 && c <= 0xEF) {
-        if (c == 0xE0)
-            lo = 0xA0;
-        if (c == 0xED)
-            hi = 0x9F;
-        return 3;
-    }
-    if (c >= 0xF0 && c <= 0xF4) {
-        if (c == 0xF0)
-            lo = 0x90;
-        if (c == 0xF4)
-            hi = 0x8F;
-        return 4;
-    }
-    return 0;
 }
 
 }  // namespace
@@ -194,7 +101,7 @@ language_name(std::optional<std::string_view> code) {
     std::vector<std::string> parts(1);
     for (size_t i = 0; i < stripped.size();) {
         char32_t cp;
-        const size_t n = decode_one(stripped, i, cp);
+        const size_t n = common::utf8_decode(stripped, i, cp);
         if (cp == '-' || cp == '_') {
             parts.emplace_back();
         } else if (cp == 0x212A) {
@@ -386,78 +293,6 @@ near_silent(const float* samples, size_t n) {
 // ---- text
 // --------------------------------------------------------------------------------------------------------
 std::string
-utf8_lossy(std::string_view bytes) {
-    std::string out;
-    out.reserve(bytes.size());
-    for (size_t i = 0; i < bytes.size();) {
-        char32_t cp;
-        i += decode_one(bytes, i, cp);
-        append_utf8(out, cp);
-    }
-    return out;
-}
-
-std::string
-utf8_finish(std::string_view in) {
-    std::string out;
-    out.reserve(in.size());
-    const auto* b = reinterpret_cast<const unsigned char*>(in.data());
-    const size_t n = in.size();
-    size_t i = 0;
-    while (i < n) {
-        const unsigned char c = b[i];
-        if (c < 0x80) {
-            out += static_cast<char>(c);
-            ++i;
-            continue;
-        }
-        unsigned char lo, hi;  // allowed range of the first continuation byte
-        const size_t len = utf8_lead(c, lo, hi);
-        if (len == 0) {
-            out += "\xEF\xBF\xBD";
-            ++i;
-            continue;
-        }
-        size_t k = 1;
-        while (k < len && i + k < n) {
-            const unsigned char d = b[i + k];
-            if (k == 1 ? (d < lo || d > hi) : (d < 0x80 || d > 0xBF))
-                break;
-            ++k;
-        }
-        if (k == len) {
-            out.append(in, i, len);
-            i += len;
-            continue;
-        }
-        if (i + k == n)
-            break;  // incomplete at the end: not emitted yet
-        out += "\xEF\xBF\xBD";
-        i += k;
-    }
-    return out;
-}
-
-size_t
-utf8_pending(std::string_view in) {
-    const auto* b = reinterpret_cast<const unsigned char*>(in.data());
-    const size_t n = in.size();
-    for (size_t back = 1; back <= 3 && back <= n; ++back) {
-        const unsigned char c = b[n - back];
-        if (c >= 0x80 && c <= 0xBF)
-            continue;  // a continuation byte: its lead is further back
-        unsigned char lo, hi;
-        if (utf8_lead(c, lo, hi) <= back)
-            return 0;  // ASCII, an invalid byte, or a sequence that is already complete or invalid
-        // the bytes after the lead are continuation bytes; only the first has a narrower range
-        if (back > 1 && (b[n - back + 1] < lo || b[n - back + 1] > hi))
-            return 0;
-        return back;
-    }
-    return 0;
-}
-
-std::string
 response_text(std::string_view transcript) {
     return py_strip(transcript);
 }
@@ -496,7 +331,7 @@ ResponseTextStream::push(std::string_view piece) {
     std::string out;
     for (size_t i = 0; i < piece.size();) {
         char32_t cp;
-        const size_t n = decode_one(piece, i, cp);
+        const size_t n = common::utf8_decode(piece, i, cp);
         const std::string_view bytes = piece.substr(i, n);
         i += n;
         if (!py_isspace(cp)) {

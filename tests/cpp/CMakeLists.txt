@@ -222,3 +222,11 @@ if(TARGET nemo_speech_cublas_shim)
     set_target_properties(test_cublas_shim_numerics PROPERTIES
         CUDA_ARCHITECTURES "${NEMO_SPEECH_CUBLAS_SHIM_ARCHITECTURES}")
 endif()
+
+# VoiceChat configuration: step geometry and device checks; NEMO_SPEECH_TEST_VOICECHAT_DIR (if
+# set) adds the tuning keys against the model's values.
+if(TARGET nemo_speech_s2s)
+    add_executable(test_s2s_config ${CMAKE_SOURCE_DIR}/tests/cpp/s2s/test_s2s_config.cpp)
+    target_link_libraries(test_s2s_config PRIVATE nemo_speech_s2s)
+    add_test(NAME s2s_config COMMAND test_s2s_config $ENV{NEMO_SPEECH_TEST_VOICECHAT_DIR})
+endif()
