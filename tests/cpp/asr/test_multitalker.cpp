@@ -1275,6 +1275,53 @@ test_force_eou_blocked_chunk_diarizer(const std::string& model_path) {
         }
     }
 
+    // Audio fed after force_eou() belongs to the next utterance, including when
+    // the pre-request audio has not been converted to mel frames yet.
+    for (bool wait_for_diarizer : {false, true}) {
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+        runner.set_request_options(opts);
+        runner.set_external_diar_probs(probs, 4, /*frame_sec=*/0.08);
+        if (wait_for_diarizer)
+            runner.set_external_diar_committed_frames(2);
+        runner.feed_audio(audio.data(), audio.size());
+        runner.force_eou();
+        runner.feed_audio(audio.data(), audio.size());
+
+        auto forced = runner.step();
+        if (wait_for_diarizer) {
+            if (forced.is_final || runner.chunks_processed() != 1)
+                return fail("forced endpoint must wait for pre-request diarizer frames");
+            runner.set_external_diar_committed_frames(40);
+            forced = runner.step();
+        }
+        if (!forced.is_final || runner.chunks_processed() != base_runner.chunks_processed() ||
+            forced.transcript_so_far != base_final.transcript_so_far)
+            return fail("forced final changed when audio arrived after the request");
+
+        runner.force_eou();
+        const auto next = runner.step();
+        if (!next.is_final || runner.chunks_processed() <= base_runner.chunks_processed() ||
+            next.words.empty() || next.words.front().start_frame < 4)
+            return fail("post-request audio must be decoded into the next utterance");
+    }
+
+    // A force before any complete chunk must publish before decoding later audio.
+    {
+        MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+        runner.set_request_options(opts);
+        runner.set_external_diar_probs(probs, 4, /*frame_sec=*/0.08);
+        runner.force_eou();
+        runner.feed_audio(audio.data(), audio.size());
+        const auto empty = runner.step();
+        if (!empty.is_final || runner.chunks_processed() != 0 || !empty.words.empty())
+            return fail("empty forced endpoint must not consume post-request audio");
+
+        runner.force_eou();
+        const auto next = runner.step();
+        if (!next.is_final || next.transcript_so_far != base_final.transcript_so_far)
+            return fail("empty forced endpoint must leave later audio for the next utterance");
+    }
+
     std::fprintf(stdout, "[PASS] test_force_eou_blocked_chunk_diarizer\n");
     return 0;
 }

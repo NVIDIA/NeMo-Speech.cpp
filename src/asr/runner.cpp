@@ -1319,11 +1319,17 @@ MultiTalkerStreamRunner::~MultiTalkerStreamRunner() = default;
 
 void
 MultiTalkerStreamRunner::force_eou() {
-    if (endpointer_) {
-        force_eou_pending_ = true;
-        force_eou_target_frames_ = -1;
-        endpointer_->force();
-    }
+    if (!endpointer_ || finalizing_ || force_eou_target_frames_ >= 0)
+        return;
+
+    // Include mel frames that this audio can produce even if step() has not run yet.
+    const auto& fe = model_->fe();
+    const int64_t mel_end = streaming_mel_frame_count(fe, audio_base_ + audio_buf_.size());
+    const int64_t buffered = static_cast<int64_t>((mel_buf_.size() - mel_offset_) / fe.n_mels());
+    const int64_t available = buffered + mel_end - total_mel_frames_produced_;
+    force_eou_target_frames_ =
+        total_frames_emitted_ + count_complete_chunks(available) * enc_cfg_.cache_chunk_frames;
+    endpointer_->force();
 }
 
 bool
@@ -1411,14 +1417,12 @@ MultiTalkerStreamRunner::next_chunk_mel_frames() const {
                               enc_cfg_.subsampling_factor * (1 + enc_cfg_.cache_right_ctx);
 }
 
-int
-MultiTalkerStreamRunner::count_buffered_complete_chunks() const {
-    const int n_mels = model_->fe_config().n_mels;
+int64_t
+MultiTalkerStreamRunner::count_complete_chunks(int64_t buffered) const {
     const int chunk =
         pre_encode_cache_size_ + enc_cfg_.subsampling_factor * enc_cfg_.cache_chunk_frames;
     const int shift =
         enc_cfg_.subsampling_factor * (enc_cfg_.cache_chunk_frames - cache_drop_size_);
-    int buffered = static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels);
     int count = 0;
     if (first_chunk_) {
         const int first = enc_cfg_.cache_first_chunk_mel_frames();
@@ -1737,7 +1741,6 @@ MultiTalkerStreamRunner::poll_endpoint(StreamingUpdate& update) {
     }
     if (!endpointer_->poll(now_ms, last_speech_ms))
         return false;
-    force_eou_pending_ = false;
     force_eou_target_frames_ = -1;
     for (auto& slot : slots_) {
         if (slot.allocated && slot.head)
@@ -1821,11 +1824,9 @@ MultiTalkerStreamRunner::step() {
 
     last_step_new_tokens_.clear();
     const int T_enc = enc_cfg_.cache_chunk_frames;
-    if (force_eou_pending_ && force_eou_target_frames_ < 0) {
-        force_eou_target_frames_ =
-            total_frames_emitted_ + static_cast<int64_t>(count_buffered_complete_chunks()) * T_enc;
-    }
-    while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >= next_chunk_mel_frames() &&
+    const bool force_pending = !finalizing_ && force_eou_target_frames_ >= 0;
+    while ((!force_pending || total_frames_emitted_ < force_eou_target_frames_) &&
+           static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >= next_chunk_mel_frames() &&
            diar_ready_for_frame(total_frames_emitted_ + T_enc)) {
         if (masker_ && !finalizing_) {
             const int64_t buf_frames =
@@ -1838,12 +1839,8 @@ MultiTalkerStreamRunner::step() {
                 break;
         }
         process_one_chunk();
-        if (force_eou_pending_) {
-            if (force_eou_target_frames_ >= 0 &&
-                total_frames_emitted_ >= force_eou_target_frames_ && poll_endpoint(update)) {
-                break;
-            }
-        } else if (poll_endpoint(update)) {
+        if ((!force_pending || total_frames_emitted_ >= force_eou_target_frames_) &&
+            poll_endpoint(update)) {
             break;
         }
     }
@@ -1857,8 +1854,7 @@ MultiTalkerStreamRunner::step() {
     // or VAD look-ahead). If no more audio arrives, finalize() drains those
     // chunks at end-of-stream. Immediate finalization is preserved when nothing
     // is blocked (total_frames_emitted_ >= force_eou_target_frames_).
-    const bool force_blocked = force_eou_pending_ && force_eou_target_frames_ >= 0 &&
-                               total_frames_emitted_ < force_eou_target_frames_;
+    const bool force_blocked = force_pending && total_frames_emitted_ < force_eou_target_frames_;
     if (!update.is_final && !force_blocked)
         poll_endpoint(update);
     if (!update.is_final)
@@ -1975,7 +1971,6 @@ MultiTalkerStreamRunner::reset() {
     audio_fed_to_vad_ = 0;
     if (endpointer_)
         endpointer_->reset();
-    force_eou_pending_ = false;
     force_eou_target_frames_ = -1;
     vad_scan_frame_ = 0;
     vad_speech_seen_frame_ = -1;

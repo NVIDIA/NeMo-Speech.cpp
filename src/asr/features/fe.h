@@ -198,6 +198,9 @@ class MelSpectrogramExtractor {
 // Read PCM16 or float32 WAV audio and downmix it to mono. Does not resample.
 bool read_wav_mono_16k(const std::string& path, std::vector<float>& out_samples, int& out_sr);
 
+// Count streaming mel frames whose right edge is covered by real audio.
+int64_t streaming_mel_frame_count(const MelSpectrogramExtractor& fe, size_t audio_end);
+
 // Streaming FE shared by the ASR runners and the diarizer pipeline: compute
 // log-mel for frames newly covered by real audio since i_start. Only frames
 // whose right edge is real samples are released (i*hop + n_fft/2 <=

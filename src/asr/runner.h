@@ -459,7 +459,7 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     };
 
     int next_chunk_mel_frames() const;
-    int count_buffered_complete_chunks() const;
+    int64_t count_complete_chunks(int64_t buffered) const;
     int64_t real_frame_limit() const;
     int64_t asr_to_diar_frame_floor(int64_t asr_frame) const;
     int64_t asr_to_diar_frame_ceil(int64_t asr_frame) const;
@@ -502,7 +502,6 @@ class MultiTalkerStreamRunner final : public AsrRunner {
     size_t audio_fed_to_vad_ = 0;
     int64_t vad_scan_frame_ = 0;
     int64_t vad_speech_seen_frame_ = -1;
-    bool force_eou_pending_ = false;
     int64_t force_eou_target_frames_ = -1;
     int fail_head_finalize_once_slot_ = -1;
     bool capture_masked_mel_ = false;
