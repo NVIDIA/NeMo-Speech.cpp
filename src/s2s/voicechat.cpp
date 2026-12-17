@@ -38,6 +38,25 @@ voicechat_config_from_model_dir(
 }
 
 void
+VoiceChatServerConfig::Register(common::ParameterParser& p) {
+    p.Register("model_dir", &model_dir, "Converted VoiceChat model-version directory");
+    p.Register(
+        "gpu",
+        [this](const std::string& v) { gpu = common::detail::to_int("s2s.gpu", v, -1, 1024); },
+        "VoiceChat CUDA GPU index (VoiceChat does not run on the CPU)");
+    p.Register(
+        "max_streams",
+        [this](const std::string& v) {
+            tuning.max_streams = common::detail::to_int(
+                "s2s.max_streams", v, 1, S2SPipelineConfig::max_streams_limit());
+        },
+        "Maximum resident VoiceChat conversations (at most " +
+            std::to_string(S2SPipelineConfig::max_streams_limit()) + ")");
+    p.Register("verbose", &verbose, "Enable verbose GGML/llama.cpp logging");
+    tuning.Register(p);
+}
+
+void
 require_cuda_device(int gpu) {
     const std::string why = "VoiceChat runs on an NVIDIA GPU with CUDA; ";
     if (gpu < 0)

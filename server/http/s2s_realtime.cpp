@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -20,6 +19,7 @@
 #include "audio_resampler.h"
 #include "http_server.h"
 #include "json.h"
+#include "s2s/conversation_input.h"
 #include "s2s/voicechat.h"
 
 namespace nemo_speech::http {
@@ -155,20 +155,11 @@ decode_pcm16(const std::string& bytes) {
     return samples;
 }
 
-int16_t
-float_to_pcm16(float sample) {
-    if (!std::isfinite(sample))
-        return 0;
-    constexpr double scale = 32768.0;
-    const double scaled = std::clamp(sample * scale, -32768.0, 32767.0);
-    return static_cast<int16_t>(std::trunc(scaled));
-}
-
 std::vector<uint8_t>
 encode_pcm16(const float* samples, size_t count) {
     std::vector<uint8_t> output(count * 2);
     for (size_t i = 0; i < count; ++i) {
-        const int16_t value = float_to_pcm16(samples[i]);
+        const int16_t value = s2s::to_pcm16(samples[i]);
         const uint16_t bits = static_cast<uint16_t>(value);
         output[i * 2] = static_cast<uint8_t>(bits & 0xff);
         output[i * 2 + 1] = static_cast<uint8_t>((bits >> 8) & 0xff);
@@ -263,8 +254,7 @@ class RealtimeSession {
         httplib::ws::WebSocket& socket, std::shared_ptr<s2s::VoiceChat> voicechat,
         const ServerConfig& config, std::atomic<uint64_t>& ids)
         : socket_(socket), voicechat_(std::move(voicechat)), config_(config), ids_(ids),
-          session_id_(id("session")),
-          input_resampler_(kDefaultClientRate, voicechat_->input_sample_rate()),
+          session_id_(id("session")), input_(*voicechat_, kDefaultClientRate),
           output_resampler_(voicechat_->output_sample_rate(), kOutputRate) {}
 
     ~RealtimeSession() {
@@ -287,7 +277,7 @@ class RealtimeSession {
         session["modalities"] = Value::Array{Value("audio")};
         Value audio(Value::Object{});
         Value input(Value::Object{});
-        input["format"] = structured_pcm_format(input_rate_);
+        input["format"] = structured_pcm_format(input_.input_rate());
         Value output(Value::Object{});
         output["format"] = structured_pcm_format(kOutputRate);
         audio["input"] = std::move(input);
@@ -342,15 +332,14 @@ class RealtimeSession {
     bool duration_exceeded() const {
         return config_.realtime_s2s_max_session_seconds > 0 &&
                input_samples_received_ >
-                   static_cast<uint64_t>(config_.realtime_s2s_max_session_seconds) * input_rate_;
+                   static_cast<uint64_t>(config_.realtime_s2s_max_session_seconds) *
+                       static_cast<uint64_t>(input_.input_rate());
     }
 
     void finish(bool graceful) {
         if (graceful && chunks_received_ > 0) {
-            std::vector<float> flushed;
-            input_resampler_.finish(&flushed);
-            append_model_samples(flushed);
-            drain_model_input(true);
+            input_.finish();  // pads the last partial step with silence
+            drain_model_input();
         }
 
         if (stream_) {
@@ -405,7 +394,7 @@ class RealtimeSession {
         if (chunks_received_ != 0)
             throw std::invalid_argument("session configuration cannot change after audio starts");
 
-        int requested_input_rate = input_rate_;
+        int requested_input_rate = input_.input_rate();
         if (const Value* audio = session->find("audio")) {
             if (!audio->is_object())
                 throw std::invalid_argument("session.audio must be an object");
@@ -413,7 +402,7 @@ class RealtimeSession {
                 if (!input->is_object())
                     throw std::invalid_argument("session.audio.input must be an object");
                 if (const Value* format = input->find("format"))
-                    requested_input_rate = validate_pcm_format(*format, input_rate_, true);
+                    requested_input_rate = validate_pcm_format(*format, input_.input_rate(), true);
             }
             if (const Value* output = audio->find("output")) {
                 if (!output->is_object())
@@ -438,10 +427,8 @@ class RealtimeSession {
             return;
         }
         const bool prompt_changed = prompt != build_prompt(instructions_, tools_);
-        if (requested_input_rate != input_rate_) {
-            input_rate_ = requested_input_rate;
-            input_resampler_ = audio::AudioResampler(input_rate_, voicechat_->input_sample_rate());
-        }
+        if (requested_input_rate != input_.input_rate())
+            input_.set_input_rate(requested_input_rate);
         tools_ = std::move(requested_tools);
         instructions_ = std::move(requested_instructions);
         if (prompt_changed && stream_) {
@@ -456,7 +443,7 @@ class RealtimeSession {
         Value effective = *session;
         Value audio(Value::Object{});
         Value input(Value::Object{});
-        input["format"] = structured_pcm_format(input_rate_);
+        input["format"] = structured_pcm_format(input_.input_rate());
         Value output(Value::Object{});
         output["format"] = structured_pcm_format(kOutputRate);
         audio["input"] = std::move(input);
@@ -504,44 +491,18 @@ class RealtimeSession {
         audio_bytes_received_ += bytes.size();
         input_samples_received_ += input.size();
         ++chunks_received_;
-        std::vector<float> converted;
-        input_resampler_.process(input.data(), input.size(), &converted);
-        append_model_samples(converted);
-        drain_model_input(false);
+        input_.push(input.data(), input.size());
+        drain_model_input();
     }
 
-    void append_model_samples(std::vector<float>& samples) {
-        model_input_.reserve(model_input_.size() + samples.size());
-        constexpr float scale = 32768.0f;
-        for (const float sample : samples)
-            model_input_.push_back(static_cast<float>(float_to_pcm16(sample)) / scale);
+    // Run every whole step buffered.
+    void drain_model_input() {
+        while (input_.step_ready()) process_step();
     }
 
-    void drain_model_input(bool pad_residual) {
-        const size_t step = static_cast<size_t>(voicechat_->samples_per_step());
-        size_t offset = 0;
-        while (model_input_.size() - offset >= step) {
-            process_step(model_input_.data() + offset);
-            offset += step;
-        }
-        if (offset != 0)
-            model_input_.erase(model_input_.begin(), model_input_.begin() + offset);
-        if (pad_residual && !model_input_.empty()) {
-            model_input_.resize(step, 0.0f);
-            process_step(model_input_.data());
-            model_input_.clear();
-        }
-    }
-
-    void process_step(const float* audio) {
+    void process_step() {
         ensure_stream();
-        std::string function_response;
-        if (!function_responses_.empty()) {
-            function_response = std::move(function_responses_.front());
-            function_responses_.pop_front();
-        }
-        const auto result = voicechat_->process_chunk(
-            *stream_, audio, voicechat_->samples_per_step(), function_response);
+        const auto result = input_.step(*stream_);
         ++inferences_;
         if (!result.audio.empty()) {
             ensure_response_created();
@@ -764,17 +725,18 @@ class RealtimeSession {
             emit_error("Tools are not set for this session", "tools_not_set");
             return;
         }
-        if (function_responses_.size() >= config_.realtime_s2s_max_pending_function_responses) {
+        if (input_.pending_function_responses() >=
+            config_.realtime_s2s_max_pending_function_responses) {
             emit_error("Too many pending function responses", "function_response_limit_exceeded");
             return;
         }
         const Value* output = item->find("output");
         if (!output)
-            function_responses_.emplace_back();
+            input_.add_function_response({});
         else if (output->is_string())
-            function_responses_.push_back(output->string());
+            input_.add_function_response(output->string());
         else
-            function_responses_.push_back(output->dump());
+            input_.add_function_response(output->dump());
     }
 
     void emit_response_done() {
@@ -841,7 +803,7 @@ class RealtimeSession {
         stats["chunks_dropped"] = 0;
         stats["triton_inferences"] = static_cast<double>(inferences_);
         const double seconds =
-            static_cast<double>(input_samples_received_) / static_cast<double>(input_rate_);
+            static_cast<double>(input_samples_received_) / static_cast<double>(input_.input_rate());
         stats["audio_duration_received_s"] = std::round(seconds * 100.0) / 100.0;
         event["stats"] = std::move(stats);
         send(std::move(event));
@@ -852,15 +814,12 @@ class RealtimeSession {
     const ServerConfig& config_;
     std::atomic<uint64_t>& ids_;
     std::string session_id_;
-    int input_rate_ = kDefaultClientRate;
-    audio::AudioResampler input_resampler_;
+    s2s::ConversationInput input_;  // client audio into model steps, queued tool responses
     audio::AudioResampler output_resampler_;
     std::unique_ptr<s2s::S2SStream> stream_;
     bool prompt_applied_ = false;
     Value tools_ = Value::Array{};
     std::string instructions_ = kDefaultInstructions;
-    std::deque<std::string> function_responses_;
-    std::vector<float> model_input_;
     std::vector<float> output_buffer_;
     bool response_active_ = false;
     bool speech_active_ = false;

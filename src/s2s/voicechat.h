@@ -24,6 +24,17 @@ VoiceChatConfig voicechat_config_from_model_dir(
     const std::string& model_dir, int gpu = 0,
     int max_streams = S2SPipelineConfig::kDefaultMaxStreams, const S2SPipelineConfig& tuning = {});
 
+// The s2s: keys of the server configuration that describe the runtime (model_dir, gpu,
+// max_streams, verbose and the tuning keys), as nemo-speech serve and the C ABI read them.
+struct VoiceChatServerConfig {
+    std::string model_dir;
+    int gpu = 0;  // CUDA GPU index; VoiceChat does not run on the CPU.
+    bool verbose = false;
+    S2SPipelineConfig tuning;  // s2s.max_streams sets tuning.max_streams
+
+    void Register(common::ParameterParser& p);
+};
+
 // The VoiceChat graphs use operations only the CUDA backend implements. Throws
 // std::invalid_argument unless GPU `gpu` (counted as the runtime counts them: discrete and
 // integrated GPUs in registry order) is a CUDA device.

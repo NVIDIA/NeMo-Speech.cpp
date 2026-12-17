@@ -4,6 +4,8 @@
 file(GLOB_RECURSE S2S_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
 )
+# c_api.cpp is the C ABI boundary, built into nemo_speech_s2s_c below.
+list(REMOVE_ITEM S2S_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/c_api.cpp")
 
 add_library(nemo_speech_s2s SHARED ${S2S_SOURCES})
 if(WIN32)
@@ -47,3 +49,29 @@ endif()
 install(TARGETS nemo_speech_s2s
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+# ---------------------------------------------------------------------------
+# Stable C ABI shared library (nemo_speech_s2s_*, include/nemo_speech/s2s.h). Hidden
+# visibility + a version script so only the C symbols are exported.
+# ---------------------------------------------------------------------------
+add_library(nemo_speech_s2s_c SHARED c_api.cpp)
+target_link_libraries(nemo_speech_s2s_c PRIVATE nemo_speech_s2s nemo_speech_runtime_c_api)
+target_include_directories(nemo_speech_s2s_c PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_definitions(nemo_speech_s2s_c PRIVATE NEMO_SPEECH_S2S_BUILD)
+set_target_properties(nemo_speech_s2s_c PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    SOVERSION 1)
+if(UNIX AND NOT APPLE)
+    target_link_options(nemo_speech_s2s_c PRIVATE
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/c_api.map")
+endif()
+if(GGML_CUDA)
+    target_link_libraries(nemo_speech_s2s_c PRIVATE CUDA::cuda_driver)
+endif()
+install(TARGETS nemo_speech_s2s_c
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})

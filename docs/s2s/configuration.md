@@ -29,6 +29,9 @@ s2s:
 nemo-speech serve --config config/voicechat.yaml
 ```
 
+The C SDK (`nemo_speech_s2s_config.config_file`) reads the same `s2s:` section; it ignores
+`s2s.enabled` and the realtime WebSocket settings below.
+
 The speech backbone reserves two llama.cpp sequences per conversation and two
 for the voice prompt; a llama.cpp context holds at most 256, so
 `s2s.max_streams` is at most 127.
@@ -73,8 +76,8 @@ server key.
 
 The `s2s.*` tuning keys (`s2s.temperature`, `s2s.top_p`,
 `s2s.force_turn_taking_threshold`, the `s2s.rnnt_*` turn-taking keys, and
-others) are declared with their descriptions in `S2SPipelineConfig::Register()`
-(`src/s2s/pipeline.h`). Each output covers
+others) are listed with their descriptions by `nemo_speech_s2s_config_help()`
+in the C SDK. Each output covers
 `s2s.steps_per_call` model steps of 80 ms (1280 samples at 16 kHz, fixed by
 the model).
 

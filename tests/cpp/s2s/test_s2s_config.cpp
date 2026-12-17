@@ -94,12 +94,11 @@ check_geometry() {
     s2s::S2SPipelineConfig keys;
     nemo_speech::common::ParameterParser parser;
     parser.Register("s2s", keys);
-    bool consumed_next = false;
     check(
-        !parser.ParseCliArg("--s2s.samples_per_chunk", "1280", &consumed_next),
+        !rejection([&] { parser.Set("s2s.samples_per_chunk", "1280"); }).empty(),
         "s2s.samples_per_chunk is not a key");
 
-    // The configuration path of serve checks before anything is loaded.
+    // The shared configuration path of the C ABI and serve checks before anything is loaded.
     s2s::S2SPipelineConfig tuning;
     tuning.steps_per_call = 0;
     check(
@@ -109,8 +108,8 @@ check_geometry() {
         "voicechat_config_from_model_dir validates the tuning");
 
     // The backbones reserve llama.cpp sequences per stream; more streams than their contexts
-    // hold are refused before anything loads, also from the stream count argument (serve's
-    // --s2s-max-streams).
+    // hold are refused before anything loads, also from the stream count argument (the C ABI's
+    // typed field, serve's --s2s-max-streams) and the s2s.max_streams key.
     const int most = s2s::S2SPipelineConfig::max_streams_limit();
     check(most >= s2s::S2SPipelineConfig::kDefaultMaxStreams, "the default stream count fits");
     check(
@@ -126,6 +125,12 @@ check_geometry() {
             s2s::voicechat_config_from_model_dir("/nonexistent", 0, most + 1);
         }).find("max_streams") != std::string::npos,
         "voicechat_config_from_model_dir validates the stream count");
+    s2s::VoiceChatServerConfig server;
+    nemo_speech::common::ParameterParser server_keys;
+    server_keys.Register("s2s", server);
+    check(
+        !rejection([&] { server_keys.Set("s2s.max_streams", std::to_string(most + 1)); }).empty(),
+        "s2s.max_streams has the same limit");
 }
 
 // process_chunk() runs once step + steps_per_call frames of audio are buffered, gives perception
