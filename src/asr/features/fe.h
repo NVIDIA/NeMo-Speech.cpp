@@ -212,4 +212,4 @@ bool read_wav_mono_16k(const std::string& path, std::vector<float>& out_samples,
 // that computes the frames.
 int produce_new_mel_frames(
     MelSpectrogramExtractor& fe, const std::vector<float>& audio, size_t audio_base,
-    int64_t i_start, std::vector<float>& out);
+    int64_t i_start, std::vector<float>& out, bool flush_eof = false);
