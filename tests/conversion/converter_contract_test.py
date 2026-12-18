@@ -1203,5 +1203,13 @@ class ConverterContractTest(unittest.TestCase):
             self.assertTrue(run.call_args.kwargs["check"])
 
 
+    def test_rnnt_remap_skips_ctc_decoder(self) -> None:
+        import conversion.asr as conv_asr
+
+        self.assertIsNone(conv_asr.remap_for_rnnt("ctc_decoder.decoder_layers.0.weight"))
+        self.assertIsNone(conv_asr.remap_for_rnnt("ctc_decoder.decoder_layers.0.bias"))
+        self.assertIsNone(conv_asr.remap_for_rnnt("aux_ctc.decoder.decoder_layers.0.weight"))
+
+
 if __name__ == "__main__":
     unittest.main()

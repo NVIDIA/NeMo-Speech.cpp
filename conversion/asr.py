@@ -314,6 +314,7 @@ SKIP_PREFIXES = (
     "spec_augmentation.",
     "ctc_loss.",
     "aux_ctc.",  # Auxiliary CTC head in hybrid RNNT+CTC checkpoints.
+    "ctc_decoder.",  # Auxiliary CTC decoder in NeMo 2.4.0 hybrid RNNT+CTC checkpoints.
     "wer.",
     "loss.",
     "_target_",
