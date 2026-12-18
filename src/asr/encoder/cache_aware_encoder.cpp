@@ -128,9 +128,9 @@ class CacheAwareEncoder::EncoderBatcher {
               std::vector<float> packed;
               if (!device_only)
                   packed.resize(static_cast<size_t>(owner_->output_dim_) * Tout * B);
-              const char* mel_input_name =
-                  key.is_first_chunk ? FastConformerEncoder::kFirstChunkFeaturesInput
-                                     : "input.features";
+              const char* mel_input_name = key.is_first_chunk
+                                               ? FastConformerEncoder::kFirstChunkFeaturesInput
+                                               : "input.features";
               std::vector<ggml_runtime::Session::Input> inputs = {
                   {mel_input_name, GGML_TYPE_F32, mel.data(), {M, key.mel_frames, 1, B}},
                   {owner_->encoder_->attn_mask_name(),
@@ -409,8 +409,8 @@ CacheAwareEncoder::output_frames_locked(int n_mel_frames, bool is_first_chunk) c
     if (Tout <= 0 || Tout > cfg_.cache_chunk_frames) {
         throw std::invalid_argument(
             "CacheAwareEncoder: invalid chunk length (mel=" + std::to_string(n_mel_frames) +
-            ", first=" + std::to_string(is_first_chunk ? 1 : 0) +
-            ", Tout=" + std::to_string(Tout) + ")");
+            ", first=" + std::to_string(is_first_chunk ? 1 : 0) + ", Tout=" + std::to_string(Tout) +
+            ")");
     }
     return Tout;
 }

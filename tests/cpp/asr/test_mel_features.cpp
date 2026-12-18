@@ -292,7 +292,8 @@ check_streaming_eof_flush() {
         const int n_fft = fe.n_fft();
 
         for (size_t total_samples : lengths) {
-            const std::vector<float> audio = noise(total_samples, 1337u + static_cast<unsigned>(total_samples));
+            const std::vector<float> audio =
+                noise(total_samples, 1337u + static_cast<unsigned>(total_samples));
 
             std::vector<float> audio_buf;
             size_t audio_base = 0;
@@ -329,7 +330,8 @@ check_streaming_eof_flush() {
                 if (produced != 0 || !streamed.empty()) {
                     std::fprintf(
                         stderr,
-                        "[FAIL] streaming_eof_flush (mask=%d, samples=0): expected 0 frames, got %lld\n",
+                        "[FAIL] streaming_eof_flush (mask=%d, samples=0): expected 0 frames, got "
+                        "%lld\n",
                         mask_invalid ? 1 : 0, static_cast<long long>(produced));
                     throw std::runtime_error("streaming_eof_flush: 0 samples");
                 }

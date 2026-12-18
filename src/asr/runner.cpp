@@ -1216,11 +1216,9 @@ CacheStreamRunner::finalize() {
 
     const int n_mels = model_->fe_config().n_mels;
     const int buffered = static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels);
-    const int rem_enc =
-        (buffered > 0)
-            ? (enc_cfg_.subsample_time_length(buffered) -
-               (first_chunk_ ? 0 : enc_cfg_.cache_drop_extra))
-            : 0;
+    const int rem_enc = (buffered > 0) ? (enc_cfg_.subsample_time_length(buffered) -
+                                          (first_chunk_ ? 0 : enc_cfg_.cache_drop_extra))
+                                       : 0;
     if (buffered > 0 && rem_enc > 0) {
         // Unpadded EOF tail: encode the exact remaining real mel frames
         // (including pre-encode overlap for steady chunks) without appending

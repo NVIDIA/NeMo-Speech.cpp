@@ -80,9 +80,7 @@ class CacheAwareEncoder {
 
     // Null before the first use builds the session.
     ggml_runtime::Session* session() const { return session_.get(); }
-    size_t steady_run_cache_misses() const {
-        return session_ ? session_->run_cache_misses() : 0;
-    }
+    size_t steady_run_cache_misses() const { return session_ ? session_->run_cache_misses() : 0; }
     BatchMetrics batch_metrics() const;
 
    private:

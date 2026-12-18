@@ -277,8 +277,8 @@ check_eof_word_times(const RecognizerConfig& cfg, int right) {
         require(w720 > 0, "end-of-stream flush lost the tail word at 0.72 s");
     }
     std::fprintf(
-        stdout, "[PASS] R=%d end-of-stream words within 0.64 s (%zu streamed, %zu offline)\n", right,
-        streamed_words, offline_words);
+        stdout, "[PASS] R=%d end-of-stream words within 0.64 s (%zu streamed, %zu offline)\n",
+        right, streamed_words, offline_words);
 }
 
 static void
@@ -727,8 +727,7 @@ check_synthetic_unpadded_eof() {
                     std::fprintf(
                         stderr,
                         "[FAIL] synthetic %s R=%d n_samp=%zu: encoder_frames=%llu != %llu\n",
-                        mode.normalize, right, n_samp,
-                        static_cast<unsigned long long>(total_enc),
+                        mode.normalize, right, n_samp, static_cast<unsigned long long>(total_enc),
                         static_cast<unsigned long long>(want_enc));
                     throw std::runtime_error("short EOF encoder_frames mismatch");
                 }
@@ -753,7 +752,8 @@ check_synthetic_unpadded_eof() {
                 if (static_cast<int>(total_enc) != want_enc || last_T != want_enc) {
                     std::fprintf(
                         stderr,
-                        "[FAIL] synthetic %s R=%d partial-first: total_enc=%llu last_T=%d want=%d\n",
+                        "[FAIL] synthetic %s R=%d partial-first: total_enc=%llu last_T=%d "
+                        "want=%d\n",
                         mode.normalize, right, static_cast<unsigned long long>(total_enc), last_T,
                         want_enc);
                     throw std::runtime_error("partial first chunk frame count mismatch");
@@ -763,8 +763,7 @@ check_synthetic_unpadded_eof() {
                     max_diff = std::max(max_diff, std::fabs(str_enc[i] - off_enc[i]));
                 if (!(max_diff < 1e-4f)) {
                     std::fprintf(
-                        stderr,
-                        "[FAIL] synthetic %s R=%d partial-first: max_diff=%g >= 1e-4\n",
+                        stderr, "[FAIL] synthetic %s R=%d partial-first: max_diff=%g >= 1e-4\n",
                         mode.normalize, right, max_diff);
                     throw std::runtime_error("partial first chunk offline parity failed");
                 }
@@ -784,8 +783,7 @@ check_synthetic_unpadded_eof() {
                 run_stream(n_samp, 1279, str_enc, last_T, dim, total_enc, chunks, toks_1279);
                 if (static_cast<int>(total_enc) != want_enc) {
                     std::fprintf(
-                        stderr,
-                        "[FAIL] synthetic %s R=%d partial-steady: total_enc=%llu != %d\n",
+                        stderr, "[FAIL] synthetic %s R=%d partial-steady: total_enc=%llu != %d\n",
                         mode.normalize, right, static_cast<unsigned long long>(total_enc),
                         want_enc);
                     throw std::runtime_error("partial steady chunk frame count mismatch");
@@ -800,11 +798,11 @@ check_synthetic_unpadded_eof() {
                     const size_t tail_off = static_cast<size_t>(off_T - last_T) * dim;
                     float max_diff = 0.0f;
                     for (size_t i = 0; i < str_enc.size(); ++i)
-                        max_diff = std::max(max_diff, std::fabs(str_enc[i] - off_enc[tail_off + i]));
+                        max_diff =
+                            std::max(max_diff, std::fabs(str_enc[i] - off_enc[tail_off + i]));
                     if (!(max_diff < 1e-4f)) {
                         std::fprintf(
-                            stderr,
-                            "[FAIL] synthetic %s R=0 partial-steady: max_diff=%g >= 1e-4\n",
+                            stderr, "[FAIL] synthetic %s R=0 partial-steady: max_diff=%g >= 1e-4\n",
                             mode.normalize, max_diff);
                         throw std::runtime_error("partial steady chunk R=0 offline parity failed");
                     }
@@ -880,8 +878,8 @@ check_tail_non_eviction() {
     model->set_cache_right_ctx(6);
     const auto enc_cfg = make_cache_aware_config(model->encoder_config(), 6);
     const int n_mels = model->fe_config().n_mels;
-    const int first_mel = enc_cfg.cache_first_chunk_mel_frames();            // 49
-    const int steady_mel = 9 + enc_cfg.subsampling_factor * (1 + 6);         // 65
+    const int first_mel = enc_cfg.cache_first_chunk_mel_frames();     // 49
+    const int steady_mel = 9 + enc_cfg.subsampling_factor * (1 + 6);  // 65
     const int full_mask_len = enc_cfg.cache_left_ctx + enc_cfg.cache_chunk_frames;
 
     std::vector<float> mel_first(static_cast<size_t>(n_mels) * first_mel, 0.1f);
@@ -910,8 +908,8 @@ check_tail_non_eviction() {
         std::vector<float> tail_buf(static_cast<size_t>(n_mels) * tail_mel, 0.05f);
         std::vector<float> tail_mask(static_cast<size_t>(enc_cfg.cache_left_ctx + rem_enc), 0.0f);
         model->encode_cache_aware(
-            state, tail_buf.data(), tail_mel, tail_mask.data(),
-            static_cast<int>(tail_mask.size()), enc_out, T_enc, -1, nullptr,
+            state, tail_buf.data(), tail_mel, tail_mask.data(), static_cast<int>(tail_mask.size()),
+            enc_out, T_enc, -1, nullptr,
             /*is_first_chunk=*/false);
         require(T_enc == rem_enc, "unexpected tail T_enc");
     }
