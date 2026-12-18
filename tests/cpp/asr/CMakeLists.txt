@@ -78,6 +78,10 @@ target_link_libraries(test_diar_recognizer PRIVATE nemo_speech_asr)
 
 add_executable(test_multitalker test_multitalker.cpp)
 target_link_libraries(test_multitalker PRIVATE nemo_speech_asr nemo_speech_asr_c)
+if(TARGET nemo_speech_grpc_asr)
+    target_link_libraries(test_multitalker PRIVATE nemo_speech_grpc_asr)
+    target_compile_definitions(test_multitalker PRIVATE TEST_MULTITALKER_GRPC)
+endif()
 add_test(NAME multitalker COMMAND test_multitalker)
 
 # The presenter is CLI code; compile it in directly so tests need no CLI target.

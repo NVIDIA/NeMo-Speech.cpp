@@ -29,6 +29,10 @@
 #include "runtime.h"
 #include "vad/silero_vad.h"
 
+#ifdef TEST_MULTITALKER_GRPC
+#include "grpc_asr.h"
+#endif
+
 namespace fs = std::filesystem;
 using namespace nemo_speech::asr;
 
@@ -1026,6 +1030,14 @@ test_vad_tail_masking_deferred(const fs::path& dir, const std::string& model_pat
     return 0;
 }
 
+bool
+words_equal(const std::vector<WordTiming>& a, const std::vector<WordTiming>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
+        return x.word == y.word && x.start_frame == y.start_frame && x.end_frame == y.end_frame &&
+               x.speaker_tag == y.speaker_tag;
+    });
+}
+
 int
 test_finalize_head_alloc_failure_retry(const std::string& model_path) {
     // Regression test for review 6365012658 (arch): if head k > 0 fails to flush
@@ -1092,6 +1104,19 @@ test_finalize_head_alloc_failure_retry(const std::string& model_path) {
             retry_spk2_words, base_spk2_words, retry_fin.words.size(), base_fin.words.size());
         return 1;
     }
+
+    // A restart after a retried final must start a fresh utterance and not retain
+    // either speaker's drained tokens or frame cursor.
+    fault_runner.reset();
+    fault_runner.set_external_diar_probs(probs, 4);
+    fault_runner.feed_audio(audio.data(), audio.size());
+    (void)fault_runner.step();
+    const auto restarted = fault_runner.finalize();
+    if (restarted.new_token_ids != base_fin.new_token_ids ||
+        restarted.transcript_so_far != base_fin.transcript_so_far ||
+        restarted.audio_processed_sec != base_fin.audio_processed_sec ||
+        !words_equal(restarted.words, base_fin.words))
+        return fail("reset after retry must match a fresh multitalker stream");
 
     std::fprintf(stdout, "[PASS] test_finalize_head_alloc_failure_retry\n");
     return 0;
@@ -1164,17 +1189,6 @@ test_vad_masking_push_size_invariance(const fs::path& dir, const std::string& mo
         std::count(whole.masked_mel.begin(), whole.masked_mel.end(), cfg.vad.masker.mask_value);
     if (masked == 0 || static_cast<size_t>(masked) == whole.masked_mel.size())
         return fail("energy VAD must produce both silence and speech frames");
-
-    auto words_equal = [](const std::vector<WordTiming>& a, const std::vector<WordTiming>& b) {
-        if (a.size() != b.size())
-            return false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            if (a[i].word != b[i].word || a[i].start_frame != b[i].start_frame ||
-                a[i].end_frame != b[i].end_frame || a[i].speaker_tag != b[i].speaker_tag)
-                return false;
-        }
-        return true;
-    };
 
     for (size_t push : {160, 2560}) {
         const auto split = run_with_push(push);
@@ -1473,6 +1487,80 @@ test_ensure_slot_failure_rollback(const std::string& model_path) {
     return 0;
 }
 
+#ifdef TEST_MULTITALKER_GRPC
+int
+test_grpc_force_eou_with_audio(const std::string& model_path) {
+    auto config = short_chunks();
+    config.model.path = model_path;
+    config.backend.gpu = -1;
+    config.endpointing.enable = false;
+    nemo_speech::GrpcAsrService service(std::make_shared<Recognizer>(config));
+    grpc::ServerBuilder builder;
+    builder.RegisterService(&service);
+    auto server = builder.BuildAndStart();
+    if (!server)
+        return fail("failed to start in-process gRPC server");
+    auto stub = nr_asr::RivaSpeechRecognition::NewStub(server->InProcessChannel({}));
+
+    std::string pcm;
+    for (const float sample : tone(19200)) {
+        const auto value = static_cast<uint16_t>(static_cast<int16_t>(sample * 32767.0f));
+        pcm.push_back(static_cast<char>(value & 0xff));
+        pcm.push_back(static_cast<char>(value >> 8));
+    }
+
+    std::vector<std::string> split_finals;
+    for (bool combined : {false, true}) {
+        grpc::ClientContext call;
+        call.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+        auto stream = stub->StreamingRecognize(&call);
+        nr_asr::StreamingRecognizeRequest request;
+        auto* recognition = request.mutable_streaming_config()->mutable_config();
+        recognition->set_encoding(nr_audio::LINEAR_PCM);
+        recognition->set_sample_rate_hertz(16000);
+        recognition->set_enable_word_time_offsets(true);
+        if (!stream->Write(request))
+            return fail("gRPC did not accept the stream configuration");
+        request.Clear();
+        request.set_audio_content(pcm);
+        nr_asr::StreamingRecognizeResponse response;
+        if (!combined) {
+            if (!stream->Write(request) || !stream->Read(&response) || response.results_size() != 0)
+                return fail("gRPC did not acknowledge the first audio packet");
+            request.Clear();
+        }
+        (*request.mutable_runtime_config())["force_eou"] = "true";
+        if (!stream->Write(request))
+            return fail("gRPC did not accept force_eou");
+
+        // The forced final must arrive before any audio of the next utterance.
+        if (!stream->Read(&response) || response.results_size() != 1 ||
+            !response.results(0).is_final() || response.results(0).audio_processed() < 1.0f ||
+            response.results(0).audio_processed() > 1.2f)
+            return fail("same-request audio did not reach the forced gRPC final");
+        std::vector<std::string> finals = {response.results(0).SerializeAsString()};
+
+        request.Clear();
+        request.set_audio_content(pcm);
+        if (!stream->Write(request) || !stream->Read(&response) || response.results_size() != 0 ||
+            !stream->WritesDone())
+            return fail("gRPC did not accept the second utterance");
+        while (stream->Read(&response))
+            for (const auto& result : response.results())
+                if (result.is_final())
+                    finals.push_back(result.SerializeAsString());
+        if (!stream->Finish().ok() || finals.size() != 2)
+            return fail("gRPC must return one final per utterance");
+        if (!combined)
+            split_finals = std::move(finals);
+        else if (finals != split_finals)
+            return fail("combined and split force_eou requests produced different finals");
+    }
+    std::fprintf(stdout, "[PASS] test_grpc_force_eou_with_audio\n");
+    return 0;
+}
+#endif
+
 fs::path
 make_unique_temp_dir(const char* prefix) {
     const fs::path base = fs::temp_directory_path();
@@ -1529,6 +1617,10 @@ main() {
         return 1;
     if (test_ensure_slot_failure_rollback(valid_path) != 0)
         return 1;
+#ifdef TEST_MULTITALKER_GRPC
+    if (test_grpc_force_eou_with_audio(valid_path) != 0)
+        return 1;
+#endif
 
     std::fprintf(stdout, "[PASS] all multitalker tests passed\n");
     return 0;
