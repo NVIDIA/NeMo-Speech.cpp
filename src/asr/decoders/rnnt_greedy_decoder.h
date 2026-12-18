@@ -172,6 +172,11 @@ class RnntGreedyDecoder : public Decoder {
 
     void set_compute_timestamps(bool on) override { compute_ts_ = on; }
     const std::vector<WordTiming>& word_timings() const override { return words_; }
+    std::optional<WordTiming> open_word_timing() const override {
+        if (cur_open_ && !cur_.word.empty())
+            return cur_;
+        return std::nullopt;
+    }
     void finalize() override;  // flush the trailing in-progress word
     int64_t last_emit_frame() const override { return last_emit_frame_; }
     int64_t last_speech_frame() const override { return last_speech_frame_; }
@@ -257,6 +262,11 @@ class TdtGreedyDecoder : public Decoder {
     const std::vector<std::string>& vocab() const override { return engine_->vocab(); }
     void set_compute_timestamps(bool on) override { compute_ts_ = on; }
     const std::vector<WordTiming>& word_timings() const override { return words_; }
+    std::optional<WordTiming> open_word_timing() const override {
+        if (cur_open_ && !cur_.word.empty())
+            return cur_;
+        return std::nullopt;
+    }
     void finalize() override;
     int64_t last_emit_frame() const override { return last_emit_frame_; }
     const RnntDecodeStats& stats() const { return stats_; }

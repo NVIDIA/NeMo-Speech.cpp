@@ -1706,6 +1706,14 @@ MultiTalkerStreamRunner::fill_merged_output(StreamingUpdate& update, bool is_fin
             w.speaker_tag = use_diar ? (s + 1) : 0;
             merged_words.push_back(std::move(w));
         }
+        // Include any in-progress trailing word on interim updates so callers
+        // see unfinished words before the next word boundary or endpoint/EOS.
+        if (!is_final) {
+            if (auto open = slot.head->open_word_timing(); open.has_value()) {
+                open->speaker_tag = use_diar ? (s + 1) : 0;
+                merged_words.push_back(std::move(*open));
+            }
+        }
     }
     bound_word_frames(merged_words, real_frame_limit());
     std::stable_sort(

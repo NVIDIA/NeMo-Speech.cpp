@@ -429,6 +429,10 @@ class StreamingAsrSession {
         proto_result->set_stability(result.stability);
         proto_result->set_audio_processed(result.audio_processed);
         proto_result->set_channel_tag(result.channel_tag);
+        // Wire contract: Riva StreamingRecognizeResponse has no retroactive
+        // punctuation field, so result.late_punctuation and
+        // result.speaker_punctuation are intentionally consumed only by
+        // library-level live-transcript presenters (not serialized on gRPC).
         for (const auto& alternative : result.alternatives) {
             fill_proto_alternative(
                 proto_result->add_alternatives(), alternative, options_.needs_word_timings(),

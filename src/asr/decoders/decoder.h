@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -260,6 +261,9 @@ class Decoder {
         static const std::vector<WordTiming> kEmpty;
         return kEmpty;
     }
+    // Unfinished trailing word currently open in the decoder (not yet closed by
+    // a word boundary or finalize()), for interim display before endpoint/EOS.
+    virtual std::optional<WordTiming> open_word_timing() const { return std::nullopt; }
 
     // Additional hypotheses beyond the top result, best-first and capped at
     // max_alternatives - 1. Greedy decoders return none.

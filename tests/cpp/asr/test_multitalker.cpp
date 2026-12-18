@@ -1583,6 +1583,54 @@ make_unique_temp_dir(const char* prefix) {
 
 }  // namespace
 
+
+static int
+test_interim_open_word_visible_before_eos(const std::string& model_path) {
+    // Regression test for Greptile P1 (r4940900412): MultiTalkerStreamRunner::
+    // fill_merged_output() must include an unfinished open word in interim
+    // transcript_so_far and words before word-boundary or EOS flush.
+    ggml_runtime::BackendManager bm(cpu_params());
+    auto loaded = AsrModel::load(bm, model_path);
+    auto* rnnt = dynamic_cast<RnntModel*>(loaded.get());
+    if (!rnnt)
+        return fail("expected RnntModel for interim open-word test");
+
+    auto cfg = short_chunks();
+    auto opts = timed_words();
+
+    MultiTalkerStreamRunner runner(rnnt, cfg, nullptr);
+    // Drive speaker 0 active across 8 diar frames (100% probability).
+    std::vector<float> probs(8 * 4, 0.0f);
+    for (int f = 0; f < 8; ++f) probs[static_cast<size_t>(f) * 4] = 1.0f;
+    runner.set_external_diar_probs(probs, 4, 0.08);
+    runner.set_request_options(opts);
+
+    std::vector<float> audio(6400, 0.05f);
+    runner.feed_audio(audio.data(), audio.size());
+    auto u = runner.step();
+    if (u.is_final)
+        return fail("interim step unexpectedly finalized");
+
+    std::string joined;
+    for (size_t i = 0; i < u.words.size(); ++i) {
+        if (i > 0)
+            joined.push_back(' ');
+        joined += u.words[i].word;
+    }
+    if (u.transcript_so_far != joined) {
+        std::fprintf(
+            stderr, "[FAIL] interim transcript_so_far (%s) != joined words (%s)\n",
+            u.transcript_so_far.c_str(), joined.c_str());
+        return 1;
+    }
+    auto fin = runner.finalize();
+    if (!fin.is_final)
+        return fail("finalize() did not mark is_final");
+
+    std::fprintf(stdout, "[PASS] test_interim_open_word_visible_before_eos\n");
+    return 0;
+}
+
 int
 main() {
     const fs::path dir = make_unique_temp_dir("nemo_speech_test_multitalker");
@@ -1612,6 +1660,8 @@ main() {
     if (test_finalize_head_alloc_failure_retry(valid_path) != 0)
         return 1;
     if (test_vad_masking_push_size_invariance(dir, valid_path) != 0)
+        return 1;
+    if (test_interim_open_word_visible_before_eos(valid_path) != 0)
         return 1;
     if (test_force_eou_blocked_chunk_diarizer(valid_path) != 0)
         return 1;
