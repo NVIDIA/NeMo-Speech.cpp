@@ -1202,7 +1202,6 @@ class ConverterContractTest(unittest.TestCase):
             self.assertEqual(command[-2:], ["--outtype", "f16"])
             self.assertTrue(run.call_args.kwargs["check"])
 
-
     def test_rnnt_remap_skips_ctc_decoder(self) -> None:
         import conversion.asr as conv_asr
 
