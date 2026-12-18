@@ -286,7 +286,8 @@ class CacheStreamRunner final : public AsrRunner {
     // Encoder frames covering real mel frames, excluding the EOS flush pad.
     int64_t real_frame_limit() const;
     void process_one_chunk();
-    void upload_attn_mask();
+    void encode_and_decode_chunk(int chunk_mel_frames, int chunk_enc_frames, bool is_first_chunk);
+    void upload_attn_mask(int chunk_frames);
     void zero_caches();
     // Poll the endpointer on the decode clock (now = encoder frames emitted;
     // last speech = VAD bits over decoded mel frames, or the decoder's

@@ -270,13 +270,17 @@ class RnntModel final : public AsrModel, public RnntEngine {
     void reset_cache_state(CacheAwareEncoder::State& state);
 
     // Runs one encoder step and updates state in place. Mel input is frame-major;
-    // the mask spans cache_left_ctx + 1 + R, and prompt_index=-1 disables fusion.
+    // the mask spans cache_left_ctx + T_enc (1 + R for full chunks, or fewer for
+    // unpadded EOF tail chunks), and prompt_index=-1 disables fusion.
     void encode_cache_aware(
         CacheAwareEncoder::State& state, const float* mel, int n_mel_frames, const float* attn_mask,
         int attn_mask_len, std::vector<float>& enc_out, int& T_enc, int prompt_index = -1,
-        ggml_runtime::DeviceTensor* device_output = nullptr);
+        ggml_runtime::DeviceTensor* device_output = nullptr, bool is_first_chunk = false);
 
     std::vector<DiagSession> diagnostic_sessions() const override;
+    size_t steady_run_cache_misses() const {
+        return cache_encoder_ ? cache_encoder_->steady_run_cache_misses() : 0;
+    }
     BatchMetrics encoder_batch_metrics() const;
     BatchMetrics predictor_batch_metrics() const;
     BatchMetrics joint_batch_metrics() const;

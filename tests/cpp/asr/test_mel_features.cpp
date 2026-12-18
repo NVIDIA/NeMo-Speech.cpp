@@ -274,6 +274,97 @@ check_gpu_batch_parity(const MelSpecConfig& cfg) {
     }
 }
 
+void
+check_streaming_eof_flush() {
+    const std::vector<size_t> lengths = {0, 1, 159, 160, 15555};
+    const size_t packet_size = 1279;
+
+    for (bool mask_invalid : {true, false}) {
+        MelSpecConfig cfg;
+        cfg.n_mels = 128;
+        cfg.hann_periodic = false;
+        cfg.stft_center_window = true;
+        cfg.normalize_per_feature = !mask_invalid;
+        cfg.mask_invalid_frames = mask_invalid;
+        MelSpectrogramExtractor fe(cfg);
+        const int n_mels = fe.n_mels();
+        const int hop = fe.hop_length();
+        const int n_fft = fe.n_fft();
+
+        for (size_t total_samples : lengths) {
+            const std::vector<float> audio =
+                noise(total_samples, 1337u + static_cast<unsigned>(total_samples));
+
+            std::vector<float> audio_buf;
+            size_t audio_base = 0;
+            int64_t produced = 0;
+            std::vector<float> streamed;
+            std::vector<float> chunk;
+
+            for (size_t pos = 0; pos < total_samples; pos += packet_size) {
+                const size_t take = std::min(packet_size, total_samples - pos);
+                audio_buf.insert(audio_buf.end(), audio.begin() + pos, audio.begin() + pos + take);
+                const int n = produce_new_mel_frames(
+                    fe, audio_buf, audio_base, produced, chunk, /*flush_eof=*/false);
+                if (n > 0) {
+                    streamed.insert(streamed.end(), chunk.begin(), chunk.end());
+                    produced += n;
+                }
+                const int64_t fe_from = produced * hop - n_fft / 2;
+                const size_t keep_from = (fe_from > 0) ? static_cast<size_t>(fe_from) : 0;
+                if (keep_from > audio_base) {
+                    audio_buf.erase(
+                        audio_buf.begin(), audio_buf.begin() + (keep_from - audio_base));
+                    audio_base = keep_from;
+                }
+            }
+
+            const int n_eof = produce_new_mel_frames(
+                fe, audio_buf, audio_base, produced, chunk, /*flush_eof=*/true);
+            if (n_eof > 0) {
+                streamed.insert(streamed.end(), chunk.begin(), chunk.end());
+                produced += n_eof;
+            }
+
+            if (total_samples == 0) {
+                if (produced != 0 || !streamed.empty()) {
+                    std::fprintf(
+                        stderr,
+                        "[FAIL] streaming_eof_flush (mask=%d, samples=0): expected 0 frames, got "
+                        "%lld\n",
+                        mask_invalid ? 1 : 0, static_cast<long long>(produced));
+                    throw std::runtime_error("streaming_eof_flush: 0 samples");
+                }
+                continue;
+            }
+
+            std::vector<float> ref;
+            int ref_frames = 0;
+            fe.compute(
+                audio.data(), audio.size(), ref, ref_frames, /*reflect_left=*/true,
+                /*normalize=*/false);
+            if (produced != ref_frames ||
+                streamed.size() != static_cast<size_t>(ref_frames) * n_mels) {
+                std::fprintf(
+                    stderr,
+                    "[FAIL] streaming_eof_flush (mask=%d, samples=%zu): frame count %lld != %d\n",
+                    mask_invalid ? 1 : 0, total_samples, static_cast<long long>(produced),
+                    ref_frames);
+                throw std::runtime_error("streaming_eof_flush: frame count mismatch");
+            }
+            const float diff = finite_max_abs_diff(streamed, ref);
+            if (!(diff < 1e-5f)) {
+                std::fprintf(
+                    stderr,
+                    "[FAIL] streaming_eof_flush (mask=%d, samples=%zu): max_diff=%g >= 1e-5\n",
+                    mask_invalid ? 1 : 0, total_samples, diff);
+                throw std::runtime_error("streaming_eof_flush: value mismatch");
+            }
+        }
+    }
+    std::printf("[PASS] streaming EOF mel flush matches offline compute()\n");
+}
+
 }  // namespace
 
 int
@@ -294,6 +385,7 @@ main() {
     wide.fmax = 7600.0f;
     check_config(wide, "n_fft 1024");
 
+    check_streaming_eof_flush();
     check_gpu_batch_parity(nemo);
 
     std::printf("[PASS] CPU and GPU log-mel match the reference\n");

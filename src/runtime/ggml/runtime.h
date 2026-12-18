@@ -425,6 +425,10 @@ class Session {
     int setup();
     ggml_backend_t gpu_backend_handle() const { return backend_manager_->gpu_backend_handle(); }
 
+    // Initialize this Session to share another Session's already-allocated
+    // model weights and persistent arenas while keeping an independent
+    // graph/run cache (e.g. for variable-length EOF tail chunks).
+    int setup_shared_model_tensors(const Session& owner);
 
     // Allows exact dtype copies and F32-to-F16 conversion.
     void load_weight(const std::string& gguf_key);
@@ -515,7 +519,7 @@ class Session {
     void dump_schedule(std::ostream& out, const std::string& session_label) const;
 
     // Module-internal state; external callers should use run().
-    std::unique_ptr<TensorContainer> model_tensor_container;
+    std::shared_ptr<TensorContainer> model_tensor_container;
     // Declared state tensors live here (objects the graph references); their
     // device buffers come from a per-run SessionState, not from this container's
     // bulk allocation (it is never allocate_tensors_on_backend_buffers()'d).
