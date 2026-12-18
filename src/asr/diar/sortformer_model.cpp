@@ -502,7 +502,15 @@ SortformerModel::SortformerModel(
     // Keep the streaming state-length cycle and occasional tail shapes cached.
     session_->set_run_cache_capacity(48);
     session_->setup();
-    batcher_ = std::make_unique<SortformerBatcher>(this, batching);
+    // Sortformer v2's 18-layer Transformer + AOSC top-K eviction amplifies tiny
+    // batched-GEMM rounding differences into multi-point cpWER drift under
+    // concurrent serving without improving throughput. Default v2 to B=1
+    // execution while preserving dynamic batching for v3.
+    BatchingConfig effective_batching = batching;
+    if (!cfg_.is_v3()) {
+        effective_batching.enabled = false;
+    }
+    batcher_ = std::make_unique<SortformerBatcher>(this, effective_batching);
 }
 
 SortformerModel::~SortformerModel() = default;
