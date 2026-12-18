@@ -60,20 +60,22 @@ jobs:
           persist-credentials: false
 
       - name: Initialize submodules
-        # llama.cpp also provides ggml.
-        run: git submodule update --init --depth 1 llama.cpp
+        # llama.cpp provides ggml, and riva-common provides the gRPC protos.
+        run: git submodule update --init --depth 1 llama.cpp proto/riva-common
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libsentencepiece-dev curl
+            build-essential cmake ninja-build pkg-config libsentencepiece-dev curl \
+            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc libabsl-dev
 
       - name: Configure
         run: |
           scripts/configure.sh cpu-speech \
             -DNEMO_SPEECH_BUILD_NMT=OFF \
             -DNEMO_SPEECH_BUILD_SPEECHLM=ON \
+            -DNEMO_SPEECH_BUILD_GRPC=ON \
             -DNEMO_SPEECH_BUILD_TESTS=ON
 
       - name: Build

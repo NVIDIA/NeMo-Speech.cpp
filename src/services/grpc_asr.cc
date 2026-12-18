@@ -342,22 +342,21 @@ class StreamingAsrSession {
             const auto& runtime = request.runtime_config();
             const auto force_it = runtime.find("force_eou");
             const bool forced = force_it != runtime.end() && force_it->second == "true";
+            audio_chunk_.clear();
+            if (request.has_audio_content() && !request.audio_content().empty())
+                decoder_->process(request.audio_content(), &audio_chunk_);
+            if (!audio_chunk_.empty()) {
+                const int sample_rate =
+                    decoder_->sample_rate() > 0 ? decoder_->sample_rate() : default_rate_;
+                stream_->push(audio_chunk_.data(), audio_chunk_.size(), sample_rate);
+            }
+            // The force flag closes the utterance including audio from this request.
             if (forced)
                 stream_->force_endpoint();
-            if (!request.has_audio_content() || request.audio_content().empty()) {
-                if (forced)
-                    (void)drain_finals(responses);
-                return grpc::Status::OK;
-            }
-
-            audio_chunk_.clear();
-            decoder_->process(request.audio_content(), &audio_chunk_);
-            if (audio_chunk_.empty())
-                return grpc::Status::OK;
-            const int sample_rate =
-                decoder_->sample_rate() > 0 ? decoder_->sample_rate() : default_rate_;
-            stream_->push(audio_chunk_.data(), audio_chunk_.size(), sample_rate);
-            append_partial(drain_finals(responses), responses);
+            if (!audio_chunk_.empty())
+                append_partial(drain_finals(responses), responses);
+            else if (forced)
+                (void)drain_finals(responses);
             return grpc::Status::OK;
         });
     }
@@ -430,6 +429,10 @@ class StreamingAsrSession {
         proto_result->set_stability(result.stability);
         proto_result->set_audio_processed(result.audio_processed);
         proto_result->set_channel_tag(result.channel_tag);
+        // Wire contract: Riva StreamingRecognizeResponse has no retroactive
+        // punctuation field, so result.late_punctuation and
+        // result.speaker_punctuation are intentionally consumed only by
+        // library-level live-transcript presenters (not serialized on gRPC).
         for (const auto& alternative : result.alternatives) {
             fill_proto_alternative(
                 proto_result->add_alternatives(), alternative, options_.needs_word_timings(),

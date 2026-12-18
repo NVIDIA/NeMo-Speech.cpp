@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 #include "nvtx_utils.h"
@@ -44,9 +45,15 @@ class CacheAwareEncoder::EncoderRoot : public ggml_runtime::Module {
         ggml_runtime::TensorBag tail_in;
         tail_in.add_tensor(enc.get_tensor(0));
         // input[0]=mel, input[1]=mask, input[2]=slot ids, input[3]=K/V ring
-        // heads. Optional input[4] carries the prompt one-hot matrix.
-        if (input.tensor_count() > 4)
-            tail_in.add_tensor(input.get_tensor(4));
+        // heads. Optional auxiliary inputs are matched by name so prompt
+        // one-hot and multitalker speaker masks can coexist independently.
+        for (size_t i = 4; i < input.tensor_count(); ++i) {
+            auto t = input.get_tensor(i);
+            if (t.tensor != nullptr && std::strcmp(t.tensor->name, "encoder.tail.input") == 0) {
+                tail_in.add_tensor(t);
+                break;
+            }
+        }
         auto tail_out = tail_->build_graph(session, tail_in, tc);
 
         ggml_runtime::TensorBag out;
@@ -71,16 +78,17 @@ class CacheAwareEncoder::EncoderBatcher {
     struct Key {
         int mel_frames, mask_len, tail_dim;
         bool device_output;
+        bool has_spk_targets;
         bool operator==(const Key& o) const {
             return mel_frames == o.mel_frames && mask_len == o.mask_len && tail_dim == o.tail_dim &&
-                   device_output == o.device_output;
+                   device_output == o.device_output && has_spk_targets == o.has_spk_targets;
         }
     };
     struct Request {
         int slot;
         int ring_head;
         bool reset;
-        std::vector<float> mel, mask, tail;
+        std::vector<float> mel, mask, tail, spk_targets;
     };
     struct Result {
         std::vector<float> output;
@@ -91,69 +99,26 @@ class CacheAwareEncoder::EncoderBatcher {
         : owner_(owner), queue_(cfg, [this](const Key& key, std::vector<Request>&& req) {
               const ggml_nvtx::range nvtx("asr.encoder.batch");
               const int B = static_cast<int>(req.size());
-              const int M = owner_->n_mels_;
               const int Tout = owner_->cfg_.cache_chunk_frames;
-              std::vector<float> mel(static_cast<size_t>(M) * key.mel_frames * B);
-              std::vector<float> mask(static_cast<size_t>(key.mask_len) * B);
-              // K and V cache planes use the same stream slots. Upload the two
-              // identical columns once so one 3D GET_ROWS/SET_ROWS operation
-              // can move both planes without a device-side repeat kernel.
-              std::vector<int32_t> slots(static_cast<size_t>(2 * B));
-              std::vector<int32_t> ring_heads(static_cast<size_t>(B));
-              std::vector<int> reset_slots;
-              std::vector<float> tail;
-              if (key.tail_dim > 0)
-                  tail.resize(static_cast<size_t>(key.tail_dim) * Tout * B);
+              std::vector<PackedBatchItem> items(static_cast<size_t>(B));
               for (int b = 0; b < B; ++b) {
-                  std::copy(
-                      req[b].mel.begin(), req[b].mel.end(),
-                      mel.begin() + static_cast<size_t>(b) * M * key.mel_frames);
-                  std::copy(
-                      req[b].mask.begin(), req[b].mask.end(),
-                      mask.begin() + static_cast<size_t>(b) * key.mask_len);
-                  if (key.tail_dim > 0)
-                      std::copy(
-                          req[b].tail.begin(), req[b].tail.end(),
-                          tail.begin() + static_cast<size_t>(b) * key.tail_dim * Tout);
-                  slots[b] = req[b].slot;
-                  slots[static_cast<size_t>(B + b)] = req[b].slot;
-                  ring_heads[b] = req[b].ring_head;
-                  if (req[b].reset)
-                      reset_slots.push_back(req[b].slot);
+                  items[static_cast<size_t>(b)] = {
+                      req[b].slot,
+                      req[b].ring_head,
+                      req[b].reset,
+                      req[b].mel.data(),
+                      req[b].mask.data(),
+                      key.tail_dim > 0 ? req[b].tail.data() : nullptr,
+                      key.has_spk_targets ? req[b].spk_targets.data() : nullptr,
+                  };
               }
-              if (!reset_slots.empty())
-                  owner_->zero_slots(std::move(reset_slots));
               const bool device_only = key.device_output && B == 1;
               std::vector<float> packed;
-              if (!device_only)
-                  packed.resize(static_cast<size_t>(owner_->output_dim_) * Tout * B);
-              std::vector<ggml_runtime::Session::Input> inputs = {
-                  {"input.features", GGML_TYPE_F32, mel.data(), {M, key.mel_frames, 1, B}},
-                  {owner_->encoder_->attn_mask_name(),
-                   GGML_TYPE_F32,
-                   mask.data(),
-                   {key.mask_len, B}},
-                  {"encoder.slot_ids", GGML_TYPE_I32, slots.data(), {B, 2}},
-                  {"encoder.cache.ring_heads", GGML_TYPE_I32, ring_heads.data(), {B}}};
-              if (key.tail_dim > 0)
-                  inputs.push_back(
-                      {"encoder.tail.input", GGML_TYPE_F32, tail.data(), {key.tail_dim, Tout, B}});
-              if (device_only) {
-                  for (auto& input : inputs) input.synchronous_upload = true;
-              }
               ggml_runtime::DeviceTensor device_output;
-              std::vector<ggml_runtime::Session::Output> outputs(1);
-              outputs[0].index = 0;
-              if (device_only) {
-                  outputs[0].device_tensor = &device_output;
-              } else {
-                  outputs[0].host_buffer = packed.data();
-                  outputs[0].nbytes = packed.size() * sizeof(float);
-              }
-              {
-                  const ggml_nvtx::range compute_nvtx("asr.encoder.session");
-                  owner_->session_->run(inputs, outputs);
-              }
+              owner_->run_packed_batch(
+                  items, key.mel_frames, key.mask_len, key.tail_dim, key.has_spk_targets,
+                  device_only, "asr.encoder.session", packed,
+                  device_only ? &device_output : nullptr);
               const size_t item = static_cast<size_t>(owner_->output_dim_) * Tout;
               std::vector<Result> result(static_cast<size_t>(B));
               for (int b = 0; b < B; ++b) {
@@ -170,7 +135,8 @@ class CacheAwareEncoder::EncoderBatcher {
           }) {}
     Result run(
         int slot, int ring_head, const float* mel, int mel_frames, const float* mask, int mask_len,
-        const float* tail, int tail_dim, bool reset, bool device_output) {
+        const float* tail, int tail_dim, bool reset, bool device_output,
+        const float* spk_targets = nullptr) {
         Request r;
         r.slot = slot;
         r.ring_head = ring_head;
@@ -180,7 +146,13 @@ class CacheAwareEncoder::EncoderBatcher {
         if (tail)
             r.tail.assign(
                 tail, tail + static_cast<size_t>(tail_dim) * owner_->cfg_.cache_chunk_frames);
-        return queue_.run({mel_frames, mask_len, tail ? tail_dim : 0, device_output}, std::move(r));
+        if (spk_targets)
+            r.spk_targets.assign(
+                spk_targets,
+                spk_targets + static_cast<size_t>(2) * owner_->cfg_.cache_chunk_frames);
+        return queue_.run(
+            {mel_frames, mask_len, tail ? tail_dim : 0, device_output, spk_targets != nullptr},
+            std::move(r));
     }
     BatchMetrics metrics() const { return queue_.metrics(); }
 
@@ -374,7 +346,7 @@ void
 CacheAwareEncoder::encode(
     State& state, const float* mel, int n_mel_frames, const float* attn_mask, int attn_mask_len,
     std::vector<float>& enc_out, int& T_enc, const float* tail_input, int tail_input_dim,
-    ggml_runtime::DeviceTensor* device_output) {
+    ggml_runtime::DeviceTensor* device_output, const float* spk_targets) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         ensure_session();
@@ -385,7 +357,7 @@ CacheAwareEncoder::encode(
         throw std::runtime_error("CacheAwareEncoder: invalid tail input width");
     auto result = batcher_->run(
         state.slot_, state.ring_head_, mel, n_mel_frames, attn_mask, attn_mask_len, tail_input,
-        tail_input_dim, state.needs_reset_, device_output != nullptr);
+        tail_input_dim, state.needs_reset_, device_output != nullptr, spk_targets);
     state.needs_reset_ = false;
     if (ring_cache_enabled_ && result.T > 0) {
         const int advance = std::min(cfg_.cache_left_ctx, result.T);
@@ -395,6 +367,172 @@ CacheAwareEncoder::encode(
     if (device_output != nullptr)
         *device_output = result.device_output;
     T_enc = result.T;
+}
+
+void
+CacheAwareEncoder::run_packed_batch(
+    const std::vector<PackedBatchItem>& items, int n_mel_frames, int attn_mask_len,
+    int tail_input_dim, bool has_spk_targets, bool device_only, const char* nvtx_name,
+    std::vector<float>& packed_out, ggml_runtime::DeviceTensor* device_output) {
+    const int B = static_cast<int>(items.size());
+    const int M = n_mels_;
+    const int Tout = cfg_.cache_chunk_frames;
+    const bool has_tail = tail_input_dim > 0;
+
+    std::vector<float> mel(static_cast<size_t>(M) * n_mel_frames * B);
+    std::vector<float> mask(static_cast<size_t>(attn_mask_len) * B);
+    // K and V cache planes use the same stream slots. Upload the two identical
+    // columns once so one 3D GET_ROWS/SET_ROWS operation can move both planes
+    // without a device-side repeat kernel.
+    std::vector<int32_t> slots(static_cast<size_t>(2 * B));
+    std::vector<int32_t> ring_heads(static_cast<size_t>(B));
+    std::vector<int> reset_slots;
+    std::vector<float> tail;
+    if (has_tail)
+        tail.resize(static_cast<size_t>(tail_input_dim) * Tout * B);
+    std::vector<float> spk_targets;
+    if (has_spk_targets)
+        spk_targets.resize(static_cast<size_t>(2) * Tout * B);
+
+    for (int b = 0; b < B; ++b) {
+        const auto& item = items[static_cast<size_t>(b)];
+        std::copy(
+            item.mel, item.mel + static_cast<size_t>(M) * n_mel_frames,
+            mel.begin() + static_cast<size_t>(b) * M * n_mel_frames);
+        std::copy(
+            item.mask, item.mask + attn_mask_len,
+            mask.begin() + static_cast<size_t>(b) * attn_mask_len);
+        if (has_tail) {
+            std::copy(
+                item.tail, item.tail + static_cast<size_t>(tail_input_dim) * Tout,
+                tail.begin() + static_cast<size_t>(b) * tail_input_dim * Tout);
+        }
+        if (has_spk_targets) {
+            std::copy(
+                item.spk_targets, item.spk_targets + static_cast<size_t>(2) * Tout,
+                spk_targets.begin() + static_cast<size_t>(b) * 2 * Tout);
+        }
+        slots[static_cast<size_t>(b)] = item.slot;
+        slots[static_cast<size_t>(B + b)] = item.slot;
+        ring_heads[static_cast<size_t>(b)] = item.ring_head;
+        if (item.reset)
+            reset_slots.push_back(item.slot);
+    }
+    if (!reset_slots.empty())
+        zero_slots(std::move(reset_slots));
+
+    if (!device_only)
+        packed_out.resize(static_cast<size_t>(output_dim_) * Tout * B);
+    std::vector<ggml_runtime::Session::Input> inputs = {
+        {"input.features", GGML_TYPE_F32, mel.data(), {M, n_mel_frames, 1, B}},
+        {encoder_->attn_mask_name(), GGML_TYPE_F32, mask.data(), {attn_mask_len, B}},
+        {"encoder.slot_ids", GGML_TYPE_I32, slots.data(), {B, 2}},
+        {"encoder.cache.ring_heads", GGML_TYPE_I32, ring_heads.data(), {B}}};
+    if (has_tail) {
+        inputs.push_back(
+            {"encoder.tail.input", GGML_TYPE_F32, tail.data(), {tail_input_dim, Tout, B}});
+    }
+    if (has_spk_targets) {
+        inputs.push_back(
+            {FastConformerEncoder::kSpkTargetsInput,
+             GGML_TYPE_F32,
+             spk_targets.data(),
+             {2, Tout, B}});
+    }
+    if (device_only) {
+        for (auto& input : inputs) input.synchronous_upload = true;
+    }
+    std::vector<ggml_runtime::Session::Output> outputs(1);
+    outputs[0].index = 0;
+    if (device_only) {
+        outputs[0].device_tensor = device_output;
+    } else {
+        outputs[0].host_buffer = packed_out.data();
+        outputs[0].nbytes = packed_out.size() * sizeof(float);
+    }
+    {
+        const ggml_nvtx::range compute_nvtx(nvtx_name);
+        session_->run(inputs, outputs);
+    }
+}
+
+void
+CacheAwareEncoder::encode_batch(
+    const std::vector<BatchItem>& items, int n_mel_frames, int attn_mask_len, int tail_input_dim,
+    std::vector<std::vector<float>>& enc_outs, int& T_enc) {
+    if (items.empty()) {
+        enc_outs.clear();
+        T_enc = 0;
+        return;
+    }
+    const int B = static_cast<int>(items.size());
+    const bool has_spk_targets = items[0].spk_targets != nullptr;
+    const bool has_tail = tail_input_dim > 0 && items[0].tail_input != nullptr;
+
+    // Preflight-validate all batch items (including null buffers and duplicate cache states)
+    // before initializing the session or mutating device caches.
+    std::vector<PackedBatchItem> packed_items(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) {
+        const auto& item = items[static_cast<size_t>(b)];
+        if (item.state == nullptr || item.state->owner_ != this || item.state->slot_ < 0)
+            throw std::invalid_argument("CacheAwareEncoder::encode_batch: invalid cache state");
+        if (n_mel_frames > 0 && item.mel == nullptr)
+            throw std::invalid_argument("CacheAwareEncoder::encode_batch: null mel buffer");
+        if (attn_mask_len > 0 && item.attn_mask == nullptr)
+            throw std::invalid_argument("CacheAwareEncoder::encode_batch: null attn_mask buffer");
+        if ((item.spk_targets != nullptr) != has_spk_targets)
+            throw std::invalid_argument(
+                "CacheAwareEncoder::encode_batch: inconsistent spk_targets presence");
+        if ((item.tail_input != nullptr) != has_tail)
+            throw std::invalid_argument(
+                "CacheAwareEncoder::encode_batch: inconsistent tail_input presence");
+        for (int prev = 0; prev < b; ++prev) {
+            if (items[static_cast<size_t>(prev)].state->slot_ == item.state->slot_)
+                throw std::invalid_argument(
+                    "CacheAwareEncoder::encode_batch: duplicate cache state slot in batch");
+        }
+        packed_items[static_cast<size_t>(b)] = {
+            item.state->slot_,
+            item.state->ring_head_,
+            item.state->needs_reset_,
+            item.mel,
+            item.attn_mask,
+            has_tail ? item.tail_input : nullptr,
+            has_spk_targets ? item.spk_targets : nullptr,
+        };
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        ensure_session();
+    }
+
+    const int Tout = cfg_.cache_chunk_frames;
+    const size_t item_floats = static_cast<size_t>(output_dim_) * static_cast<size_t>(Tout);
+    // Pre-allocate all host outputs before run_packed_batch() mutates device K/V ring caches
+    // so host state updates cannot diverge on std::bad_alloc.
+    enc_outs.resize(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) {
+        enc_outs[static_cast<size_t>(b)].resize(item_floats);
+    }
+
+    std::vector<float> packed;
+    run_packed_batch(
+        packed_items, n_mel_frames, attn_mask_len, has_tail ? tail_input_dim : 0, has_spk_targets,
+        /*device_only=*/false, "asr.encoder.multitalker_batch", packed, nullptr);
+
+    for (int b = 0; b < B; ++b) {
+        items[static_cast<size_t>(b)].state->needs_reset_ = false;
+        if (ring_cache_enabled_ && Tout > 0) {
+            const int advance = std::min(cfg_.cache_left_ctx, Tout);
+            items[static_cast<size_t>(b)].state->ring_head_ =
+                (items[static_cast<size_t>(b)].state->ring_head_ + advance) % cfg_.cache_left_ctx;
+        }
+        std::copy_n(
+            packed.data() + static_cast<size_t>(b) * item_floats, item_floats,
+            enc_outs[static_cast<size_t>(b)].data());
+    }
+    T_enc = Tout;
 }
 
 BatchMetrics

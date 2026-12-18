@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "aosc_state.h"
 #include "decoder.h"
 #include "fastconformer.h"
 #include "fe.h"
@@ -20,18 +21,27 @@
 namespace nemo_speech::asr {
 
 struct RecognizerConfig;
+class DiarModel;
+class DiarStream;
 
 // Defined in flashlight_decoder.h; non-flashlight builds hold it null.
 struct FlashlightResources;
 
 // Runtime latency/throughput policy, independent of model identity.
 struct StreamingConfig {
+    static constexpr int kAutoRightContext = -2;
     float chunk_size = 0.16f;         // seconds (CTC buffered window)
     float ctc_left_padding = 1.92f;   // seconds
     float ctc_right_padding = 1.92f;  // seconds
-    // A trained cache-aware right-context mode in encoder frames. -1 uses the
-    // value stored in the model.
-    int rnnt_right_context = 1;
+    // A trained cache-aware right-context mode in encoder frames.
+    // kAutoRightContext (-2) selects 13 for multitalker models and 1 otherwise;
+    // -1 uses the value stored in the model.
+    int rnnt_right_context = kAutoRightContext;
+    int resolved_rnnt_right_context(bool is_multitalker) const {
+        if (rnnt_right_context == kAutoRightContext)
+            return is_multitalker ? 13 : 1;
+        return rnnt_right_context;
+    }
     void Register(common::ParameterParser& p) {
         p.Register("chunk_size", &chunk_size, "CTC buffered chunk size (s)", {"--chunk-sec"});
         p.Register(
@@ -67,6 +77,7 @@ struct StreamingUpdate {
     // Punctuation for the previous final (Decoder::take_late_punctuation);
     // not part of this update's text.
     std::string late_punctuation;
+    std::vector<SpeakerPunctuation> speaker_punctuation;
 };
 
 // Runner methods are single-threaded. Independent runners may execute
@@ -104,6 +115,11 @@ class AsrRunner {
     // Finalize the current utterance on the next step, then continue the stream.
     // This works even when endpointing is disabled. Default no-op.
     virtual void force_eou() {}
+
+    // True when this runner natively populates WordTiming::speaker_tag (e.g.
+    // MultiTalkerStreamRunner with diarization), so RecognitionStream skips
+    // post-hoc DiarStream word retagging.
+    virtual bool emits_speaker_tags() const { return false; }
 };
 
 // Buffered streaming over a non-cache-aware encoder.
@@ -382,6 +398,139 @@ class CacheStreamRunner final : public AsrRunner {
     std::string transcript_;
     // Tokens emitted during the most recent step()/finalize() call.
     std::vector<int> last_step_new_tokens_;
+};
+
+// Multi-speaker cache-aware streaming runner for nvidia/multitalker-parakeet-*.
+// Shares one MelSpectrogramExtractor and drives an optional raw-prob Sortformer
+// DiarStream alongside up to `num_speakers` (4) lazily allocated speaker slots.
+// Each active speaker owns an isolated CacheAwareEncoder::State and RNNT
+// decoder; all active speakers in a chunk execute in one batched encoder run.
+class MultiTalkerStreamRunner final : public AsrRunner {
+   public:
+    MultiTalkerStreamRunner(
+        RnntModel* model, const RecognizerConfig& cfg, DiarModel* diar_model = nullptr,
+        std::shared_ptr<SileroVadModel> shared_vad = nullptr);
+    ~MultiTalkerStreamRunner() override;
+
+    void feed_audio(const float* samples, size_t n_samples) override;
+    StreamingUpdate step() override;
+    StreamingUpdate finalize() override;
+    void reset() override;
+    void set_prompt_index(int prompt_index) override { prompt_index_ = prompt_index; }
+    std::vector<std::string> detected_languages() const override { return detected_languages_; }
+    void set_request_options(const AsrRequestOptions& opts) override;
+    void force_eou() override;
+    bool emits_speaker_tags() const override;
+
+    // Diagnostic / test accessors.
+    int chunks_processed() const { return chunks_processed_; }
+    int chunks_skipped_silence() const { return chunks_skipped_silence_; }
+    int slot_cache_filled_frames(int slot) const;
+    bool slot_allocated(int slot) const;
+    const std::vector<float>& mel_buffer() const { return mel_buf_; }
+    int64_t mel_masked_until() const { return mel_masked_until_; }
+    // Test hook: throw std::bad_alloc once before flushing `slot`'s decoder head
+    // inside finalize() to simulate a trailing-word allocation failure.
+    void set_fail_head_finalize_once(int slot) { fail_head_finalize_once_slot_ = slot; }
+    // Diagnostic hook: record every real mel frame immediately after masking.
+    void set_capture_masked_mel(bool enable) {
+        capture_masked_mel_ = enable;
+        captured_masked_mel_.clear();
+    }
+    const std::vector<float>& captured_masked_mel() const { return captured_masked_mel_; }
+    // Inject precomputed per-frame speaker probabilities [n_frames * num_speakers]
+    // for deterministic unit tests without a Sortformer checkpoint.
+    void set_external_diar_probs(
+        std::vector<float> probs, int num_speakers, double frame_sec = 0.08);
+    // Test hook: limit how many external diarizer frames are considered committed
+    // (< 0 = unbounded / all frames ready), simulating Sortformer look-ahead lag.
+    void set_external_diar_committed_frames(int64_t n_frames) {
+        external_diar_committed_frames_ = n_frames;
+    }
+
+   private:
+    struct SpeakerSlot {
+        bool allocated = false;
+        CacheAwareEncoder::State cache_state;
+        int cache_filled_frames = 0;
+        std::vector<float> attn_mask;
+        std::unique_ptr<RnntGreedyDecoder> head;
+        std::vector<int> all_tokens;
+        std::string transcript;
+    };
+
+    int next_chunk_mel_frames() const;
+    int64_t count_complete_chunks(int64_t buffered) const;
+    int64_t real_frame_limit() const;
+    int64_t asr_to_diar_frame_floor(int64_t asr_frame) const;
+    int64_t asr_to_diar_frame_ceil(int64_t asr_frame) const;
+    bool diar_ready_for_frame(int64_t end_frame) const;
+    float diar_prob(int64_t frame, int speaker) const;
+    void ensure_slot(int speaker);
+    int64_t mask_ready_mel_frames() const;
+    void mask_pending_mel(int64_t up_to_frame);
+    void process_one_chunk();
+    StreamingUpdate advance();
+    void take_pending_output(StreamingUpdate& update, bool end_of_stream);
+    bool poll_endpoint(StreamingUpdate& update);
+    void fill_merged_output(StreamingUpdate& update, bool is_final);
+    void compact_mel_buffer();
+    void trim_buffers();
+
+    RnntModel* model_ = nullptr;
+    DiarModel* diar_model_ = nullptr;
+    DecoderConfig decoder_cfg_;
+    AsrRequestOptions opts_;
+    EncoderConfig enc_cfg_;
+    DiarGeometry diar_geo_;
+    double asr_frame_sec_ = 0.08;
+    double diar_frame_sec_ = 0.08;
+    int pre_encode_cache_size_ = 9;
+    int cache_drop_size_ = 0;
+    int prompt_index_ = -1;
+    int num_speakers_ = 4;
+
+    // Optional raw-prob Sortformer stream (created when diarization is requested).
+    std::unique_ptr<DiarStream> diar_;
+    // Optional externally injected diarization timeline for unit tests.
+    bool use_external_diar_ = false;
+    std::vector<float> external_diar_probs_;
+    int external_diar_speakers_ = 0;
+    int64_t external_diar_committed_frames_ = -1;
+
+    // Optional VAD + endpointer stack (shared with CacheStreamRunner).
+    std::unique_ptr<SileroVad> vad_;
+    std::unique_ptr<VadMasker> masker_;
+    std::unique_ptr<VadEndpointer> endpointer_;
+    size_t audio_fed_to_vad_ = 0;
+    int64_t vad_scan_frame_ = 0;
+    int64_t vad_speech_seen_frame_ = -1;
+    int64_t force_eou_target_frames_ = -1;
+    int fail_head_finalize_once_slot_ = -1;
+    bool capture_masked_mel_ = false;
+    std::vector<float> captured_masked_mel_;
+
+    std::vector<SpeakerSlot> slots_;
+    std::vector<std::string> detected_languages_;
+
+    std::vector<float> audio_buf_;
+    size_t audio_base_ = 0;
+    std::vector<float> mel_buf_;
+    size_t mel_offset_ = 0;
+    int64_t total_mel_frames_produced_ = 0;
+    int64_t mel_masked_until_ = 0;
+
+    int chunks_processed_ = 0;
+    int chunks_skipped_silence_ = 0;
+    int64_t total_frames_emitted_ = 0;
+    bool finalized_ = false;
+    bool finalizing_ = false;
+    bool tail_padding_added_ = false;
+    bool tail_flushed_ = false;
+    bool first_chunk_ = true;
+    bool broken_ = false;
+    // Committed chunks may precede a failed step; deliver their deltas on retry.
+    std::vector<int> pending_token_ids_;
 };
 
 }  // namespace nemo_speech::asr

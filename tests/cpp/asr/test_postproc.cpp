@@ -150,6 +150,31 @@ main() {
     // Hardcoded ShowLinks-format alignment + spoken spans into update_word_timings().
     using postproc::update_word_timings;
     {
+        std::vector<WordTiming> w = {
+            {"twenty", 0, 8, 1.f, 1},
+            {"one", 9, 15, 1.f, 2},
+            {"twenty", 16, 24, 1.f, 1},
+            {"three", 25, 33, 1.f, 1}};
+        std::vector<std::string> calls;
+        auto normalize = [&](const std::string& span, std::string* alignment) {
+            calls.push_back(span);
+            if (span != "twenty three")
+                return span;
+            *alignment = "Token:\t0\ttwenty three\t0,12\t0,0\nWord:\t0\t23\t0\n";
+            return std::string("23");
+        };
+        const auto result =
+            postproc::normalize_speaker_spans("twenty one twenty three", w, normalize);
+        check(
+            calls == std::vector<std::string>{"twenty", "one", "twenty three"},
+            "ITN only sees consecutive words from the same speaker");
+        check(
+            result == "twenty one 23" && w.size() == 3 && w[0].speaker_tag == 1 &&
+                w[1].speaker_tag == 2 && w[2].word == "23" && w[2].speaker_tag == 1 &&
+                w[2].start_frame == 16 && w[2].end_frame == 33,
+            "ITN keeps mixed-speaker words and preserves provenance of a same-speaker rewrite");
+    }
+    {
         // Collapse: "twenty twenty three" (3 spoken) -> "2023" (1 written).
         std::vector<WordTiming> w = {
             {"twenty", 10, 18, 1.f}, {"twenty", 20, 28, 1.f}, {"three", 30, 40, 1.f}};

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -249,8 +250,9 @@ Recognizer::log_execution_status(bool streaming) const {
                 cfg_.streaming.ctc_right_padding, window);
             return;
         }
-        const EncoderConfig enc =
-            make_cache_aware_config(model_->encoder_config(), cfg_.streaming.rnnt_right_context);
+        const EncoderConfig enc = make_cache_aware_config(
+            model_->encoder_config(),
+            cfg_.streaming.resolved_rnnt_right_context(model_->is_multitalker()));
         const int center = enc.cache_chunk_frames - enc.cache_right_ctx;
         const double step_ms = enc.cache_chunk_frames * model_->ms_per_enc_frame();
         std::fprintf(
@@ -318,6 +320,9 @@ Recognizer::make_runner() const {
         if (!transducer->supports_cache_streaming())
             throw std::runtime_error(
                 "this transducer encoder is offline-only and cannot serve StreamingRecognize");
+        if (transducer->is_multitalker())
+            return std::make_unique<MultiTalkerStreamRunner>(
+                transducer, cfg_, diar_model_.get(), vad_model_);
         return std::make_unique<CacheStreamRunner>(transducer, cfg_, vad_model_);
     }
     return std::make_unique<BufferedStreamRunner>(
@@ -451,12 +456,16 @@ RecognitionStream::RecognitionStream(
                 "speaker diarization requested but no diarizer model is loaded "
                 "(start the server with --diar-model)");
         }
-        diar_ = std::make_unique<DiarStream>(
-            *recognizer_->diar_model(), recognizer_->config().diar.resolved_geometry());
-        // Words are tagged when their final is built, which for a stream
-        // without endpointing is at finish(). Keep their frames until then.
-        diar_->hold_frames_from(0);
-        diar_shift_sec_ = recognizer_->enc_frame_center_offset_ms() / 1000.0;
+        // Multitalker runners drive their own raw-prob DiarStream and natively
+        // emit speaker-tagged words, so skip the post-hoc DiarStream retagging.
+        if (!runner_->emits_speaker_tags()) {
+            diar_ = std::make_unique<DiarStream>(
+                *recognizer_->diar_model(), recognizer_->config().diar.resolved_geometry());
+            // Words are tagged when their final is built, which for a stream
+            // without endpointing is at finish(). Keep their frames until then.
+            diar_->hold_frames_from(0);
+            diar_shift_sec_ = recognizer_->enc_frame_center_offset_ms() / 1000.0;
+        }
     }
     if (coordinate_ingress_)
         recognizer_->register_streaming_ingress();
@@ -565,6 +574,7 @@ RecognitionStream::build_result_(const StreamingUpdate& u, bool is_final) const 
                 set_word_time_(ww, w);
                 ww.confidence = w.confidence;
                 ww.language_code = lang0;
+                ww.speaker_tag = w.speaker_tag;
                 alt.words.push_back(std::move(ww));
             }
         }
@@ -586,7 +596,9 @@ RecognitionStream::build_result_(const StreamingUpdate& u, bool is_final) const 
             if (std::find(tag_words.begin(), tag_words.end(), w.word) == tag_words.end())
                 words.push_back(w);
         alt.transcript = recognizer_->postproc().apply(
-            transcript, opts_, want_off ? &words : nullptr, postproc_language);
+            transcript, opts_,
+            (want_off || (tag_speakers && runner_->emits_speaker_tags())) ? &words : nullptr,
+            postproc_language);
         alt.confidence = confidence;
         alt.language_codes.assign(langs.begin(), langs.end());
         if (want_off) {
@@ -596,6 +608,7 @@ RecognitionStream::build_result_(const StreamingUpdate& u, bool is_final) const 
                 set_word_time_(ww, w);
                 ww.confidence = w.confidence;
                 ww.language_code = lang0;
+                ww.speaker_tag = w.speaker_tag;
                 if (tag_speakers && diar_) {
                     // Transducer punctuation can extend a word timestamp into
                     // the next turn. Anchor attribution to the word onset and
@@ -672,6 +685,9 @@ RecognitionStream::next() {
         pending_cohort_target_ > 0 ? pending_cohort_target_ : current_batch_cohort_target());
     auto u = runner_->step();
     late_punctuation_ += u.late_punctuation;
+    speaker_punctuation_.insert(
+        speaker_punctuation_.end(), std::make_move_iterator(u.speaker_punctuation.begin()),
+        std::make_move_iterator(u.speaker_punctuation.end()));
     if (u.is_final) {
         flush_diar_deficit_(u);
         last_processed_sec_ = std::max(last_processed_sec_, u.audio_processed_sec);
@@ -685,6 +701,7 @@ RecognitionStream::next() {
                 static_cast<int64_t>(last_start_sec / diar_->seconds_per_frame()));
         }
         result.late_punctuation = std::exchange(late_punctuation_, {});
+        result.speaker_punctuation = std::exchange(speaker_punctuation_, {});
         return result;
     }
     // Deliver an interim only when this step advanced the audio cursor (decoded
@@ -698,6 +715,7 @@ RecognitionStream::next() {
         pending_cohort_target_ = 0;
         auto result = build_result_(u, /*is_final=*/false);
         result.late_punctuation = std::exchange(late_punctuation_, {});
+        result.speaker_punctuation = std::exchange(speaker_punctuation_, {});
         return result;
     }
     pending_cohort_target_ = 0;
@@ -742,12 +760,20 @@ RecognitionStream::finish() {
         result.audio_processed =
             static_cast<float>(static_cast<double>(input_samples_) / input_sample_rate_);
     result.late_punctuation = std::exchange(late_punctuation_, {}) + u.late_punctuation;
+    result.speaker_punctuation = std::exchange(speaker_punctuation_, {});
+    result.speaker_punctuation.insert(
+        result.speaker_punctuation.end(), std::make_move_iterator(u.speaker_punctuation.begin()),
+        std::make_move_iterator(u.speaker_punctuation.end()));
     return result;
 }
 
 double
 RecognitionStream::stable_speaker_time() const {
-    return diar_ ? diar_->stable_frames() * diar_->seconds_per_frame() : 0.0;
+    if (diar_)
+        return diar_->stable_frames() * diar_->seconds_per_frame();
+    if (runner_ && runner_->emits_speaker_tags())
+        return std::numeric_limits<double>::infinity();
+    return 0.0;
 }
 
 void
@@ -830,9 +856,9 @@ Recognizer::recognize(
     // Vulkan RNNT support was originally validated on the cache-aware graph.
     // Keep that compatibility route until the offline graph has Vulkan parity
     // coverage; CTC and offline-only TDT remain offline.
-    const bool use_streaming =
-        (exceeds_offline_limit || (vulkan && model_->head_kind() != HeadKind::Ctc)) &&
-        supports_streaming;
+    const bool use_streaming = (model_->is_multitalker() || exceeds_offline_limit ||
+                                (vulkan && model_->head_kind() != HeadKind::Ctc)) &&
+                               supports_streaming;
     std::unique_ptr<AsrRunner> runner;
     if (aed) {
         // A whole-request decoder segments long audio itself.

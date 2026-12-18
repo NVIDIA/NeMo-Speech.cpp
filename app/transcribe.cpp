@@ -10,6 +10,7 @@
 #endif
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include "parameter_parser.h"
 #include "recognizer.h"
 #include "subtitles.h"
+#include "transcript_word_span.h"
 #if defined(NEMO_SPEECH_CLI_NMT)
 #include "speech_translator.h"
 #endif
@@ -289,8 +291,28 @@ append_late_punctuation(Transcript& transcript, const std::string& punctuation) 
 }
 
 void
+append_late_punctuation(Transcript& transcript, const asr::SpeakerPunctuation& punctuation) {
+    auto& words = transcript.words;
+    const auto last = std::find_if(words.rbegin(), words.rend(), [&](const auto& word) {
+        return word.speaker == punctuation.speaker_tag;
+    });
+    if (last == words.rend())
+        return;
+    auto spell = [](const auto& word) -> const std::string& {
+        return word.display.empty() ? word.text : word.display;
+    };
+    nemo_speech::text::insert_transcript_suffix(
+        transcript.text, words.begin(), std::prev(last.base()), spell, punctuation.text);
+    last->text += punctuation.text;
+    if (!last->display.empty())
+        last->display += punctuation.text;
+}
+
+void
 append_result(Transcript& transcript, const asr::Result& result) {
     append_late_punctuation(transcript, result.late_punctuation);
+    for (const auto& punctuation : result.speaker_punctuation)
+        append_late_punctuation(transcript, punctuation);
     if (result.speechlm && result.speechlm->unaligned_words > 0)
         transcript.words_cover_text = false;
     if (result.alternatives.empty())
@@ -342,6 +364,8 @@ transcribe_one(asr::Recognizer& recognizer, const Options& options, const fs::pa
                     append_result(transcript, *result);
                 } else {
                     append_late_punctuation(transcript, result->late_punctuation);
+                    for (const auto& punctuation : result->speaker_punctuation)
+                        append_late_punctuation(transcript, punctuation);
                     break;
                 }
             }
@@ -450,6 +474,12 @@ transcribe_live(asr::Recognizer& recognizer, const Options& options) {
     // Attach late punctuation once: to the buffered diarized final if any, else
     // to the transcript and the presenter's open turn. Printed lines stay as is.
     auto attach_late_punctuation = [&](asr::Result& result) {
+        for (const auto& tagged : std::exchange(result.speaker_punctuation, {})) {
+            if (options.diarize && diar_finals.attach_late_punctuation(tagged))
+                continue;
+            append_late_punctuation(transcript, tagged);
+            presenter.attach_late_punctuation(tagged.text, tagged.speaker_tag);
+        }
         auto punctuation = std::exchange(result.late_punctuation, {});
         if (punctuation.empty())
             return;

@@ -332,6 +332,61 @@ ConformerFF::set_data(ggml_runtime::Session* session) {
     linear2_->set_data(session);
 }
 
+SpeakerKernelModule::SpeakerKernelModule(const std::string& name, int d_model, bool use_bias)
+    : name_(name), linear1_(name + ".0", d_model, d_model, use_bias),
+      linear2_(name + ".3", d_model, d_model, use_bias) {}
+
+void
+SpeakerKernelModule::define_tensors(ggml_runtime::Session* session) {
+    linear1_.define_tensors(session);
+    linear2_.define_tensors(session);
+}
+
+ggml_runtime::TensorBag
+SpeakerKernelModule::build_graph(
+    ggml_runtime::Session* session, ggml_runtime::TensorBag input_tensors,
+    ggml_runtime::TensorContainer* session_tensor_container) {
+    auto in = input_tensors.get_tensor(0);
+    if (session->params.use_gpu && in.tensor->type == GGML_TYPE_F32 &&
+        session->gguf_loader->get_tensor_type(name_ + ".0.weight") == GGML_TYPE_BF16) {
+        auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(in.buft);
+        auto cast = ggml_cast(bf_ctx.ctx, in.tensor, GGML_TYPE_BF16);
+        input_tensors.set_first_tensor(ggml_runtime::ggml_bf_tensor(cast, in.buft));
+    }
+    auto out_bag = linear1_.build_graph(session, input_tensors, session_tensor_container);
+    auto h = out_bag.get_tensor(0);
+    auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(h.buft);
+    auto act = ggml_relu(bf_ctx.ctx, h.tensor);
+    if (session->params.use_gpu &&
+        session->gguf_loader->get_tensor_type(name_ + ".3.weight") == GGML_TYPE_BF16) {
+        act = ggml_cast(bf_ctx.ctx, act, GGML_TYPE_BF16);
+    }
+    out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(act, bf_ctx.buft));
+    return linear2_.build_graph(session, out_bag, session_tensor_container);
+}
+
+void
+SpeakerKernelModule::set_data(ggml_runtime::Session* session) {
+    linear1_.set_data(session);
+    linear2_.set_data(session);
+}
+
+ggml_runtime::ggml_bf_tensor
+SpeakerKernelModule::add_residual(
+    ggml_runtime::Session* session, ggml_runtime::ggml_bf_tensor x,
+    ggml_runtime::TensorContainer* tc, ggml_tensor* mask, bool default_active) {
+    auto* ctx = tc->get_ctx_of_buffer_type(x.buft).ctx;
+    auto* input = x.tensor;
+    if (mask)
+        input = ggml_mul(ctx, input, mask);
+    else if (!default_active)
+        input = ggml_scale(ctx, input, 0.0f);
+    ggml_runtime::TensorBag bag;
+    bag.add_tensor(ggml_runtime::ggml_bf_tensor(input, x.buft));
+    const auto residual = build_graph(session, std::move(bag), tc).get_tensor(0);
+    return ggml_runtime::ggml_bf_tensor(ggml_add(ctx, x.tensor, residual.tensor), x.buft);
+}
+
 ConformerConv::ConformerConv(
     const std::string& name, int d_model, int kernel_size, bool use_bias, ConvNorm norm,
     ConvContext context)
@@ -1125,8 +1180,14 @@ ConformerLayer::build_mha_cached(
 
         // Position attention (NeMo's matrix_bd, pre-shift): p @ (q + pos_bias_v)
         //   -> (pos_len, chunk_len, n_head, batch).
-        // p_p broadcasts its singleton batch dim over qv's.
-        auto matrix_bd_raw = ggml_mul_mat(bf_ctx.ctx, p_p, qv);
+        // Repeat p_p's singleton batch dim to match qv->ne[3] when batch > 1 so
+        // backends that require a->ne[3] == b->ne[3] in MUL_MAT (e.g. Vulkan)
+        // keep the op on-device instead of falling back to CPU.
+        ggml_tensor* p_mat =
+            (p_p->ne[3] == qv->ne[3])
+                ? p_p
+                : ggml_repeat_4d(bf_ctx.ctx, p_p, p_p->ne[0], p_p->ne[1], p_p->ne[2], qv->ne[3]);
+        auto matrix_bd_raw = ggml_mul_mat(bf_ctx.ctx, p_mat, qv);
 
         // Transformer-XL relative shift, NeMo reference implementation:
         // RelPositionMultiHeadAttention.rel_shift (pad-left by one, fold, drop
@@ -1237,6 +1298,23 @@ FastConformerEncoder::FastConformerEncoder(const std::string& name, const Encode
             layer_ptrs_.push_back(new ConformerLayer("encoder.layers." + std::to_string(i), cfg));
         }
     }
+    if (cfg.speaker_kernel.enabled) {
+        spk_kernels_.assign(static_cast<size_t>(cfg.n_layers + 1), nullptr);
+        bg_spk_kernels_.assign(static_cast<size_t>(cfg.n_layers + 1), nullptr);
+        for (int l : cfg.speaker_kernel.layers) {
+            if (l < 0 || l > cfg.n_layers)
+                continue;
+            const size_t idx = static_cast<size_t>(l);
+            if (spk_kernels_[idx] == nullptr) {
+                spk_kernels_[idx] =
+                    new SpeakerKernelModule("spk_kernels." + std::to_string(l), cfg.d_model, true);
+            }
+            if (cfg.speaker_kernel.add_bg_spk_kernel && bg_spk_kernels_[idx] == nullptr) {
+                bg_spk_kernels_[idx] = new SpeakerKernelModule(
+                    "bg_spk_kernels." + std::to_string(l), cfg.d_model, true);
+            }
+        }
+    }
 }
 
 FastConformerEncoder::~FastConformerEncoder() {
@@ -1244,6 +1322,8 @@ FastConformerEncoder::~FastConformerEncoder() {
     delete pos_enc_;
     delete layers_;
     for (auto* p : layer_ptrs_) delete p;
+    for (auto* p : spk_kernels_) delete p;
+    for (auto* p : bg_spk_kernels_) delete p;
 }
 
 
@@ -1343,6 +1423,14 @@ void
 FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
     pre_encode_->define_tensors(session);
     pos_enc_->define_tensors(session);
+    for (auto* p : spk_kernels_) {
+        if (p != nullptr)
+            p->define_tensors(session);
+    }
+    for (auto* p : bg_spk_kernels_) {
+        if (p != nullptr)
+            p->define_tensors(session);
+    }
     if (layers_ != nullptr) {
         layers_->define_tensors(session);
     } else {
@@ -1393,6 +1481,25 @@ FastConformerEncoder::define_tensors(ggml_runtime::Session* session) {
                 cfg_.conv_kernel_size);
         }
     }
+}
+
+void
+FastConformerEncoder::apply_speaker_kernel(
+    int layer_idx, ggml_runtime::Session* session, ggml_runtime::TensorBag& x_bag,
+    ggml_runtime::TensorContainer* tc, ggml_tensor* m_spk, ggml_tensor* m_bg) {
+    if (!cfg_.speaker_kernel.enabled || layer_idx < 0 ||
+        layer_idx >= static_cast<int>(spk_kernels_.size()))
+        return;
+    const size_t layer = static_cast<size_t>(layer_idx);
+    auto* foreground = spk_kernels_[layer];
+    if (!foreground)
+        return;
+
+    // NeMo applies the background kernel to the foreground-adjusted activation.
+    auto result = foreground->add_residual(session, x_bag.get_tensor(0), tc, m_spk, true);
+    if (auto* background = bg_spk_kernels_[layer])
+        result = background->add_residual(session, result, tc, m_bg, false);
+    x_bag.set_first_tensor(result);
 }
 
 ggml_runtime::TensorBag
@@ -1524,7 +1631,20 @@ FastConformerEncoder::build_graph_from_embeddings(
             pe_out.add_tensor(input_tensors.get_tensor(2));
 
         // Conformer layers (non-cached).
-        auto enc_out = layers_->build_graph(session, pe_out, session_tensor_container);
+        ggml_runtime::TensorBag enc_out;
+        if (cfg_.speaker_kernel.enabled) {
+            enc_out = pe_out;
+            apply_speaker_kernel(0, session, enc_out, session_tensor_container, nullptr, nullptr);
+            for (size_t i = 0; i < layers_->modules.size(); ++i) {
+                enc_out =
+                    layers_->modules[i]->build_graph(session, enc_out, session_tensor_container);
+                apply_speaker_kernel(
+                    static_cast<int>(i + 1), session, enc_out, session_tensor_container, nullptr,
+                    nullptr);
+            }
+        } else {
+            enc_out = layers_->build_graph(session, pe_out, session_tensor_container);
+        }
         ggml_runtime::TensorBag out;
         out.add_tensor(enc_out.get_tensor(0));
         return out;
@@ -1579,6 +1699,33 @@ FastConformerEncoder::build_graph(
     auto slot_ids_kv = input_tensors.get_tensor(2);  // [B,2], identical K/V columns
     auto ring_heads = input_tensors.get_tensor(3);   // [B], oldest physical K/V cache row
     const int64_t batch = slot_ids_kv.tensor->ne[0];
+
+    // Optional multitalker speaker masks packed as [2, T_enc, B]:
+    // slice 0 -> foreground mask m_spk, slice 1 -> background mask m_bg.
+    ggml_tensor* m_spk = nullptr;
+    ggml_tensor* m_bg = nullptr;
+    if (cfg_.speaker_kernel.enabled) {
+        for (size_t i = 4; i < input_tensors.tensor_count(); ++i) {
+            auto t = input_tensors.get_tensor(i);
+            if (t.tensor != nullptr && std::strcmp(t.tensor->name, kSpkTargetsInput) == 0) {
+                auto bf = session_tensor_container->get_ctx_of_buffer_type(t.buft);
+                const int64_t T_spk = t.tensor->ne[1];
+                const int64_t B_spk = t.tensor->ne[2];
+                const size_t es = ggml_element_size(t.tensor);
+                auto spk_view = ggml_view_4d(
+                    bf.ctx, t.tensor, 1, T_spk, B_spk, 1, t.tensor->nb[1], t.tensor->nb[2],
+                    t.tensor->nb[3], 0);
+                auto bg_view = ggml_view_4d(
+                    bf.ctx, t.tensor, 1, T_spk, B_spk, 1, t.tensor->nb[1], t.tensor->nb[2],
+                    t.tensor->nb[3], es);
+                m_spk = ggml_cont(bf.ctx, spk_view);
+                m_bg = ggml_cont(bf.ctx, bg_view);
+                break;
+            }
+        }
+        // Pre-hook before layer 0 (l == 0).
+        apply_speaker_kernel(0, session, x_bag, session_tensor_container, m_spk, m_bg);
+    }
     auto slot_ids = ggml_runtime::ggml_bf_tensor(
         ggml_view_1d(
             session_tensor_container->get_ctx_of_buffer_type(slot_ids_kv.buft).ctx,
@@ -1654,6 +1801,9 @@ FastConformerEncoder::build_graph(
 #endif
 
         x_bag = layer_ptrs_[l]->build_graph(session, x_bag, session_tensor_container, &cache);
+        if (cfg_.speaker_kernel.enabled) {
+            apply_speaker_kernel(l + 1, session, x_bag, session_tensor_container, m_spk, m_bg);
+        }
 
         // Cache outputs are compute-graph nodes, so register them in the
         // per-call container. The feedback branches below consume these names
@@ -1731,6 +1881,14 @@ void
 FastConformerEncoder::set_data(ggml_runtime::Session* session) {
     pre_encode_->set_data(session);
     pos_enc_->set_data(session);
+    for (auto* p : spk_kernels_) {
+        if (p != nullptr)
+            p->set_data(session);
+    }
+    for (auto* p : bg_spk_kernels_) {
+        if (p != nullptr)
+            p->set_data(session);
+    }
     if (layers_ != nullptr) {
         layers_->set_data(session);
     } else {

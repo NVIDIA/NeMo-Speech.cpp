@@ -32,7 +32,7 @@ column lists the short flag where one exists - the dotted form
 | `asr.streaming.chunk_size` | `--chunk-sec` | `0.16` | CTC buffered window (s) |
 | `asr.streaming.ctc_left_padding` | `--left-pad-sec` | `1.92` | CTC left context (s) |
 | `asr.streaming.ctc_right_padding` | `--right-pad-sec` | `1.92` | CTC right context (s) |
-| `asr.streaming.rnnt_right_context` | - | `1` | cache-aware R; `-1` = model max |
+| `asr.streaming.rnnt_right_context` | - | `-2` (`1`, or `13` for multitalker) | cache-aware R; `-2` = automatic selection (`1` standard, `13` multitalker), `-1` = serialized model default |
 | `asr.batching.enabled` | - | surface-dependent | batch compatible neural work; see below |
 | `asr.batching.max_batch_size` | - | `1024` | maximum items combined in one neural batch |
 | `asr.batching.max_queue_delay_us` | - | `5000` | bounded wait for compatible work (µs) |
@@ -65,9 +65,9 @@ column lists the short flag where one exists - the dotted form
 | `asr.vad.masker.mask_value` | `--vad-mask-value` | `-16.635` | log-mel fill for masked frames |
 | `asr.diar.model_path` | `--diar-model` | - | Sortformer diarizer GGUF (empty = diarization unavailable) |
 | `asr.diar.preset` | `--diar-preset` | model default | `streaming`/`offline` for V2 or `v3-streaming`/`v3-offline` for V3; replaces the individual keys below |
-| `asr.diar.chunk` | `--diar-chunk` | model default | chunk length (80 ms frames) |
+| `asr.diar.chunk` | `--diar-chunk` | model default | chunk length (80 ms frames); overridden by the encoder chunk length for multitalker models |
 | `asr.diar.right_context` | `--diar-rc` | model default | chunk right context (frames) |
-| `asr.diar.left_context` | `--diar-lc` | model default | chunk left context (frames) |
+| `asr.diar.left_context` | `--diar-lc` | model default | chunk left context (frames); forced to `0` for multitalker models |
 | `asr.diar.fifo` | `--diar-fifo` | model default | FIFO length (frames) |
 | `asr.diar.spkcache` | `--diar-spkcache` | model default | speaker cache length (frames) |
 | `asr.diar.update_period` | `--diar-update-period` | model default | speaker cache update period (frames) |

@@ -272,5 +272,29 @@ GGUFLoader::get_i32_array(const std::string& key) const {
     return out;
 }
 
+std::vector<uint32_t>
+GGUFLoader::get_u32_array(const std::string& key) const {
+    std::vector<uint32_t> out;
+    const int id = gguf_find_key(m_context.get(), key.c_str());
+    if (id < 0 || gguf_get_kv_type(m_context.get(), id) != GGUF_TYPE_ARRAY) {
+        return out;
+    }
+    const gguf_type arr_type = gguf_get_arr_type(m_context.get(), id);
+    const size_t n = gguf_get_arr_n(m_context.get(), id);
+    if (arr_type == GGUF_TYPE_UINT32) {
+        const auto* data = static_cast<const uint32_t*>(gguf_get_arr_data(m_context.get(), id));
+        out.assign(data, data + n);
+    } else if (arr_type == GGUF_TYPE_INT32) {
+        const auto* data = static_cast<const int32_t*>(gguf_get_arr_data(m_context.get(), id));
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (data[i] < 0)
+                return {};
+            out.push_back(static_cast<uint32_t>(data[i]));
+        }
+    }
+    return out;
+}
+
 
 }  // namespace ggml_runtime

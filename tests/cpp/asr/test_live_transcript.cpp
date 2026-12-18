@@ -464,6 +464,19 @@ test_late_punctuation_attaches_to_previous_final() {
     check(
         !LiveTranscriptPresenter(false).attach_late_punctuation("."),
         "non-diarized finals have no open turn");
+
+    buffer.push(final_result(
+        alternative("First Second", {word("First", 0, 300, 1), word("Second", 400, 600, 2)}), 1));
+    buffer.push(final_result(alternative("Later", {word("Later", 900, 1100, 2)}), 2));
+    check(!buffer.attach_late_punctuation({3, "?"}), "missing speaker does not amend another turn");
+    check(buffer.attach_late_punctuation({1, "?"}), "tagged punctuation finds the speaker's final");
+    ready = buffer.update(3, retag);
+    check(
+        ready.size() == 2 && ready[0].alternatives[0].transcript == "First? Second" &&
+            ready[0].alternatives[0].words[0].word == "First?" &&
+            ready[0].alternatives[0].words[1].word == "Second" &&
+            ready[1].alternatives[0].transcript == "Later",
+        "tagged punctuation changes only its speaker's word and text");
 }
 
 void

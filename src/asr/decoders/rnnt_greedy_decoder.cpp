@@ -209,6 +209,14 @@ RnntGreedyDecoder::step(const float* enc_out, int d_model, int T, int64_t frame_
 }
 
 std::vector<int>
+RnntGreedyDecoder::step(
+    const float* enc_out, int d_model, int T, int64_t frame_offset,
+    std::vector<int64_t>& emission_frames) {
+    emission_frames.clear();
+    return step_impl(enc_out, nullptr, d_model, T, frame_offset, &emission_frames);
+}
+
+std::vector<int>
 RnntGreedyDecoder::step_device(
     const ggml_runtime::DeviceTensor& enc_out, int d_model, int T, int64_t frame_offset) {
     if (!enc_out.valid())
@@ -219,7 +227,7 @@ RnntGreedyDecoder::step_device(
 std::vector<int>
 RnntGreedyDecoder::step_impl(
     const float* enc_out, const ggml_runtime::DeviceTensor* device_enc_out, int d_model, int T,
-    int64_t frame_offset) {
+    int64_t frame_offset, std::vector<int64_t>* emission_frames) {
     std::vector<int> emitted;
     const auto& cfg = engine_->rnnt_config();
     const int blank_id = cfg.blank_id;
@@ -334,8 +342,11 @@ RnntGreedyDecoder::step_impl(
 
         ++stats_.emitted_tokens;
         last_emit_frame_ = frame_offset + t;
-        if (present_token(token, frame_offset + t))
+        if (present_token(token, last_emit_frame_)) {
             emitted.push_back(token);
+            if (emission_frames)
+                emission_frames->push_back(last_emit_frame_);
+        }
 
         // A non-blank commits the candidate prediction state. The newly
         // emitted token becomes the next predictor input, invalidating every

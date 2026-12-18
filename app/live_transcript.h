@@ -34,7 +34,7 @@ class LiveTranscriptPresenter {
     // Release the current speaker turn at end-of-stream.
     std::vector<subtitle::SpeakerTurn> finish();
     // Append late punctuation to the open turn; false if none is open.
-    bool attach_late_punctuation(const std::string& punctuation);
+    bool attach_late_punctuation(const std::string& punctuation, int speaker = 0);
 
     const subtitle::SpeakerTurn* current_turn() const {
         return pending_turn_valid_ ? &pending_turn_ : nullptr;
@@ -60,6 +60,7 @@ class LiveDiarizationBuffer {
         double stable_before_seconds = std::numeric_limits<double>::infinity()) const;
     // Append late punctuation to the newest buffered final; false if empty.
     bool attach_late_punctuation(const std::string& punctuation);
+    bool attach_late_punctuation(const asr::SpeakerPunctuation& punctuation);
 
    private:
     std::deque<Result> pending_;

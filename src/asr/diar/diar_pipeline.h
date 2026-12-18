@@ -135,7 +135,7 @@ compact_front(std::vector<T>& buf, size_t dead) {
 // Per-stream streaming state + timeline.
 class DiarStream {
    public:
-    DiarStream(DiarModel& model, const DiarGeometry& geometry);
+    DiarStream(DiarModel& model, const DiarGeometry& geometry, bool bypass_birth_gate = false);
 
     // Feed 16 kHz mono samples; runs any chunks whose right context is
     // covered. Call finish() once at end-of-stream to flush the tail.
@@ -160,6 +160,7 @@ class DiarStream {
     // horizon frame_probs_base() is 0 and this is the whole timeline.
     const std::vector<float>& frame_probs() const { return probs_; }
     int64_t frame_probs_base() const { return probs_base_; }
+    int num_speakers() const { return n_spk_; }
     double seconds_per_frame() const { return sec_per_frame_; }
 
     // Long-stream memory bound. The raw probability timeline would otherwise
@@ -213,6 +214,7 @@ class DiarStream {
 
     AoscState state_;
     ChannelBirthGate birth_gate_;
+    bool bypass_birth_gate_ = false;
     std::vector<float> audio_buf_;
     size_t audio_base_ = 0;  // global sample index of audio_buf_[0]
     std::vector<float> mel_buf_;
