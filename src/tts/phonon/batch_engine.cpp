@@ -65,6 +65,12 @@ class FlowBackend final : public batching::IBackend<Traits> {
         : model_(model), staging_(staging), flow_(flow),
           pos0_(static_cast<size_t>(flow.n_slots()), 0) {
         fused_ = cfg.fused_prefill && flow_.can_prefill();
+        if (fused_) {
+            // The CUDA step picks its prefill overlap mode on its first prefill: an empty one
+            // fixes it now, so prefillsAsync() never changes once the scheduler reads it.
+            flow_.prefill(0, nullptr, nullptr, nullptr, nullptr);
+            async_ = flow_.prefill_skip_mode();
+        }
         if (cfg.verbose)
             std::fprintf(stderr, "phonon: fused batched prefill %s\n", fused_ ? "on" : "off");
         if (fused_ && cfg.voice_cache)
@@ -81,7 +87,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
     // A prefill seeds the slot; the chunk's first frame joins the next step.
     bool prefillSteps() const override { return false; }
     // The CUDA flow step's skip mode: streams join steps once their fused prefill completed.
-    bool prefillsAsync() const override { return fused_ && flow_.prefill_skip_mode(); }
+    bool prefillsAsync() const override { return async_; }
 
     void prefillBatch(
         const std::vector<int>& slots, const std::vector<const RowInput*>& rows,
@@ -290,13 +296,22 @@ class FlowBackend final : public batching::IBackend<Traits> {
         }
         catch (...) {
             const std::exception_ptr e = std::current_exception();
+            // Launches this call already queued still write these slots' KV rows: wait for them
+            // before the failed requests can return their slots (an empty prefill returns the
+            // ticket of the last queued launch).
+            try {
+                flow_.prefill_wait(flow_.prefill(0, nullptr, nullptr, nullptr, nullptr));
+            }
+            catch (const std::exception& w) {
+                std::fprintf(stderr, "phonon: waiting for a failed prefill failed: %s\n", w.what());
+            }
             for (size_t i : started)
                 if (rows[i]->error)
                     *rows[i]->error = e;
             return;
         }
         for (size_t i : started) ok[i] = 1;
-        if (prefillsAsync()) {
+        if (async_) {
             pending_.push_back({ticket, slot});
         }
     }
@@ -372,6 +387,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
     FlowLm& staging_;
     FlowBatch& flow_;
     bool fused_ = false;
+    bool async_ = false;           // fused prefill in skip mode (prefillsAsync)
     std::vector<int> pos0_;        // per slot: KV row of its chunk's first frame
     std::deque<Pending> pending_;  // asynchronous (skip mode) prefills
     std::deque<std::vector<PhononSynthesisStats*>> in_flight_;  // per queued step: its rows' stats
