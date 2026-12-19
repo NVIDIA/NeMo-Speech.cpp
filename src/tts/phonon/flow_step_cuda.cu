@@ -19,6 +19,7 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -997,6 +998,16 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         PHONON_CUDA_CHECK(cudaEventCreateWithFlags(&copied_, cudaEventDisableTiming));
         graph_.assign((size_t)n_buckets_ * kSlots, nullptr);
         exec_.assign((size_t)n_buckets_ * kSlots, nullptr);
+        exec_epoch_.assign((size_t)n_buckets_ * kSlots, 0);
+        reinstantiate_after_us_ = reinstantiate_env_us();
+        if (reinstantiate_after_us_ < 0) {
+            int integrated = 0;
+            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+                (void)cudaGetLastError();
+                integrated = 0;
+            }
+            reinstantiate_after_us_ = integrated ? 250 * 1000 : 0;
+        }
         build_phases();
         ensure_bucket(0);
     }
@@ -1703,11 +1714,65 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         for (int ps = 0; ps < kSlots; ++ps) {
             graph_[i0 + ps] = g[ps];
             exec_[i0 + ps] = e[ps];
+            exec_epoch_[i0 + ps] = idle_epoch_;
         }
     }
 
+    // Launches the graph of bucket `bucket`, pinned slot ps, on stream_. On integrated GPUs
+    // (Jetson Thor), an executable can fault or give wrong results after the GPU power-gates
+    // while idle, and a new instance of the same graph is correct (the ggml-cuda patch
+    // "re-instantiate CUDA graphs that sat idle on integrated GPUs"). The same policy here: a
+    // pause between launches longer than GGML_CUDA_GRAPH_REINSTANTIATE_AFTER_MS (default 250 ms
+    // on integrated GPUs, off on discrete ones) starts a new idle epoch, and executables from an
+    // earlier epoch are instantiated again before they run. Only this object's launches count, so
+    // it errs toward re-instantiating. If that fails, the step's kernels run directly.
     void launch(int bucket, int ps) {
-        PHONON_CUDA_CHECK(cudaGraphLaunch(exec_[(size_t)bucket * kSlots + ps], stream_));
+        const size_t i = (size_t)bucket * kSlots + ps;
+        if (reinstantiate_after_us_ > 0) {
+            const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+            if (last_launch_us_ != 0 && now - last_launch_us_ > reinstantiate_after_us_)
+                ++idle_epoch_;
+            last_launch_us_ = now;
+            if (exec_[i] && exec_epoch_[i] != idle_epoch_) {
+                cudaGraphExecDestroy(exec_[i]);  // freed once a launch still in flight is done
+                exec_[i] = nullptr;
+            }
+            if (!exec_[i]) {
+                const cudaError_t err = cudaGraphInstantiate(&exec_[i], graph_[i], 0);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    exec_[i] = nullptr;
+                    if (!warned_instantiate_) {
+                        warned_instantiate_ = true;
+                        std::fprintf(
+                            stderr,
+                            "phonon CUDA: cudaGraphInstantiate failed (%s), running the step "
+                            "directly\n",
+                            cudaGetErrorString(err));
+                    }
+                    record(1 << bucket, ps, stream_);  // the next launch tries again
+                    return;
+                }
+                exec_epoch_[i] = idle_epoch_;
+            }
+        }
+        PHONON_CUDA_CHECK(cudaGraphLaunch(exec_[i], stream_));
+    }
+
+    // GGML_CUDA_GRAPH_REINSTANTIATE_AFTER_MS, as ggml-cuda reads it: microseconds, or -1 if unset
+    // or invalid.
+    static int64_t reinstantiate_env_us() {
+        static const int64_t us = [] {
+            const char* value = std::getenv("GGML_CUDA_GRAPH_REINSTANTIATE_AFTER_MS");
+            if (value == nullptr || value[0] == '\0')
+                return (int64_t)-1;
+            char* end = nullptr;
+            const long long ms = std::strtoll(value, &end, 10);
+            return end == value || *end != '\0' || ms < 0 ? (int64_t)-1 : (int64_t)ms * 1000;
+        }();
+        return us;
     }
 
     // After a failed step wait the stream's state is unknown (see collect()).
@@ -1740,7 +1805,12 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     static constexpr int kSlots = 3;
     std::vector<cudaGraph_t> graph_;
     std::vector<cudaGraphExec_t> exec_;
+    std::vector<uint64_t> exec_epoch_;    // idle_epoch_ when exec_[i] was instantiated
+    int64_t reinstantiate_after_us_ = 0;  // 0: never (discrete GPUs by default)
+    int64_t last_launch_us_ = 0;
+    uint64_t idle_epoch_ = 0;
     bool failed_ = false;  // a step wait failed: no further work
+    bool warned_instantiate_ = false;
     cudaEvent_t done_[kSlots] = {};
     cudaEvent_t copied_ = nullptr;  // last start_slot copies
     // Batched prefill scratch (allocated on first use).
