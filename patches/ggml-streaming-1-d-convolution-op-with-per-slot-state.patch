@@ -138,7 +138,7 @@ index 19882c85d79045d7f21bd750a433337a9a654148..dab1a19aea430e62d5fc7c815670eeb5
              if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) != 0) {
 diff --git a/ggml/src/ggml-cuda/conv1d-stream.cu b/ggml/src/ggml-cuda/conv1d-stream.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..73993436e0d976f296c5161a2bf037df15377093
+index 0000000000000000000000000000000000000000..54a5fdf37664c3e889f77e3b21620cea584c3272
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/conv1d-stream.cu
 @@ -0,0 +1,602 @@
@@ -232,7 +232,7 @@ index 0000000000000000000000000000000000000000..73993436e0d976f296c5161a2bf037df
 +static __global__ void __launch_bounds__(kThreads) conv_gemm(const ConvArgs a) {
 +#if defined(GGML_CONV1D_STREAM_WMMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
 +    using namespace nvcuda;
-+    extern __shared__ __align__(16) unsigned char smem[];
++    extern __shared__ __align__(32) unsigned char smem[];  // WMMA tile pointers need 32 bytes
 +    half * As = (half *) smem;
 +    half * Bs = As + 2 * kBM * kLA;
 +    const int o0 = blockIdx.x * kBM, n0 = blockIdx.y * kBN;
