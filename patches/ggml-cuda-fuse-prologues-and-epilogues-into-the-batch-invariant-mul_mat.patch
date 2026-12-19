@@ -677,7 +677,7 @@ index 8b324b65ca4b5269860db2cef20d065d60d486fe..6b9a6576e21d1234732e4c98cb8b8e90
 +void ggml_cuda_mul_mat_bi_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
 +                                const ggml_cuda_mmv_bi_fusion & f, ggml_tensor * dst);
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7baed34f51f9bebddc52db4e73540e4df47a6d63..33d8c38b163e3d319e68534597c1384d11954a2a 100644
+index 7baed34f51f9bebddc52db4e73540e4df47a6d63..246126576e71c4cce284f8cf24d84ab72c70a761 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4176,12 +4176,15 @@ struct test_mul_mat_add : public test_case {
@@ -750,7 +750,7 @@ index 7baed34f51f9bebddc52db4e73540e4df47a6d63..33d8c38b163e3d319e68534597c1384d
          ggml_set_name(out, "out");
          return out;
      }
-@@ -11191,6 +11214,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -11191,6 +11214,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_mul_mat_bi(tw, 64, 9, 64));         // short rows
          test_cases.emplace_back(new test_mul_mat_bi(tw, 512, 6, 512, 1, 64)); // strided x
          test_cases.emplace_back(new test_mul_mat_bi(tw, 512, 4, 512, 3));    // 3-D x
@@ -759,6 +759,9 @@ index 7baed34f51f9bebddc52db4e73540e4df47a6d63..33d8c38b163e3d319e68534597c1384d
 +                test_cases.emplace_back(new test_mul_mat_bi(tw, 512, n, 512, 1, 0, mode));
 +            }
 +        }
++        // LayerNorm prologue with 8 staged columns of 1536: exactly 48 KB, too much next to the
++        // prologue's static shared memory, so fewer columns per group
++        test_cases.emplace_back(new test_mul_mat_bi(tw, 64, 8, 1536, 1, 0, 3));
      }
  
      return test_cases;

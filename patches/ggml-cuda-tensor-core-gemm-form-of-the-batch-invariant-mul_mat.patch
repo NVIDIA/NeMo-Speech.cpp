@@ -436,7 +436,7 @@ index 44f1f993f9a8df7060154e22a1e21b6b8ba2b8a3..5859d8483c750143ebb3ec06b413ab19
  
  void ggml_mul_mat_set_hint(
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 33d8c38b163e3d319e68534597c1384d11954a2a..a2c9cfc06bd580e1fe0d274afe229587fe0c8480 100644
+index 246126576e71c4cce284f8cf24d84ab72c70a761..bdf7ab4f7f8fd0c9d10733cf69105208242ea884 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4184,7 +4184,8 @@ struct test_mul_mat_bi : public test_case {
@@ -491,9 +491,9 @@ index 33d8c38b163e3d319e68534597c1384d11954a2a..a2c9cfc06bd580e1fe0d274afe229587
          } else {
              ggml_tensor * r0 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m, n, b);
              ggml_set_name(r0, "r0");
-@@ -11220,6 +11229,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-             }
-         }
+@@ -11223,6 +11232,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         // prologue's static shared memory, so fewer columns per group
+         test_cases.emplace_back(new test_mul_mat_bi(tw, 64, 8, 1536, 1, 0, 3));
      }
 +    // GEMM form (Q8_0 weights run on tensor cores; others fall back to the GEMV form)
 +    for (ggml_type tw : { GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
