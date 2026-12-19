@@ -630,6 +630,92 @@ main(int argc, char** argv) {
             ok_reject && rejected == 2 && done == 3, "a full wait queue rejects requests (" +
                                                          std::to_string(rejected) + " rejected, " +
                                                          std::to_string(done) + " done)");
+
+        // max_queue counts only requests that wait for a slot: a burst of as many concurrent
+        // requests as free streams plus the queue is accepted on an idle engine.
+        {
+            phonon::PhononRuntimeConfig bc = sc;
+            bc.max_streams = 4;
+            bc.max_queue = 1;
+            phonon::PhononRuntime burst(bc);
+            std::vector<Out> bo(5);
+            std::vector<std::thread> bt;
+            for (int i = 0; i < 5; ++i)
+                bt.emplace_back([&, i] { bo[i] = synth(burst, texts[0], names[0], 30 + i); });
+            for (auto& t : bt) t.join();
+            int ok = 0;
+            for (const Out& o : bo) ok += o.error.empty() && o.samples > 0;
+            expect(
+                ok == 5, "max_queue 1 accepts 5 concurrent requests on 4 idle streams (" +
+                             std::to_string(ok) + "/5)");
+        }
+
+        // max_streams 1 (one request at a time) honours max_queue too: with one request held in
+        // its frame callback, one of 3 more waits and two are rejected.
+        {
+            phonon::PhononRuntimeConfig s1 = sc;
+            s1.max_streams = 1;
+            s1.max_queue = 1;
+            phonon::PhononRuntime one(s1);
+            std::mutex m1;
+            std::condition_variable cv1;
+            bool held1 = false, open1 = false;
+            int returned1 = 0;
+            std::vector<Out> o1(4);
+            std::vector<std::thread> t1;
+            t1.emplace_back([&] {
+                phonon::PhononSynthesisOptions opts;
+                opts.voice = names[0];
+                try {
+                    o1[0].st = one.synthesize(
+                        texts[0], opts,
+                        [&](const float*, size_t n) {
+                            o1[0].samples += n;
+                            return true;
+                        },
+                        [&](int, int, const float*, float) {
+                            std::unique_lock<std::mutex> l(m1);
+                            held1 = true;
+                            cv1.notify_all();
+                            cv1.wait(l, [&] { return open1; });
+                        });
+                }
+                catch (const std::exception& e) {
+                    o1[0].error = e.what();
+                }
+            });
+            bool ok_held;
+            {
+                std::unique_lock<std::mutex> l(m1);
+                ok_held = cv1.wait_for(l, std::chrono::seconds(60), [&] { return held1; });
+            }
+            for (int i = 1; i < 4; ++i) {
+                t1.emplace_back([&, i] {
+                    o1[i] = synth(one, texts[0], names[0], 40 + i);
+                    std::lock_guard<std::mutex> l(m1);
+                    ++returned1;
+                    cv1.notify_all();
+                });
+            }
+            bool ok_rejected;
+            {
+                std::unique_lock<std::mutex> l(m1);
+                ok_rejected =
+                    cv1.wait_for(l, std::chrono::seconds(60), [&] { return returned1 >= 2; });
+                open1 = true;
+                cv1.notify_all();
+            }
+            for (auto& t : t1) t.join();
+            int rejected1 = 0, done1 = 0;
+            for (const Out& o : o1) {
+                rejected1 += o.error.find("too many requests") != std::string::npos;
+                done1 += o.error.empty() && o.samples > 0;
+            }
+            expect(
+                ok_held && ok_rejected && rejected1 == 2 && done1 == 2,
+                "max_streams 1: a full wait queue rejects requests (" + std::to_string(rejected1) +
+                    " rejected, " + std::to_string(done1) + " done)");
+        }
     }
 
     std::printf(

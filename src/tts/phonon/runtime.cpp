@@ -133,6 +133,11 @@ PhononRuntime::max_streams() const {
     return engine_ ? engine_->max_streams() : 1;
 }
 
+bool
+PhononRuntime::healthy() const {
+    return !engine_ || engine_->healthy();
+}
+
 int
 PhononRuntime::sample_rate() const {
     return model_->hparams().sample_rate;
@@ -226,6 +231,16 @@ PhononRuntime::synthesize_chunks(
         }
         return engine_->run(chunks, voice, opts, on_pcm, on_frame);
     }
+    // One request runs at a time; at most max_queue wait for it.
+    int n = serial_requests_.load();
+    do {
+        if (cfg_.max_queue > 0 && n >= 1 + cfg_.max_queue)
+            throw std::runtime_error("phonon: too many requests waiting for a stream slot");
+    } while (!serial_requests_.compare_exchange_weak(n, n + 1));
+    struct Admitted {
+        std::atomic<int>& n;
+        ~Admitted() { --n; }
+    } admitted{serial_requests_};
     std::lock_guard<std::mutex> lock(mutex_);
     if (!executor_.joinable())
         return synthesize_locked(chunks, opts, on_pcm, on_frame);

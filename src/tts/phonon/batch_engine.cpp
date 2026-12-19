@@ -31,6 +31,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr const char* kEngineFailed =
+    "phonon: the batching engine stopped after a fatal error; restart the runtime";
+
 double
 ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -596,6 +599,8 @@ class Request final : public batching::IRequest<Traits>, public batching::Stream
     // After nextPcm returned false.
     bool ok() const { return ok_; }
     std::exception_ptr error() const { return stage_error_ ? stage_error_ : error_; }
+    // The stream stage (Mimi) failed: it serves no stream again.
+    bool stageFailed() const { return stage_error_ != nullptr; }
     const PhononSynthesisStats& stats() const { return st_; }
     Clock::time_point t0() const { return t0_; }
 
@@ -666,8 +671,10 @@ struct BatchEngine::Impl {
         // every stream that starts a chunk is prefilled at once, in one batch, before the step
         sched.max_prefills_per_iter = flow->n_slots();
         sched.max_decode_steps_before_prefill = 0;
-        sched.max_queue_depth = cfg.max_queue > 0 ? static_cast<size_t>(cfg.max_queue)
-                                                  : std::numeric_limits<size_t>::max();
+        // max_queue is enforced by run() (requests beyond the stream slots): the scheduler's
+        // queue also counts requests about to take an idle slot.
+        sched.max_queue_depth = std::numeric_limits<size_t>::max();
+        max_requests = cfg.max_queue > 0 ? flow->n_slots() + cfg.max_queue : 0;
         // a stream's Mimi state lives in its slot's index until its audio drained
         sched.hold_slot_until_finished = true;
         scheduler = std::make_unique<batching::Scheduler<Traits>>(*backend, sched);
@@ -687,6 +694,9 @@ struct BatchEngine::Impl {
     std::unique_ptr<batching::StreamStage> stage;
     std::vector<batching::StreamStage::Frame> outbox;  // scheduler thread
     std::unique_ptr<batching::Scheduler<Traits>> scheduler;
+    int max_requests = 0;             // submitted and not yet returned (0 = unlimited)
+    std::atomic<int> requests{0};     // in run(), submitted
+    std::atomic<bool> failed{false};  // the scheduler or the stream stage stopped on a fault
 };
 
 BatchEngine::BatchEngine(
@@ -701,6 +711,11 @@ BatchEngine::max_streams() const {
     return impl_->flow->n_slots();
 }
 
+bool
+BatchEngine::healthy() const {
+    return !impl_->failed.load();
+}
+
 PhononSynthesisStats
 BatchEngine::run(
     const std::vector<ChunkPlan>& chunks, int voice, const PhononSynthesisOptions& opts,
@@ -711,11 +726,29 @@ BatchEngine::run(
     const float temperature = opts.temperature < 0.0f ? h.default_temperature : opts.temperature;
     const std::vector<float>* replay =
         opts.replay_noise && !opts.replay_noise->empty() ? opts.replay_noise : nullptr;
+    if (impl_->failed.load())
+        throw std::runtime_error(kEngineFailed);
+    // Admission: every stream slot plus max_queue waiting requests (a request holds its slot until
+    // it returns here).
+    int n = impl_->requests.load();
+    do {
+        if (impl_->max_requests > 0 && n >= impl_->max_requests)
+            throw std::runtime_error("phonon: too many requests waiting for a stream slot");
+    } while (!impl_->requests.compare_exchange_weak(n, n + 1));
+    struct Admitted {
+        std::atomic<int>& n;
+        ~Admitted() { --n; }
+    } admitted{impl_->requests};
     auto r = std::make_shared<Request>(
         h, *impl_->stage, impl_->outbox, chunks, voice, temperature, opts.seed, replay,
         on_frame ? &on_frame : nullptr);
-    const int64_t id = impl_->scheduler->submit(r, [r](bool ok) { r->setDone(ok); });
+    batching::SubmitRejection rejection = batching::SubmitRejection::QueueFull;
+    const int64_t id = impl_->scheduler->submit(r, [r](bool ok) { r->setDone(ok); }, &rejection);
     if (id < 0) {
+        if (rejection == batching::SubmitRejection::Stopped) {
+            impl_->failed = true;  // the scheduler failed (it stops only so, or when destroyed)
+            throw std::runtime_error(kEngineFailed);
+        }
         throw std::runtime_error("phonon: too many requests waiting for a stream slot");
     }
     // Deliver PCM on this thread until the request is done. The request borrows `chunks`,
@@ -742,6 +775,8 @@ BatchEngine::run(
             impl_->scheduler->cancel(id);
         }
     }
+    if (r->stageFailed())
+        impl_->failed = true;
     if (callback_error)
         std::rethrow_exception(callback_error);
     if (std::exception_ptr e = r->error())

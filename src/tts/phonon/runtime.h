@@ -6,6 +6,7 @@
 // across chunks, each chunk restarts from the voice-primed KV prefix with a fresh Mimi state.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -82,6 +83,9 @@ class PhononRuntime {
     const Model& model() const { return *model_; }
     // Concurrent requests batched together (1 when requests run one at a time).
     int max_streams() const;
+    // False once the GPU batching engine stopped on a fault (every later request fails until the
+    // runtime is recreated); for readiness probes.
+    bool healthy() const;
     std::string default_voice() const;
     int find_voice(const std::string& name) const;  // -1 if unknown or ambiguous
     const std::vector<std::string>& languages() const;
@@ -112,6 +116,7 @@ class PhononRuntime {
     int primed_voice_ = -1;
     int voice_rows_ = 0;
     bool flow_broken_ = false;  // flow_ may hold a failed request's steps: rebuilt before reuse
+    std::atomic<int> serial_requests_{0};  // one-at-a-time path: running and waiting (max_queue)
 
     // CPU only: requests run on this one thread. ggml-cpu's OpenMP thread teams belong to the
     // calling thread, so a server handing requests to whichever of its threads is free would
