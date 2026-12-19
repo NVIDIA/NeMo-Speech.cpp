@@ -138,28 +138,32 @@ class FlowBackend final : public batching::IBackend<Traits> {
             std::copy(rows[b]->noise.begin(), rows[b]->noise.end(), b_noise_.begin() + b * ldim);
             stats[b] = rows[b]->stats;
         }
+        // The step's record exists before the device takes the step (an allocation failure
+        // after it would leave a step no record collects).
+        in_flight_.push_back(std::move(stats));
         try {
             const auto t = Clock::now();
             flow_.submit(static_cast<int>(n), b_slot_.data(), b_pos_.data(), b_noise_.data());
-            addShare(stats, ms_since(t));
+            addShare(in_flight_.back(), ms_since(t));
         }
         catch (const std::exception& e) {
+            in_flight_.pop_back();
             std::fprintf(stderr, "phonon: flow step failed: %s\n", e.what());
             return false;
         }
-        in_flight_.push_back(std::move(stats));
         return true;
     }
 
     bool collectDecode(std::vector<RowOutput>& out) override {
         if (in_flight_.empty())
             return false;
-        std::vector<PhononSynthesisStats*> stats = std::move(in_flight_.front());
-        in_flight_.pop_front();
         const int ldim = model_.hparams().ldim;
-        const size_t n = stats.size();
+        const size_t n = in_flight_.front().size();
+        // Buffers first: the record retires only together with the device step.
         lat_.resize(n * static_cast<size_t>(ldim));
         eos_.resize(n);
+        std::vector<PhononSynthesisStats*> stats = std::move(in_flight_.front());
+        in_flight_.pop_front();
         try {
             const auto t = Clock::now();
             flow_.collect(lat_.data(), eos_.data());
