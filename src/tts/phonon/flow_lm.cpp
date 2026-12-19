@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 
 #include "phonon/model.h"
@@ -285,8 +286,9 @@ FlowLm::prefill_tokens(const std::vector<int32_t>& tokens, int pos) {
     const int n_kv = bucket(pos + rows);
     auto& slot = prefill_[{rows, n_kv}];
     if (!slot) {
-        slot = std::make_unique<PrefillGraph>();
-        PrefillGraph& p = *slot;
+        // Cached only once allocated: after a failure the next call builds it again.
+        auto built = std::make_unique<PrefillGraph>();
+        PrefillGraph& p = *built;
         p.g.init(kMaxNodes);
         ggml_context* ctx = p.g.ctx;
         p.in.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows);
@@ -301,6 +303,7 @@ FlowLm::prefill_tokens(const std::vector<int32_t>& tokens, int pos) {
         p.ids_host.resize(rows);
         p.pos_host.resize(rows);
         p.rows_host.resize(rows);
+        slot = std::move(built);
     }
     PrefillGraph& p = *slot;
     for (int i = 0; i < rows; ++i) {
@@ -328,8 +331,8 @@ FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
     const Hparams& h = model_.hparams();
     auto& slot = steps_.at(n_kv / kKvAlign - 1);
     if (!slot) {
-        slot = std::make_unique<StepGraph>();
-        StepGraph& s = *slot;
+        auto built = std::make_unique<StepGraph>();  // cached only once allocated
+        StepGraph& s = *built;
         s.n_kv = n_kv;
         s.g.init(kMaxNodes);
         ggml_context* ctx = s.g.ctx;
@@ -352,6 +355,7 @@ FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
         ggml_build_forward_expand(s.g.gf, ggml_cpy(ctx, s.latent, prev_));
         if (!s.g.allocate(model_.flow_backend()))
             throw std::runtime_error("phonon: step alloc failed");
+        slot = std::move(built);
     }
     StepGraph& s = *slot;
     ggml_backend_t be = model_.flow_backend();
@@ -398,6 +402,21 @@ class GgmlFlowStep final : public CudaFlowStep {
         const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int pad_slot,
         bool own_streams)
         : m_(m), prev_(prev), k_(k), v_(v), cap_(capacity), n_slots_(n_slots), pad_slot_(pad_slot) {
+        // The destructor does not run when the constructor throws: release what was created.
+        try {
+            init(own_streams);
+        }
+        catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~GgmlFlowStep() override { release(); }
+
+   private:
+    void init(bool own_streams) {
+        const Model& m = m_;
         const Hparams& h = m.hparams();
         ggml_backend_dev_t dev = ggml_backend_get_device(m.flow_backend());
         // With own streams (the batched step), steps and slot starts each get a backend instance
@@ -405,6 +424,7 @@ class GgmlFlowStep final : public CudaFlowStep {
         // behind queued steps, and a slot start does not wait behind them either. A step waits
         // for the last start on the GPU (event).
         if (own_streams) {
+            owns_backends_ = true;  // set first: release() frees whichever were created
             be_ = ggml_backend_dev_init(dev, nullptr);
             copy_be_ = ggml_backend_dev_init(dev, nullptr);
             // The batched text prefill: a stream of its own at the default (lowest) priority, so
@@ -412,7 +432,6 @@ class GgmlFlowStep final : public CudaFlowStep {
             pf_be_ = ggml_backend_dev_init(dev, nullptr);
             if (!be_ || !copy_be_ || !pf_be_)
                 throw std::runtime_error("phonon: cannot create the ggml flow step streams");
-            owns_backends_ = true;
 #if defined(GGML_USE_CUDA)
             if (ggml_backend_is_cuda(be_)) {
                 ggml_backend_cuda_set_stream_priority(be_, -100);
@@ -420,6 +439,8 @@ class GgmlFlowStep final : public CudaFlowStep {
             }
 #endif
             copied_ = ggml_backend_event_new(dev);
+            if (!copied_)
+                throw std::runtime_error("phonon: cannot create the ggml flow step events");
         } else {
             be_ = copy_be_ = m.flow_backend();
         }
@@ -450,7 +471,13 @@ class GgmlFlowStep final : public CudaFlowStep {
         if (!hbt)
             throw std::runtime_error("phonon: no pinned host buffer type for the ggml flow step");
         host_ = ggml_backend_buft_alloc_buffer(hbt, kDepth * io_floats_ * sizeof(float));
-        for (int i = 0; i < kDepth; ++i) ev_[i] = ggml_backend_event_new(dev);
+        if (!host_)
+            throw std::runtime_error("phonon: cannot allocate the ggml flow step host slots");
+        for (int i = 0; i < kDepth; ++i) {
+            ev_[i] = ggml_backend_event_new(dev);
+            if (!ev_[i])
+                throw std::runtime_error("phonon: cannot create the ggml flow step events");
+        }
         // Build and run every bucket's graph once (graph build, allocation and CUDA graph capture
         // stay out of the serving path).
         for (int b = 1; b <= B; b = bucket(b) + 1) {
@@ -465,35 +492,51 @@ class GgmlFlowStep final : public CudaFlowStep {
         }
     }
 
-    ~GgmlFlowStep() override {
-        synchronize();
-        for (ggml_backend_event_t e : ev_)
+    // Frees everything this object holds; also safe on a partly constructed one (every handle
+    // starts null). The model's backend (without own streams) is borrowed, not freed.
+    void release() noexcept {
+        for (ggml_backend_t b : {be_, copy_be_, pf_be_})
+            if (b)
+                ggml_backend_synchronize(b);
+        for (ggml_backend_event_t& e : ev_) {
             if (e)
                 ggml_backend_event_free(e);
-        for (ggml_backend_event_t e : pf_ev_)
+            e = nullptr;
+        }
+        for (ggml_backend_event_t& e : pf_ev_) {
             if (e)
                 ggml_backend_event_free(e);
-        for (ggml_backend_event_t e : start_ev_)
+            e = nullptr;
+        }
+        for (ggml_backend_event_t& e : start_ev_) {
             if (e)
                 ggml_backend_event_free(e);
+            e = nullptr;
+        }
         if (start_host_)
             ggml_backend_buffer_free(start_host_);
+        start_host_ = nullptr;
         if (pf_host_)
             ggml_backend_buffer_free(pf_host_);
+        pf_host_ = nullptr;
         pfs_.clear();
         if (copied_)
             ggml_backend_event_free(copied_);
+        copied_ = nullptr;
         if (host_)
             ggml_backend_buffer_free(host_);
+        host_ = nullptr;
         steps_.clear();
         starts_.clear();
         if (owns_backends_) {
-            ggml_backend_free(be_);
-            ggml_backend_free(copy_be_);
-            ggml_backend_free(pf_be_);
+            for (ggml_backend_t b : {be_, copy_be_, pf_be_})
+                if (b)
+                    ggml_backend_free(b);
         }
+        be_ = copy_be_ = pf_be_ = nullptr;
     }
 
+   public:
     int slots() const override { return kDepth; }
     int max_batch() const override { return n_slots_; }
     int pending() const override { return pending_; }
@@ -535,12 +578,28 @@ class GgmlFlowStep final : public CudaFlowStep {
         // earlier starts, which share the graph's index tensors); a block is reused once the start
         // that last used it is done.
         if (!start_host_) {
+            // All or nothing: published once every piece exists, so a failure is retried.
             ggml_backend_dev_t dev = ggml_backend_get_device(copy_be_);
-            start_block_ = (size_t)H * cap_ + 1;
-            start_host_ = ggml_backend_buft_alloc_buffer(
-                ggml_backend_dev_host_buffer_type(dev),
-                kStartRing * start_block_ * sizeof(int32_t));
-            for (ggml_backend_event_t& e : start_ev_) e = ggml_backend_event_new(dev);
+            const size_t block = (size_t)H * cap_ + 1;
+            ggml_backend_event_t ev[kStartRing] = {};
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(
+                ggml_backend_dev_host_buffer_type(dev), kStartRing * block * sizeof(int32_t));
+            bool ok = buf != nullptr;
+            for (ggml_backend_event_t& e : ev) {
+                e = ok ? ggml_backend_event_new(dev) : nullptr;
+                ok = ok && e;
+            }
+            if (!ok) {
+                for (ggml_backend_event_t e : ev)
+                    if (e)
+                        ggml_backend_event_free(e);
+                if (buf)
+                    ggml_backend_buffer_free(buf);
+                throw std::runtime_error("phonon: cannot allocate the slot start ring");
+            }
+            std::copy(std::begin(ev), std::end(ev), std::begin(start_ev_));
+            start_block_ = block;
+            start_host_ = buf;
         }
         const uint64_t ri = start_n_ % kStartRing;
         if (start_n_ >= kStartRing)
@@ -688,7 +747,13 @@ class GgmlFlowStep final : public CudaFlowStep {
         ggml_backend_dev_t dev = ggml_backend_get_device(be_);
         pf_host_ = ggml_backend_buft_alloc_buffer(
             ggml_backend_dev_host_buffer_type(dev), kPfRing * 3 * kPfMaxRows * sizeof(int32_t));
-        for (ggml_backend_event_t& e : pf_ev_) e = ggml_backend_event_new(dev);
+        if (!pf_host_)
+            throw std::runtime_error("phonon: cannot allocate the ggml prefill host slots");
+        for (ggml_backend_event_t& e : pf_ev_) {
+            e = ggml_backend_event_new(dev);
+            if (!e)
+                throw std::runtime_error("phonon: cannot create the ggml prefill events");
+        }
         // Build every bucket's graph and run it twice on both streams (padding rows only): graph
         // allocation and CUDA graph capture stay out of the serving path.
         for (int Rb : pf_buckets()) {
