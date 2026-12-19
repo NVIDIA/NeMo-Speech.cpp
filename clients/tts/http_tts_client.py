@@ -20,6 +20,9 @@ one response). Metrics are measured at the client:
   headroom  min over arrivals of (audio received before it) - (time since the first audio):
             how far the stream stays ahead of real-time playback started at its first audio
   RTFx      aggregate = total audio / wall time; per request = audio / request duration
+A streamed request counts as successful only once the stream has completed: an SSE stream must
+end with speech.audio.done (an `error` event or a stream that ends without it is a failure), and
+an audio stream must end its chunked body cleanly. No output is written for a failed request.
 Only the standard library is needed; --openai needs the `openai` package.
 """
 import argparse
@@ -71,14 +74,46 @@ class Stream:
         return (len(self.audio) if nbytes is None else nbytes) / (2.0 * self.rate)
 
 
+class SseEvents:
+    """Tracks the terminal event of an SSE speech stream: speech.audio.delta events feed the
+    Stream, an `error` event raises, and finish() raises unless speech.audio.done arrived."""
+
+    def __init__(self, stream):
+        self.stream, self.done = stream, False
+
+    def line(self, line, now):
+        if isinstance(line, bytes):
+            line = line.decode("utf-8")
+        line = line.strip()
+        if not line.startswith("data:"):
+            return
+        if self.done:
+            raise RuntimeError("stream continued after speech.audio.done")
+        payload = json.loads(line[5:].strip())
+        kind = payload.get("type")
+        if kind == "speech.audio.delta":
+            self.stream.feed(base64.b64decode(payload["audio"]), now)
+        elif kind == "speech.audio.done":
+            self.done = True
+        elif kind == "error":
+            raise RuntimeError(f"stream error: {payload.get('error')}")
+
+    def finish(self):
+        if not self.done:
+            raise RuntimeError("stream ended without speech.audio.done (incomplete synthesis)")
+
+
 def synthesize(conn, path, headers, body, fmt, rate, sse):
-    """One request; returns (t_sent, Stream). Raises on HTTP errors and SSE error events."""
+    """One request; returns (t_sent, Stream). Raises on HTTP errors, on SSE error events, on an
+    SSE stream without speech.audio.done and on a truncated body (http.client raises
+    IncompleteRead for a chunked body that ends without its last chunk)."""
     t0 = time.monotonic()
     conn.request("POST", path, json.dumps(body), headers)
     resp = conn.getresponse()
     if resp.status != 200:
         raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:300]!r}")
     stream = Stream(fmt, rate)
+    events = SseEvents(stream) if sse else None
     pending = b""
     while True:
         data = resp.read1(65536)
@@ -92,14 +127,13 @@ def synthesize(conn, path, headers, body, fmt, rate, sse):
         while b"\n\n" in pending:
             event, pending = pending.split(b"\n\n", 1)
             for line in event.split(b"\n"):
-                if not line.startswith(b"data:"):
-                    continue
-                payload = json.loads(line[5:].strip())
-                kind = payload.get("type")
-                if kind == "speech.audio.delta":
-                    stream.feed(base64.b64decode(payload["audio"]), now)
-                elif kind == "error":
-                    raise RuntimeError(f"stream error: {payload.get('error')}")
+                events.line(line, now)
+    if resp.length:  # a Content-Length body that ended early
+        raise RuntimeError(f"response truncated ({resp.length} bytes missing)")
+    if sse:
+        for line in pending.split(b"\n"):  # a final event without its blank line
+            events.line(line, time.monotonic())
+        events.finish()
     return t0, stream
 
 
@@ -166,15 +200,18 @@ def single(args):
     if args.openai:
         return single_openai(args, text)
     conn = connect(args.url)
-    t0, stream = synthesize(
-        conn,
-        "/v1/audio/speech",
-        headers(args),
-        request_body(args, text, args.voice),
-        args.format,
-        args.sample_rate or 24000,
-        args.stream == "sse",
-    )
+    try:
+        t0, stream = synthesize(
+            conn,
+            "/v1/audio/speech",
+            headers(args),
+            request_body(args, text, args.voice),
+            args.format,
+            args.sample_rate or 24000,
+            args.stream == "sse",
+        )
+    except Exception as e:  # noqa: BLE001 - report the failure; write nothing
+        sys.exit(f"request failed: {e}")
     m = metrics(t0, stream)
     if m is None:
         sys.exit("no audio received")
@@ -199,25 +236,38 @@ def single_openai(args, text):
     extra = {}
     if args.stream != "none":
         extra["stream_format"] = args.stream
+    # Not in the SDK's signature: sent as extra JSON fields, as request_body() does.
+    extra_body = {}
+    if args.sample_rate:
+        extra_body["sample_rate"] = args.sample_rate
+    if args.language:
+        extra_body["language"] = args.language
+    if extra_body:
+        extra["extra_body"] = extra_body
     t0 = time.monotonic()
     stream = Stream(args.format, args.sample_rate or 24000)
-    with client.audio.speech.with_streaming_response.create(
-        model=args.model,
-        voice=args.voice or "alloy",
-        input=text,
-        response_format=args.format,
-        **extra,
-    ) as response:
-        if args.stream == "sse":
-            for line in response.iter_lines():
-                if line.startswith("data:"):
-                    payload = json.loads(line[5:].strip())
-                    if payload.get("type") == "speech.audio.delta":
-                        stream.feed(base64.b64decode(payload["audio"]), time.monotonic())
-        else:
-            for chunk in response.iter_bytes():
-                stream.feed(chunk, time.monotonic())
+    try:
+        with client.audio.speech.with_streaming_response.create(
+            model=args.model,
+            voice=args.voice or "alloy",
+            input=text,
+            response_format=args.format,
+            **extra,
+        ) as response:
+            if args.stream == "sse":
+                events = SseEvents(stream)
+                for line in response.iter_lines():
+                    events.line(line, time.monotonic())
+                events.finish()
+            else:
+                # httpx raises on a chunked body that ends without its last chunk.
+                for chunk in response.iter_bytes():
+                    stream.feed(chunk, time.monotonic())
+    except Exception as e:  # noqa: BLE001 - report the failure; write nothing
+        sys.exit(f"OpenAI SDK request failed: {e}")
     m = metrics(t0, stream)
+    if m is None:
+        sys.exit("no audio received")
     print(
         f"OpenAI SDK: {m['audio_s']:.2f} s of audio, time to first audio {m['ttfa_ms']:.1f} ms, "
         f"{m['arrivals']} arrival(s)"
@@ -269,7 +319,8 @@ def _run_requests(args, lines, voices, indices, threads):
     return results
 
 
-def _proc_main(args, lines, voices, indices, threads, start_evt, out_q):
+def _proc_main(args, lines, voices, indices, threads, ready_q, start_evt, out_q):
+    ready_q.put(True)
     start_evt.wait()
     out_q.put(_run_requests(args, lines, voices, indices, threads))
 
@@ -281,8 +332,10 @@ def _run_round(args, lines, voices, count):
 
     procs = max(1, min(args.procs or 16, args.concurrency))
     streams = [list(range(s, count, args.concurrency)) for s in range(args.concurrency)]
-    ctx = mp.get_context("fork")
-    out_q, start_evt = ctx.Queue(), ctx.Event()
+    # fork where the platform has it (cheap), spawn otherwise (Windows): _proc_main is a
+    # module-level target and main() is guarded, so both work.
+    ctx = mp.get_context("fork" if "fork" in mp.get_all_start_methods() else "spawn")
+    out_q, ready_q, start_evt = ctx.Queue(), ctx.Queue(), ctx.Event()
     workers = []
     for p in range(procs):
         mine = streams[p::procs]
@@ -291,13 +344,15 @@ def _run_round(args, lines, voices, count):
         indices = sorted(i for st in mine for i in st)
         workers.append(
             ctx.Process(
-                target=_proc_main, args=(args, lines, voices, indices, len(mine), start_evt, out_q)
+                target=_proc_main,
+                args=(args, lines, voices, indices, len(mine), ready_q, start_evt, out_q),
             )
         )
     for w in workers:
         w.start()
-    time.sleep(0.2)  # let the processes start
-    start = time.monotonic()  # CLOCK_MONOTONIC: shared by the processes on Linux
+    for _ in workers:  # every process is up (spawn re-imports this module first)
+        ready_q.get()
+    start = time.monotonic()  # system-wide monotonic clock, shared by the processes
     start_evt.set()
     results = []
     for _ in workers:
@@ -310,6 +365,8 @@ def _run_round(args, lines, voices, count):
 
 def load(args):
     lines = [l.strip() for l in open(args.input, encoding="utf-8") if l.strip()]
+    if not lines:
+        sys.exit(f"{args.input}: no text to synthesize (the file is empty)")
     voices = (args.voice or "").split(",")
     n = args.requests or max(4 * args.concurrency, 200)
     for _ in range(args.warmup):

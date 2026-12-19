@@ -32,6 +32,11 @@ python3 clients/tts/http_tts_client.py --text "Hello." --stream audio --openai -
 It prints the audio duration, the time to first audio, the number of chunk arrivals, the worst
 gap between them, and the headroom (how far the audio stays ahead of real-time playback).
 
+A streamed request succeeds only when the stream completes: an SSE stream must end with
+`speech.audio.done` (an `error` event, or a stream that ends without `done`, is a failure), and a
+chunked audio body must end with its final chunk. A failed request exits with an error and writes
+no output file; in a load test it counts as failed.
+
 ### Load test
 
 ```bash
