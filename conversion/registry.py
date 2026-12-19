@@ -120,7 +120,7 @@ def _resolve_phonon_source(request: ConversionRequest) -> Path:
             repo_id=request.source,
             revision=request.revision,
             cache_dir=str(request.cache_dir),
-            allow_patterns=["config.json", "*.safetensors", "tokenizer.model"],
+            allow_patterns=["config.json", "*.safetensors", "tokenizer.json"],
         )
     )
 
@@ -174,6 +174,10 @@ def detect_architecture(request: ConversionRequest) -> tuple[str, Path | None]:
             )
             if is_dflash2_config(json.loads(config.read_text(encoding="utf-8"))):
                 return "dflash2", None
+            from .phonon import is_phonon_dir
+
+            if is_phonon_dir(config.parent):
+                return "phonon", _resolve_phonon_source(request)
     checkpoint = _resolve_nemo_for_detection(request, files)
     if checkpoint is None:
         return "nmt", None

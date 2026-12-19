@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
@@ -61,6 +62,29 @@ class PhononDetectionTest(unittest.TestCase):
             (root / "config.json").write_text(json.dumps(_minimal_config()))
             request = ConversionRequest(str(root), root / "x", architecture="phonon")
             self.assertEqual(detect_architecture(request), ("phonon", root.resolve()))
+
+    def test_hub_repository_is_detected_and_fetches_the_tokenizer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp)
+            (snapshot / "config.json").write_text(json.dumps(_minimal_config()))
+            files = ["config.json", "model.safetensors", "tokenizer.json"]
+            with (
+                mock.patch("conversion.registry.list_hugging_face_files", return_value=files),
+                mock.patch(
+                    "huggingface_hub.hf_hub_download", return_value=str(snapshot / "config.json")
+                ),
+                mock.patch(
+                    "huggingface_hub.snapshot_download", return_value=str(snapshot)
+                ) as download,
+            ):
+                request = ConversionRequest("gradium/phonon-x", snapshot / "x")
+                self.assertEqual(detect_architecture(request), ("phonon", snapshot))
+                request = ConversionRequest(
+                    "gradium/phonon-x", snapshot / "x", architecture="phonon"
+                )
+                self.assertEqual(detect_architecture(request), ("phonon", snapshot))
+            for call in download.call_args_list:
+                self.assertIn("tokenizer.json", call.kwargs["allow_patterns"])
 
     def test_other_directories_are_not_phonon(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,6 +139,33 @@ class PhononConfigTest(unittest.TestCase):
         for message, cfg in cases.items():
             with self.subTest(message), self.assertRaises(ValueError):
                 phonon.validate_config(cfg)
+
+    def test_missing_voice_catalog_fails_before_loading_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text(json.dumps(self._config()))
+            with (
+                mock.patch.object(phonon, "load_safetensors") as load,
+                self.assertRaisesRegex(FileNotFoundError, "voices.jsonl"),
+            ):
+                phonon.convert(root, root / "out.gguf", voices_dir=root / "missing")
+            load.assert_not_called()
+            with (
+                mock.patch.object(phonon, "load_safetensors") as load,
+                self.assertRaisesRegex(ValueError, "no voices"),
+            ):
+                phonon.convert(root, root / "out.gguf")
+            load.assert_not_called()
+            voices = root / "voices"
+            voices.mkdir()
+            entry = {"filename": "gone.safetensors", "name": "A", "language": "en"}
+            (voices / "voices.jsonl").write_text(json.dumps(entry) + "\n")
+            with (
+                mock.patch.object(phonon, "load_safetensors") as load,
+                self.assertRaisesRegex(FileNotFoundError, "gone.safetensors"),
+            ):
+                phonon.convert(root, root / "out.gguf", voices_dir=voices)
+            load.assert_not_called()
 
 
 class PhononLayoutTest(unittest.TestCase):

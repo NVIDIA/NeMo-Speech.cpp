@@ -7,7 +7,7 @@ Phonon is a Pocket-TTS style model: a causal transformer "flow LM" that emits on
 windowed transformer, SEANet) that turns latents into 24 kHz audio.
 
 The source is a checkpoint directory as published on Hugging Face (config.json,
-model.safetensors, tokenizer.model). Voices (speaker_wavs latents) are embedded from a
+model.safetensors, tokenizer.json). Voices (speaker_wavs latents) are embedded from a
 phonon-voices directory and/or the checkpoint's default-voice.safetensors.
 
 Constant subgraphs are folded here so the runtime does less per frame:
@@ -234,6 +234,15 @@ def convert(
     source = Path(source)
     cfg = json.loads((source / "config.json").read_text())
     validate_config(cfg)
+    # Resolve the voice catalog before the (slow) weight load so a bad --voices-dir fails fast.
+    voices = find_voices(source, voices_dir, cfg.get("languages", []))
+    if not voices:
+        raise ValueError(
+            "no voices: pass --voices-dir or keep default-voice.safetensors beside the model"
+        )
+    for _, path in voices:
+        if not path.is_file():
+            raise FileNotFoundError(f"voice file not found: {path}")
     weights = source / cfg.get("weights_name", "model.safetensors")
     if weights.suffix != ".safetensors":
         weights = source / "model.safetensors"
@@ -401,11 +410,6 @@ def convert(
     w.add("mm.dec.final.b", sd[f"{dp}{idx + 1}.conv.bias"])
 
     # ---- voices ----
-    voices = find_voices(source, voices_dir, cfg.get("languages", []))
-    if not voices:
-        raise ValueError(
-            "no voices: pass --voices-dir or keep default-voice.safetensors beside the model"
-        )
     for i, (name, path) in enumerate(voices):
         w.add(f"voice.{i}", load_voice(path, cfg.get("embeddings_ext")))
     g.add_array(f"{ARCH}.voice_names", [n for n, _ in voices])
