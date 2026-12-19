@@ -279,7 +279,7 @@ nemo-speech bench tts test_files/tts/bench -n 5 \
 | | |
 |---|---|
 | Models | Phonon 31M / 40M English, converted from `model.safetensors` to Q8_0 (`convert_model.py <dir> --outtype q8_0 --voices-dir <phonon-voices>`: flow-LM and flow-head linears Q8_0, Mimi F32); xn-ptts runs `model.q8.gguf` on the CPU and `model.safetensors` (BF16) on CUDA, which supports no other weight format |
-| Synthesis | `en`, voice Easton (`en_us_Easton` from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices)), temperature 0.3, seed 4242424242424242, 24 kHz |
+| Synthesis | `en`, voice Easton (`en_us_Easton` from [gradium/phonon-voices](https://huggingface.co/gradium/phonon-voices)), temperature 0.3, 24 kHz; seed 1 for `nemo-speech bench tts` (its default; `--seed` takes at most 2147483647) and 4242424242424242 for `phonon-tts` (its default, which the WAVs scored for WER come from) |
 | Inputs | The first 10 lines of the English MiniMax TTS multilingual test set (46 s of audio), sequential requests, 2 warmup requests, 3 passes |
 | Metrics | Throughput is total audio duration over total generation wall time across the passes; time to first audio runs from the request to the first PCM callback. WER: Whisper large-v3 transcripts scored with the Whisper English normalizer ([`scripts/tts/eval_tts_wer.py`](scripts/tts/eval_tts_wer.py)). On these 10 sentences every configuration of both engines has the same two transcript differences ("comes down *a* simple" heard as "to", "got a" as "gotta"), so WER only shows that neither engine regresses. |
 
@@ -288,6 +288,7 @@ nemo-speech bench tts --text-file english-first10.txt --model phonon-31m-en.q8_0
   --voice Easton -n 3 --warmup 2 --device cuda
 
 # Per-utterance WAVs and timings (tools/phonon-tts, built with -DNEMO_SPEECH_BUILD_TOOLS=ON)
+mkdir -p audio
 phonon-tts --model phonon-31m-en.q8_0.gguf --input english-first10.txt --voice Easton \
   --warmup 2 --passes 3 --out-dir audio/ [--cpu]
 python scripts/tts/eval_tts_wer.py --audio-dir audio/ --refs english-first10.txt

@@ -33,7 +33,7 @@ python convert_model.py /path/to/phonon-31m-en -o phonon-31m-en.q8_0.gguf \
 ```
 
 - `--outtype` takes `q8_0` (the default), `f16`, or `f32`. It sets the type of the flow-LM
-  linear layers. `--mimi-outtype` sets the Mimi weights (default `f16`, or `f32` for an f32
+  linear layers. `--mimi-outtype` sets the Mimi weights (default `f32`, or `f16` for an f16
   conversion). `--head-outtype` sets the flow head (default: the same as `--outtype`).
 - `--voices-dir` embeds every `voices.jsonl` entry whose language the model supports, named
   `<locale>_<name>` (for example `en_us_Easton`). The checkpoint's `default-voice.safetensors`
