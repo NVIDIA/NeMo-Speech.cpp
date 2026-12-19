@@ -5,7 +5,8 @@
 // report streaming timings (RTFx = audio seconds / generation wall seconds, TTFA = request start
 // to first PCM). Also dumps per-frame latents/EOS logits and replays recorded noise for parity
 // checks against the reference runtime. With --concurrency N, N requests run at once (in-flight
-// batching on the GPU) and --check-solo verifies that every request matches its line run alone.
+// batching on the GPU) and --check-solo verifies that every request matches its line run alone
+// (latents bit-identical, PCM above an SNR floor).
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -182,7 +183,9 @@ snr_db(const std::vector<float>& ref, const std::vector<float>& x) {
         sig += (double)ref[i] * ref[i];
         err += ((double)ref[i] - x[i]) * ((double)ref[i] - x[i]);
     }
-    return err == 0.0 ? 200.0 : 10.0 * std::log10(sig / err);
+    if (err == 0.0)
+        return 200.0;
+    return sig == 0.0 ? -200.0 : 10.0 * std::log10(sig / err);
 }
 
 // riva_tts_perf_client emulation (nvidia-riva/cpp-clients,
@@ -355,32 +358,36 @@ run_concurrent(
             write_wav(out_dir + name, r.pcm, rate);
         }
     }
-    // Every request against its line synthesized alone (one request at a time).
-    int identical = -1, compared = 0;
+    // Every request against its line synthesized alone (one request at a time). The latents must
+    // be bit-identical. The PCM cannot be: the batched Mimi decode runs other GPU kernels for other
+    // batch shapes (solo vs batched PCM is about 45 dB SNR at worst), so it must have the same
+    // length and stay above kSoloPcmSnrFloorDb. `identical` counts requests passing both.
+    constexpr double kSoloPcmSnrFloorDb = 40.0;
+    int identical = -1, latents_identical = -1, compared = 0;
     double worst_snr = 1e9;
     if (check_solo) {
-        identical = 0;
+        identical = latents_identical = 0;
         std::vector<Result> solo;
         for (size_t li = 0; li < lines.size(); ++li)
             solo.push_back(run_one(rt, lines[li], opts, true));
         for (const Result& r : first) {
             const Result& s = solo[r.line];
             ++compared;
-            identical +=
+            const bool lat_same =
                 r.latents.size() == s.latents.size() &&
                 std::memcmp(r.latents.data(), s.latents.data(), s.latents.size() * sizeof(float)) ==
-                    0 &&
-                r.pcm.size() == s.pcm.size();
-            if (r.pcm.size() == s.pcm.size())
-                worst_snr = std::min(worst_snr, snr_db(s.pcm, r.pcm));
-            else
-                worst_snr = -1.0;
+                    0;
+            const double snr = r.pcm.size() == s.pcm.size() ? snr_db(s.pcm, r.pcm) : -1.0;
+            worst_snr = std::min(worst_snr, snr);
+            latents_identical += lat_same;
+            identical += lat_same && snr >= kSoloPcmSnrFloorDb;
         }
         fprintf(
             stderr,
-            "check-solo: %d/%d requests with latents bit-identical to solo, worst PCM SNR %.1f "
-            "dB\n",
-            identical, compared, worst_snr);
+            "check-solo: %d/%d requests match solo (%d with latents bit-identical; worst PCM SNR "
+            "%.1f dB, floor %.0f dB%s)\n",
+            identical, compared, latents_identical, worst_snr, kSoloPcmSnrFloorDb,
+            worst_snr < 0.0 ? ", -1 = PCM length differs" : "");
     }
     std::string riva_json;
     if (riva.on) {
@@ -420,7 +427,7 @@ run_concurrent(
             "\"min_slack_ms\":%.3f,\"plan_ms\":{\"p50\":%.4f,\"p90\":%.4f,\"p99\":%.4f,\"max\":%."
             "4f},%s"
             "\"max_streams\":%d,\"check_solo\":{\"identical\":%d,\"compared\":%d,\"worst_snr_db\":%"
-            ".2f},"
+            ".2f,\"latents_identical\":%d,\"pcm_snr_floor_db\":%.1f},"
             "\"setup\":{\"model\":\"%s\",\"device\":\"%s\",\"voice\":\"%s\",\"seed\":%llu,\"warmup_"
             "passes\":%d}}\n",
             mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.5), percentile(ttfa, 0.9),
@@ -433,9 +440,9 @@ run_concurrent(
             percentile(gaps, 0.99), percentile(gaps, 1.0), gaps.size(),
             callbacks ? 1e3 * audio / callbacks : 0.0, min_slack, percentile(plan, 0.5),
             percentile(plan, 0.9), percentile(plan, 0.99), percentile(plan, 1.0), riva_json.c_str(),
-            rt.max_streams(), identical, compared, worst_snr, json_escape(cfg.model_path).c_str(),
-            cfg.use_gpu ? "gpu" : "cpu", json_escape(voice).c_str(), (unsigned long long)opts.seed,
-            warmup);
+            rt.max_streams(), identical, compared, worst_snr, latents_identical, kSoloPcmSnrFloorDb,
+            json_escape(cfg.model_path).c_str(), cfg.use_gpu ? "gpu" : "cpu",
+            json_escape(voice).c_str(), (unsigned long long)opts.seed, warmup);
         close_output(j, json_path);
     }
     return check_solo && identical != compared ? 1 : 0;
