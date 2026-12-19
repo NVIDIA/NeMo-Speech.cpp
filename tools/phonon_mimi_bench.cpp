@@ -94,11 +94,18 @@ main(int argc, char** argv) {
             ref_path = next();
         else if (a == "--test")
             test_path = next();
-        else if (a == "--slots")
-            slots = std::atoi(next().c_str());
-        else if (a == "--iters")
-            iters = std::atoi(next().c_str());
-        else if (a == "--no-parity")
+        else if (a == "--slots" || a == "--iters") {
+            // Whole-string positive count: 0 would index empty buffers / an empty sample vector.
+            const std::string v = next();
+            char* end = nullptr;
+            const long x = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || x < 1 || x > 1 << 20) {
+                std::fprintf(
+                    stderr, "%s needs a positive integer, got '%s'\n", a.c_str(), v.c_str());
+                return 2;
+            }
+            (a == "--slots" ? slots : iters) = (int)x;
+        } else if (a == "--no-parity")
             parity = false;
         else if (a == "--no-timing")
             timing = false;
