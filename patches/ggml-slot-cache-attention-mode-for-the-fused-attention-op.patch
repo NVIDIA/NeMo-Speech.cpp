@@ -30,7 +30,7 @@ Upstream: no (Phonon-specific).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 143b2956578567072c0223c88af09a3eedfc1670..0b619df9f267ae60e3154731519ecac5058c9359 100644
+index 143b2956578567072c0223c88af09a3eedfc1670..48341a8edf57a669665d9ffeffe9ffa09693b444 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -2691,10 +2691,11 @@ extern "C" {
@@ -46,7 +46,7 @@ index 143b2956578567072c0223c88af09a3eedfc1670..0b619df9f267ae60e3154731519ecac5
  
      // Windowed causal attention over a persistent per-stream K/V ring, for streaming transformers
      // with a fixed attention context (Phonon's Mimi decoder). CUDA only (Volta+ device code).
-@@ -2724,6 +2725,31 @@ extern "C" {
+@@ -2724,6 +2725,32 @@ extern "C" {
              float                 scale,
              float                 rope_base);
  
@@ -55,7 +55,8 @@ index 143b2956578567072c0223c88af09a3eedfc1670..0b619df9f267ae60e3154731519ecac5
 +    // several sequences (consecutive positions each). CUDA only.
 +    //   q, k, v:  F32 [d_k, n_head, R]; each d_k-wide row contiguous, otherwise any strides (e.g.
 +    //             views of a fused QKV projection). d_k <= 64, d_k % 8 == 0.
-+    //   k_cache, v_cache: F16 [d_k, cap, n_head, n_slots], contiguous; cap <= 8188.
++    //   k_cache, v_cache: F16 [d_k, cap, n_head, n_slots], contiguous and 16-byte aligned (as is
++    //             a view's offset); cap <= 8188.
 +    //   slot_ids, pos: I32 [R]; row r writes its k/v at row pos[r] of slot slot_ids[r], then
 +    //             attends rows [0, pos[r]] of that slot. Rows must write distinct (slot, pos).
 +    //   inv_freq: F32 [d_k / 2] or NULL. Rotates q and k by their position (RoPE on interleaved
@@ -79,10 +80,10 @@ index 143b2956578567072c0223c88af09a3eedfc1670..0b619df9f267ae60e3154731519ecac5
      //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
      // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
 diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
-index f01e193564a9ded49aec94c365e858593c162e6c..1e76bd6dd596321066a30d8183879404fc55ebbb 100644
+index f01e193564a9ded49aec94c365e858593c162e6c..e6528a18861560b66265127799e7607551fd9dbd 100644
 --- a/ggml/src/ggml-cuda/fused-attention.cu
 +++ b/ggml/src/ggml-cuda/fused-attention.cu
-@@ -1734,11 +1734,262 @@ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
+@@ -1734,11 +1734,267 @@ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
             fused_attn_window::smem_bytes(kp) <= ggml_cuda_info().devices[device].smpbo;
  }
  
@@ -328,6 +329,11 @@ index f01e193564a9ded49aec94c365e858593c162e6c..1e76bd6dd596321066a30d8183879404
 +bool ggml_cuda_fused_attn_slot_supported(const ggml_tensor * op) {
 +    const ggml_tensor * q = op->src[0];
 +    const ggml_tensor * kc = op->src[7];
++    // attn reads key rows as 16-byte vectors and value rows as half2 (the caches are contiguous
++    // with d_k % 8 == 0, so only their base needs checking)
++    if (!fused_attn_aligned(kc, 16) || !fused_attn_aligned(op->src[3], 16)) {
++        return false;
++    }
 +    // kv_write and attn put the heads in grid.y, attn the rows in grid.z
 +    return q->ne[0] <= fused_attn_slot::kMaxHd && q->ne[0] % 8 == 0 && q->ne[1] <= 65535 && q->ne[2] <= 65535 &&
 +           kc->ne[1] <= (int64_t) fused_attn_slot::kSplit * fused_attn_slot::kMaxChunk - fused_attn_slot::kSplit;

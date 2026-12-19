@@ -25,7 +25,7 @@ strided columns).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 0b619df9f267ae60e3154731519ecac5058c9359..7dd0a8b5727779bd5cbfe980e0c32bba0a6c60cc 100644
+index 48341a8edf57a669665d9ffeffe9ffa09693b444..a2a4265a44a2e2078032e7320b2a99be9858cab1 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -1523,6 +1523,15 @@ extern "C" {
