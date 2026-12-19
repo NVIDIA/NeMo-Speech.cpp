@@ -79,10 +79,10 @@ index 143b2956578567072c0223c88af09a3eedfc1670..0b619df9f267ae60e3154731519ecac5
      //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
      // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
 diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
-index f01e193564a9ded49aec94c365e858593c162e6c..13858969ee21c801823abf5b1f981649772a21c0 100644
+index f01e193564a9ded49aec94c365e858593c162e6c..1e76bd6dd596321066a30d8183879404fc55ebbb 100644
 --- a/ggml/src/ggml-cuda/fused-attention.cu
 +++ b/ggml/src/ggml-cuda/fused-attention.cu
-@@ -1734,11 +1734,261 @@ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
+@@ -1734,11 +1734,262 @@ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
             fused_attn_window::smem_bytes(kp) <= ggml_cuda_info().devices[device].smpbo;
  }
  
@@ -328,7 +328,8 @@ index f01e193564a9ded49aec94c365e858593c162e6c..13858969ee21c801823abf5b1f981649
 +bool ggml_cuda_fused_attn_slot_supported(const ggml_tensor * op) {
 +    const ggml_tensor * q = op->src[0];
 +    const ggml_tensor * kc = op->src[7];
-+    return q->ne[0] <= fused_attn_slot::kMaxHd && q->ne[0] % 8 == 0 && q->ne[2] <= 65535 &&
++    // kv_write and attn put the heads in grid.y, attn the rows in grid.z
++    return q->ne[0] <= fused_attn_slot::kMaxHd && q->ne[0] % 8 == 0 && q->ne[1] <= 65535 && q->ne[2] <= 65535 &&
 +           kc->ne[1] <= (int64_t) fused_attn_slot::kSplit * fused_attn_slot::kMaxChunk - fused_attn_slot::kSplit;
 +}
 +
