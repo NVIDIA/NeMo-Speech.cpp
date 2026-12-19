@@ -919,6 +919,26 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
         const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int max_batch)
         : m_(m), prev_((float*)prev->data), cap_(capacity), n_slots_(n_slots) {
+        // The destructor does not run when the constructor throws: release what was created.
+        try {
+            init(k, v, max_batch);
+        }
+        catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~CudaFlowStepImpl() override { release(); }
+
+    int slots() const override { return kSlots; }
+    int max_batch() const override { return max_batch_; }
+    int pending() const override { return pending_; }
+
+   private:
+    void init(
+        const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int max_batch) {
+        const Model& m = m_;
         const Hparams& h = m.hparams();
         for (size_t l = 0; l < k.size(); ++l) {
             kc_.push_back((__half*)k[l]->data);
@@ -981,55 +1001,77 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         ensure_bucket(0);
     }
 
-    ~CudaFlowStepImpl() override {
+    // Frees everything this object holds; also safe on a partly constructed one (every handle
+    // starts null).
+    void release() noexcept {
         if (stream_)
             cudaStreamSynchronize(stream_);
+        if (side_stream_)
+            cudaStreamSynchronize(side_stream_);
         for (size_t i = 0; i < exec_.size(); ++i) {
             if (exec_[i])
                 cudaGraphExecDestroy(exec_[i]);
             if (graph_[i])
                 cudaGraphDestroy(graph_[i]);
         }
-        for (int i = 0; i < kSlots; ++i) {
-            if (done_[i])
-                cudaEventDestroy(done_[i]);
+        exec_.clear();
+        graph_.clear();
+        for (cudaEvent_t& e : done_) {
+            if (e)
+                cudaEventDestroy(e);
+            e = nullptr;
         }
         if (copied_)
             cudaEventDestroy(copied_);
-        if (pf_stream_)
-            cudaStreamSynchronize(pf_stream_);
-        for (cudaEvent_t e : pf_events_)
-            if (e)
-                cudaEventDestroy(e);
-        if (pf_stream_)
-            cudaStreamDestroy(pf_stream_);
-        if (pf_meta_host_)
-            cudaFreeHost(pf_meta_host_);
-        if (pf_meta_)
-            cudaFree(pf_meta_);
-        if (pf_x_)
-            cudaFree(pf_x_);
+        copied_ = nullptr;
+        release_prefill();
         if (params_host_)
             cudaFreeHost(params_host_);
+        params_host_ = nullptr;
         if (out_host_)
             cudaFreeHost(out_host_);
+        out_host_ = nullptr;
         if (scratch_)
             cudaFree(scratch_);
+        scratch_ = nullptr;
         if (side_stream_)
             cudaStreamDestroy(side_stream_);
+        side_stream_ = nullptr;
         if (stream_)
             cudaStreamDestroy(stream_);
+        stream_ = nullptr;
     }
 
-    int slots() const override { return kSlots; }
-    int max_batch() const override { return max_batch_; }
-    int pending() const override { return pending_; }
+    // The batched prefill's scratch, stream and events (see init_prefill()).
+    void release_prefill() noexcept {
+        if (pf_stream_)
+            cudaStreamSynchronize(pf_stream_);
+        for (cudaEvent_t& e : pf_events_) {
+            if (e)
+                cudaEventDestroy(e);
+            e = nullptr;
+        }
+        if (pf_stream_)
+            cudaStreamDestroy(pf_stream_);
+        pf_stream_ = nullptr;
+        if (pf_meta_host_)
+            cudaFreeHost(pf_meta_host_);
+        pf_meta_host_ = nullptr;
+        if (pf_meta_)
+            cudaFree(pf_meta_);
+        pf_meta_ = nullptr;
+        if (pf_x_)
+            cudaFree(pf_x_);
+        pf_x_ = pf_qkv_ = pf_a_ = pf_h_ = pf_p_ = nullptr;
+    }
 
+   public:
     void submit(int n, const int* slot, const int* pos, const float* noise) override {
         if (n < 1 || n > max_batch_)
             throw std::runtime_error("phonon CUDA: bad step batch size");
         if (pending_ >= kSlots)
             throw std::runtime_error("phonon CUDA: too many steps in flight");
+        check_usable();
         const int ldim = m_.hparams().ldim;
         const int ps = (head_ + pending_) % kSlots;
         Params* p = params_host_ + ps;
@@ -1045,7 +1087,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         int bucket = 0;
         while ((1 << bucket) < n) ++bucket;
         ensure_bucket(bucket);
-        PHONON_CUDA_CHECK(cudaGraphLaunch(exec_[(size_t)bucket * kSlots + ps], stream_));
+        launch(bucket, ps);
         PHONON_CUDA_CHECK(cudaEventRecord(done_[ps], stream_));
         batch_n_[ps] = n;
         last_batch_ = n;
@@ -1056,7 +1098,17 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         if (pending_ == 0)
             throw std::runtime_error("phonon CUDA: nothing to collect");
         const int ps = head_;
-        PHONON_CUDA_CHECK(cudaEventSynchronize(done_[ps]));
+        const cudaError_t err = cudaEventSynchronize(done_[ps]);
+        if (err != cudaSuccess) {
+            // The caller drops this step either way, so the queue retires it too. Its work may not
+            // have finished (or the context is lost): refuse new steps, so the pinned slots are
+            // never reused; each later collect retires its own step.
+            failed_ = true;
+            head_ = (head_ + 1) % kSlots;
+            --pending_;
+            throw std::runtime_error(
+                std::string("phonon CUDA: cudaEventSynchronize: ") + cudaGetErrorString(err));
+        }
         const int ldim = m_.hparams().ldim;
         const int n = batch_n_[ps];
         const float* o = out_host_ + (size_t)ps * bmax_ * 64;
@@ -1078,6 +1130,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         if (slot < 0 || slot >= n_slots_ || rows <= 0 || rows > cap_ || k.size() != kc_.size()) {
             throw std::runtime_error("phonon CUDA: bad KV prefix copy");
         }
+        check_usable();
         // No queued step uses this slot, so the copies run right away on the side stream and
         // later steps wait for them.
         const size_t row_bytes = (size_t)hd * sizeof(__half);
@@ -1148,6 +1201,11 @@ class CudaFlowStepImpl final : public CudaFlowStep {
                     return false;
             }
         }
+        // An invalid PHONON_PF_SPLITS override: the caller keeps the per-stream prefill.
+        if (!pf_splits_valid()) {
+            std::fprintf(stderr, "phonon: invalid PHONON_PF_SPLITS; batched CUDA prefill off\n");
+            return false;
+        }
         return true;
     }
 
@@ -1156,43 +1214,18 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         const int32_t* const* tokens) override {
         const Hparams& h = m_.hparams();
         const int d = h.d_model, hd = h.head_dim(), F = h.d_ff;
+        check_usable();
+        if (!pf_splits_valid())
+            throw std::runtime_error("phonon CUDA: invalid PHONON_PF_SPLITS");
         if (!pf_x_) {
-            const size_t floats =
-                (size_t)kPfMaxRows *
-                (d + 3 * (size_t)d + d + F + 8 * (size_t)F);  // partials: split x out <= 8 x d_ff
-            PHONON_CUDA_CHECK(cudaMalloc(&pf_x_, floats * sizeof(float)));
-            pf_qkv_ = pf_x_ + (size_t)kPfMaxRows * d;
-            pf_a_ = pf_qkv_ + (size_t)kPfMaxRows * 3 * d;
-            pf_h_ = pf_a_ + (size_t)kPfMaxRows * d;
-            pf_p_ = pf_h_ + (size_t)kPfMaxRows * F;
-            PHONON_CUDA_CHECK(cudaMalloc(&pf_meta_, 3 * kPfMaxRows * sizeof(int)));
-            PHONON_CUDA_CHECK(
-                cudaMallocHost(&pf_meta_host_, (size_t)kPfMetaRing * 3 * kPfMaxRows * sizeof(int)));
-            int lo = 0, hi = 0;
-            PHONON_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
-            // Priority (PHONON_PF_PRIO = hi | mid | lo; default lo): below the decode steps, so the
-            // prefill fills SMs the steps leave idle instead of competing with them.
-            const char* pr = std::getenv("PHONON_PF_PRIO");
-            const std::string prs = pr ? pr : "lo";
-            const int prio = prs == "hi" ? hi : prs == "mid" ? (lo + hi) / 2 : lo;
-            PHONON_CUDA_CHECK(
-                cudaStreamCreateWithPriority(&pf_stream_, cudaStreamNonBlocking, prio));
-            for (cudaEvent_t& e : pf_events_)
-                PHONON_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-            const char* mode = std::getenv("PHONON_PF_OVERLAP");
-            // PHONON_PF_OVERLAP: auto (default) | event | same | skip.
-            //   event: own stream, overlapping queued steps; later steps wait on its event.
-            //   same:  on the step stream (no overlap).
-            //   skip:  own stream; the caller keeps these streams out of steps until done.
-            //   auto:  event while the last step had fewer than PHONON_PF_AUTO_N streams (default
-            //   8),
-            //          else same: overlap pays at low load, competes with steps and Mimi at high.
-            const std::string m = mode ? mode : "auto";
-            pf_skip_ = m == "skip";
-            pf_same_ = m == "same";
-            pf_auto_ = m == "auto";
-            const char* an = std::getenv("PHONON_PF_AUTO_N");
-            pf_auto_n_ = an ? std::atoi(an) : 8;
+            // All or nothing: a failed setup frees what it made, and the next call tries again.
+            try {
+                init_prefill();
+            }
+            catch (...) {
+                release_prefill();
+                throw;
+            }
         }
         // The prefill runs on its own stream: after this call's voice-prefix copies (side stream),
         // overlapping the decode steps already queued on stream_.
@@ -1250,13 +1283,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
                 d);
             const int ry = (R + kTcRows - 1) / kTcRows;
             auto gx = [](int out) { return (out + kTcOuts - 1) / kTcOuts; };
-            // Fixed K split per GEMM shape (never per row count), so results do not depend on R.
-            static const int* splits = [] {
-                static int v[4] = {4, 4, 4, 8};  // qkv, out, ff1, ff2
-                if (const char* e = std::getenv("PHONON_PF_SPLITS"))
-                    std::sscanf(e, "%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3]);
-                return v;
-            }();
+            const int* splits = pf_splits();
             auto gemm = [&](auto ln_tag, auto epi_tag, const float* X, const ggml_tensor* lw,
                             const ggml_tensor* lb, const ggml_tensor* W, int in, int out, float* Y,
                             int split) {
@@ -1324,6 +1351,72 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     void synchronize() override { PHONON_CUDA_CHECK(cudaStreamSynchronize(stream_)); }
 
    private:
+    // Fixed K split per prefill GEMM shape (never per row count), so results do not depend on R:
+    // qkv, out, ff1, ff2. PHONON_PF_SPLITS=a,b,c,d overrides them.
+    static const int* pf_splits() {
+        static const int* v = [] {
+            static int s[4] = {4, 4, 4, 8};
+            if (const char* e = std::getenv("PHONON_PF_SPLITS"))
+                std::sscanf(e, "%d,%d,%d,%d", &s[0], &s[1], &s[2], &s[3]);
+            return s;
+        }();
+        return v;
+    }
+    // Each split must cut its GEMM's input into whole kTcK tiles (whole q8_0 blocks), and its
+    // partial sums must fit the scratch (pf_partials() floats per row).
+    size_t pf_partials() const { return 8 * (size_t)m_.hparams().d_ff; }  // split x out <= 8 x d_ff
+    bool pf_splits_valid() const {
+        const Hparams& h = m_.hparams();
+        const int d = h.d_model, F = h.d_ff;
+        const int in[4] = {d, d, d, F}, out[4] = {3 * d, d, F, d};
+        const int* sp = pf_splits();
+        for (int i = 0; i < 4; ++i) {
+            if (sp[i] < 1 || in[i] % (sp[i] * kTcK) != 0 ||
+                (sp[i] > 1 && (size_t)sp[i] * out[i] > pf_partials()))
+                return false;
+        }
+        return true;
+    }
+
+    // Batched prefill scratch, metadata, stream and events (first prefill).
+    void init_prefill() {
+        const Hparams& h = m_.hparams();
+        const int d = h.d_model, F = h.d_ff;
+        const size_t floats = (size_t)kPfMaxRows * (d + 3 * (size_t)d + d + F + pf_partials());
+        PHONON_CUDA_CHECK(cudaMalloc(&pf_x_, floats * sizeof(float)));
+        pf_qkv_ = pf_x_ + (size_t)kPfMaxRows * d;
+        pf_a_ = pf_qkv_ + (size_t)kPfMaxRows * 3 * d;
+        pf_h_ = pf_a_ + (size_t)kPfMaxRows * d;
+        pf_p_ = pf_h_ + (size_t)kPfMaxRows * F;
+        PHONON_CUDA_CHECK(cudaMalloc(&pf_meta_, 3 * kPfMaxRows * sizeof(int)));
+        PHONON_CUDA_CHECK(
+            cudaMallocHost(&pf_meta_host_, (size_t)kPfMetaRing * 3 * kPfMaxRows * sizeof(int)));
+        int lo = 0, hi = 0;
+        PHONON_CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+        // Priority (PHONON_PF_PRIO = hi | mid | lo; default lo): below the decode steps, so the
+        // prefill fills SMs the steps leave idle instead of competing with them.
+        const char* pr = std::getenv("PHONON_PF_PRIO");
+        const std::string prs = pr ? pr : "lo";
+        const int prio = prs == "hi" ? hi : prs == "mid" ? (lo + hi) / 2 : lo;
+        PHONON_CUDA_CHECK(cudaStreamCreateWithPriority(&pf_stream_, cudaStreamNonBlocking, prio));
+        for (cudaEvent_t& e : pf_events_)
+            PHONON_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        const char* mode = std::getenv("PHONON_PF_OVERLAP");
+        // PHONON_PF_OVERLAP: auto (default) | event | same | skip.
+        //   event: own stream, overlapping queued steps; later steps wait on its event.
+        //   same:  on the step stream (no overlap).
+        //   skip:  own stream; the caller keeps these streams out of steps until done.
+        //   auto:  event while the last step had fewer than PHONON_PF_AUTO_N streams (default
+        //   8),
+        //          else same: overlap pays at low load, competes with steps and Mimi at high.
+        const std::string m = mode ? mode : "auto";
+        pf_skip_ = m == "skip";
+        pf_same_ = m == "same";
+        pf_auto_ = m == "auto";
+        const char* an = std::getenv("PHONON_PF_AUTO_N");
+        pf_auto_n_ = an ? std::atoi(an) : 8;
+    }
+
     Phase gemv(int pro, int epi, const ggml_tensor* w, GemvArgs a) {
         Phase p{};
         p.kind = K_GEMV;
@@ -1482,7 +1575,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     }
 
     template <int PRO, int EPI>
-    void launch_gemv(GemvArgs a, int bcap) {
+    void launch_gemv(GemvArgs a, int bcap, cudaStream_t s) {
         const int g = group_for(a.in, bcap);
         const int groups = (bcap + g - 1) / g;
         // One row per lane group for small batches (as the single-stream step); with 4+ streams,
@@ -1501,90 +1594,126 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         const size_t smem = (size_t)g * a.in * sizeof(float);
         switch (g) {
             case 1:
-                gemv_kernel<PRO, EPI, 1><<<grid, kThreads, smem, stream_>>>(a);
+                gemv_kernel<PRO, EPI, 1><<<grid, kThreads, smem, s>>>(a);
                 break;
             case 2:
-                gemv_kernel<PRO, EPI, 2><<<grid, kThreads, smem, stream_>>>(a);
+                gemv_kernel<PRO, EPI, 2><<<grid, kThreads, smem, s>>>(a);
                 break;
             case 4:
-                gemv_kernel<PRO, EPI, 4><<<grid, kThreads, smem, stream_>>>(a);
+                gemv_kernel<PRO, EPI, 4><<<grid, kThreads, smem, s>>>(a);
                 break;
             default:
-                gemv_kernel<PRO, EPI, 8><<<grid, kThreads, smem, stream_>>>(a);
+                gemv_kernel<PRO, EPI, 8><<<grid, kThreads, smem, s>>>(a);
                 break;
         }
     }
 
-    void launch_phase(const Phase& p, int bcap) {
+    void launch_phase(const Phase& p, int bcap, cudaStream_t s) {
         if (p.kind == K_ATTN) {
-            attn_kernel<<<dim3(p.at.n_heads * kAttnSplit, bcap), kThreads, 0, stream_>>>(p.at);
+            attn_kernel<<<dim3(p.at.n_heads * kAttnSplit, bcap), kThreads, 0, s>>>(p.at);
             return;
         }
         const GemvArgs& a = p.g;
         switch (p.pro * 16 + p.epi) {
             case PRO_NONE * 16 + EPI_BIAS:
                 if (a.x_stride < 0)
-                    launch_gemv<PRO_GATHER, EPI_BIAS>(a, bcap);
+                    launch_gemv<PRO_GATHER, EPI_BIAS>(a, bcap, s);
                 else
-                    launch_gemv<PRO_NONE, EPI_BIAS>(a, bcap);
+                    launch_gemv<PRO_NONE, EPI_BIAS>(a, bcap, s);
                 break;
             case PRO_LN * 16 + EPI_BIAS:
-                launch_gemv<PRO_LN, EPI_BIAS>(a, bcap);
+                launch_gemv<PRO_LN, EPI_BIAS>(a, bcap, s);
                 break;
             case PRO_ATTN * 16 + EPI_RESID:
-                launch_gemv<PRO_ATTN, EPI_RESID>(a, bcap);
+                launch_gemv<PRO_ATTN, EPI_RESID>(a, bcap, s);
                 break;
             case PRO_LN * 16 + EPI_GELU:
-                launch_gemv<PRO_LN, EPI_GELU>(a, bcap);
+                launch_gemv<PRO_LN, EPI_GELU>(a, bcap, s);
                 break;
             case PRO_NONE * 16 + EPI_RESID:
-                launch_gemv<PRO_NONE, EPI_RESID>(a, bcap);
+                launch_gemv<PRO_NONE, EPI_RESID>(a, bcap, s);
                 break;
             case PRO_SILU * 16 + EPI_BIAS:
-                launch_gemv<PRO_SILU, EPI_BIAS>(a, bcap);
+                launch_gemv<PRO_SILU, EPI_BIAS>(a, bcap, s);
                 break;
             case PRO_LN_MOD * 16 + EPI_SILU:
-                launch_gemv<PRO_LN_MOD, EPI_SILU>(a, bcap);
+                launch_gemv<PRO_LN_MOD, EPI_SILU>(a, bcap, s);
                 break;
             case PRO_NONE * 16 + EPI_GATE_RESID:
-                launch_gemv<PRO_NONE, EPI_GATE_RESID>(a, bcap);
+                launch_gemv<PRO_NONE, EPI_GATE_RESID>(a, bcap, s);
                 break;
             case PRO_LN_MOD * 16 + EPI_FINAL:
-                launch_gemv<PRO_LN_MOD, EPI_FINAL>(a, bcap);
+                launch_gemv<PRO_LN_MOD, EPI_FINAL>(a, bcap, s);
                 break;
             default:
                 throw std::runtime_error("phonon CUDA: unknown phase");
         }
     }
 
-    void record(int bcap, int ps) {
+    // One step of bcap streams from pinned slot ps, queued on s (captured, or run directly).
+    void record(int bcap, int ps, cudaStream_t s) {
         const size_t in_bytes = offsetof(Params, noise) + (size_t)bcap * sizeof(float) * 64;
         PHONON_CUDA_CHECK(
-            cudaMemcpyAsync(params_, params_host_ + ps, in_bytes, cudaMemcpyHostToDevice, stream_));
-        for (const Phase& p : phases_) launch_phase(p, bcap);
+            cudaMemcpyAsync(params_, params_host_ + ps, in_bytes, cudaMemcpyHostToDevice, s));
+        for (const Phase& p : phases_) launch_phase(p, bcap, s);
         PHONON_CUDA_CHECK(cudaMemcpyAsync(
             out_host_ + (size_t)ps * bmax_ * 64, out_, (size_t)bcap * 64 * sizeof(float),
-            cudaMemcpyDeviceToHost, stream_));
+            cudaMemcpyDeviceToHost, s));
     }
 
     // Captures the graphs of batch bucket 2^bucket on the (drained) side stream; steps of other
-    // buckets may still be running on stream_.
+    // buckets may still be running on stream_. The bucket's graphs are published together, once
+    // all of them are instantiated; a failure leaves no trace (the next step tries again).
     void ensure_bucket(int bucket) {
         if (bucket >= n_buckets_)
             throw std::runtime_error("phonon CUDA: batch bucket out of range");
-        if (exec_[(size_t)bucket * kSlots])
+        const size_t i0 = (size_t)bucket * kSlots;
+        if (graph_[i0])
             return;
         PHONON_CUDA_CHECK(cudaStreamSynchronize(side_stream_));
-        cudaStream_t run = stream_;
-        stream_ = side_stream_;
-        for (int ps = 0; ps < kSlots; ++ps) {
-            const size_t i = (size_t)bucket * kSlots + ps;
-            PHONON_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-            record(1 << bucket, ps);
-            PHONON_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph_[i]));
-            PHONON_CUDA_CHECK(cudaGraphInstantiate(&exec_[i], graph_[i], 0));
+        cudaGraph_t g[kSlots] = {};
+        cudaGraphExec_t e[kSlots] = {};
+        try {
+            for (int ps = 0; ps < kSlots; ++ps) {
+                PHONON_CUDA_CHECK(
+                    cudaStreamBeginCapture(side_stream_, cudaStreamCaptureModeThreadLocal));
+                try {
+                    record(1 << bucket, ps, side_stream_);
+                }
+                catch (...) {
+                    cudaGraph_t partial = nullptr;  // end the capture, so the stream is usable
+                    if (cudaStreamEndCapture(side_stream_, &partial) == cudaSuccess && partial)
+                        cudaGraphDestroy(partial);
+                    (void)cudaGetLastError();
+                    throw;
+                }
+                PHONON_CUDA_CHECK(cudaStreamEndCapture(side_stream_, &g[ps]));
+                PHONON_CUDA_CHECK(cudaGraphInstantiate(&e[ps], g[ps], 0));
+            }
         }
-        stream_ = run;
+        catch (...) {
+            for (int ps = 0; ps < kSlots; ++ps) {
+                if (e[ps])
+                    cudaGraphExecDestroy(e[ps]);
+                if (g[ps])
+                    cudaGraphDestroy(g[ps]);
+            }
+            throw;
+        }
+        for (int ps = 0; ps < kSlots; ++ps) {
+            graph_[i0 + ps] = g[ps];
+            exec_[i0 + ps] = e[ps];
+        }
+    }
+
+    void launch(int bucket, int ps) {
+        PHONON_CUDA_CHECK(cudaGraphLaunch(exec_[(size_t)bucket * kSlots + ps], stream_));
+    }
+
+    // After a failed step wait the stream's state is unknown (see collect()).
+    void check_usable() const {
+        if (failed_)
+            throw std::runtime_error("phonon CUDA: flow step unusable after an earlier error");
     }
 
     const Model& m_;
@@ -1611,6 +1740,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     static constexpr int kSlots = 3;
     std::vector<cudaGraph_t> graph_;
     std::vector<cudaGraphExec_t> exec_;
+    bool failed_ = false;  // a step wait failed: no further work
     cudaEvent_t done_[kSlots] = {};
     cudaEvent_t copied_ = nullptr;  // last start_slot copies
     // Batched prefill scratch (allocated on first use).
