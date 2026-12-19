@@ -25,7 +25,8 @@ repos:
       - id: end-of-file-fixer
         exclude: '^(patches/|proto/riva-common/).*'
       - id: trailing-whitespace
-        exclude: '^(patches/|proto/riva-common/).*'
+        # TSV known-answer data: a row with an empty last column ends in a tab.
+        exclude: '^(patches/|proto/riva-common/|tests/cpp/tts/data/phonon/).*'
       - id: mixed-line-ending
         args: ['--fix=lf']
         exclude: '^(patches/|proto/riva-common/).*'
