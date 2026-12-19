@@ -25,7 +25,7 @@ are exercised.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
-index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e90e1081b 100644
+index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4b43afcef 100644
 --- a/ggml/src/ggml-cuda/mmv-bi.cu
 +++ b/ggml/src/ggml-cuda/mmv-bi.cu
 @@ -21,13 +21,16 @@
@@ -48,7 +48,7 @@ index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e
  #define GGML_MMV_BI_TC 1
  #endif
  
-@@ -372,29 +375,45 @@ struct TcArgs {
+@@ -374,29 +377,45 @@ struct TcArgs {
      const float * ln_w;
      const float * ln_b;
      float         eps;
@@ -101,7 +101,7 @@ index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e
      __shared__ __align__(32) half as[kTcCols][kTcLd];
      __shared__ __align__(32) half bs[kTcOuts][kTcLd];
      __shared__ __align__(32) float cs[kTcCols][kTcOuts + 4];
-@@ -440,58 +459,78 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
+@@ -442,58 +461,78 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
          }
      }
      const int wr = warp / 2, wc = warp % 2;
@@ -220,7 +220,7 @@ index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e
  #pragma unroll
          for (int kk = 0; kk < kTcK; kk += 16) {
              wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
-@@ -522,6 +561,27 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
+@@ -524,6 +563,27 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
          }
      }
      __syncthreads();
@@ -248,7 +248,7 @@ index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e
      for (int e = tid; e < kTcCols * kTcOuts; e += 128) {
          const int cc = e / kTcOuts, oo = e % kTcOuts;
          const int c = c0 + cc, o = o0 + oo;
-@@ -533,7 +593,7 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
+@@ -535,7 +595,7 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
          if (a.ksplit > 1) {
              a.part[(size_t) blockIdx.z * a.n * a.out + i] = v;
          } else {
@@ -257,7 +257,7 @@ index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e
          }
      }
  #else
-@@ -551,7 +611,7 @@ static __global__ void mmv_bi_tc_reduce(const TcArgs a) {
+@@ -553,7 +613,7 @@ static __global__ void mmv_bi_tc_reduce(const TcArgs a) {
          for (int z = 0; z < a.ksplit; ++z) {
              v += a.part[(size_t) z * n + i];
          }
@@ -266,7 +266,7 @@ index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e
      }
  }
  
-@@ -564,45 +624,67 @@ int tc_ksplit(int in) {
+@@ -566,45 +626,67 @@ int tc_ksplit(int in) {
      return s;
  }
  
@@ -350,7 +350,7 @@ index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e
      }
      return ggml_nrows(src1) <= (int64_t) 65535 * kTcCols;
  #else
-@@ -618,26 +700,37 @@ void tc_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggm
+@@ -620,26 +702,37 @@ void tc_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggm
      a.ln_w      = f.ln_w ? (const float *) f.ln_w->data : nullptr;
      a.ln_b      = f.ln_b ? (const float *) f.ln_b->data : nullptr;
      a.eps       = f.eps;
