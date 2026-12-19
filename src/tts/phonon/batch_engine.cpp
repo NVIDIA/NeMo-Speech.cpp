@@ -19,6 +19,7 @@
 #include "batching/scheduler.h"
 #include "batching/stream_stage.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "ggml.h"
 #include "phonon/model.h"
 #include "phonon/rng.h"
@@ -76,12 +77,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
         if (fused_ && cfg.voice_cache)
             buildVoiceCache(cfg.verbose);
     }
-    ~FlowBackend() override {
-        if (voice_buf_)
-            ggml_backend_buffer_free(voice_buf_);
-        if (voice_ctx_)
-            ggml_free(voice_ctx_);
-    }
+    ~FlowBackend() override { retireCopies(); }  // before the voice cache they read is freed
 
     bool batchesPrefill() const override { return true; }
     // A prefill seeds the slot; the chunk's first frame joins the next step.
@@ -329,7 +325,9 @@ class FlowBackend final : public batching::IBackend<Traits> {
         const ggml_type kt = staging_.k_cache()[0]->type;
         ggml_init_params ip{
             ggml_tensor_overhead() * static_cast<size_t>(2 * L * n_voices + 8), nullptr, true};
-        voice_ctx_ = ggml_init(ip);
+        voice_ctx_.reset(ggml_init(ip));
+        if (!voice_ctx_)
+            throw std::runtime_error("phonon: cannot create the voice-prefix cache context");
         voice_k_.assign(static_cast<size_t>(n_voices), {});
         voice_v_.assign(static_cast<size_t>(n_voices), {});
         voice_rows_.assign(static_cast<size_t>(n_voices), 0);
@@ -337,14 +335,29 @@ class FlowBackend final : public batching::IBackend<Traits> {
             voice_rows_[static_cast<size_t>(vo)] = model_.voice_frames(vo);
             for (int l = 0; l < L; ++l) {
                 voice_k_[static_cast<size_t>(vo)].push_back(ggml_new_tensor_3d(
-                    voice_ctx_, kt, hd, voice_rows_[static_cast<size_t>(vo)], H));
+                    voice_ctx_.get(), kt, hd, voice_rows_[static_cast<size_t>(vo)], H));
                 voice_v_[static_cast<size_t>(vo)].push_back(ggml_new_tensor_3d(
-                    voice_ctx_, kt, hd, voice_rows_[static_cast<size_t>(vo)], H));
+                    voice_ctx_.get(), kt, hd, voice_rows_[static_cast<size_t>(vo)], H));
             }
         }
-        voice_buf_ = ggml_backend_alloc_ctx_tensors(voice_ctx_, model_.flow_backend());
+        voice_buf_.reset(ggml_backend_alloc_ctx_tensors(voice_ctx_.get(), model_.flow_backend()));
         if (!voice_buf_)
             throw std::runtime_error("phonon: cannot allocate the voice-prefix cache");
+        try {
+            fillVoiceCache(n_voices, L, H);
+        }
+        catch (...) {
+            retireCopies();  // a warmup start's copies may still read the cache
+            throw;
+        }
+        if (verbose) {
+            std::fprintf(
+                stderr, "phonon: voice-prefix cache: %d voices, %.1f MiB\n", n_voices,
+                ggml_backend_buffer_get_size(voice_buf_.get()) / 1048576.0);
+        }
+    }
+
+    void fillVoiceCache(int n_voices, int L, int H) {
         // Prefill each voice on the staging sequence (the same graph as a request's prefill, so the
         // rows are bit-identical to the uncached path) and copy its rows out, head by head.
         std::vector<uint8_t> buf;
@@ -380,10 +393,17 @@ class FlowBackend final : public batching::IBackend<Traits> {
         flow_.wait_staging();
         staging_voice_ = n_voices - 1;  // the staging sequence now holds the last voice's prefix
         staging_rows_ = voice_rows_[static_cast<size_t>(n_voices - 1)];
-        if (verbose) {
-            std::fprintf(
-                stderr, "phonon: voice-prefix cache: %d voices, %.1f MiB\n", n_voices,
-                ggml_backend_buffer_get_size(voice_buf_) / 1048576.0);
+    }
+
+    // Waits for the last slot start's copies (best effort: on a failed device it cannot).
+    void retireCopies() noexcept {
+        if (!voice_buf_)
+            return;
+        try {
+            flow_.wait_staging();
+        }
+        catch (const std::exception& e) {
+            std::fprintf(stderr, "phonon: waiting for slot copies failed: %s\n", e.what());
         }
     }
 
@@ -399,8 +419,8 @@ class FlowBackend final : public batching::IBackend<Traits> {
     int staging_rows_ = 0;
     std::vector<std::vector<ggml_tensor*>> voice_k_, voice_v_;  // [voice][layer]
     std::vector<int> voice_rows_;
-    ggml_context* voice_ctx_ = nullptr;
-    ggml_backend_buffer* voice_buf_ = nullptr;
+    ggml_context_ptr voice_ctx_;
+    ggml_backend_buffer_ptr voice_buf_;  // after its context: freed first
     std::vector<int> b_slot_, b_pos_;
     std::vector<float> b_noise_, lat_, eos_;
     std::function<void()> after_iteration_;
