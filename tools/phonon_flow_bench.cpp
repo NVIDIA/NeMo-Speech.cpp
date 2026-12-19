@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -35,6 +36,15 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+#define CUDA_OK(x)                                                               \
+    do {                                                                         \
+        const cudaError_t e_ = (x);                                              \
+        if (e_ != cudaSuccess) {                                                 \
+            std::fprintf(stderr, "%s failed: %s\n", #x, cudaGetErrorString(e_)); \
+            std::exit(1);                                                        \
+        }                                                                        \
+    } while (0)
+
 std::unique_ptr<FlowBatch>
 make(const Model& m, bool ggml, int cap, int slots) {
     setenv("PHONON_FLOW_GGML", ggml ? "1" : "0", 1);
@@ -47,18 +57,35 @@ make(const Model& m, bool ggml, int cap, int slots) {
 }
 
 // Copies the first n_slots slots of a's KV caches and previous latents into b (same layout; b may
-// have extra slots).
+// have extra slots). Both batches are idle (every step collected). Device-to-device cudaMemcpy
+// can return before the copy finishes, and both steps run on non-blocking streams that do not
+// wait for it, so the device is synchronized before the next submit.
 void
 copy_state(const FlowBatch& a, const FlowBatch& b, ggml_tensor* prev_a, ggml_tensor* prev_b) {
+    CUDA_OK(cudaDeviceSynchronize());
     for (size_t l = 0; l < a.k_cache().size(); ++l) {
-        cudaMemcpy(
+        CUDA_OK(cudaMemcpy(
             b.k_cache()[l]->data, a.k_cache()[l]->data, ggml_nbytes(a.k_cache()[l]),
-            cudaMemcpyDeviceToDevice);
-        cudaMemcpy(
+            cudaMemcpyDeviceToDevice));
+        CUDA_OK(cudaMemcpy(
             b.v_cache()[l]->data, a.v_cache()[l]->data, ggml_nbytes(a.v_cache()[l]),
-            cudaMemcpyDeviceToDevice);
+            cudaMemcpyDeviceToDevice));
     }
-    cudaMemcpy(prev_b->data, prev_a->data, ggml_nbytes(prev_a), cudaMemcpyDeviceToDevice);
+    CUDA_OK(cudaMemcpy(prev_b->data, prev_a->data, ggml_nbytes(prev_a), cudaMemcpyDeviceToDevice));
+    CUDA_OK(cudaDeviceSynchronize());
+}
+
+// Whole-string positive integer, or exit with a CLI error naming the option.
+int
+positive(const std::string& opt, const std::string& v) {
+    char* end = nullptr;
+    errno = 0;
+    const long x = std::strtol(v.c_str(), &end, 10);
+    if (v.empty() || *end != '\0' || errno != 0 || x < 1 || x > 1 << 20) {
+        std::fprintf(stderr, "%s needs a positive integer, got '%s'\n", opt.c_str(), v.c_str());
+        std::exit(2);
+    }
+    return (int)x;
 }
 
 struct Stream {
@@ -110,13 +137,13 @@ main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--streams")
-            n_streams = std::atoi(next().c_str());
+            n_streams = positive(a, next());
         else if (a == "--steps")
-            steps = std::atoi(next().c_str());
+            steps = positive(a, next());
         else if (a == "--slots")
-            slots = std::atoi(next().c_str());
+            slots = positive(a, next());
         else if (a == "--iters")
-            iters = std::atoi(next().c_str());
+            iters = positive(a, next());
         else if (a == "--no-parity")
             parity = false;
         else if (a == "--no-timing")
@@ -124,7 +151,7 @@ main(int argc, char** argv) {
         else if (a == "--sizes") {
             sizes.clear();
             std::stringstream ss(next());
-            for (std::string t; std::getline(ss, t, ',');) sizes.push_back(std::atoi(t.c_str()));
+            for (std::string t; std::getline(ss, t, ',');) sizes.push_back(positive(a, t));
         } else {
             std::fprintf(stderr, "unknown option %s\n", a.c_str());
             return 2;
@@ -143,10 +170,22 @@ main(int argc, char** argv) {
 
     n_streams = std::min(n_streams, slots);
     std::vector<Stream> ss(n_streams);
+    int max_prefix = 0;
     for (int i = 0; i < n_streams; ++i) {
         ss[i].voice = i % n_voices;
         ss[i].tokens.resize(8 + (i * 7) % 33);
         for (int32_t& t : ss[i].tokens) t = (int32_t)(rng() % vocab);
+        max_prefix =
+            std::max(max_prefix, model->voice_frames(ss[i].voice) + (int)ss[i].tokens.size());
+    }
+    // Parity steps every stream from its prefix; the KV cache must hold all of them.
+    if (parity && steps > cap - max_prefix) {
+        std::fprintf(
+            stderr,
+            "--steps %d does not fit the %d-row KV cache after the longest prefix (%d rows); use "
+            "--steps <= %d\n",
+            steps, cap, max_prefix, cap - max_prefix);
+        return 2;
     }
     FlowLm staging(*model, cap);
 
