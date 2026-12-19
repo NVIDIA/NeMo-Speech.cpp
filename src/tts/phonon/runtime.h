@@ -111,6 +111,7 @@ class PhononRuntime {
     std::mutex mutex_;
     int primed_voice_ = -1;
     int voice_rows_ = 0;
+    bool flow_broken_ = false;  // flow_ may hold a failed request's steps: rebuilt before reuse
 
     // CPU only: requests run on this one thread. ggml-cpu's OpenMP thread teams belong to the
     // calling thread, so a server handing requests to whichever of its threads is free would

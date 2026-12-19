@@ -513,6 +513,31 @@ main(int argc, char** argv) {
                 "requests beside and after a throwing PCM callback are unaffected");
         }
 
+        // One request at a time: a frame callback that throws with pipelined steps queued; the
+        // next request must not collect the failed request's steps.
+        {
+            phonon::PhononSynthesisOptions opts;
+            opts.voice = names[0];
+            opts.seed = 11;
+            std::string thrown;
+            try {
+                serial.synthesize(
+                    long_text, opts, [](const float*, size_t) { return true; },
+                    [](int, int frame, const float*, float) {
+                        if (frame == 2)
+                            throw std::runtime_error("frame consumer failed");
+                    });
+            }
+            catch (const std::exception& e) {
+                thrown = e.what();
+            }
+            const Out next = synth(serial, reqs[1].text, reqs[1].voice, reqs[1].seed);
+            expect(
+                thrown == "frame consumer failed" && next.error.empty() &&
+                    next.latents == want[1].latents,
+                "max_streams 1: a request after a throwing frame callback matches its solo run");
+        }
+
         // KV capacity: the long chunk does not fit 256 rows and fails alone.
         phonon::PhononRuntimeConfig small = sc;
         small.kv_capacity = 256;

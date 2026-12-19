@@ -257,6 +257,13 @@ PhononRuntime::synthesize_locked(
         for (const std::string& n : model_->voice_names()) known += (known.empty() ? "" : ", ") + n;
         throw std::invalid_argument("unknown voice '" + voice_name + "'; known voices: " + known);
     }
+    if (flow_broken_) {
+        // A failed request left steps queued that could not be collected: start over.
+        flow_.reset();
+        primed_voice_ = -1;
+        flow_ = std::make_unique<FlowLm>(*model_, cfg_.kv_capacity);
+        flow_broken_ = false;
+    }
     prime_voice(voice);
     st.prep_ms = ms_since(t0);
 
@@ -282,6 +289,9 @@ PhononRuntime::synthesize_locked(
     uint64_t samples = 0;
     const size_t min_batch =
         (size_t)(cfg_.codec_min_batch > 0 ? cfg_.codec_min_batch : (model_->is_gpu() ? 4 : 2));
+    // Allocated before the worker starts: past that point, failures go through the catch below.
+    std::vector<float> noise(ldim), discard(ldim);
+    int outstanding = 0;  // flow steps submitted and not collected
     std::thread worker([&]() {
         std::vector<float> lat, pcm;
         try {
@@ -356,7 +366,6 @@ PhononRuntime::synthesize_locked(
         return cancelled;
     };
 
-    std::vector<float> noise(ldim);
     try {
         for (size_t ci = 0; ci < chunks.size() && !is_cancelled(); ++ci) {
             const ChunkPlan& chunk = chunks[ci];
@@ -391,6 +400,7 @@ PhononRuntime::synthesize_locked(
                     }
                     tf = Clock::now();
                     flow_->submit(pos + submitted, n_kv, noise.data());
+                    ++outstanding;
                     st.flow_ms += ms_since(tf);
                     snaps.emplace_back(rng, replay_index);
                     ++submitted;
@@ -399,6 +409,7 @@ PhononRuntime::synthesize_locked(
                 it.latent.resize(ldim);
                 tf = Clock::now();
                 const float logit = flow_->collect(it.latent.data());
+                --outstanding;
                 st.flow_ms += ms_since(tf);
                 const auto after = snaps.front();
                 snaps.pop_front();
@@ -421,9 +432,9 @@ PhononRuntime::synthesize_locked(
                     replay_index = after.second;
                 }
             }
-            std::vector<float> discard(ldim);
             while (collected < submitted) {
                 flow_->collect(discard.data());
+                --outstanding;
                 ++collected;
             }
             ++st.chunks;
@@ -436,6 +447,13 @@ PhononRuntime::synthesize_locked(
             qcv.notify_all();
         }
         worker.join();
+        // Retire the steps still queued (pipelined), so the next request does not collect them.
+        try {
+            for (; outstanding > 0; --outstanding) flow_->collect(discard.data());
+        }
+        catch (...) {
+            flow_broken_ = true;
+        }
         throw;
     }
     {
