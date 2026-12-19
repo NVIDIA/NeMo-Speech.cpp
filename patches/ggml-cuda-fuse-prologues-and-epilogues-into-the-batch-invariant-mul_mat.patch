@@ -50,7 +50,7 @@ Upstream: candidate, with the batch-invariant MUL_MAT.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a3b83075c660353353042d9a85f1ca7d300f28dd..5fca981c35bd6d37074a0dcc3a793637df365c80 100644
+index a3b83075c660353353042d9a85f1ca7d300f28dd..7660d07fce117ba31080bb1857b91bdf8796dd9c 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3715,12 +3715,21 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
@@ -70,10 +70,9 @@ index a3b83075c660353353042d9a85f1ca7d300f28dd..5fca981c35bd6d37074a0dcc3a793637
          if (add) {
              const ggml_tensor * beta =
                  add->src[0] == mul ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
--            if (beta == nullptr || beta->type != GGML_TYPE_F32 || !ggml_is_vector(beta) ||
+             if (beta == nullptr || beta->type != GGML_TYPE_F32 || !ggml_is_vector(beta) ||
 -                beta->ne[0] != norm->ne[0] || !ggml_is_contiguous(beta)) {
-+            if (beta == nullptr || beta->type != GGML_TYPE_F32 ||
-+                ggml_nelements(beta) != norm->ne[0] || !ggml_is_contiguous(beta) || computed(beta)) {
++                beta->ne[0] != norm->ne[0] || !ggml_is_contiguous(beta) || computed(beta)) {
                  return false;
              }
          }

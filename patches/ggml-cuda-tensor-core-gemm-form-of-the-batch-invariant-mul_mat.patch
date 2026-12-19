@@ -45,7 +45,7 @@ index 48341a8edf57a669665d9ffeffe9ffa09693b444..a2a4265a44a2e2078032e7320b2a99be
      GGML_API void ggml_mul_mat_set_hint(
              struct ggml_tensor * a,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 5fca981c35bd6d37074a0dcc3a793637df365c80..a11bedc92400289b027805c446e2b6dedf539d11 100644
+index 7660d07fce117ba31080bb1857b91bdf8796dd9c..429546001ac21e83316d5eb12586c1f0ce3b2bf4 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -4181,6 +4181,7 @@ static int ggml_cuda_try_fuse_mmv_bi(ggml_backend_cuda_context & ctx, ggml_cgrap
