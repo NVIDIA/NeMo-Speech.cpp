@@ -526,16 +526,19 @@ run_server(int argc, char** argv) {
             "MagpieTTS model", tts_requested);
     });
     if (tts_enabled != 0 && (tts_requested || !magpie_path.empty())) {
-        tts_config.runtime.codec_model = resolve("TTS codec model", [&] {
-            return optional_model(
-                codec_model.empty() ? tts_config.runtime.codec_model : codec_model, "codec",
-                "NanoCodec model", true);
-        });
-        tts_config.tokenizer_model_dir = resolve("TTS tokenizer", [&] {
-            return optional_model(
-                tokenizer_model.empty() ? tts_config.tokenizer_model_dir : tokenizer_model,
-                "tokenizer", "tokenizer model", true, true);
-        });
+        // Phonon GGUFs carry their own decoder and tokenizer: no MagpieTTS companions.
+        if (!nemo_speech::tts::is_phonon_model(magpie_path)) {
+            tts_config.runtime.codec_model = resolve("TTS codec model", [&] {
+                return optional_model(
+                    codec_model.empty() ? tts_config.runtime.codec_model : codec_model, "codec",
+                    "NanoCodec model", true);
+            });
+            tts_config.tokenizer_model_dir = resolve("TTS tokenizer", [&] {
+                return optional_model(
+                    tokenizer_model.empty() ? tts_config.tokenizer_model_dir : tokenizer_model,
+                    "tokenizer", "tokenizer model", true, true);
+            });
+        }
         tts_config.tn_model_dir = resolve("TTS normalization grammar", [&] {
             return optional_model(
                 tn_model.empty() ? tts_config.tn_model_dir : tn_model, "",
