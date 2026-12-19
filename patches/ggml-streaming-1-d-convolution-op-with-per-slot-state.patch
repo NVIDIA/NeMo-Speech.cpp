@@ -33,7 +33,7 @@ padding streams may share a spare slot.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 2693bb30d3ff5f4454e3c95d6b00c983fb85db62..907d5e2bea41ff2ce482840671b536c7a61c7577 100644
+index 7dd0a8b5727779bd5cbfe980e0c32bba0a6c60cc..d22b234d4bcd5d18744592d57cdd34aa93a1deb9 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -611,6 +611,7 @@ extern "C" {
@@ -44,7 +44,7 @@ index 2693bb30d3ff5f4454e3c95d6b00c983fb85db62..907d5e2bea41ff2ce482840671b536c7
  
          GGML_OP_COUNT,
      };
-@@ -2805,6 +2806,64 @@ extern "C" {
+@@ -2807,6 +2808,64 @@ extern "C" {
              bool                  residual_shared);
  
  

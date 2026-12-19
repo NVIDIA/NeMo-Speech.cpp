@@ -32,7 +32,7 @@ Upstream: candidate.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 34bdda9edb42fc43440c724777ee354c4de6dbde..51e16eccd0e798675f6c40bf420eb4d63dbf3817 100644
+index 70f20cdaf388374c8bc17af7768659bc4d61739d..143b2956578567072c0223c88af09a3eedfc1670 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -1512,6 +1512,17 @@ extern "C" {
