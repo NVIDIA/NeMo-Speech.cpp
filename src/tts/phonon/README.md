@@ -62,7 +62,7 @@ phonon-tts --model phonon-31m-en.q8_0.gguf --text "Hello from Phonon." -o hello.
     [--dump-frames FILE] [--replay-noise FILE] [--json FILE]
 
 # Concurrent requests (in-flight batching on the GPU); --check-solo then re-runs every line alone
-# and compares the latents bit for bit
+# and compares the latents bit for bit (and requires the PCM within 40 dB SNR of the solo run)
 phonon-tts --model phonon-31m-en.q8_0.gguf --input lines.txt --voice Easton --concurrency 16 \
     [--max-streams N] [--max-queue N] [--requests N] --check-solo
 
