@@ -25,7 +25,9 @@ if(NEMO_SPEECH_BUILD_TTS)
     add_executable(phonon-mimi-bench phonon_mimi_bench.cpp)
     target_link_libraries(phonon-mimi-bench PRIVATE nemo_speech_tts)
 
-    if(GGML_CUDA)
+    # Compares the ggml flow step against the fused CUDA step; without the ggml patches
+    # FlowBatch::create() always builds the CUDA step, so there would be nothing to compare.
+    if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
         find_package(CUDAToolkit REQUIRED)
         add_executable(phonon-flow-bench phonon_flow_bench.cpp)
         target_link_libraries(phonon-flow-bench PRIVATE nemo_speech_tts CUDA::cudart)
