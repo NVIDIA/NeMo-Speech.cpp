@@ -138,10 +138,10 @@ index 19882c85d79045d7f21bd750a433337a9a654148..dab1a19aea430e62d5fc7c815670eeb5
              if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) != 0) {
 diff --git a/ggml/src/ggml-cuda/conv1d-stream.cu b/ggml/src/ggml-cuda/conv1d-stream.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..7ae8d1746f4110c2c7a2836ebd1ae838b01b864b
+index 0000000000000000000000000000000000000000..cec67501b275d9e82de8a4070e0b744ef9fb5134
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/conv1d-stream.cu
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,613 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +//
@@ -549,6 +549,12 @@ index 0000000000000000000000000000000000000000..7ae8d1746f4110c2c7a2836ebd1ae838
 +    return t && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && ggml_is_contiguous(t);
 +}
 +
++// Base of a contiguous operand read as 16-byte vectors (with Cin % 8 == 0 its rows keep that).
++// The view offset is checked too: supports_op may run before the graph is allocated.
++bool aligned16(const ggml_tensor * t) {
++    return !t || ((uintptr_t) t->data % 16 == 0 && (!t->view_src || t->view_offs % 16 == 0));
++}
++
 +size_t direct_smem(int K, int Cin) {
 +    return (size_t) K * Cin * sizeof(float) + (size_t) (kDirectOut + K - 1) * (Cin + 8) * sizeof(half);
 +}
@@ -722,6 +728,10 @@ index 0000000000000000000000000000000000000000..7ae8d1746f4110c2c7a2836ebd1ae838
 +        return false;
 +    }
 +    if (cin % 8 != 0) {
++        return false;
++    }
++    // x, the history and an F16 residual are read as 16-byte vectors
++    if (!aligned16(x) || !aligned16(hist) || (res && res->type == GGML_TYPE_F16 && !aligned16(res))) {
 +        return false;
 +    }
 +    if (cout == 1) {
