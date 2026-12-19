@@ -8,6 +8,7 @@
 // batching on the GPU) and --check-solo verifies that every request matches its line run alone.
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -65,6 +66,26 @@ write_wav(const std::string& path, const std::vector<float>& pcm, int rate) {
         const int16_t v = (int16_t)(std::clamp(s, -1.0f, 1.0f) * 32767.0f);
         f.write((const char*)&v, 2);
     }
+    f.close();
+    if (!f)
+        throw std::runtime_error("cannot write " + path + " (write failed)");
+}
+
+// fopen for a requested report file; throws instead of returning null.
+FILE*
+open_output(const std::string& path, const char* mode) {
+    FILE* f = fopen(path.c_str(), mode);
+    if (!f)
+        throw std::runtime_error("cannot open " + path + ": " + strerror(errno));
+    return f;
+}
+
+// Closes a file from open_output; throws if any write to it or the close failed (e.g. disk full).
+void
+close_output(FILE* f, const std::string& path) {
+    const bool write_err = ferror(f) != 0;
+    if (fclose(f) != 0 || write_err)
+        throw std::runtime_error("cannot write " + path + " (write failed)");
 }
 
 double
@@ -84,6 +105,14 @@ json_escape(const std::string& s) {
             o += c;
         } else if (c == '\n') {
             o += "\\n";
+        } else if (c == '\r') {
+            o += "\\r";
+        } else if (c == '\t') {
+            o += "\\t";
+        } else if ((unsigned char)c < 0x20) {
+            char u[8];
+            snprintf(u, sizeof(u), "\\u%04x", (unsigned)(unsigned char)c);
+            o += u;
         } else {
             o += c;
         }
@@ -189,6 +218,7 @@ run_concurrent(
     auto pass = [&](bool keep, std::vector<Result>& out) {
         out.assign(requests, Result{});
         std::atomic<int> next{0};
+        std::atomic<bool> stop{false};  // set if a worker cannot be launched
         std::vector<std::thread> workers;
         std::exception_ptr err;
         std::mutex err_mu;
@@ -203,28 +233,37 @@ run_concurrent(
                 err = std::current_exception();
             }
         };
-        for (int w = 0; w < concurrency; ++w) {
-            if (riva.on) {
-                // Static round-robin split, offset and throttle as riva_tts_perf_client does.
-                workers.emplace_back([&, w] {
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds((int64_t)w * riva.offset_ms));
-                    const auto start = Clock::now();
-                    int b = 0;
-                    for (int k = w; k < requests; k += concurrency, ++b) {
-                        if (riva.throttle_ms > 0) {
-                            std::this_thread::sleep_until(
-                                start +
-                                std::chrono::milliseconds((int64_t)(b + 1) * riva.throttle_ms));
+        try {
+            for (int w = 0; w < concurrency; ++w) {
+                if (riva.on) {
+                    // Static round-robin split, offset and throttle as riva_tts_perf_client does.
+                    workers.emplace_back([&, w] {
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds((int64_t)w * riva.offset_ms));
+                        const auto start = Clock::now();
+                        int b = 0;
+                        for (int k = w; k < requests && !stop; k += concurrency, ++b) {
+                            if (riva.throttle_ms > 0) {
+                                std::this_thread::sleep_until(
+                                    start +
+                                    std::chrono::milliseconds((int64_t)(b + 1) * riva.throttle_ms));
+                            }
+                            one(k);
                         }
-                        one(k);
-                    }
-                });
-            } else {
-                workers.emplace_back([&] {
-                    for (int k; (k = next++) < requests;) one(k);
-                });
+                    });
+                } else {
+                    workers.emplace_back([&] {
+                        for (int k; !stop && (k = next++) < requests;) one(k);
+                    });
+                }
             }
+        }
+        catch (...) {
+            // A later launch failed (e.g. thread limit): the started workers reference this
+            // frame, so stop them and join before unwinding.
+            stop = true;
+            for (auto& t : workers) t.join();
+            throw;
         }
         for (auto& t : workers) t.join();
         if (err)
@@ -359,7 +398,7 @@ run_concurrent(
         riva_json = buf;
     }
     if (!json_path.empty()) {
-        FILE* j = fopen(json_path.c_str(), "w");
+        FILE* j = open_output(json_path, "w");
         fprintf(
             j,
             "{\"concurrency\":%d,\"requests\":%d,\"passes\":%d,\"utterances\":%zu,\"total_audio_"
@@ -397,7 +436,7 @@ run_concurrent(
             rt.max_streams(), identical, compared, worst_snr, json_escape(cfg.model_path).c_str(),
             cfg.use_gpu ? "gpu" : "cpu", json_escape(voice).c_str(), (unsigned long long)opts.seed,
             warmup);
-        fclose(j);
+        close_output(j, json_path);
     }
     return check_solo && identical != compared ? 1 : 0;
 }
@@ -414,6 +453,25 @@ main(int argc, char** argv) {
     RivaCompat riva;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
+        // Parses the whole value, so "--passes 2x" or "--passes abc" is an error, not 2 or a crash.
+        auto parse = [&](const std::string& v, auto conv) {
+            size_t end = 0;
+            decltype(conv(v, &end)) x{};
+            try {
+                x = conv(v, &end);
+            }
+            catch (const std::exception&) {
+                end = std::string::npos;
+            }
+            if (v.empty() || end != v.size()) {
+                fprintf(stderr, "phonon-tts: invalid value for %s: '%s'\n", a.c_str(), v.c_str());
+                std::exit(2);
+            }
+            return x;
+        };
+        auto num = [&](const std::string& v) {
+            return parse(v, [](const std::string& t, size_t* e) { return std::stoi(t, e); });
+        };
         auto next = [&]() -> std::string {
             if (i + 1 >= argc) {
                 usage();
@@ -436,23 +494,25 @@ main(int argc, char** argv) {
         else if (a == "--lang")
             opts.language = next();
         else if (a == "--seed")
-            opts.seed = std::stoull(next());
+            opts.seed =
+                parse(next(), [](const std::string& t, size_t* e) { return std::stoull(t, e); });
         else if (a == "--temperature")
-            opts.temperature = std::stof(next());
+            opts.temperature =
+                parse(next(), [](const std::string& t, size_t* e) { return std::stof(t, e); });
         else if (a == "--cpu")
             cfg.use_gpu = false;
         else if (a == "--gpu")
-            cfg.gpu_device = std::stoi(next());
+            cfg.gpu_device = num(next());
         else if (a == "--flow-threads")
-            cfg.flow_threads = std::stoi(next());
+            cfg.flow_threads = num(next());
         else if (a == "--codec-threads")
-            cfg.codec_threads = std::stoi(next());
+            cfg.codec_threads = num(next());
         else if (a == "--codec-min-batch")
-            cfg.codec_min_batch = std::stoi(next());
+            cfg.codec_min_batch = num(next());
         else if (a == "--warmup")
-            warmup = std::stoi(next());
+            warmup = num(next());
         else if (a == "--passes")
-            passes = std::stoi(next());
+            passes = num(next());
         else if (a == "--dump-frames")
             dump_frames = next();
         else if (a == "--replay-noise")
@@ -462,21 +522,21 @@ main(int argc, char** argv) {
         else if (a == "--verbose")
             cfg.verbose = true;
         else if (a == "--concurrency")
-            concurrency = std::stoi(next());
+            concurrency = num(next());
         else if (a == "--requests")
-            requests = std::stoi(next());
+            requests = num(next());
         else if (a == "--max-streams")
-            cfg.max_streams = std::stoi(next());
+            cfg.max_streams = num(next());
         else if (a == "--max-queue")
-            cfg.max_queue = std::stoi(next());
+            cfg.max_queue = num(next());
         else if (a == "--check-solo")
             check_solo = true;
         else if (a == "--riva-compat")
             riva.on = true;
         else if (a == "--throttle-ms")
-            riva.throttle_ms = std::stoi(next());
+            riva.throttle_ms = num(next());
         else if (a == "--offset-ms")
-            riva.offset_ms = std::stoi(next());
+            riva.offset_ms = num(next());
         else {
             usage();
             return 2;
@@ -490,25 +550,54 @@ main(int argc, char** argv) {
         usage();
         return 2;
     }
+    if (passes < 1 || warmup < 0 || concurrency < 0 || requests < 0) {
+        fprintf(
+            stderr,
+            "phonon-tts: --passes must be >= 1 and --warmup, --concurrency, --requests >= 0\n");
+        return 2;
+    }
     std::vector<std::string> lines;
     if (!text.empty()) {
         lines.push_back(text);
     } else {
         std::ifstream f(input);
+        if (!f) {
+            fprintf(stderr, "phonon-tts: cannot open %s: %s\n", input.c_str(), strerror(errno));
+            return 1;
+        }
         for (std::string l; std::getline(f, l);) {
+            if (!l.empty() && l.back() == '\r')  // CRLF input
+                l.pop_back();
             if (l.find_first_not_of(" \t\r") != std::string::npos)
                 lines.push_back(l);
         }
+        if (f.bad()) {
+            fprintf(stderr, "phonon-tts: cannot read %s\n", input.c_str());
+            return 1;
+        }
+        if (lines.empty()) {
+            fprintf(stderr, "phonon-tts: %s has no non-blank lines\n", input.c_str());
+            return 1;
+        }
     }
     std::vector<float> replay;
-    if (!replay_path.empty()) {
-        std::ifstream f(replay_path, std::ios::binary | std::ios::ate);
-        replay.resize((size_t)f.tellg() / sizeof(float));
-        f.seekg(0);
-        f.read((char*)replay.data(), (std::streamsize)(replay.size() * sizeof(float)));
-        opts.replay_noise = &replay;
-    }
     try {
+        if (!replay_path.empty()) {
+            std::ifstream f(replay_path, std::ios::binary | std::ios::ate);
+            if (!f)
+                throw std::runtime_error(
+                    "cannot open " + replay_path + ": " + std::string(strerror(errno)));
+            const std::streamoff bytes = f.tellg();
+            if (bytes <= 0 || bytes % (std::streamoff)sizeof(float) != 0)
+                throw std::runtime_error(
+                    replay_path + ": not a non-empty array of float32 (" +
+                    std::to_string((long long)bytes) + " bytes)");
+            replay.resize((size_t)bytes / sizeof(float));
+            f.seekg(0);
+            if (!f.read((char*)replay.data(), (std::streamsize)bytes))
+                throw std::runtime_error("cannot read " + replay_path);
+            opts.replay_noise = &replay;
+        }
         PhononRuntime rt(cfg);
         const int rate = rt.sample_rate();
         if (concurrency > 0 || check_solo) {
@@ -516,7 +605,7 @@ main(int argc, char** argv) {
                 rt, lines, opts, std::max(1, concurrency), requests, warmup, passes, check_solo,
                 out_dir, json_path, cfg, opts.voice, riva);
         }
-        FILE* dump = dump_frames.empty() ? nullptr : fopen(dump_frames.c_str(), "wb");
+        FILE* dump = dump_frames.empty() ? nullptr : open_output(dump_frames, "wb");
         for (int w = 0; w < warmup; ++w) {
             auto st = rt.synthesize(lines[0], opts, [](const float*, size_t) { return true; });
             fprintf(
@@ -597,7 +686,7 @@ main(int argc, char** argv) {
             total_gen += pg;
         }
         if (dump)
-            fclose(dump);
+            close_output(dump, dump_frames);
         double tmean = 0;
         for (double t : ttfas) tmean += t;
         tmean /= ttfas.size();
@@ -615,7 +704,7 @@ main(int argc, char** argv) {
             stderr, "ICL mean %.2f ms p95 %.2f ms max %.2f ms, %.1f ms of audio per chunk\n", imean,
             percentile(icls, 0.95), percentile(icls, 1.0), chunk_ms);
         if (!json_path.empty()) {
-            FILE* j = fopen(json_path.c_str(), "w");
+            FILE* j = open_output(json_path, "w");
             fprintf(
                 j,
                 "{\"utterances\":%zu,\"passes\":%d,\"total_audio_s\":%.6f,\"total_generation_s\":%."
@@ -637,7 +726,7 @@ main(int argc, char** argv) {
                 cfg.use_gpu ? "gpu" : "cpu", json_escape(opts.voice).c_str(),
                 (unsigned long long)opts.seed, cfg.flow_threads, cfg.codec_threads, warmup,
                 rows.c_str());
-            fclose(j);
+            close_output(j, json_path);
         }
     }
     catch (const std::exception& e) {
