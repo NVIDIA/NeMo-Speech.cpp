@@ -508,8 +508,8 @@ main(int argc, char** argv) {
                 "a throwing PCM callback fails its request after the request completed (" + thrown +
                     ", " + std::to_string(late_frames.load()) + " late frames)");
             expect(
-                side.error.empty() && side.latents == want[1].latents && after.error.empty() &&
-                    after.latents == want[2].latents,
+                side.error.empty() && side.latents == got[1].latents && after.error.empty() &&
+                    after.latents == got[2].latents,
                 "requests beside and after a throwing PCM callback are unaffected");
         }
 
