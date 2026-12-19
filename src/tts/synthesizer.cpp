@@ -102,7 +102,12 @@ struct Synthesizer::Impl {
           text_normalizer(std::move(config.text_normalizer_model_dir)) {
         if (is_phonon_model(config.runtime.magpie_model)) {
             phonon = std::make_unique<phonon::PhononRuntime>(phonon_config(config.runtime));
-            default_speaker = std::max(0, phonon->find_voice(phonon->default_voice()));
+            // tts.speaker defaults to 0; any other value is an explicit choice to keep.
+            if (config.runtime.speaker == 0)
+                default_speaker = std::max(0, phonon->find_voice(phonon->default_voice()));
+            default_seed = config.runtime.seed;
+            override_temperature = config.runtime.override_temperature;
+            default_temperature = config.runtime.temperature;
             return;
         }
         runtime = std::make_unique<MagpieTtsRuntime>(std::move(config.runtime));
@@ -124,6 +129,11 @@ struct Synthesizer::Impl {
     std::string default_language_code;
     std::string default_voice_name;
     int default_speaker = 0;
+    // Phonon sampling defaults from the runtime config (tts.seed, tts.temperature); request
+    // options override them. A negative seed keeps Phonon's fixed default seed.
+    int default_seed = -1;
+    bool override_temperature = false;
+    float default_temperature = 0.0f;
     std::unique_ptr<MagpieTtsRuntime> runtime;
     std::unique_ptr<phonon::PhononRuntime> phonon;
     std::unique_ptr<MagpieNativeTokenizer> tokenizer;
@@ -166,7 +176,12 @@ Synthesizer::resolve_speaker(const std::string& voice_name) const {
     }
 
     if (impl_->phonon) {
-        const int voice = impl_->phonon->find_voice(voice_name);
+        // Riva advertises voices as "<model>.<voice>".
+        std::string wanted = voice_name;
+        const std::string model_prefix = lower_ascii(model_name()) + ".";
+        if (lower_ascii(wanted).rfind(model_prefix, 0) == 0)
+            wanted.erase(0, model_prefix.size());
+        const int voice = impl_->phonon->find_voice(wanted);
         if (voice >= 0)
             return voice;
         throw std::invalid_argument(
@@ -292,10 +307,13 @@ Synthesizer::synthesize_phonon(
     phonon::PhononSynthesisOptions options;
     options.voice = speaker_names().at(request.options.speaker);
     options.language = request.metadata.language_code;
-    if (request.options.seed >= 0)
-        options.seed = static_cast<uint64_t>(request.options.seed);
+    const int seed = request.options.seed >= 0 ? request.options.seed : impl_->default_seed;
+    if (seed >= 0)
+        options.seed = static_cast<uint64_t>(seed);
     if (request.options.override_temperature)
         options.temperature = request.options.temperature;
+    else if (impl_->override_temperature)
+        options.temperature = impl_->default_temperature;
     const auto st = impl_->phonon->synthesize_chunks(
         chunks, options, [&](const float* pcm, size_t n) { return process(to_pcm16(pcm, n)); });
     MagpieSynthesisStats stats;
