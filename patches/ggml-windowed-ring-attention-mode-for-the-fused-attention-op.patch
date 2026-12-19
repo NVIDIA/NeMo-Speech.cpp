@@ -94,7 +94,7 @@ index 46926ca42b040dbdd4d8a9ebb644737d3ece29d3..19882c85d79045d7f21bd750a433337a
                     op->src[2]->type == op->src[1]->type &&
                     (!op->src[3] || op->src[3]->type == op->src[1]->type);
 diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
-index 60ada2357913e6e756f3d4c683fb514c905b39eb..d67065293603e86dbe82a192b8399f73a72d39e9 100644
+index 60ada2357913e6e756f3d4c683fb514c905b39eb..c7169a68a0ac9e91221a3009795257c9712030de 100644
 --- a/ggml/src/ggml-cuda/fused-attention.cu
 +++ b/ggml/src/ggml-cuda/fused-attention.cu
 @@ -3,6 +3,7 @@
@@ -105,7 +105,7 @@ index 60ada2357913e6e756f3d4c683fb514c905b39eb..d67065293603e86dbe82a192b8399f73
  #include <cstdlib>
  #include <type_traits>
  
-@@ -1480,7 +1481,251 @@ static bool relpos_attention_tensor_cores(
+@@ -1480,7 +1481,249 @@ static bool relpos_attention_tensor_cores(
      return true;
  }
  
@@ -323,11 +323,9 @@ index 60ada2357913e6e756f3d4c683fb514c905b39eb..d67065293603e86dbe82a192b8399f73
 +
 +    const int kp = keys_per_tile(ctx_len, T);
 +    const size_t smem = smem_bytes(kp);
-+    static std::atomic<size_t> smem_set[GGML_CUDA_MAX_DEVICES] = {};
-+    if (smem_set[ctx.device].load() < smem) {
-+        CUDA_CHECK(cudaFuncSetAttribute(attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-+        smem_set[ctx.device].store(smem);
-+    }
++    // Opt in once per device to the most supports_op allows: every caller sets the same value, so
++    // concurrent first calls cannot leave the limit below a launch's request.
++    CUDA_SET_SHARED_MEMORY_LIMIT(attn, (int) ggml_cuda_info().devices[ctx.device].smpbo);
 +    attn<<<dim3((T + kQT - 1) / kQT, H, B), 256, smem, stream>>>(
 +        (const float *) q->data, strides_of(q), (const half *) arena->data, slot_stride,
 +        (const int32_t *) slot_ids->data, (const int32_t *) done->data, T, H, ring, ctx_len, kp, scale,
