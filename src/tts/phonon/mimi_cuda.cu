@@ -894,6 +894,22 @@ class Impl final : public MimiSeanetCuda {
    public:
     Impl(const Model& m, int n_slots, int max_steps, bool transformer)
         : n_slots_(n_slots), max_steps_(max_steps) {
+        // The destructor does not run when the constructor throws: release what was created, so
+        // the ggml fallback does not allocate next to it.
+        try {
+            init(m, transformer);
+        }
+        catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~Impl() override { release(); }
+
+   private:
+    void init(const Model& m, bool transformer) {
+        const int max_steps = max_steps_, n_slots = n_slots_;
         const Weights& w = m.weights();
         const Hparams& h = m.hparams();
         C_ = h.mimi_dim;
@@ -938,12 +954,14 @@ class Impl final : public MimiSeanetCuda {
         xr_ = alloc_h(S * xr);
         r_ = alloc_h(S * r);
         e_ = alloc_h(S * e);
-        MIMI_CUDA_CHECK(cudaMalloc(&pcm_, S * T * sizeof(float)));
-        bytes_ += S * T * sizeof(float);
-        MIMI_CUDA_CHECK(cudaMalloc(&slots_dev_, S * sizeof(int)));
+        pcm_ = alloc_f(S * T);
+        slots_dev_ = (int*)alloc_bytes(S * sizeof(int));
         MIMI_CUDA_CHECK(cudaMallocHost(&slots_host_, S * sizeof(int)));
-        MIMI_CUDA_CHECK(cudaMalloc(&done_dev_, (S + 1) * sizeof(int64_t)));
-        MIMI_CUDA_CHECK(cudaMallocHost(&done_host_, (S + 1) * sizeof(int64_t)));
+        // Step counts: decode() takes up to S streams; fill_mask() takes the ggml graph's padded
+        // batch (MimiDecoder::batch_bucket: a power of two up to 8, then a multiple of 8).
+        done_cap_ = std::max<size_t>({S + 1, 8, (S + 7) / 8 * 8});
+        done_dev_ = (int64_t*)alloc_bytes(done_cap_ * sizeof(int64_t));
+        MIMI_CUDA_CHECK(cudaMallocHost(&done_host_, done_cap_ * sizeof(int64_t)));
         // Per-slot state: conv histories (K-1 steps) and transposed-conv carries.
         hist_init_ = arena((size_t)(init_.k - 1) * init_.cin);
         for (Stage& s : stages_) {
@@ -977,20 +995,30 @@ class Impl final : public MimiSeanetCuda {
         MIMI_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 
-    ~Impl() override {
+    // Frees everything this object holds; also safe on a partly constructed one.
+    void release() noexcept {
+        if (stream_)
+            cudaStreamSynchronize(stream_);
         if (cublas_)
             cublasDestroy(cublas_);
+        cublas_ = nullptr;
         if (lat_host_)
             cudaFreeHost(lat_host_);
+        lat_host_ = nullptr;
         for (void* p : owned_) cudaFree(p);
+        owned_.clear();
         if (slots_host_)
             cudaFreeHost(slots_host_);
+        slots_host_ = nullptr;
         if (done_host_)
             cudaFreeHost(done_host_);
+        done_host_ = nullptr;
         if (stream_)
             cudaStreamDestroy(stream_);
+        stream_ = nullptr;
     }
 
+   public:
     void reset(int slot) override {
         for (const auto& [p, per] : arenas_) {
             MIMI_CUDA_CHECK(
@@ -1121,8 +1149,8 @@ class Impl final : public MimiSeanetCuda {
                     return e && *e == '1';
                 }();
                 const size_t per_c = (size_t)n_slots_ * h, per_h = (size_t)n_slots_ * 2 * kFC;
-                std::vector<__half*> state = {s.carry, s.hist, hist_final_};
-                std::vector<size_t> sizes = {per_c, per_h, per_h};
+                __half* const state[3] = {s.carry, s.hist, hist_final_};
+                const size_t sizes[3] = {per_c, per_h, per_h};
                 if (check) {
                     if (chk_.empty())
                         for (size_t i = 0; i < 6; ++i)
@@ -1243,6 +1271,8 @@ class Impl final : public MimiSeanetCuda {
     }
 
     void fill_mask(void* mask, int ring, int steps, int B, const int64_t* done, int ctx) override {
+        if (B <= 0 || (size_t)B > done_cap_)
+            throw std::runtime_error("phonon Mimi CUDA: mask batch out of range");
         std::copy(done, done + B, done_host_);
         MIMI_CUDA_CHECK(cudaMemcpyAsync(
             done_dev_, done_host_, B * sizeof(int64_t), cudaMemcpyHostToDevice, stream_));
@@ -1456,6 +1486,7 @@ class Impl final : public MimiSeanetCuda {
     int* slots_host_ = nullptr;
     int64_t* done_dev_ = nullptr;
     int64_t* done_host_ = nullptr;
+    size_t done_cap_ = 0;  // entries of done_dev_ / done_host_
     std::vector<void*> owned_;
     std::vector<std::pair<__half*, size_t>> arenas_;
     std::vector<std::pair<float*, size_t>> arenas_f32_;
