@@ -37,19 +37,39 @@ find_key(const gguf_context* g, const std::string& k, bool required) {
     return id;
 }
 
+// The gguf_get_val_* / gguf_get_arr_* accessors assert on a type mismatch; check the stored type
+// first so a malformed file is a load error, not an abort.
+int64_t
+find_typed(const gguf_context* g, const std::string& k, gguf_type type) {
+    const int64_t id = find_key(g, k, true);
+    if (gguf_get_kv_type(g, id) != type)
+        throw std::runtime_error("phonon GGUF: key " + k + " must be " + gguf_type_name(type));
+    return id;
+}
+
+int64_t
+find_array(const gguf_context* g, const std::string& k, gguf_type elem) {
+    const int64_t id = find_typed(g, k, GGUF_TYPE_ARRAY);
+    if (gguf_get_arr_type(g, id) != elem) {
+        throw std::runtime_error(
+            "phonon GGUF: key " + k + " must be an array of " + gguf_type_name(elem));
+    }
+    return id;
+}
+
 uint32_t
 get_u32(const gguf_context* g, const char* k) {
-    return gguf_get_val_u32(g, find_key(g, key(k), true));
+    return gguf_get_val_u32(g, find_typed(g, key(k), GGUF_TYPE_UINT32));
 }
 
 float
 get_f32(const gguf_context* g, const char* k) {
-    return gguf_get_val_f32(g, find_key(g, key(k), true));
+    return gguf_get_val_f32(g, find_typed(g, key(k), GGUF_TYPE_FLOAT32));
 }
 
 std::vector<std::string>
 get_str_array(const gguf_context* g, const char* k) {
-    const int64_t id = find_key(g, key(k), true);
+    const int64_t id = find_array(g, key(k), GGUF_TYPE_STRING);
     std::vector<std::string> out;
     const size_t n = gguf_get_arr_n(g, id);
     out.reserve(n);
@@ -138,11 +158,14 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     const gguf_context* g = m->gguf_;
     {
         const int64_t arch = gguf_find_key(g, "general.architecture");
-        if (arch < 0 || std::string(gguf_get_val_str(g, arch)) != kArch) {
+        if (arch < 0 || gguf_get_kv_type(g, arch) != GGUF_TYPE_STRING ||
+            std::string(gguf_get_val_str(g, arch)) != kArch) {
             throw std::runtime_error(path + " is not a Phonon GGUF (general.architecture)");
         }
         const int64_t name = gguf_find_key(g, "general.name");
-        m->name_ = name >= 0 ? gguf_get_val_str(g, name) : "phonon";
+        m->name_ = name >= 0 && gguf_get_kv_type(g, name) == GGUF_TYPE_STRING
+                       ? gguf_get_val_str(g, name)
+                       : "phonon";
     }
 
     Hparams& h = m->hp_;
@@ -160,7 +183,7 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     h.mimi_dim = (int)get_u32(g, "mimi.dimension");
     h.n_filters = (int)get_u32(g, "mimi.n_filters");
     {
-        const int64_t id = find_key(g, key("mimi.ratios"), true);
+        const int64_t id = find_array(g, key("mimi.ratios"), GGUF_TYPE_INT32);
         const size_t n = gguf_get_arr_n(g, id);
         const auto* data = (const int32_t*)gguf_get_arr_data(g, id);
         h.ratios.assign(data, data + n);
@@ -177,18 +200,42 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     h.upsample_stride = (int)get_u32(g, "mimi.upsample_stride");
     h.eos_threshold = get_f32(g, "eos_threshold");
     h.default_temperature = get_f32(g, "default_temperature");
+    // Reject geometry the runtime would divide by or size buffers from inconsistently.
+    if (h.d_model <= 0 || h.n_heads <= 0 || h.d_model % h.n_heads != 0)
+        throw std::runtime_error("phonon GGUF: flow_lm.num_heads must divide flow_lm.d_model");
+    if (h.mimi_dim <= 0 || h.tf_heads <= 0 || h.mimi_dim % h.tf_heads != 0)
+        throw std::runtime_error("phonon GGUF: mimi.tf_num_heads must divide mimi.dimension");
+    if (h.ratios.empty() || h.sample_rate <= 0 || h.upsample_stride <= 0 ||
+        !(h.frame_rate > 0.0f) || !(h.sample_rate / h.frame_rate < 1e7f))
+        throw std::runtime_error("phonon GGUF: invalid Mimi frame geometry");
+    {
+        int64_t hop = h.upsample_stride;
+        for (int r : h.ratios) {
+            if (r <= 0 || hop > (1 << 20))
+                throw std::runtime_error("phonon GGUF: invalid mimi.ratios");
+            hop *= r;
+        }
+        // The decoder emits upsample_stride * prod(ratios) samples per latent frame; the runtime
+        // sizes its PCM buffers from frame_samples().
+        if (hop != h.frame_samples()) {
+            throw std::runtime_error(
+                "phonon GGUF: mimi.sample_rate / mimi.frame_rate (" +
+                std::to_string(h.frame_samples()) +
+                ") does not match the decoder's samples per frame (" + std::to_string(hop) + ")");
+        }
+    }
     m->languages_ = get_str_array(g, "languages");
     m->voice_names_ = get_str_array(g, "voice_names");
 
     // Tokenizer.
     {
         std::vector<std::string> pieces = get_str_array(g, "tokenizer.pieces");
-        const int64_t sid = find_key(g, key("tokenizer.scores"), true);
+        const int64_t sid = find_array(g, key("tokenizer.scores"), GGUF_TYPE_FLOAT32);
         const auto* sdata = (const float*)gguf_get_arr_data(g, sid);
         std::vector<float> scores(sdata, sdata + gguf_get_arr_n(g, sid));
         const int32_t unk = (int32_t)get_u32(g, "tokenizer.unk_id");
         const bool fallback =
-            gguf_get_val_bool(g, find_key(g, key("tokenizer.byte_fallback"), true));
+            gguf_get_val_bool(g, find_typed(g, key("tokenizer.byte_fallback"), GGUF_TYPE_BOOL));
         m->tok_ = UnigramTokenizer(std::move(pieces), std::move(scores), unk, fallback);
     }
 
@@ -380,7 +427,8 @@ Model::voice_embedding(int index) const {
     ggml_build_forward_expand(g.gf, y);
     if (!g.allocate(flow_backend_))
         throw std::runtime_error("phonon: voice graph alloc failed");
-    ggml_backend_graph_compute(flow_backend_, g.gf);
+    if (ggml_backend_graph_compute(flow_backend_, g.gf) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("phonon: voice projection failed");
     std::vector<float> out(ggml_nelements(y));
     ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
     return out;
