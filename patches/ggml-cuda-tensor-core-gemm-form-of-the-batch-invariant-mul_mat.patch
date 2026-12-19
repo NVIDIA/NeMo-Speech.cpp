@@ -57,7 +57,7 @@ index 5fca981c35bd6d37074a0dcc3a793637df365c80..a11bedc92400289b027805c446e2b6de
      return last - i;
  }
 diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
-index 1dae290dba28c615df807327068561c4e91b90f9..6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848 100644
+index 1dae290dba28c615df807327068561c4e91b90f9..6137ef2f3b0e484317b6bd402637b0dc9e66d3fd 100644
 --- a/ggml/src/ggml-cuda/mmv-bi.cu
 +++ b/ggml/src/ggml-cuda/mmv-bi.cu
 @@ -17,8 +17,20 @@
@@ -81,7 +81,7 @@ index 1dae290dba28c615df807327068561c4e91b90f9..6ab7fbb3b87c65188e5c03fd8d63ab3f
  namespace {
  
  constexpr int kThreads  = 256;
-@@ -354,6 +366,284 @@ void launch(const BiArgs & a, int g, dim3 grid, size_t smem, cudaStream_t stream
+@@ -354,6 +366,286 @@ void launch(const BiArgs & a, int g, dim3 grid, size_t smem, cudaStream_t stream
      }
  }
  
@@ -312,8 +312,10 @@ index 1dae290dba28c615df807327068561c4e91b90f9..6ab7fbb3b87c65188e5c03fd8d63ab3f
 +bool tc_eligible(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_cuda_mmv_bi_fusion & f,
 +                 const ggml_tensor * dst, int device) {
 +#if defined(GGML_MMV_BI_TC)
-+    if (!f.gemm || src0->type != GGML_TYPE_Q8_0 || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_VOLTA ||
-+        f.mod_scale || tc_epi(epi_of(f)) < 0) {
++    // the device code the driver runs is the highest compiled arch the device takes, not the device's
++    if (!f.gemm || src0->type != GGML_TYPE_Q8_0 ||
++        ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[device].cc) < GGML_CUDA_CC_VOLTA || f.mod_scale ||
++        tc_epi(epi_of(f)) < 0) {
 +        return false;
 +    }
 +    const int64_t in = src0->ne[0], out = src0->ne[1];
@@ -366,7 +368,7 @@ index 1dae290dba28c615df807327068561c4e91b90f9..6ab7fbb3b87c65188e5c03fd8d63ab3f
  }  // namespace
  
  bool ggml_cuda_mmv_bi_supported(const ggml_tensor * dst) {
-@@ -397,12 +687,18 @@ bool ggml_cuda_mmv_bi_columns_ok(const ggml_tensor * t) {
+@@ -397,12 +689,18 @@ bool ggml_cuda_mmv_bi_columns_ok(const ggml_tensor * t) {
  void ggml_cuda_mul_mat_bi(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                            ggml_tensor * dst) {
      GGML_ASSERT(ggml_cuda_mmv_bi_supported(dst));

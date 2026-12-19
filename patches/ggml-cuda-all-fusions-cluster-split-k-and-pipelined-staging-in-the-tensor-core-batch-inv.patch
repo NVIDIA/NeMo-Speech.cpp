@@ -25,7 +25,7 @@ are exercised.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
-index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4b43afcef 100644
+index 6137ef2f3b0e484317b6bd402637b0dc9e66d3fd..1a1ccaee5af52591ad60657ff1a90dd60b1396d7 100644
 --- a/ggml/src/ggml-cuda/mmv-bi.cu
 +++ b/ggml/src/ggml-cuda/mmv-bi.cu
 @@ -21,13 +21,16 @@
@@ -72,14 +72,14 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
 +    if (EPI == EPI_BIAS || EPI == EPI_BIAS_GELU || EPI == EPI_BIAS_SILU || EPI == EPI_BIAS_RES ||
 +        EPI == EPI_BIAS_GATE_RES) {
 +        v = __fadd_rn(v, a.bias[o]);
-     }
--    if (EPI == EPI_GELU) {
--        return gelu_erf(v);
++    }
 +    if (EPI == EPI_BIAS_GELU || EPI == EPI_GELU) {
 +        v = gelu_erf(v);
 +    } else if (EPI == EPI_BIAS_SILU || EPI == EPI_SILU) {
 +        v = silu(v);
-+    }
+     }
+-    if (EPI == EPI_GELU) {
+-        return gelu_erf(v);
 +    if (EPI == EPI_BIAS_GATE_RES) {
 +        v = __fmul_rn(v, a.gate[c][o]);
 +    }
@@ -220,7 +220,7 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
  #pragma unroll
          for (int kk = 0; kk < kTcK; kk += 16) {
              wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
-@@ -524,6 +563,27 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
+@@ -524,6 +563,29 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
          }
      }
      __syncthreads();
@@ -242,13 +242,15 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
 +            a.y[(size_t) c * a.out + o] = tc_epilogue<EPI>(v, a, c, o);
 +        }
 +        cl.sync();  // keep this block's tile alive until the cluster has read it
++#else
++        NO_DEVICE_CODE;  // unreachable: tc_run() launches the cluster form only with Hopper+ code
 +#endif
 +        return;
 +    }
      for (int e = tid; e < kTcCols * kTcOuts; e += 128) {
          const int cc = e / kTcOuts, oo = e % kTcOuts;
          const int c = c0 + cc, o = o0 + oo;
-@@ -535,7 +595,7 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
+@@ -535,7 +597,7 @@ static __global__ void __launch_bounds__(128) mmv_bi_tc_kernel(const TcArgs a) {
          if (a.ksplit > 1) {
              a.part[(size_t) blockIdx.z * a.n * a.out + i] = v;
          } else {
@@ -257,7 +259,7 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
          }
      }
  #else
-@@ -553,7 +613,7 @@ static __global__ void mmv_bi_tc_reduce(const TcArgs a) {
+@@ -553,7 +615,7 @@ static __global__ void mmv_bi_tc_reduce(const TcArgs a) {
          for (int z = 0; z < a.ksplit; ++z) {
              v += a.part[(size_t) z * n + i];
          }
@@ -266,7 +268,7 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
      }
  }
  
-@@ -566,45 +626,67 @@ int tc_ksplit(int in) {
+@@ -566,47 +628,68 @@ int tc_ksplit(int in) {
      return s;
  }
  
@@ -329,9 +331,11 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
  bool tc_eligible(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_cuda_mmv_bi_fusion & f,
                   const ggml_tensor * dst, int device) {
  #if defined(GGML_MMV_BI_TC)
-     if (!f.gemm || src0->type != GGML_TYPE_Q8_0 || ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_VOLTA ||
--        f.mod_scale || tc_epi(epi_of(f)) < 0) {
-+        epi_of(f) < 0) {
+     // the device code the driver runs is the highest compiled arch the device takes, not the device's
+     if (!f.gemm || src0->type != GGML_TYPE_Q8_0 ||
+-        ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[device].cc) < GGML_CUDA_CC_VOLTA || f.mod_scale ||
+-        tc_epi(epi_of(f)) < 0) {
++        ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[device].cc) < GGML_CUDA_CC_VOLTA || epi_of(f) < 0) {
          return false;
      }
      const int64_t in = src0->ne[0], out = src0->ne[1];
@@ -350,7 +354,7 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
      }
      return ggml_nrows(src1) <= (int64_t) 65535 * kTcCols;
  #else
-@@ -620,26 +702,37 @@ void tc_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggm
+@@ -622,26 +705,39 @@ void tc_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggm
      a.ln_w      = f.ln_w ? (const float *) f.ln_w->data : nullptr;
      a.ln_b      = f.ln_b ? (const float *) f.ln_b->data : nullptr;
      a.eps       = f.eps;
@@ -375,8 +379,10 @@ index 6ab7fbb3b87c65188e5c03fd8d63ab3f0eab8848..bbf84680ac9d76d1d54d32055f2282e4
 +        const char * e = getenv("GGML_CUDA_MMV_BI_CLUSTER");
 +        return e == nullptr || atoi(e) != 0;
 +    }();
-+    const bool cl = cluster_env && ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_HOPPER &&
-+                    !GGML_CUDA_CC_IS_AMD(ggml_cuda_info().devices[ctx.device].cc);
++    // gated on the compiled arch the device runs: below Hopper the kernel has no cluster code
++    const int  cc = ggml_cuda_info().devices[ctx.device].cc;
++    const bool cl = cluster_env && !GGML_CUDA_CC_IS_AMD(cc) &&
++                    ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_HOPPER;
      ggml_cuda_pool_alloc<float> part(ctx.pool());
 -    if (a.ksplit > 1) {
 +    if (a.ksplit > 1 && !cl) {
