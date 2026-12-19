@@ -105,7 +105,11 @@ max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     if (a.size() != b.size())
         return INFINITY;
     float d = 0.0f;
-    for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs(a[i] - b[i]));
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i]))
+            return INFINITY;  // std::max would ignore a NaN difference
+        d = std::max(d, std::fabs(a[i] - b[i]));
+    }
     return d;
 }
 

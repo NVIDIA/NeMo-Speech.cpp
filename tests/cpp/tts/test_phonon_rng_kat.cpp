@@ -81,12 +81,19 @@ check_line(const std::string& line, int lineno) {
         size_t first = 0;
         in >> seed >> first;
         StdRng rng(seed);
-        std::string want;
-        for (size_t i = 0; in >> want; ++i) {
+        // `first` is the absolute index of the first listed word: skip the draws before it.
+        auto draw = [&](size_t i) {
             const bool use_u32 = kind == "u32" || (kind == "mixed" && i % 3 == 0);
-            const std::string got = use_u32 ? hex(rng.next_u32(), 8) : hex(rng.next_u64(), 16);
+            return use_u32 ? hex(rng.next_u32(), 8) : hex(rng.next_u64(), 16);
+        };
+        for (size_t i = 0; i < first; ++i) {
+            draw(i);
+        }
+        std::string want;
+        for (size_t i = first; in >> want; ++i) {
+            const std::string got = draw(i);
             ++checks;
-            if (i >= first && got != want) {
+            if (got != want) {
                 fail(
                     where + " seed " + std::to_string(seed) + " word " + std::to_string(i) +
                     ": got " + got + " want " + want);

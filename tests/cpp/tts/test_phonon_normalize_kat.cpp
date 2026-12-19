@@ -178,6 +178,8 @@ main(int argc, char** argv) {
     int lineno = 0;
     while (std::getline(file, line)) {
         ++lineno;
+        if (!line.empty() && line.back() == '\r')  // CRLF fixture: drop the record terminator
+            line.pop_back();
         if (line.empty() || line[0] == '#')
             continue;
         const std::vector<std::string> f = split_tabs(line);

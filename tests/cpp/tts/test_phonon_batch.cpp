@@ -571,7 +571,15 @@ main(int argc, char** argv) {
         };
         std::vector<Out> outs(5);
         std::vector<std::thread> qt;
+        const auto timeout = std::chrono::seconds(60);
+        // With max_queue 1 the two initial requests must not sit in the queue together (the
+        // second would be rejected): submit the second only once the first has a frame.
+        bool ok_first = true;
         for (int i = 0; i < 2; ++i) {
+            if (i == 1) {
+                std::unique_lock<std::mutex> l(gm);
+                ok_first = gcv.wait_for(l, timeout, [&] { return seen[0] > 0; });
+            }
             qt.emplace_back([&, i] {
                 phonon::PhononSynthesisOptions opts;
                 opts.voice = names[0];
@@ -585,7 +593,8 @@ main(int argc, char** argv) {
                         },
                         [&, i](int, int, const float*, float) {  // stepper thread
                             std::unique_lock<std::mutex> l(gm);
-                            ++seen[i];
+                            if (++seen[i] == 1)
+                                gcv.notify_all();
                             if (seen[0] > 0 && seen[1] > 0 && !open) {
                                 held = true;
                                 gcv.notify_all();
@@ -598,11 +607,10 @@ main(int argc, char** argv) {
                 }
             });
         }
-        const auto timeout = std::chrono::seconds(60);
         bool ok_hold;
         {
             std::unique_lock<std::mutex> l(gm);
-            ok_hold = gcv.wait_for(l, timeout, [&] { return held; });
+            ok_hold = ok_first && gcv.wait_for(l, timeout, [&] { return held; });
         }
         expect(ok_hold, "both streams of the queue test are busy with the stepper held");
         for (int i = 2; i < 5; ++i) {

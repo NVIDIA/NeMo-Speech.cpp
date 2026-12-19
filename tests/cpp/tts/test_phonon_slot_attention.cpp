@@ -198,7 +198,9 @@ run(ggml_backend_t be, bool rope) {
         // Batch invariance: recompute the last row of the call alone (it rewrites identical K/V).
         {
             const int r = R - 1;
-            std::vector<float> one(&qkv[(size_t)r * 3 * kC], &qkv[(size_t)(r + 1) * 3 * kC]), solo;
+            std::vector<float> one(
+                qkv.data() + (size_t)r * 3 * kC, qkv.data() + (size_t)(r + 1) * 3 * kC),
+                solo;
             if (call(f, rope, {c.slot[r]}, {c.pos[r]}, one, solo) != 1 ||
                 std::memcmp(solo.data(), &got[(size_t)r * kC], kC * sizeof(float)) != 0) {
                 std::fprintf(stderr, "FAIL: call %d row %d differs alone vs batched\n", calls, r);
