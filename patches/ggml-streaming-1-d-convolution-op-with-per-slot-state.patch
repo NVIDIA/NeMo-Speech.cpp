@@ -762,7 +762,7 @@ index 0000000000000000000000000000000000000000..769123991ac13cd77fa216fc7b00c8b7
 +
 +void ggml_cuda_op_conv1d_stream(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 4472006470952e7221436af251d66fd37dd41960..3333679bc076b9cc437f55d6e2416315d27212d8 100644
+index a11bedc92400289b027805c446e2b6dedf539d11..7803826c6bacc66773f86950e7a841a88f8b4dc1 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -31,6 +31,7 @@
@@ -783,7 +783,7 @@ index 4472006470952e7221436af251d66fd37dd41960..3333679bc076b9cc437f55d6e2416315
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6907,6 +6911,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -6912,6 +6916,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return true;
          case GGML_OP_STFT_POWER:
              return op->ne[1] <= INT_MAX && op->ne[2] <= INT_MAX;

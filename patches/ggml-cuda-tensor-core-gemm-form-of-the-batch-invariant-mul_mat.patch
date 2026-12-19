@@ -45,10 +45,10 @@ index 48341a8edf57a669665d9ffeffe9ffa09693b444..a2a4265a44a2e2078032e7320b2a99be
      GGML_API void ggml_mul_mat_set_hint(
              struct ggml_tensor * a,
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 4cab9eba61e99214ec7410dd90baf893e3a1e929..4472006470952e7221436af251d66fd37dd41960 100644
+index 5fca981c35bd6d37074a0dcc3a793637df365c80..a11bedc92400289b027805c446e2b6dedf539d11 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4176,6 +4176,7 @@ static int ggml_cuda_try_fuse_mmv_bi(ggml_backend_cuda_context & ctx, ggml_cgrap
+@@ -4181,6 +4181,7 @@ static int ggml_cuda_try_fuse_mmv_bi(ggml_backend_cuda_context & ctx, ggml_cgrap
          overlaps(dst, f.mod_shift) || overlaps(dst, f.gate) || (overlaps(dst, f.res) && dst->data != f.res->data)) {
          return 0;
      }

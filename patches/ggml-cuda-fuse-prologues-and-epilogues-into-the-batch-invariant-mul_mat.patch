@@ -50,7 +50,7 @@ Upstream: candidate, with the batch-invariant MUL_MAT.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index a3b83075c660353353042d9a85f1ca7d300f28dd..4cab9eba61e99214ec7410dd90baf893e3a1e929 100644
+index a3b83075c660353353042d9a85f1ca7d300f28dd..5fca981c35bd6d37074a0dcc3a793637df365c80 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3715,12 +3715,21 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
@@ -77,7 +77,7 @@ index a3b83075c660353353042d9a85f1ca7d300f28dd..4cab9eba61e99214ec7410dd90baf893
                  return false;
              }
          }
-@@ -3997,6 +4006,180 @@ static int ggml_cuda_try_fuse_half_snake(ggml_backend_cuda_context * cuda_ctx, g
+@@ -3997,6 +4006,185 @@ static int ggml_cuda_try_fuse_half_snake(ggml_backend_cuda_context * cuda_ctx, g
  }
  
  // try and fuse nodes and return the number of nodes to skip
@@ -111,8 +111,13 @@ index a3b83075c660353353042d9a85f1ca7d300f28dd..4cab9eba61e99214ec7410dd90baf893
 +        return t && t->type == GGML_TYPE_F32 && ggml_nelements(t) == n && ggml_is_contiguous(t) && t->buffer &&
 +               ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 +    };
++    // Per-column operands must be graph results or graph inputs (or views of one), never other
++    // leaves: with one column a constant vector outside a weights buffer has the shape of a
++    // per-column tensor, and accepting it would make the fusion depend on the column count.
 +    auto computed = [](const ggml_tensor * t, const ggml_tensor * like) {
++        const ggml_tensor * root = t && t->view_src ? t->view_src : t;
 +        return t && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, like) && ggml_cuda_mmv_bi_columns_ok(t) &&
++               (root->op != GGML_OP_NONE || (root->flags & GGML_TENSOR_FLAG_INPUT)) &&
 +               !(t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 +    };
 +    auto act_of = [](const ggml_tensor * t) {
@@ -258,7 +263,7 @@ index a3b83075c660353353042d9a85f1ca7d300f28dd..4cab9eba61e99214ec7410dd90baf893
  static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
  
      static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
-@@ -4005,6 +4188,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4005,6 +4193,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
      }
  
      ggml_tensor * node = cgraph->nodes[i];
