@@ -446,750 +446,607 @@ struct Server::Impl {
                   << " codec_icl_p95_ms=" << stats.codec_icl_p95_ms
                   << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
                   << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms << " e2e_rtfx=" << stats.e2e_rtfx << '\n';
+    }
 
-        // Streams one synthesis as chunked transfer: the audio body itself (stream_format "audio";
-        // WAV starts with a header of unknown length) or server-sent events (stream_format "sse":
-        // speech.audio.delta with base64 audio, then speech.audio.done). The synthesis runs on this
-        // request's worker thread inside the content provider and joins the engine's batching like
-        // any other request. A client that disconnects, or a newer request under tts.preempt, stops
-        // it; the engine then frees its stream.
-        void stream_speech(
-            httplib::Response & response, std::shared_ptr<tts::Synthesizer> synthesizer,
-            std::shared_ptr<const tts::PreparedSynthesis> prepared, const std::string& format,
-            bool sse, uint64_t generation, std::shared_ptr<TtsPreemptionLease> lease) {
-            response.set_header("Cache-Control", "no-cache");
-            response.set_header("X-Accel-Buffering", "no");  // ask proxies not to buffer the stream
-            const std::string content_type = sse               ? "text/event-stream"
-                                             : format == "pcm" ? "audio/pcm"
-                                                               : "audio/wav";
-            response.set_chunked_content_provider(
-                content_type, [this, synthesizer, prepared, format, sse, generation, lease](
-                                  size_t /*offset*/, httplib::DataSink& sink) {
-                    auto send_event = [&](const Value& event) {
-                        const std::string line = "data: " + event.dump() + "\n\n";
-                        return sink.write(line.data(), line.size());
-                    };
-                    auto emit = [&](const std::string& bytes) {
-                        if (bytes.empty())
-                            return true;
-                        if (!sse)
-                            return sink.write(bytes.data(), bytes.size());
-                        Value event(Value::Object{});
-                        event["type"] = "speech.audio.delta";
-                        event["audio"] = encode_base64(bytes);
-                        return send_event(event);
-                    };
-                    auto superseded = [&] {
-                        return config.preempt_tts && tts_preemption.superseded(generation);
-                    };
-                    bool open = true;  // the client is still reading
-                    std::string failure;
-                    try {
-                        if (format == "wav")
-                            open = emit(streaming_wav_header(prepared->metadata.sample_rate));
-                        tts::SynthesisResult result;
-                        if (open) {
-                            result = synthesizer->synthesize(
-                                *prepared, [&](const auto&, const std::string& chunk) {
-                                    if (superseded()) {
-                                        failure = "TTS synthesis was canceled by a newer request";
-                                        return false;
-                                    }
-                                    open = emit(chunk);
-                                    return open;
-                                });
+    // Streams one synthesis as chunked transfer: the audio body itself (stream_format "audio";
+    // WAV starts with a header of unknown length) or server-sent events (stream_format "sse":
+    // speech.audio.delta with base64 audio, then speech.audio.done). The synthesis runs on this
+    // request's worker thread inside the content provider and joins the engine's batching like
+    // any other request. A client that disconnects, or a newer request under tts.preempt, stops
+    // it; the engine then frees its stream.
+    void stream_speech(
+        httplib::Response& response, std::shared_ptr<tts::Synthesizer> synthesizer,
+        std::shared_ptr<const tts::PreparedSynthesis> prepared, const std::string& format, bool sse,
+        uint64_t generation, std::shared_ptr<TtsPreemptionLease> lease) {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Accel-Buffering", "no");  // ask proxies not to buffer the stream
+        const std::string content_type = sse               ? "text/event-stream"
+                                         : format == "pcm" ? "audio/pcm"
+                                                           : "audio/wav";
+        response.set_chunked_content_provider(
+            content_type, [this, synthesizer, prepared, format, sse, generation, lease](
+                              size_t /*offset*/, httplib::DataSink& sink) {
+                auto send_event = [&](const Value& event) {
+                    const std::string line = "data: " + event.dump() + "\n\n";
+                    return sink.write(line.data(), line.size());
+                };
+                auto emit = [&](const std::string& bytes) {
+                    if (bytes.empty())
+                        return true;
+                    if (!sse)
+                        return sink.write(bytes.data(), bytes.size());
+                    Value event(Value::Object{});
+                    event["type"] = "speech.audio.delta";
+                    event["audio"] = encode_base64(bytes);
+                    return send_event(event);
+                };
+                auto superseded = [&] {
+                    return config.preempt_tts && tts_preemption.superseded(generation);
+                };
+                bool open = true;  // the client is still reading
+                std::string failure;
+                try {
+                    if (format == "wav")
+                        open = emit(streaming_wav_header(prepared->metadata.sample_rate));
+                    tts::SynthesisResult result;
+                    if (open) {
+                        result = synthesizer->synthesize(
+                            *prepared, [&](const auto&, const std::string& chunk) {
+                                if (superseded()) {
+                                    failure = "TTS synthesis was canceled by a newer request";
+                                    return false;
+                                }
+                                open = emit(chunk);
+                                return open;
+                            });
+                    }
+                    if (open && failure.empty()) {
+                        log_tts_benchmark(result);
+                        if (sse) {
+                            const double input =
+                                static_cast<double>(prepared->metadata.token_count);
+                            const double output = result.stats.generated_frames;
+                            Value usage(Value::Object{});
+                            usage["input_tokens"] = input;
+                            usage["output_tokens"] = output;
+                            usage["total_tokens"] = input + output;
+                            Value done(Value::Object{});
+                            done["type"] = "speech.audio.done";
+                            done["usage"] = std::move(usage);
+                            open = send_event(done);
                         }
-                        if (open && failure.empty()) {
-                            log_tts_benchmark(result);
-                            if (sse) {
-                                const double input =
-                                    static_cast<double>(prepared->metadata.token_count);
-                                const double output = result.stats.generated_frames;
-                                Value usage(Value::Object{});
-                                usage["input_tokens"] = input;
-                                usage["output_tokens"] = output;
-                                usage["total_tokens"] = input + output;
-                                Value done(Value::Object{});
-                                done["type"] = "speech.audio.done";
-                                done["usage"] = std::move(usage);
-                                open = send_event(done);
-                            }
-                        }
                     }
-                    catch (const std::exception& e) {
-                        failure = superseded() ? "TTS synthesis was canceled by a newer request"
-                                               : e.what();
-                    }
-                    if (open && !failure.empty() && sse) {
-                        // The status is already 200: report the failure as an event.
-                        Value error(Value::Object{});
-                        error["message"] = failure;
-                        error["type"] = "server_error";
-                        Value event(Value::Object{});
-                        event["type"] = "error";
-                        event["error"] = std::move(error);
-                        open = send_event(event);
-                        failure.clear();
-                    }
-                    if (!open || !failure.empty())
-                        return false;  // close the connection: the body is incomplete
-                    sink.done();
-                    return true;
-                });
+                }
+                catch (const std::exception& e) {
+                    failure =
+                        superseded() ? "TTS synthesis was canceled by a newer request" : e.what();
+                }
+                if (open && !failure.empty() && sse) {
+                    // The status is already 200: report the failure as an event.
+                    Value error(Value::Object{});
+                    error["message"] = failure;
+                    error["type"] = "server_error";
+                    Value event(Value::Object{});
+                    event["type"] = "error";
+                    event["error"] = std::move(error);
+                    open = send_event(event);
+                    failure.clear();
+                }
+                if (!open || !failure.empty())
+                    return false;  // close the connection: the body is incomplete
+                sink.done();
+                return true;
+            });
+    }
 #endif
 
-            Impl(EngineRegistry & engines, ServerConfig config)
-                : models(engines), config(std::move(config)) {
-                if (this->config.preempt_tts && this->config.threads < 2) {
-                    throw std::invalid_argument(
-                        "tts.preempt requires at least two HTTP workers (http.threads >= 2)");
-                }
-                const bool has_cert = !this->config.tls_certificate.empty();
-                const bool has_key = !this->config.tls_private_key.empty();
-                if (has_cert != has_key)
-                    throw std::invalid_argument("TLS requires both a certificate and private key");
-                if (has_cert) {
+    Impl(EngineRegistry& engines, ServerConfig config)
+        : models(engines), config(std::move(config)) {
+        if (this->config.preempt_tts && this->config.threads < 2) {
+            throw std::invalid_argument(
+                "tts.preempt requires at least two HTTP workers (http.threads >= 2)");
+        }
+        const bool has_cert = !this->config.tls_certificate.empty();
+        const bool has_key = !this->config.tls_private_key.empty();
+        if (has_cert != has_key)
+            throw std::invalid_argument("TLS requires both a certificate and private key");
+        if (has_cert) {
 #if defined(CPPHTTPLIB_OPENSSL_SUPPORT)
-                    server = std::make_unique<httplib::SSLServer>(
-                        this->config.tls_certificate.c_str(), this->config.tls_private_key.c_str());
-                    if (!server->is_valid())
-                        throw std::runtime_error("could not initialize the TLS server");
+            server = std::make_unique<httplib::SSLServer>(
+                this->config.tls_certificate.c_str(), this->config.tls_private_key.c_str());
+            if (!server->is_valid())
+                throw std::runtime_error("could not initialize the TLS server");
 #else
             throw std::invalid_argument(
                 "TLS support is not enabled; rebuild with -DNEMO_SPEECH_HTTP_TLS=ON");
 #endif
-                } else {
-                    server = std::make_unique<httplib::Server>();
-                }
-                server->set_socket_options([this](socket_t sock) {
-                    httplib::default_socket_options(sock);
-                    listen_socket = sock;  // the last socket created is the one bound
-                });
-                server->set_payload_max_length(this->config.max_upload_bytes);
-                server->set_read_timeout(this->config.read_timeout_seconds);
-                server->set_write_timeout(this->config.write_timeout_seconds);
-                // Streamed responses are many small writes (each chunk's size line, data and CRLF);
-                // with Nagle's algorithm on, each waits for the client's delayed ACK (~40 ms on
-                // Linux).
-                server->set_tcp_nodelay(true);
-                const int threads = std::max(1, this->config.threads);
-                server->new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
-                httplib::Headers default_headers{
-                    {"Access-Control-Allow-Headers", "Authorization, Content-Type"},
-                    {"Content-Security-Policy",
-                     "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                     "media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; "
-                     "base-uri 'none'; frame-ancestors 'none'"},
-                    {"X-Content-Type-Options", "nosniff"},
-                };
-                if (!this->config.cors_origin.empty())
-                    default_headers.emplace(
-                        "Access-Control-Allow-Origin", this->config.cors_origin);
-                server->set_default_headers(std::move(default_headers));
-                if (this->config.access_log) {
-                    server->set_logger(
-                        [this](const httplib::Request& request, const httplib::Response& response) {
-                            if (this->config.json_logs) {
-                                Value event(Value::Object{});
-                                event["event"] = "http.request";
-                                event["request_id"] = response.get_header_value("X-Request-Id");
-                                event["method"] = request.method;
-                                event["path"] = request.path;
-                                event["status"] = response.status;
-                                event["remote_address"] = request.remote_addr;
-                                std::fprintf(stderr, "%s\n", event.dump().c_str());
-                            } else {
-                                std::fprintf(
-                                    stderr,
-                                    "http request_id=%s method=%s path=%s status=%d remote=%s\n",
-                                    response.get_header_value("X-Request-Id").c_str(),
-                                    request.method.c_str(), request.path.c_str(), response.status,
-                                    request.remote_addr.c_str());
-                            }
-                        });
-                }
-                server->set_pre_routing_handler(
-                    [this](const httplib::Request& request, httplib::Response& response) {
-                        response.set_header(
-                            "X-Request-Id", std::to_string(request_id.fetch_add(1)));
-                        if (this->config.api_key.empty() || request.method == "OPTIONS" ||
-                            request.path == "/" || request.path == "/health" ||
-                            request.path == "/ready" || request.path == "/version" ||
-                            request.path == "/v1/realtime/health")
-                            return httplib::Server::HandlerResponse::Unhandled;
-                        const std::string expected = "Bearer " + this->config.api_key;
-                        const bool is_realtime =
-                            request.path == "/v1/realtime" || request.path == "/realtime" ||
-                            request.path == "/v1/audio/transcriptions/realtime";
-                        const bool query_authorized =
-                            is_realtime && request.has_param("api_key") &&
-                            request.get_param_value("api_key") == this->config.api_key;
-                        if (request.get_header_value("Authorization") != expected &&
-                            !query_authorized) {
-                            fail(response, 401, "missing or invalid bearer token");
-                            return httplib::Server::HandlerResponse::Handled;
-                        }
-                        return httplib::Server::HandlerResponse::Unhandled;
-                    });
-                server->Options("/.*", [](const httplib::Request&, httplib::Response& response) {
-                    response.status = 204;
-                    response.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-                });
-                server->set_error_handler(
-                    [](const httplib::Request& request, httplib::Response& response) {
-                        if (request.path.rfind("/v1", 0) != 0 || !response.body.empty())
-                            return;
-                        const int status = response.status > 0 ? response.status : 500;
-                        fail(
-                            response, status,
-                            status == 404 ? "API route not found" : "HTTP request failed",
-                            status >= 500 ? "server_error" : "invalid_request_error");
-                    });
-                server->set_exception_handler([](const httplib::Request&,
-                                                 httplib::Response& response,
-                                                 std::exception_ptr error) {
-                    const auto mapped = request_error(error);
-                    fail(response, mapped.status, mapped.message, mapped.type);
-                });
-
-                server->Get("/", [this](const httplib::Request&, httplib::Response& response) {
-                    if (!this->config.enable_playground) {
-                        fail(response, 404, "the browser playground is disabled");
-                        return;
+        } else {
+            server = std::make_unique<httplib::Server>();
+        }
+        server->set_socket_options([this](socket_t sock) {
+            httplib::default_socket_options(sock);
+            listen_socket = sock;  // the last socket created is the one bound
+        });
+        server->set_payload_max_length(this->config.max_upload_bytes);
+        server->set_read_timeout(this->config.read_timeout_seconds);
+        server->set_write_timeout(this->config.write_timeout_seconds);
+        // Streamed responses are many small writes (each chunk's size line, data and CRLF);
+        // with Nagle's algorithm on, each waits for the client's delayed ACK (~40 ms on Linux).
+        server->set_tcp_nodelay(true);
+        const int threads = std::max(1, this->config.threads);
+        server->new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
+        httplib::Headers default_headers{
+            {"Access-Control-Allow-Headers", "Authorization, Content-Type"},
+            {"Content-Security-Policy",
+             "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+             "media-src 'self' blob:; connect-src 'self' ws: wss:; object-src 'none'; "
+             "base-uri 'none'; frame-ancestors 'none'"},
+            {"X-Content-Type-Options", "nosniff"},
+        };
+        if (!this->config.cors_origin.empty())
+            default_headers.emplace("Access-Control-Allow-Origin", this->config.cors_origin);
+        server->set_default_headers(std::move(default_headers));
+        if (this->config.access_log) {
+            server->set_logger(
+                [this](const httplib::Request& request, const httplib::Response& response) {
+                    if (this->config.json_logs) {
+                        Value event(Value::Object{});
+                        event["event"] = "http.request";
+                        event["request_id"] = response.get_header_value("X-Request-Id");
+                        event["method"] = request.method;
+                        event["path"] = request.path;
+                        event["status"] = response.status;
+                        event["remote_address"] = request.remote_addr;
+                        std::fprintf(stderr, "%s\n", event.dump().c_str());
+                    } else {
+                        std::fprintf(
+                            stderr, "http request_id=%s method=%s path=%s status=%d remote=%s\n",
+                            response.get_header_value("X-Request-Id").c_str(),
+                            request.method.c_str(), request.path.c_str(), response.status,
+                            request.remote_addr.c_str());
                     }
-                    std::string playground;
-                    for (const char* part : kPlaygroundParts) playground += part;
-                    response.set_content(std::move(playground), "text/html; charset=utf-8");
                 });
-                server->Get(
-                    "/health", [this](const httplib::Request&, httplib::Response& response) {
-                        Value body(Value::Object{});
-                        body["status"] = this->models.ready() ? "ok" : "not_ready";
-                        body["version"] = NEMO_SPEECH_VERSION_STR;
-                        response.status = this->models.ready() ? 200 : 503;
-                        response.set_content(body.dump(), "application/json");
-                    });
+        }
+        server->set_pre_routing_handler(
+            [this](const httplib::Request& request, httplib::Response& response) {
+                response.set_header("X-Request-Id", std::to_string(request_id.fetch_add(1)));
+                if (this->config.api_key.empty() || request.method == "OPTIONS" ||
+                    request.path == "/" || request.path == "/health" || request.path == "/ready" ||
+                    request.path == "/version" || request.path == "/v1/realtime/health")
+                    return httplib::Server::HandlerResponse::Unhandled;
+                const std::string expected = "Bearer " + this->config.api_key;
+                const bool is_realtime = request.path == "/v1/realtime" ||
+                                         request.path == "/realtime" ||
+                                         request.path == "/v1/audio/transcriptions/realtime";
+                const bool query_authorized =
+                    is_realtime && request.has_param("api_key") &&
+                    request.get_param_value("api_key") == this->config.api_key;
+                if (request.get_header_value("Authorization") != expected && !query_authorized) {
+                    fail(response, 401, "missing or invalid bearer token");
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+                return httplib::Server::HandlerResponse::Unhandled;
+            });
+        server->Options("/.*", [](const httplib::Request&, httplib::Response& response) {
+            response.status = 204;
+            response.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        });
+        server->set_error_handler([](const httplib::Request& request, httplib::Response& response) {
+            if (request.path.rfind("/v1", 0) != 0 || !response.body.empty())
+                return;
+            const int status = response.status > 0 ? response.status : 500;
+            fail(
+                response, status, status == 404 ? "API route not found" : "HTTP request failed",
+                status >= 500 ? "server_error" : "invalid_request_error");
+        });
+        server->set_exception_handler(
+            [](const httplib::Request&, httplib::Response& response, std::exception_ptr error) {
+                const auto mapped = request_error(error);
+                fail(response, mapped.status, mapped.message, mapped.type);
+            });
+
+        server->Get("/", [this](const httplib::Request&, httplib::Response& response) {
+            if (!this->config.enable_playground) {
+                fail(response, 404, "the browser playground is disabled");
+                return;
+            }
+            std::string playground;
+            for (const char* part : kPlaygroundParts) playground += part;
+            response.set_content(std::move(playground), "text/html; charset=utf-8");
+        });
+        server->Get("/health", [this](const httplib::Request&, httplib::Response& response) {
+            Value body(Value::Object{});
+            body["status"] = this->models.ready() ? "ok" : "not_ready";
+            body["version"] = NEMO_SPEECH_VERSION_STR;
+            response.status = this->models.ready() ? 200 : 503;
+            response.set_content(body.dump(), "application/json");
+        });
 #if defined(NEMO_SPEECH_REGISTRY_S2S)
-                server->Get(
-                    "/v1/realtime/health",
-                    [this](const httplib::Request&, httplib::Response& response) {
-                        Value body(Value::Object{});
-                        bool ready = false;
-                        try {
-                            ready = static_cast<bool>(this->models.voicechat());
-                        }
-                        catch (...) {
-                        }
-                        body["status"] = ready ? "ok" : "error";
-                        body["service"] = "nemotron-voicechat-websocket-server";
-                        body["mode"] = "native";
-                        body["model_status"] = ready ? "ready" : "not_ready";
-                        response.status = ready ? 200 : 503;
-                        response.set_content(body.dump(), "application/json");
-                    });
+        server->Get(
+            "/v1/realtime/health", [this](const httplib::Request&, httplib::Response& response) {
+                Value body(Value::Object{});
+                bool ready = false;
+                try {
+                    ready = static_cast<bool>(this->models.voicechat());
+                }
+                catch (...) {
+                }
+                body["status"] = ready ? "ok" : "error";
+                body["service"] = "nemotron-voicechat-websocket-server";
+                body["mode"] = "native";
+                body["model_status"] = ready ? "ready" : "not_ready";
+                response.status = ready ? 200 : 503;
+                response.set_content(body.dump(), "application/json");
+            });
 #endif
-                server->Get("/ready", [this](const httplib::Request&, httplib::Response& response) {
-                    Value body(Value::Object{});
-                    body["ready"] = this->models.ready();
-                    body["device"] = this->models.device_label();
-                    Value::Array capabilities;
-                    for (const auto& capability : this->models.capabilities())
-                        capabilities.emplace_back(capability);
-                    body["capabilities"] = std::move(capabilities);
-                    response.status = this->models.ready() ? 200 : 503;
-                    response.set_content(body.dump(), "application/json");
-                });
-                server->Get("/version", [](const httplib::Request&, httplib::Response& response) {
-                    Value body(Value::Object{});
-                    body["version"] = NEMO_SPEECH_VERSION_STR;
-                    response.set_content(body.dump(), "application/json");
-                });
-                server->Get(
-                    "/v1/models", [this](const httplib::Request&, httplib::Response& response) {
-                        Value root(Value::Object{});
-                        root["object"] = "list";
-                        Value::Array data;
+        server->Get("/ready", [this](const httplib::Request&, httplib::Response& response) {
+            Value body(Value::Object{});
+            body["ready"] = this->models.ready();
+            body["device"] = this->models.device_label();
+            Value::Array capabilities;
+            for (const auto& capability : this->models.capabilities())
+                capabilities.emplace_back(capability);
+            body["capabilities"] = std::move(capabilities);
+            response.status = this->models.ready() ? 200 : 503;
+            response.set_content(body.dump(), "application/json");
+        });
+        server->Get("/version", [](const httplib::Request&, httplib::Response& response) {
+            Value body(Value::Object{});
+            body["version"] = NEMO_SPEECH_VERSION_STR;
+            response.set_content(body.dump(), "application/json");
+        });
+        server->Get("/v1/models", [this](const httplib::Request&, httplib::Response& response) {
+            Value root(Value::Object{});
+            root["object"] = "list";
+            Value::Array data;
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
-                        try {
-                            auto model = this->models.asr();
-                            Value item(Value::Object{});
-                            item["id"] = model->model_name();
-                            item["object"] = "model";
-                            item["owned_by"] = "local";
-                            item["capability"] = "transcription";
-                            item["streaming"] = model->supports_streaming();
-                            item["word_timestamps"] = model->supports_word_timestamps();
-                            item["speaker_diarization"] = model->supports_speaker_diarization();
-                            // Canary has no automatic language selection: requests must name the
-                            // source.
-                            item["source_language_required"] = model->supports_native_translation();
-                            item["device"] = this->models.device_label();
-                            uint64_t steps = 0, rows = 0;
-                            if (model->decoder_batch_stats(steps, rows)) {
-                                Value stats(Value::Object{});
-                                stats["decode_steps"] = static_cast<double>(steps);
-                                stats["decode_rows"] = static_cast<double>(rows);
-                                stats["mean_batch"] =
-                                    steps ? static_cast<double>(rows) / steps : 0.0;
-                                item["batch_stats"] = std::move(stats);
-                            }
-                            data.emplace_back(std::move(item));
-                        }
-                        catch (const std::exception&) {
-                        }
+            try {
+                auto model = this->models.asr();
+                Value item(Value::Object{});
+                item["id"] = model->model_name();
+                item["object"] = "model";
+                item["owned_by"] = "local";
+                item["capability"] = "transcription";
+                item["streaming"] = model->supports_streaming();
+                item["word_timestamps"] = model->supports_word_timestamps();
+                item["speaker_diarization"] = model->supports_speaker_diarization();
+                // Canary has no automatic language selection: requests must name the source.
+                item["source_language_required"] = model->supports_native_translation();
+                item["device"] = this->models.device_label();
+                uint64_t steps = 0, rows = 0;
+                if (model->decoder_batch_stats(steps, rows)) {
+                    Value stats(Value::Object{});
+                    stats["decode_steps"] = static_cast<double>(steps);
+                    stats["decode_rows"] = static_cast<double>(rows);
+                    stats["mean_batch"] = steps ? static_cast<double>(rows) / steps : 0.0;
+                    item["batch_stats"] = std::move(stats);
+                }
+                data.emplace_back(std::move(item));
+            }
+            catch (const std::exception&) {
+            }
 #endif
 #if defined(NEMO_SPEECH_REGISTRY_DIAR)
-                        // A diarization model, or a speech-LLM recognizer's speaker branch
-                        const auto loaded = this->models.capabilities();
-                        if (std::find(loaded.begin(), loaded.end(), "diarization") !=
-                            loaded.end()) {
-                            Value item(Value::Object{});
-                            item["id"] = "diarization";
-                            item["object"] = "model";
-                            item["owned_by"] = "local";
-                            item["capability"] = "diarization";
-                            item["device"] = this->models.device_label();
-                            data.emplace_back(std::move(item));
-                        }
+            // A diarization model, or a speech-LLM recognizer's speaker branch
+            const auto loaded = this->models.capabilities();
+            if (std::find(loaded.begin(), loaded.end(), "diarization") != loaded.end()) {
+                Value item(Value::Object{});
+                item["id"] = "diarization";
+                item["object"] = "model";
+                item["owned_by"] = "local";
+                item["capability"] = "diarization";
+                item["device"] = this->models.device_label();
+                data.emplace_back(std::move(item));
+            }
 #endif
 #if defined(NEMO_SPEECH_REGISTRY_TTS)
-                        try {
-                            auto model = this->models.tts();
-                            Value item(Value::Object{});
-                            item["id"] = model->model_name();
-                            item["object"] = "model";
-                            item["owned_by"] = "local";
-                            item["capability"] = "speech";
-                            item["device"] = this->models.device_label();
-                            Value::Array voices;
-                            for (const auto& voice : model->speaker_names())
-                                voices.emplace_back(voice);
-                            item["voices"] = std::move(voices);
-                            Value::Array languages;
-                            for (const auto& language : model->supported_language_codes())
-                                languages.emplace_back(language);
-                            item["languages"] = std::move(languages);
-                            data.emplace_back(std::move(item));
-                        }
-                        catch (const std::exception&) {
-                        }
+            try {
+                auto model = this->models.tts();
+                Value item(Value::Object{});
+                item["id"] = model->model_name();
+                item["object"] = "model";
+                item["owned_by"] = "local";
+                item["capability"] = "speech";
+                item["device"] = this->models.device_label();
+                Value::Array voices;
+                for (const auto& voice : model->speaker_names()) voices.emplace_back(voice);
+                item["voices"] = std::move(voices);
+                Value::Array languages;
+                for (const auto& language : model->supported_language_codes())
+                    languages.emplace_back(language);
+                item["languages"] = std::move(languages);
+                data.emplace_back(std::move(item));
+            }
+            catch (const std::exception&) {
+            }
 #endif
 #if defined(NEMO_SPEECH_REGISTRY_NMT)
-                        try {
-                            auto model = this->models.nmt();
-                            Value item(Value::Object{});
-                            item["id"] = model->model_name();
-                            item["object"] = "model";
-                            item["owned_by"] = "local";
-                            item["capability"] = "translation";
-                            item["device"] = this->models.device_label();
-                            data.emplace_back(std::move(item));
-                        }
-                        catch (const std::exception&) {
-                        }
+            try {
+                auto model = this->models.nmt();
+                Value item(Value::Object{});
+                item["id"] = model->model_name();
+                item["object"] = "model";
+                item["owned_by"] = "local";
+                item["capability"] = "translation";
+                item["device"] = this->models.device_label();
+                data.emplace_back(std::move(item));
+            }
+            catch (const std::exception&) {
+            }
 #endif
 #if defined(NEMO_SPEECH_REGISTRY_S2S)
+            try {
+                (void)this->models.voicechat();
+                Value item(Value::Object{});
+                item["id"] = "nemotron-voicechat";
+                item["object"] = "model";
+                item["owned_by"] = "local";
+                item["capability"] = "realtime-speech-to-speech";
+                item["device"] = this->models.device_label();
+                data.emplace_back(std::move(item));
+            }
+            catch (const std::exception&) {
+            }
+#endif
+            const auto capabilities = this->models.capabilities();
+            const auto add_composition = [&](const char* name, const char* capability) {
+                if (std::find(capabilities.begin(), capabilities.end(), name) == capabilities.end())
+                    return;
+                Value item(Value::Object{});
+                item["id"] = name;
+                item["object"] = "model";
+                item["owned_by"] = "local";
+                item["capability"] = capability;
+                item["device"] = this->models.device_label();
+                data.emplace_back(std::move(item));
+            };
+            add_composition("speech-translation", "speech-translation");
+            add_composition("speech-to-speech", "speech-to-speech");
+            root["data"] = std::move(data);
+            response.set_content(root.dump(), "application/json");
+        });
+
+        server->Post(
+            "/v1/audio/transcriptions",
+            [this](const httplib::Request& request, httplib::Response& response) {
+#if defined(NEMO_SPEECH_REGISTRY_ASR)
+                const auto upload = uploaded_file(request);
+                const auto audio = audio::load_wav_memory(
+                    upload.content.data(), upload.content.size(), upload.filename);
+                const std::string language = form_value(request, "language");
+                const std::string format = form_value(request, "response_format", "json");
+                if (format != "json" && format != "verbose_json" && format != "text" &&
+                    format != "srt" && format != "vtt")
+                    throw std::invalid_argument(
+                        "response_format must be json, verbose_json, text, srt, or vtt");
+                asr::AsrRequestOptions options;
+                options.language_code = language;
+                options.enable_automatic_punctuation =
+                    form_bool(request, "automatic_punctuation", true);
+                options.verbatim_transcripts = form_bool(request, "verbatim");
+                options.profanity_filter = form_bool(request, "profanity_filter");
+                options.enable_word_time_offsets =
+                    format == "verbose_json" || format == "srt" || format == "vtt";
+                // timestamp_granularities[] (word, segment) as in OpenAI's API: verbose_json only;
+                // either one returns the words (there are no segment-level times).
+                for (const char* name : {"timestamp_granularities[]", "timestamp_granularities"}) {
+                    for (const auto& value : request.form.get_fields(name)) {
+                        if (value != "word" && value != "segment")
+                            throw std::invalid_argument(
+                                "timestamp_granularities must be word or segment");
+                        if (format != "verbose_json")
+                            throw std::invalid_argument(
+                                "timestamp_granularities requires response_format=verbose_json");
+                    }
+                }
+                options.enable_speaker_diarization = form_bool(request, "diarization");
+                if (options.enable_speaker_diarization) {
+                    const std::string speakers = form_value(request, "max_speaker_count");
+                    if (!speakers.empty()) {
+                        size_t consumed = 0;
+                        int parsed = 0;
                         try {
-                            (void)this->models.voicechat();
-                            Value item(Value::Object{});
-                            item["id"] = "nemotron-voicechat";
-                            item["object"] = "model";
-                            item["owned_by"] = "local";
-                            item["capability"] = "realtime-speech-to-speech";
-                            item["device"] = this->models.device_label();
-                            data.emplace_back(std::move(item));
+                            parsed = std::stoi(speakers, &consumed);
                         }
                         catch (const std::exception&) {
+                            consumed = 0;
                         }
-#endif
-                        const auto capabilities = this->models.capabilities();
-                        const auto add_composition = [&](const char* name, const char* capability) {
-                            if (std::find(capabilities.begin(), capabilities.end(), name) ==
-                                capabilities.end())
-                                return;
-                            Value item(Value::Object{});
-                            item["id"] = name;
-                            item["object"] = "model";
-                            item["owned_by"] = "local";
-                            item["capability"] = capability;
-                            item["device"] = this->models.device_label();
-                            data.emplace_back(std::move(item));
-                        };
-                        add_composition("speech-translation", "speech-translation");
-                        add_composition("speech-to-speech", "speech-to-speech");
-                        root["data"] = std::move(data);
-                        response.set_content(root.dump(), "application/json");
-                    });
-
-                server->Post(
-                    "/v1/audio/transcriptions",
-                    [this](const httplib::Request& request, httplib::Response& response) {
-#if defined(NEMO_SPEECH_REGISTRY_ASR)
-                        const auto upload = uploaded_file(request);
-                        const auto audio = audio::load_wav_memory(
-                            upload.content.data(), upload.content.size(), upload.filename);
-                        const std::string language = form_value(request, "language");
-                        const std::string format = form_value(request, "response_format", "json");
-                        if (format != "json" && format != "verbose_json" && format != "text" &&
-                            format != "srt" && format != "vtt")
+                        if (consumed != speakers.size() || parsed <= 0)
                             throw std::invalid_argument(
-                                "response_format must be json, verbose_json, text, srt, or vtt");
-                        asr::AsrRequestOptions options;
-                        options.language_code = language;
-                        options.enable_automatic_punctuation =
-                            form_bool(request, "automatic_punctuation", true);
-                        options.verbatim_transcripts = form_bool(request, "verbatim");
-                        options.profanity_filter = form_bool(request, "profanity_filter");
-                        options.enable_word_time_offsets =
-                            format == "verbose_json" || format == "srt" || format == "vtt";
-                        // timestamp_granularities[] (word, segment) as in OpenAI's API:
-                        // verbose_json only; either one returns the words (there are no
-                        // segment-level times).
-                        for (const char* name :
-                             {"timestamp_granularities[]", "timestamp_granularities"}) {
-                            for (const auto& value : request.form.get_fields(name)) {
-                                if (value != "word" && value != "segment")
-                                    throw std::invalid_argument(
-                                        "timestamp_granularities must be word or segment");
-                                if (format != "verbose_json")
-                                    throw std::invalid_argument(
-                                        "timestamp_granularities requires "
-                                        "response_format=verbose_json");
-                            }
-                        }
-                        options.enable_speaker_diarization = form_bool(request, "diarization");
-                        if (options.enable_speaker_diarization) {
-                            const std::string speakers = form_value(request, "max_speaker_count");
-                            if (!speakers.empty()) {
-                                size_t consumed = 0;
-                                int parsed = 0;
-                                try {
-                                    parsed = std::stoi(speakers, &consumed);
-                                }
-                                catch (const std::exception&) {
-                                    consumed = 0;
-                                }
-                                if (consumed != speakers.size() || parsed <= 0)
-                                    throw std::invalid_argument(
-                                        "max_speaker_count must be a positive integer");
-                                options.max_speaker_count = parsed;
-                            }
-                        }
-                        if (options.enable_speaker_diarization && format != "verbose_json")
-                            throw std::invalid_argument(
-                                "diarization requires response_format=verbose_json");
-                        // OpenAI-compat shim: `prompt` = one boosted phrase at the default
-                        // score. The native field is `speech_contexts` (same shape as gRPC).
-                        const std::string prompt = form_value(request, "prompt");
-                        if (!prompt.empty())
-                            options.speech_contexts.push_back({{prompt}, 10.0f});
-                        apply_speech_contexts(
-                            form_value(request, "speech_contexts"), options.speech_contexts);
-                        // A client that disconnects drops its request (speech-LLM backends).
-                        options.cancelled = [&request] { return request.is_connection_closed(); };
-                        auto recognizer = this->models.asr();
-                        if (refuse_unknown_model(
-                                request, response,
-                                this->asr_ids(
-                                    recognizer->model_name(),
-                                    {this->config.chat.limits.model_name})))
-                            return;
-                        const auto result = recognizer->recognize(
-                            audio.samples.data(), audio.samples.size(), options, language,
-                            audio.sample_rate);
-                        const auto body = transcript_response(result, language, format);
-                        const char* content_type =
-                            format == "json" || format == "verbose_json"
-                                ? "application/json"
-                                : (format == "vtt" ? "text/vtt" : "text/plain; charset=utf-8");
-                        response.set_content(body, content_type);
+                                "max_speaker_count must be a positive integer");
+                        options.max_speaker_count = parsed;
+                    }
+                }
+                if (options.enable_speaker_diarization && format != "verbose_json")
+                    throw std::invalid_argument(
+                        "diarization requires response_format=verbose_json");
+                // OpenAI-compat shim: `prompt` = one boosted phrase at the default
+                // score. The native field is `speech_contexts` (same shape as gRPC).
+                const std::string prompt = form_value(request, "prompt");
+                if (!prompt.empty())
+                    options.speech_contexts.push_back({{prompt}, 10.0f});
+                apply_speech_contexts(
+                    form_value(request, "speech_contexts"), options.speech_contexts);
+                // A client that disconnects drops its request (speech-LLM backends).
+                options.cancelled = [&request] { return request.is_connection_closed(); };
+                auto recognizer = this->models.asr();
+                if (refuse_unknown_model(
+                        request, response,
+                        this->asr_ids(
+                            recognizer->model_name(), {this->config.chat.limits.model_name})))
+                    return;
+                const auto result = recognizer->recognize(
+                    audio.samples.data(), audio.samples.size(), options, language,
+                    audio.sample_rate);
+                const auto body = transcript_response(result, language, format);
+                const char* content_type =
+                    format == "json" || format == "verbose_json"
+                        ? "application/json"
+                        : (format == "vtt" ? "text/vtt" : "text/plain; charset=utf-8");
+                response.set_content(body, content_type);
 #else
                 (void)request;
                 fail(response, 501, "this build does not include ASR");
 #endif
-                    });
+            });
 
-                server->Post(
-                    "/v1/audio/speech",
-                    [this](const httplib::Request& request, httplib::Response& response) {
+        server->Post(
+            "/v1/audio/speech",
+            [this](const httplib::Request& request, httplib::Response& response) {
 #if defined(NEMO_SPEECH_REGISTRY_TTS)
-                        const Value body = Value::parse(request.body);
-                        auto synthesizer = this->models.tts();
-                        tts::SynthesisRequest synthesis;
-                        synthesis.text = body.string_or("input");
-                        synthesis.language_code = body.string_or("language");
-                        synthesis.voice_name = openai_voice(*synthesizer, body.string_or("voice"));
-                        if (const auto* sample_rate = body.find("sample_rate")) {
-                            if (!sample_rate->is_number())
-                                throw std::invalid_argument(
-                                    "sample_rate must be a positive integer");
-                            const double requested_sample_rate = sample_rate->number();
-                            if (requested_sample_rate != std::floor(requested_sample_rate))
-                                throw std::invalid_argument(
-                                    "sample_rate must be a positive integer");
-                            if (requested_sample_rate < 1 || requested_sample_rate > 96000)
-                                throw std::invalid_argument(
-                                    "sample_rate must be between 1 and 96000");
-                            synthesis.output_sample_rate = static_cast<int>(requested_sample_rate);
-                        }
-                        if (synthesis.text.empty())
-                            throw std::invalid_argument("input is required");
-                        const double speed = body.number_or("speed", 1.0);
-                        if (std::abs(speed - 1.0) > 1e-9)
-                            throw std::invalid_argument(
-                                "this model does not support changing speech speed");
-                        const std::string format = body.string_or("response_format", "wav");
-                        if (format != "wav" && format != "pcm")
-                            throw std::invalid_argument("response_format must be wav or pcm");
-                        // OpenAI stream_format: "audio" streams the audio body as it is generated
-                        // (chunked transfer), "sse" streams speech.audio.delta / speech.audio.done
-                        // events. Without it the whole clip is returned at once.
-                        const std::string stream_format = body.string_or("stream_format");
-                        if (!stream_format.empty() && stream_format != "audio" &&
-                            stream_format != "sse")
-                            throw std::invalid_argument("stream_format must be audio or sse");
+                const Value body = Value::parse(request.body);
+                auto synthesizer = this->models.tts();
+                tts::SynthesisRequest synthesis;
+                synthesis.text = body.string_or("input");
+                synthesis.language_code = body.string_or("language");
+                synthesis.voice_name = openai_voice(*synthesizer, body.string_or("voice"));
+                if (const auto* sample_rate = body.find("sample_rate")) {
+                    if (!sample_rate->is_number())
+                        throw std::invalid_argument("sample_rate must be a positive integer");
+                    const double requested_sample_rate = sample_rate->number();
+                    if (requested_sample_rate != std::floor(requested_sample_rate))
+                        throw std::invalid_argument("sample_rate must be a positive integer");
+                    if (requested_sample_rate < 1 || requested_sample_rate > 96000)
+                        throw std::invalid_argument("sample_rate must be between 1 and 96000");
+                    synthesis.output_sample_rate = static_cast<int>(requested_sample_rate);
+                }
+                if (synthesis.text.empty())
+                    throw std::invalid_argument("input is required");
+                const double speed = body.number_or("speed", 1.0);
+                if (std::abs(speed - 1.0) > 1e-9)
+                    throw std::invalid_argument(
+                        "this model does not support changing speech speed");
+                const std::string format = body.string_or("response_format", "wav");
+                if (format != "wav" && format != "pcm")
+                    throw std::invalid_argument("response_format must be wav or pcm");
+                // OpenAI stream_format: "audio" streams the audio body as it is generated
+                // (chunked transfer), "sse" streams speech.audio.delta / speech.audio.done
+                // events. Without it the whole clip is returned at once.
+                const std::string stream_format = body.string_or("stream_format");
+                if (!stream_format.empty() && stream_format != "audio" && stream_format != "sse")
+                    throw std::invalid_argument("stream_format must be audio or sse");
 
-                        uint64_t generation = 0;
-                        if (this->config.preempt_tts) {
-                            generation = this->tts_preemption.claim();
-                            if (generation == 0) {
-                                fail(
-                                    response, 409, "TTS synthesis was canceled by a newer request");
-                                return;
-                            }
-                        }
-                        if (!stream_format.empty()) {
-                            // Validate before the 200 goes out: a streamed response cannot change
-                            // its status afterwards.
-                            std::shared_ptr<TtsPreemptionLease> lease;
-                            std::shared_ptr<const tts::PreparedSynthesis> prepared;
-                            try {
-                                lease = std::make_shared<TtsPreemptionLease>(
-                                    this->config.preempt_tts ? &this->tts_preemption : nullptr);
-                                prepared = std::make_shared<const tts::PreparedSynthesis>(
-                                    synthesizer->prepare(synthesis));
-                            }
-                            catch (...) {
-                                lease.reset();
-                                throw;
-                            }
-                            stream_speech(
-                                response, synthesizer, prepared, format, stream_format == "sse",
-                                generation, std::move(lease));
-                            return;
-                        }
-                        TtsPreemptionLease lease(
+                uint64_t generation = 0;
+                if (this->config.preempt_tts) {
+                    generation = this->tts_preemption.claim();
+                    if (generation == 0) {
+                        fail(response, 409, "TTS synthesis was canceled by a newer request");
+                        return;
+                    }
+                }
+                if (!stream_format.empty()) {
+                    // Validate before the 200 goes out: a streamed response cannot change its
+                    // status afterwards.
+                    std::shared_ptr<TtsPreemptionLease> lease;
+                    std::shared_ptr<const tts::PreparedSynthesis> prepared;
+                    try {
+                        lease = std::make_shared<TtsPreemptionLease>(
                             this->config.preempt_tts ? &this->tts_preemption : nullptr);
-                        std::string pcm;
-                        tts::SynthesisResult result;
-                        try {
-                            result = synthesizer->synthesize(
-                                synthesis, [&](const auto&, const std::string& chunk) {
-                                    if (this->config.preempt_tts &&
-                                        this->tts_preemption.superseded(generation)) {
-                                        return false;
-                                    }
-                                    pcm += chunk;
-                                    return true;
-                                });
-                        }
-                        catch (const std::exception&) {
+                        prepared = std::make_shared<const tts::PreparedSynthesis>(
+                            synthesizer->prepare(synthesis));
+                    }
+                    catch (...) {
+                        lease.reset();
+                        throw;
+                    }
+                    stream_speech(
+                        response, synthesizer, prepared, format, stream_format == "sse", generation,
+                        std::move(lease));
+                    return;
+                }
+                TtsPreemptionLease lease(
+                    this->config.preempt_tts ? &this->tts_preemption : nullptr);
+                std::string pcm;
+                tts::SynthesisResult result;
+                try {
+                    result = synthesizer->synthesize(
+                        synthesis, [&](const auto&, const std::string& chunk) {
                             if (this->config.preempt_tts &&
                                 this->tts_preemption.superseded(generation)) {
-                                fail(
-                                    response, 409, "TTS synthesis was canceled by a newer request");
-                                return;
+                                return false;
                             }
-                            throw;
-                        }
-                        if (this->config.preempt_tts &&
-                            this->tts_preemption.superseded(generation)) {
-                            fail(response, 409, "TTS synthesis was canceled by a newer request");
-                            return;
-                        }
-                        log_tts_benchmark(result);
-                        if (format == "pcm")
-                            response.set_content(std::move(pcm), "audio/pcm");
-                        else
-                            response.set_content(
-                                audio::pcm16_wav(pcm, result.metadata.sample_rate), "audio/wav");
+                            pcm += chunk;
+                            return true;
+                        });
+                }
+                catch (const std::exception&) {
+                    if (this->config.preempt_tts && this->tts_preemption.superseded(generation)) {
+                        fail(response, 409, "TTS synthesis was canceled by a newer request");
+                        return;
+                    }
+                    throw;
+                }
+                if (this->config.preempt_tts && this->tts_preemption.superseded(generation)) {
+                    fail(response, 409, "TTS synthesis was canceled by a newer request");
+                    return;
+                }
+                log_tts_benchmark(result);
+                if (format == "pcm")
+                    response.set_content(std::move(pcm), "audio/pcm");
+                else
+                    response.set_content(
+                        audio::pcm16_wav(pcm, result.metadata.sample_rate), "audio/wav");
 #else
                 (void)request;
                 fail(response, 501, "this build does not include TTS");
 #endif
-                    });
+            });
 
-                server->Post(
-                    "/v1/audio/translations",
-                    [this](const httplib::Request& request, httplib::Response& response) {
+        server->Post(
+            "/v1/audio/translations",
+            [this](const httplib::Request& request, httplib::Response& response) {
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
-                        const auto upload = uploaded_file(request);
-                        const auto source_audio = audio::load_wav_memory(
-                            upload.content.data(), upload.content.size(), upload.filename);
-                        const std::string requested_source = form_value(request, "language");
-                        const std::string format = form_value(request, "response_format", "json");
-                        if (format != "json" && format != "verbose_json" && format != "text")
-                            throw std::invalid_argument(
-                                "response_format must be json, verbose_json, or text");
-                        // the recognizer's id or the speech-translation entry of GET /v1/models
-                        std::vector<std::string> served = {
-                            "speech-translation", this->config.chat.limits.model_name};
-                        try {
-                            served = this->asr_ids(this->models.asr()->model_name(), served);
-                        }
-                        catch (const std::exception&) {
-                        }
-                        std::vector<asr::AsrRequestOptions::Boost> hints;
-                        const std::string prompt = form_value(request, "prompt");
-                        if (!prompt.empty())
-                            hints.push_back({{prompt}, 10.0f});
-                        apply_speech_contexts(form_value(request, "speech_contexts"), hints);
-                        // ASR models that translate natively (Canary) need no translation model.
-                        {
-                            const std::string target =
-                                form_value(request, "target_language", "en-US");
-                            std::shared_ptr<asr::Recognizer> recognizer;
-                            try {
-                                recognizer = this->models.asr();
-                            }
-                            catch (const std::exception&) {
-                            }
-                            if (recognizer && recognizer->supports_native_translation() &&
-                                !hints.empty()) {
-                                // The ASR-to-NMT cascade uses the same recognizer for
-                                // transcription.
-                                throw std::invalid_argument(
-                                    "Canary translation does not support prompt or "
-                                    "speech_contexts");
-                            }
-                            if (recognizer &&
-                                recognizer->translates_natively(requested_source, target)) {
-                                if (refuse_unknown_model(request, response, served))
-                                    return;
-                                asr::AsrRequestOptions native;
-                                native.language_code = requested_source;
-                                native.target_language = target;
-                                native.enable_automatic_punctuation =
-                                    form_bool(request, "automatic_punctuation", true);
-                                native.verbatim_transcripts = form_bool(request, "verbatim");
-                                native.profanity_filter = form_bool(request, "profanity_filter");
-                                native.cancelled = [&request] {
-                                    return request.is_connection_closed();
-                                };
-                                const auto result = recognizer->recognize(
-                                    source_audio.samples.data(), source_audio.samples.size(),
-                                    native, requested_source, source_audio.sample_rate);
-                                const std::string text =
-                                    result.alternatives.empty()
-                                        ? std::string()
-                                        : result.alternatives.front().transcript;
-                                if (format == "text") {
-                                    response.set_content(text + "\n", "text/plain; charset=utf-8");
-                                    return;
-                                }
-                                Value output(Value::Object{});
-                                output["text"] = text;
-                                if (format == "verbose_json") {
-                                    output["task"] = "translate";
-                                    output["language"] = target;
-                                    output["duration"] =
-                                        static_cast<double>(source_audio.samples.size()) /
-                                        source_audio.sample_rate;
-                                }
-                                response.set_content(output.dump(), "application/json");
-                                return;
-                            }
-                        }
-#if defined(NEMO_SPEECH_REGISTRY_SPEECH)
-                        if (this->models
-                                .has_speech_translation()) {  // ASR -> NMT, into target_language
-                            if (refuse_unknown_model(request, response, served))
-                                return;
-                            speech::SpeechTranslationOptions options;
-                            options.source_language = requested_source;
-                            options.target_language =
-                                form_value(request, "target_language", "en-US");
-                            options.recognition.language_code = requested_source;
-                            options.recognition.enable_automatic_punctuation =
-                                form_bool(request, "automatic_punctuation", true);
-                            options.recognition.verbatim_transcripts =
-                                form_bool(request, "verbatim");
-                            options.recognition.profanity_filter =
-                                form_bool(request, "profanity_filter");
-                            options.recognition.speech_contexts = std::move(hints);
-                            std::vector<speech::SpeechTranslationResult> translated;
-                            speech::SpeechTranslationCallbacks callbacks;
-                            callbacks.translation = [&](const auto& result) {
-                                translated.push_back(result);
-                                return true;
-                            };
-                            auto stream = this->models.speech_translation()->streaming_translate(
-                                std::move(options), std::move(callbacks));
-                            stream->push(
-                                source_audio.samples.data(), source_audio.samples.size(),
-                                source_audio.sample_rate);
-                            stream->finish();
-                            if (translated.empty())
-                                throw std::runtime_error("NMT returned no translation");
-                            std::string text;
-                            for (const auto& result : translated) {
-                                if (!text.empty() && !result.text.empty())
-                                    text += ' ';
-                                text += result.text;
-                            }
-                            if (format == "text") {
-                                response.set_content(text + "\n", "text/plain; charset=utf-8");
-                                return;
-                            }
-                            Value output(Value::Object{});
-                            output["text"] = text;
-                            if (format == "verbose_json") {
-                                output["task"] = "translate";
-                                output["language"] = translated.back().language_code;
-                                output["duration"] =
-                                    static_cast<double>(source_audio.samples.size()) /
-                                    source_audio.sample_rate;
-                            }
-                            response.set_content(output.dump(), "application/json");
-                            return;
-                        }
-#endif
-                        // Without NMT, a speech-LLM recognizer translates itself (English by
-                        // default).
-                        std::shared_ptr<asr::Recognizer> recognizer;
-                        try {
-                            recognizer = this->models.asr();
-                        }
-                        catch (const std::exception&) {
-                        }
-                        if (recognizer && recognizer->supports_native_translation()) {
-                            const std::string target =
-                                form_value(request, "target_language", "en-US");
-                            if (target.empty())
-                                throw std::invalid_argument("target_language is required");
-                            recognizer->validate_request_languages(requested_source, target);
-                        }
-                        if (!recognizer || !recognizer->supports_translation()) {
-                            fail(
-                                response, 501,
-                                "speech translation needs an NMT model, or a speech-LLM or "
-                                "speech-translation model that translates");
-                            return;
-                        }
+                const auto upload = uploaded_file(request);
+                const auto source_audio = audio::load_wav_memory(
+                    upload.content.data(), upload.content.size(), upload.filename);
+                const std::string requested_source = form_value(request, "language");
+                const std::string format = form_value(request, "response_format", "json");
+                if (format != "json" && format != "verbose_json" && format != "text")
+                    throw std::invalid_argument(
+                        "response_format must be json, verbose_json, or text");
+                // the recognizer's id or the speech-translation entry of GET /v1/models
+                std::vector<std::string> served = {
+                    "speech-translation", this->config.chat.limits.model_name};
+                try {
+                    served = this->asr_ids(this->models.asr()->model_name(), served);
+                }
+                catch (const std::exception&) {
+                }
+                std::vector<asr::AsrRequestOptions::Boost> hints;
+                const std::string prompt = form_value(request, "prompt");
+                if (!prompt.empty())
+                    hints.push_back({{prompt}, 10.0f});
+                apply_speech_contexts(form_value(request, "speech_contexts"), hints);
+                // ASR models that translate natively (Canary) need no translation model.
+                {
+                    const std::string target = form_value(request, "target_language", "en-US");
+                    std::shared_ptr<asr::Recognizer> recognizer;
+                    try {
+                        recognizer = this->models.asr();
+                    }
+                    catch (const std::exception&) {
+                    }
+                    if (recognizer && recognizer->supports_native_translation() && !hints.empty()) {
+                        // The ASR-to-NMT cascade uses the same recognizer for transcription.
+                        throw std::invalid_argument(
+                            "Canary translation does not support prompt or speech_contexts");
+                    }
+                    if (recognizer && recognizer->translates_natively(requested_source, target)) {
                         if (refuse_unknown_model(request, response, served))
                             return;
-                        const std::string target = form_value(request, "target_language");
-                        asr::AsrRequestOptions options;
-                        options.language_code = requested_source;
-                        options.speechlm.task = "translate";
-                        options.speechlm.target_language = target;
-                        options.speech_contexts = std::move(hints);
-                        options.cancelled = [&request] { return request.is_connection_closed(); };
+                        asr::AsrRequestOptions native;
+                        native.language_code = requested_source;
+                        native.target_language = target;
+                        native.enable_automatic_punctuation =
+                            form_bool(request, "automatic_punctuation", true);
+                        native.verbatim_transcripts = form_bool(request, "verbatim");
+                        native.profanity_filter = form_bool(request, "profanity_filter");
+                        native.cancelled = [&request] { return request.is_connection_closed(); };
                         const auto result = recognizer->recognize(
-                            source_audio.samples.data(), source_audio.samples.size(), options,
+                            source_audio.samples.data(), source_audio.samples.size(), native,
                             requested_source, source_audio.sample_rate);
                         const std::string text = result.alternatives.empty()
-                                                     ? ""
+                                                     ? std::string()
                                                      : result.alternatives.front().transcript;
                         if (format == "text") {
                             response.set_content(text + "\n", "text/plain; charset=utf-8");
@@ -1199,475 +1056,552 @@ struct Server::Impl {
                         output["text"] = text;
                         if (format == "verbose_json") {
                             output["task"] = "translate";
-                            output["language"] = target.empty() ? "en" : target;
+                            output["language"] = target;
                             output["duration"] = static_cast<double>(source_audio.samples.size()) /
                                                  source_audio.sample_rate;
                         }
                         response.set_content(output.dump(), "application/json");
+                        return;
+                    }
+                }
+#if defined(NEMO_SPEECH_REGISTRY_SPEECH)
+                if (this->models.has_speech_translation()) {  // ASR -> NMT, into target_language
+                    if (refuse_unknown_model(request, response, served))
+                        return;
+                    speech::SpeechTranslationOptions options;
+                    options.source_language = requested_source;
+                    options.target_language = form_value(request, "target_language", "en-US");
+                    options.recognition.language_code = requested_source;
+                    options.recognition.enable_automatic_punctuation =
+                        form_bool(request, "automatic_punctuation", true);
+                    options.recognition.verbatim_transcripts = form_bool(request, "verbatim");
+                    options.recognition.profanity_filter = form_bool(request, "profanity_filter");
+                    options.recognition.speech_contexts = std::move(hints);
+                    std::vector<speech::SpeechTranslationResult> translated;
+                    speech::SpeechTranslationCallbacks callbacks;
+                    callbacks.translation = [&](const auto& result) {
+                        translated.push_back(result);
+                        return true;
+                    };
+                    auto stream = this->models.speech_translation()->streaming_translate(
+                        std::move(options), std::move(callbacks));
+                    stream->push(
+                        source_audio.samples.data(), source_audio.samples.size(),
+                        source_audio.sample_rate);
+                    stream->finish();
+                    if (translated.empty())
+                        throw std::runtime_error("NMT returned no translation");
+                    std::string text;
+                    for (const auto& result : translated) {
+                        if (!text.empty() && !result.text.empty())
+                            text += ' ';
+                        text += result.text;
+                    }
+                    if (format == "text") {
+                        response.set_content(text + "\n", "text/plain; charset=utf-8");
+                        return;
+                    }
+                    Value output(Value::Object{});
+                    output["text"] = text;
+                    if (format == "verbose_json") {
+                        output["task"] = "translate";
+                        output["language"] = translated.back().language_code;
+                        output["duration"] = static_cast<double>(source_audio.samples.size()) /
+                                             source_audio.sample_rate;
+                    }
+                    response.set_content(output.dump(), "application/json");
+                    return;
+                }
+#endif
+                // Without NMT, a speech-LLM recognizer translates itself (English by default).
+                std::shared_ptr<asr::Recognizer> recognizer;
+                try {
+                    recognizer = this->models.asr();
+                }
+                catch (const std::exception&) {
+                }
+                if (recognizer && recognizer->supports_native_translation()) {
+                    const std::string target = form_value(request, "target_language", "en-US");
+                    if (target.empty())
+                        throw std::invalid_argument("target_language is required");
+                    recognizer->validate_request_languages(requested_source, target);
+                }
+                if (!recognizer || !recognizer->supports_translation()) {
+                    fail(
+                        response, 501,
+                        "speech translation needs an NMT model, or a speech-LLM or "
+                        "speech-translation model that translates");
+                    return;
+                }
+                if (refuse_unknown_model(request, response, served))
+                    return;
+                const std::string target = form_value(request, "target_language");
+                asr::AsrRequestOptions options;
+                options.language_code = requested_source;
+                options.speechlm.task = "translate";
+                options.speechlm.target_language = target;
+                options.speech_contexts = std::move(hints);
+                options.cancelled = [&request] { return request.is_connection_closed(); };
+                const auto result = recognizer->recognize(
+                    source_audio.samples.data(), source_audio.samples.size(), options,
+                    requested_source, source_audio.sample_rate);
+                const std::string text =
+                    result.alternatives.empty() ? "" : result.alternatives.front().transcript;
+                if (format == "text") {
+                    response.set_content(text + "\n", "text/plain; charset=utf-8");
+                    return;
+                }
+                Value output(Value::Object{});
+                output["text"] = text;
+                if (format == "verbose_json") {
+                    output["task"] = "translate";
+                    output["language"] = target.empty() ? "en" : target;
+                    output["duration"] =
+                        static_cast<double>(source_audio.samples.size()) / source_audio.sample_rate;
+                }
+                response.set_content(output.dump(), "application/json");
 #else
                 (void)request;
                 fail(response, 501, "this build does not include ASR");
 #endif
-                    });
+            });
 
-                server->Post(
-                    "/v1/audio/speech/translations",
-                    [this](const httplib::Request& request, httplib::Response& response) {
+        server->Post(
+            "/v1/audio/speech/translations",
+            [this](const httplib::Request& request, httplib::Response& response) {
 #if defined(NEMO_SPEECH_REGISTRY_SPEECH) && defined(NEMO_SPEECH_REGISTRY_TTS)
-                        const auto upload = uploaded_file(request);
-                        const auto source_audio = audio::load_wav_memory(
-                            upload.content.data(), upload.content.size(), upload.filename);
-                        speech::SpeechTranslationOptions options;
-                        options.source_language = form_value(request, "language");
-                        options.target_language = form_value(request, "target_language");
-                        options.synthesize_speech = true;
-                        options.recognition.language_code = options.source_language;
-                        options.recognition.enable_automatic_punctuation =
-                            form_bool(request, "automatic_punctuation", true);
-                        options.recognition.verbatim_transcripts = form_bool(request, "verbatim");
-                        options.recognition.profanity_filter =
-                            form_bool(request, "profanity_filter");
-                        options.synthesis.language_code = options.target_language;
-                        options.synthesis.voice_name =
-                            openai_voice(*this->models.tts(), form_value(request, "voice"));
-                        const std::string sample_rate = form_value(request, "sample_rate");
-                        if (!sample_rate.empty()) {
-                            if (!std::all_of(
-                                    sample_rate.begin(), sample_rate.end(),
-                                    [](unsigned char c) { return std::isdigit(c) != 0; }))
-                                throw std::invalid_argument(
-                                    "sample_rate must be a positive integer");
-                            try {
-                                const auto rate = std::stoul(sample_rate);
-                                if (rate == 0 || rate > 96000)
-                                    throw std::invalid_argument(
-                                        "sample_rate must be between 1 and 96000");
-                                options.synthesis.output_sample_rate = static_cast<int>(rate);
-                            }
-                            catch (const std::out_of_range&) {
-                                throw std::invalid_argument(
-                                    "sample_rate must be between 1 and 96000");
-                            }
-                        }
-                        const std::string format = form_value(request, "response_format", "wav");
-                        if (format != "wav" && format != "pcm")
-                            throw std::invalid_argument("response_format must be wav or pcm");
-                        const std::string prompt = form_value(request, "prompt");
-                        if (!prompt.empty())
-                            options.recognition.speech_contexts.push_back({{prompt}, 10.0f});
-                        apply_speech_contexts(
-                            form_value(request, "speech_contexts"),
-                            options.recognition.speech_contexts);
-                        std::string pcm;
-                        int output_sample_rate = 0;
-                        speech::SpeechTranslationCallbacks callbacks;
-                        callbacks.audio = [&](const auto&, const auto& metadata,
-                                              const std::string& chunk) {
-                            if (output_sample_rate != 0 &&
-                                output_sample_rate != metadata.sample_rate)
-                                throw std::runtime_error(
-                                    "TTS changed sample rate within a response");
-                            output_sample_rate = metadata.sample_rate;
-                            pcm += chunk;
-                            return true;
-                        };
-                        auto stream = this->models.speech_translation()->streaming_translate(
-                            std::move(options), std::move(callbacks));
-                        stream->push(
-                            source_audio.samples.data(), source_audio.samples.size(),
-                            source_audio.sample_rate);
-                        stream->finish();
-                        if (pcm.empty() || output_sample_rate <= 0)
-                            throw std::runtime_error("speech translation produced no audio");
-                        if (format == "pcm")
-                            response.set_content(std::move(pcm), "audio/pcm");
-                        else
-                            response.set_content(
-                                audio::pcm16_wav(pcm, output_sample_rate), "audio/wav");
+                const auto upload = uploaded_file(request);
+                const auto source_audio = audio::load_wav_memory(
+                    upload.content.data(), upload.content.size(), upload.filename);
+                speech::SpeechTranslationOptions options;
+                options.source_language = form_value(request, "language");
+                options.target_language = form_value(request, "target_language");
+                options.synthesize_speech = true;
+                options.recognition.language_code = options.source_language;
+                options.recognition.enable_automatic_punctuation =
+                    form_bool(request, "automatic_punctuation", true);
+                options.recognition.verbatim_transcripts = form_bool(request, "verbatim");
+                options.recognition.profanity_filter = form_bool(request, "profanity_filter");
+                options.synthesis.language_code = options.target_language;
+                options.synthesis.voice_name =
+                    openai_voice(*this->models.tts(), form_value(request, "voice"));
+                const std::string sample_rate = form_value(request, "sample_rate");
+                if (!sample_rate.empty()) {
+                    if (!std::all_of(sample_rate.begin(), sample_rate.end(), [](unsigned char c) {
+                            return std::isdigit(c) != 0;
+                        }))
+                        throw std::invalid_argument("sample_rate must be a positive integer");
+                    try {
+                        const auto rate = std::stoul(sample_rate);
+                        if (rate == 0 || rate > 96000)
+                            throw std::invalid_argument("sample_rate must be between 1 and 96000");
+                        options.synthesis.output_sample_rate = static_cast<int>(rate);
+                    }
+                    catch (const std::out_of_range&) {
+                        throw std::invalid_argument("sample_rate must be between 1 and 96000");
+                    }
+                }
+                const std::string format = form_value(request, "response_format", "wav");
+                if (format != "wav" && format != "pcm")
+                    throw std::invalid_argument("response_format must be wav or pcm");
+                const std::string prompt = form_value(request, "prompt");
+                if (!prompt.empty())
+                    options.recognition.speech_contexts.push_back({{prompt}, 10.0f});
+                apply_speech_contexts(
+                    form_value(request, "speech_contexts"), options.recognition.speech_contexts);
+                std::string pcm;
+                int output_sample_rate = 0;
+                speech::SpeechTranslationCallbacks callbacks;
+                callbacks.audio = [&](const auto&, const auto& metadata, const std::string& chunk) {
+                    if (output_sample_rate != 0 && output_sample_rate != metadata.sample_rate)
+                        throw std::runtime_error("TTS changed sample rate within a response");
+                    output_sample_rate = metadata.sample_rate;
+                    pcm += chunk;
+                    return true;
+                };
+                auto stream = this->models.speech_translation()->streaming_translate(
+                    std::move(options), std::move(callbacks));
+                stream->push(
+                    source_audio.samples.data(), source_audio.samples.size(),
+                    source_audio.sample_rate);
+                stream->finish();
+                if (pcm.empty() || output_sample_rate <= 0)
+                    throw std::runtime_error("speech translation produced no audio");
+                if (format == "pcm")
+                    response.set_content(std::move(pcm), "audio/pcm");
+                else
+                    response.set_content(audio::pcm16_wav(pcm, output_sample_rate), "audio/wav");
 #else
                 (void)request;
                 fail(response, 501, "speech-to-speech translation requires ASR, NMT, and TTS");
 #endif
-                    });
+            });
 
-                server->Post(
-                    "/v1/translations",
-                    [this](const httplib::Request& request, httplib::Response& response) {
+        server->Post(
+            "/v1/translations",
+            [this](const httplib::Request& request, httplib::Response& response) {
 #if defined(NEMO_SPEECH_REGISTRY_NMT)
-                        const Value body = Value::parse(request.body);
-                        std::vector<std::string> inputs;
-                        if (const auto* input = body.find("input")) {
-                            if (input->is_string())
-                                inputs.push_back(input->string());
-                            else if (input->is_array())
-                                for (const auto& value : input->array())
-                                    inputs.push_back(value.string());
-                            else
-                                throw std::invalid_argument(
-                                    "input must be a string or array of strings");
-                        }
-                        if (inputs.empty())
-                            throw std::invalid_argument("input is required");
-                        const std::string source = body.string_or("source_language");
-                        const std::string target = body.string_or("target_language");
-                        if (source.empty() || target.empty())
-                            throw std::invalid_argument(
-                                "source_language and target_language are required");
-                        const auto translations =
-                            this->models.nmt()->translate(inputs, source, target);
-                        Value root(Value::Object{});
-                        Value::Array output;
-                        for (const auto& translation : translations) {
-                            Value item(Value::Object{});
-                            item["text"] = translation.text;
-                            output.emplace_back(std::move(item));
-                        }
-                        root["translations"] = std::move(output);
-                        response.set_content(root.dump(), "application/json");
+                const Value body = Value::parse(request.body);
+                std::vector<std::string> inputs;
+                if (const auto* input = body.find("input")) {
+                    if (input->is_string())
+                        inputs.push_back(input->string());
+                    else if (input->is_array())
+                        for (const auto& value : input->array()) inputs.push_back(value.string());
+                    else
+                        throw std::invalid_argument("input must be a string or array of strings");
+                }
+                if (inputs.empty())
+                    throw std::invalid_argument("input is required");
+                const std::string source = body.string_or("source_language");
+                const std::string target = body.string_or("target_language");
+                if (source.empty() || target.empty())
+                    throw std::invalid_argument("source_language and target_language are required");
+                const auto translations = this->models.nmt()->translate(inputs, source, target);
+                Value root(Value::Object{});
+                Value::Array output;
+                for (const auto& translation : translations) {
+                    Value item(Value::Object{});
+                    item["text"] = translation.text;
+                    output.emplace_back(std::move(item));
+                }
+                root["translations"] = std::move(output);
+                response.set_content(root.dump(), "application/json");
 #else
                 (void)request;
                 fail(response, 501, "this build does not include translation");
 #endif
-                    });
+            });
 
-                auto diarize = [this](
-                                   const httplib::Request& request, httplib::Response& response) {
+        auto diarize = [this](const httplib::Request& request, httplib::Response& response) {
 #if defined(NEMO_SPEECH_REGISTRY_DIAR)
-                    const auto upload = uploaded_file(request);
-                    const auto source = audio::load_wav_memory(
-                        upload.content.data(), upload.content.size(), upload.filename);
-                    const std::string mode = request.form.has_field("mode")
-                                                 ? request.form.get_field("mode")
-                                                 : "streaming";
-                    if (mode != "streaming" && mode != "offline")
-                        throw std::invalid_argument("mode must be streaming or offline");
-                    Value root(Value::Object{});
-                    Value::Array output;
-                    const auto segment_item = [&](double start, double end, int speaker) {
-                        Value item(Value::Object{});
-                        item["start"] = start;
-                        item["end"] = end;
-                        item["speaker"] = speaker + 1;
-                        output.emplace_back(std::move(item));
-                    };
-                    std::shared_ptr<asr::Diarizer> engine;
+            const auto upload = uploaded_file(request);
+            const auto source = audio::load_wav_memory(
+                upload.content.data(), upload.content.size(), upload.filename);
+            const std::string mode =
+                request.form.has_field("mode") ? request.form.get_field("mode") : "streaming";
+            if (mode != "streaming" && mode != "offline")
+                throw std::invalid_argument("mode must be streaming or offline");
+            Value root(Value::Object{});
+            Value::Array output;
+            const auto segment_item = [&](double start, double end, int speaker) {
+                Value item(Value::Object{});
+                item["start"] = start;
+                item["end"] = end;
+                item["speaker"] = speaker + 1;
+                output.emplace_back(std::move(item));
+            };
+            std::shared_ptr<asr::Diarizer> engine;
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
-                    std::shared_ptr<asr::Recognizer> recognizer;
+            std::shared_ptr<asr::Recognizer> recognizer;
 #endif
-                    try {
-                        engine = this->models.diarization();
-                    }
-                    catch (const std::exception&) {
+            try {
+                engine = this->models.diarization();
+            }
+            catch (const std::exception&) {
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
-                        // No diarization model: a speech-LLM recognizer's speaker branch (its
-                        // streaming Sortformer whatever the mode), without a transcript
-                        try {
-                            recognizer = this->models.asr();
-                        }
-                        catch (const std::exception&) {
-                        }
-                        if (!recognizer || !recognizer->supports_offline_diarization())
+                // No diarization model: a speech-LLM recognizer's speaker branch (its streaming
+                // Sortformer whatever the mode), without a transcript
+                try {
+                    recognizer = this->models.asr();
+                }
+                catch (const std::exception&) {
+                }
+                if (!recognizer || !recognizer->supports_offline_diarization())
 #endif
-                            throw;
-                    }
-                    if (engine) {
-                        const auto result = engine->diarize(
-                            source.samples.data(), source.samples.size(), source.sample_rate,
-                            mode == "offline" ? asr::DiarizationMode::Offline
-                                              : asr::DiarizationMode::Streaming);
-                        for (const auto& segment : result.segments)
-                            segment_item(segment.t0, segment.t1, segment.speaker);
-                    }
+                    throw;
+            }
+            if (engine) {
+                const auto result = engine->diarize(
+                    source.samples.data(), source.samples.size(), source.sample_rate,
+                    mode == "offline" ? asr::DiarizationMode::Offline
+                                      : asr::DiarizationMode::Streaming);
+                for (const auto& segment : result.segments)
+                    segment_item(segment.t0, segment.t1, segment.speaker);
+            }
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
-                    else {
-                        for (const auto& segment : recognizer->diarize(
-                                 source.samples.data(), source.samples.size(), source.sample_rate))
-                            segment_item(segment.start, segment.end, segment.speaker);
-                    }
+            else {
+                for (const auto& segment : recognizer->diarize(
+                         source.samples.data(), source.samples.size(), source.sample_rate))
+                    segment_item(segment.start, segment.end, segment.speaker);
+            }
 #endif
-                    root["segments"] = std::move(output);
-                    response.set_content(root.dump(), "application/json");
+            root["segments"] = std::move(output);
+            response.set_content(root.dump(), "application/json");
 #else
             (void)request;
             fail(response, 501, "this build does not include diarization");
 #endif
-                };
-                server->Post("/v1/diarizations", diarize);
-                server->Post("/v1/audio/diarizations", std::move(diarize));
+        };
+        server->Post("/v1/diarizations", diarize);
+        server->Post("/v1/audio/diarizations", std::move(diarize));
 
 #if defined(NEMO_SPEECH_REGISTRY_S2S)
-                std::shared_ptr<s2s::VoiceChat> voicechat;
-                try {
-                    voicechat = this->models.voicechat();
-                }
-                catch (const std::exception&) {
-                }
+        std::shared_ptr<s2s::VoiceChat> voicechat;
+        try {
+            voicechat = this->models.voicechat();
+        }
+        catch (const std::exception&) {
+        }
 #endif
 
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
-                auto realtime = [this](
-                                    const httplib::Request& request,
-                                    httplib::ws::WebSocket& socket) {
-                    if (!this->config.api_key.empty()) {
-                        const std::string expected = "Bearer " + this->config.api_key;
-                        const bool authorized =
-                            request.get_header_value("Authorization") == expected ||
-                            (request.has_param("api_key") &&
-                             request.get_param_value("api_key") == this->config.api_key);
-                        if (!authorized) {
-                            socket.close(
-                                httplib::ws::CloseStatus::PolicyViolation, "invalid bearer token");
-                            return;
-                        }
-                    }
-                    auto recognizer = this->models.asr();
-                    auto send_error = [&](const RequestError& error) {
-                        Value response(Value::Object{});
-                        response["type"] = "error";
-                        response["event_id"] = "event_" + std::to_string(request_id.fetch_add(1));
-                        Value details(Value::Object{});
-                        details["message"] = error.message;
-                        details["type"] = error.type;
-                        details["code"] = error.code;
-                        response["error"] = std::move(details);
-                        return socket.send(response.dump());
-                    };
-                    // Complete-audio backends (SALM) cannot stream: reject the session once, up
-                    // front.
-                    if (!recognizer->supports_streaming()) {
-                        send_error(
-                            {400, "invalid_request_error", "streaming_unsupported",
-                             "the loaded ASR model transcribes complete audio only; use POST "
-                             "/v1/audio/transcriptions"});
-                        socket.close(
-                            httplib::ws::CloseStatus::UnsupportedData, "streaming unsupported");
-                        return;
-                    }
-                    asr::AsrRequestOptions options;
-                    options.enable_automatic_punctuation = true;
-                    int sample_rate = recognizer->sample_rate();
-                    std::unique_ptr<asr::RecognitionStream> stream;
-                    std::string partial_transcript;
-                    size_t audio_bytes = 0;
-                    auto ensure_stream = [&] {
-                        if (!stream)
-                            stream = recognizer->streaming_recognize(
-                                options, options.language_code, /*coordinate_ingress=*/true);
-                    };
-                    auto send = [&](Value event) {
-                        if (!event.find("event_id"))
-                            event["event_id"] = "event_" + std::to_string(request_id.fetch_add(1));
-                        return socket.send(event.dump());
-                    };
-                    auto emit = [&](const asr::Result& result) {
-                        if (result.alternatives.empty())
-                            return true;
-                        const auto& alternative = result.alternatives.front();
-                        Value event(Value::Object{});
-                        event["type"] =
-                            result.is_final
-                                ? "conversation.item.input_audio_transcription.completed"
-                                : "conversation.item.input_audio_transcription.delta";
-                        if (result.is_final) {
-                            event["transcript"] = alternative.transcript;
-                            partial_transcript.clear();
-                        } else {
-                            const bool extends_previous =
-                                alternative.transcript.rfind(partial_transcript, 0) == 0;
-                            event["delta"] =
-                                extends_previous
-                                    ? alternative.transcript.substr(partial_transcript.size())
-                                    : alternative.transcript;
-                            partial_transcript = alternative.transcript;
-                        }
-                        event["audio_processed"] = result.audio_processed;
-                        if (result.is_final && options.needs_word_timings()) {
-                            Value::Array words;
-                            for (const auto& word : alternative.words) {
-                                Value item(Value::Object{});
-                                item["word"] = word.word;
-                                item["start"] = word.start_time / 1000.0;
-                                item["end"] = word.end_time / 1000.0;
-                                item["confidence"] = word.confidence;
-                                if (word.speaker_tag > 0)
-                                    item["speaker"] = word.speaker_tag;
-                                words.emplace_back(std::move(item));
-                            }
-                            event["words"] = std::move(words);
-                        }
-                        return send(std::move(event));
-                    };
-                    auto append_audio = [&](const std::string& pcm) {
-                        if (pcm.size() > this->config.max_upload_bytes -
-                                             std::min(audio_bytes, this->config.max_upload_bytes))
-                            throw std::invalid_argument(
-                                "realtime audio exceeds the configured upload limit");
-                        audio_bytes += pcm.size();
-                        const auto samples = pcm16_samples(pcm);
-                        if (samples.empty())
-                            return true;
-                        ensure_stream();
-                        stream->push(samples.data(), samples.size(), sample_rate);
-                        while (auto result = stream->next()) {
-                            if (!emit(*result))
-                                return false;
-                            if (!result->is_final)
-                                break;
-                        }
-                        return true;
-                    };
-                    Value created(Value::Object{});
-                    created["type"] = "session.created";
-                    Value session(Value::Object{});
-                    session["input_audio_format"] = "pcm16";
-                    session["sample_rate"] = sample_rate;
-                    session["model"] = recognizer->model_name();
-                    created["session"] = std::move(session);
-                    if (!send(std::move(created)))
-                        return;
-
-                    std::string message;
-                    for (;;) {
-                        const auto kind = socket.read(message);
-                        if (kind == httplib::ws::ReadResult::Fail)
-                            break;
-                        // Only after a WebSocket read timeout set on this socket; the
-                        // connection is open and `message` still holds the last frame.
-                        if (kind == httplib::ws::ReadResult::Timeout)
-                            continue;
-                        try {
-                            if (kind == httplib::ws::ReadResult::Binary) {
-                                if (!append_audio(message))
-                                    break;
-                                continue;
-                            }
-                            const Value event = Value::parse(message);
-                            const std::string type = event.string_or("type");
-                            if (type == "session.update" || type == "config") {
-                                if (stream)
-                                    throw std::invalid_argument(
-                                        "session configuration cannot change after audio starts");
-                                const Value* updated = event.find("session");
-                                if (!updated)
-                                    updated = &event;
-                                sample_rate = static_cast<int>(
-                                    updated->number_or("sample_rate", sample_rate));
-                                if (!audio::supported_input_sample_rate(sample_rate))
-                                    throw std::invalid_argument(
-                                        "sample_rate must be between 8000 and 96000");
-                                options.language_code =
-                                    updated->string_or("language", options.language_code);
-                                options.enable_automatic_punctuation =
-                                    updated->bool_or("automatic_punctuation", true);
-                                options.verbatim_transcripts = updated->bool_or("verbatim", false);
-                                options.enable_word_time_offsets =
-                                    updated->bool_or("word_timestamps", false);
-                                options.enable_speaker_diarization =
-                                    updated->bool_or("speaker_diarization", false);
-                                const double speakers = updated->number_or(
-                                    "max_speaker_count", options.max_speaker_count);
-                                if (speakers <= 0.0 || speakers != std::floor(speakers))
-                                    throw std::invalid_argument(
-                                        "max_speaker_count must be a positive integer");
-                                options.max_speaker_count = static_cast<int>(speakers);
-                                options.profanity_filter =
-                                    updated->bool_or("profanity_filter", false);
-                                options.stop_history_eou_ms = static_cast<float>(updated->number_or(
-                                    "endpointing_ms", options.stop_history_eou_ms));
-                                options.speech_contexts.clear();
-                                const std::string prompt = updated->string_or("prompt", "");
-                                if (!prompt.empty())
-                                    options.speech_contexts.push_back({{prompt}, 10.0f});
-                                if (const Value* contexts = updated->find("speech_contexts"))
-                                    apply_speech_contexts(*contexts, options.speech_contexts);
-                                Value response(Value::Object{});
-                                response["type"] = "session.updated";
-                                response["session"] = *updated;
-                                if (!send(std::move(response)))
-                                    break;
-                            } else if (type == "input_audio_buffer.append") {
-                                if (!append_audio(decode_base64(event.string_or("audio"))))
-                                    break;
-                            } else if (type == "input_audio_buffer.commit") {
-                                ensure_stream();
-                                if (!emit(stream->finish()))
-                                    break;
-                                stream.reset();
-                                audio_bytes = 0;
-                                Value committed(Value::Object{});
-                                committed["type"] = "input_audio_buffer.committed";
-                                if (!send(std::move(committed)))
-                                    break;
-                            } else if (
-                                type == "input_audio_buffer.clear" || type == "response.cancel") {
-                                stream.reset();
-                                partial_transcript.clear();
-                                audio_bytes = 0;
-                                Value cleared(Value::Object{});
-                                cleared["type"] = "input_audio_buffer.cleared";
-                                if (!send(std::move(cleared)))
-                                    break;
-                            } else {
-                                throw std::invalid_argument(
-                                    "unsupported realtime event type: " + type);
-                            }
-                        }
-                        catch (...) {
-                            if (!send_error(request_error(std::current_exception())))
-                                break;
-                        }
-                    }
-                };
-                server->WebSocket("/v1/audio/transcriptions/realtime", realtime);
-#if defined(NEMO_SPEECH_REGISTRY_S2S)
-                if (!voicechat)
-#endif
-                    server->WebSocket("/v1/realtime", std::move(realtime));
-#endif
-#if defined(NEMO_SPEECH_REGISTRY_S2S)
-                if (voicechat) {
-                    auto realtime_s2s = [this, voicechat](
-                                            const httplib::Request& request,
-                                            httplib::ws::WebSocket& socket) {
-                        handle_s2s_realtime(request, socket, voicechat, this->config, request_id);
-                    };
-                    server->WebSocket("/v1/realtime", realtime_s2s, select_s2s_subprotocol);
-                    server->WebSocket("/realtime", std::move(realtime_s2s), select_s2s_subprotocol);
+        auto realtime = [this](const httplib::Request& request, httplib::ws::WebSocket& socket) {
+            if (!this->config.api_key.empty()) {
+                const std::string expected = "Bearer " + this->config.api_key;
+                const bool authorized =
+                    request.get_header_value("Authorization") == expected ||
+                    (request.has_param("api_key") &&
+                     request.get_param_value("api_key") == this->config.api_key);
+                if (!authorized) {
+                    socket.close(httplib::ws::CloseStatus::PolicyViolation, "invalid bearer token");
+                    return;
                 }
-#endif
-                chat::ApiConfig chat_config = this->config.chat;
-                chat_config.model_names = this->config.asr_model_names;
-                chat::install(*server, models, chat_config);
+            }
+            auto recognizer = this->models.asr();
+            auto send_error = [&](const RequestError& error) {
+                Value response(Value::Object{});
+                response["type"] = "error";
+                response["event_id"] = "event_" + std::to_string(request_id.fetch_add(1));
+                Value details(Value::Object{});
+                details["message"] = error.message;
+                details["type"] = error.type;
+                details["code"] = error.code;
+                response["error"] = std::move(details);
+                return socket.send(response.dump());
+            };
+            // Complete-audio backends (SALM) cannot stream: reject the session once, up front.
+            if (!recognizer->supports_streaming()) {
+                send_error(
+                    {400, "invalid_request_error", "streaming_unsupported",
+                     "the loaded ASR model transcribes complete audio only; use POST "
+                     "/v1/audio/transcriptions"});
+                socket.close(httplib::ws::CloseStatus::UnsupportedData, "streaming unsupported");
+                return;
+            }
+            asr::AsrRequestOptions options;
+            options.enable_automatic_punctuation = true;
+            int sample_rate = recognizer->sample_rate();
+            std::unique_ptr<asr::RecognitionStream> stream;
+            std::string partial_transcript;
+            size_t audio_bytes = 0;
+            auto ensure_stream = [&] {
+                if (!stream)
+                    stream = recognizer->streaming_recognize(
+                        options, options.language_code, /*coordinate_ingress=*/true);
+            };
+            auto send = [&](Value event) {
+                if (!event.find("event_id"))
+                    event["event_id"] = "event_" + std::to_string(request_id.fetch_add(1));
+                return socket.send(event.dump());
+            };
+            auto emit = [&](const asr::Result& result) {
+                if (result.alternatives.empty())
+                    return true;
+                const auto& alternative = result.alternatives.front();
+                Value event(Value::Object{});
+                event["type"] = result.is_final
+                                    ? "conversation.item.input_audio_transcription.completed"
+                                    : "conversation.item.input_audio_transcription.delta";
+                if (result.is_final) {
+                    event["transcript"] = alternative.transcript;
+                    partial_transcript.clear();
+                } else {
+                    const bool extends_previous =
+                        alternative.transcript.rfind(partial_transcript, 0) == 0;
+                    event["delta"] = extends_previous
+                                         ? alternative.transcript.substr(partial_transcript.size())
+                                         : alternative.transcript;
+                    partial_transcript = alternative.transcript;
+                }
+                event["audio_processed"] = result.audio_processed;
+                if (result.is_final && options.needs_word_timings()) {
+                    Value::Array words;
+                    for (const auto& word : alternative.words) {
+                        Value item(Value::Object{});
+                        item["word"] = word.word;
+                        item["start"] = word.start_time / 1000.0;
+                        item["end"] = word.end_time / 1000.0;
+                        item["confidence"] = word.confidence;
+                        if (word.speaker_tag > 0)
+                            item["speaker"] = word.speaker_tag;
+                        words.emplace_back(std::move(item));
+                    }
+                    event["words"] = std::move(words);
+                }
+                return send(std::move(event));
+            };
+            auto append_audio = [&](const std::string& pcm) {
+                if (pcm.size() > this->config.max_upload_bytes -
+                                     std::min(audio_bytes, this->config.max_upload_bytes))
+                    throw std::invalid_argument(
+                        "realtime audio exceeds the configured upload limit");
+                audio_bytes += pcm.size();
+                const auto samples = pcm16_samples(pcm);
+                if (samples.empty())
+                    return true;
+                ensure_stream();
+                stream->push(samples.data(), samples.size(), sample_rate);
+                while (auto result = stream->next()) {
+                    if (!emit(*result))
+                        return false;
+                    if (!result->is_final)
+                        break;
+                }
+                return true;
+            };
+            Value created(Value::Object{});
+            created["type"] = "session.created";
+            Value session(Value::Object{});
+            session["input_audio_format"] = "pcm16";
+            session["sample_rate"] = sample_rate;
+            session["model"] = recognizer->model_name();
+            created["session"] = std::move(session);
+            if (!send(std::move(created)))
+                return;
+
+            std::string message;
+            for (;;) {
+                const auto kind = socket.read(message);
+                if (kind == httplib::ws::ReadResult::Fail)
+                    break;
+                // Only after a WebSocket read timeout set on this socket; the
+                // connection is open and `message` still holds the last frame.
+                if (kind == httplib::ws::ReadResult::Timeout)
+                    continue;
+                try {
+                    if (kind == httplib::ws::ReadResult::Binary) {
+                        if (!append_audio(message))
+                            break;
+                        continue;
+                    }
+                    const Value event = Value::parse(message);
+                    const std::string type = event.string_or("type");
+                    if (type == "session.update" || type == "config") {
+                        if (stream)
+                            throw std::invalid_argument(
+                                "session configuration cannot change after audio starts");
+                        const Value* updated = event.find("session");
+                        if (!updated)
+                            updated = &event;
+                        sample_rate =
+                            static_cast<int>(updated->number_or("sample_rate", sample_rate));
+                        if (!audio::supported_input_sample_rate(sample_rate))
+                            throw std::invalid_argument(
+                                "sample_rate must be between 8000 and 96000");
+                        options.language_code =
+                            updated->string_or("language", options.language_code);
+                        options.enable_automatic_punctuation =
+                            updated->bool_or("automatic_punctuation", true);
+                        options.verbatim_transcripts = updated->bool_or("verbatim", false);
+                        options.enable_word_time_offsets =
+                            updated->bool_or("word_timestamps", false);
+                        options.enable_speaker_diarization =
+                            updated->bool_or("speaker_diarization", false);
+                        const double speakers =
+                            updated->number_or("max_speaker_count", options.max_speaker_count);
+                        if (speakers <= 0.0 || speakers != std::floor(speakers))
+                            throw std::invalid_argument(
+                                "max_speaker_count must be a positive integer");
+                        options.max_speaker_count = static_cast<int>(speakers);
+                        options.profanity_filter = updated->bool_or("profanity_filter", false);
+                        options.stop_history_eou_ms = static_cast<float>(
+                            updated->number_or("endpointing_ms", options.stop_history_eou_ms));
+                        options.speech_contexts.clear();
+                        const std::string prompt = updated->string_or("prompt", "");
+                        if (!prompt.empty())
+                            options.speech_contexts.push_back({{prompt}, 10.0f});
+                        if (const Value* contexts = updated->find("speech_contexts"))
+                            apply_speech_contexts(*contexts, options.speech_contexts);
+                        Value response(Value::Object{});
+                        response["type"] = "session.updated";
+                        response["session"] = *updated;
+                        if (!send(std::move(response)))
+                            break;
+                    } else if (type == "input_audio_buffer.append") {
+                        if (!append_audio(decode_base64(event.string_or("audio"))))
+                            break;
+                    } else if (type == "input_audio_buffer.commit") {
+                        ensure_stream();
+                        if (!emit(stream->finish()))
+                            break;
+                        stream.reset();
+                        audio_bytes = 0;
+                        Value committed(Value::Object{});
+                        committed["type"] = "input_audio_buffer.committed";
+                        if (!send(std::move(committed)))
+                            break;
+                    } else if (type == "input_audio_buffer.clear" || type == "response.cancel") {
+                        stream.reset();
+                        partial_transcript.clear();
+                        audio_bytes = 0;
+                        Value cleared(Value::Object{});
+                        cleared["type"] = "input_audio_buffer.cleared";
+                        if (!send(std::move(cleared)))
+                            break;
+                    } else {
+                        throw std::invalid_argument("unsupported realtime event type: " + type);
+                    }
+                }
+                catch (...) {
+                    if (!send_error(request_error(std::current_exception())))
+                        break;
+                }
             }
         };
-
-        Server::Server(EngineRegistry & engines, ServerConfig config)
-            : impl_(std::make_unique<Impl>(engines, std::move(config))) {}
-
-        Server::~Server() = default;
-
-        bool Server::listen() {
-            return bind() && listen_after_bind();
+        server->WebSocket("/v1/audio/transcriptions/realtime", realtime);
+#if defined(NEMO_SPEECH_REGISTRY_S2S)
+        if (!voicechat)
+#endif
+            server->WebSocket("/v1/realtime", std::move(realtime));
+#endif
+#if defined(NEMO_SPEECH_REGISTRY_S2S)
+        if (voicechat) {
+            auto realtime_s2s =
+                [this, voicechat](const httplib::Request& request, httplib::ws::WebSocket& socket) {
+                    handle_s2s_realtime(request, socket, voicechat, this->config, request_id);
+                };
+            server->WebSocket("/v1/realtime", realtime_s2s, select_s2s_subprotocol);
+            server->WebSocket("/realtime", std::move(realtime_s2s), select_s2s_subprotocol);
         }
+#endif
+        chat::ApiConfig chat_config = this->config.chat;
+        chat_config.model_names = this->config.asr_model_names;
+        chat::install(*server, models, chat_config);
+    }
+};
 
-        bool Server::bind() {
-            if (!impl_->server->bind_to_port(impl_->config.address, impl_->config.port))
-                return false;
-            // httplib listens with a backlog of CPPHTTPLIB_LISTEN_BACKLOG (128) pending
-            // connections: a burst of clients beyond that is reset before a worker sees it. Queue
-            // at least as many as the server has workers (Linux caps it at net.core.somaxconn);
-            // listening again on a listening socket changes only its backlog.
-            return ::listen(
-                       impl_->listen_socket,
-                       std::max<int>(CPPHTTPLIB_LISTEN_BACKLOG, impl_->config.threads)) == 0;
-        }
+Server::Server(EngineRegistry& engines, ServerConfig config)
+    : impl_(std::make_unique<Impl>(engines, std::move(config))) {}
 
-        bool Server::listen_after_bind() {
-            return impl_->server->listen_after_bind();
-        }
+Server::~Server() = default;
 
-        void Server::stop() {
-            impl_->server->stop();
-        }
+bool
+Server::listen() {
+    return bind() && listen_after_bind();
+}
 
-    }  // namespace nemo_speech::http
+bool
+Server::bind() {
+    if (!impl_->server->bind_to_port(impl_->config.address, impl_->config.port))
+        return false;
+    // httplib listens with a backlog of CPPHTTPLIB_LISTEN_BACKLOG (128) pending connections: a
+    // burst of clients beyond that is reset before a worker sees it. Queue at least as many as the
+    // server has workers (Linux caps it at net.core.somaxconn); listening again on a listening
+    // socket changes only its backlog.
+    return ::listen(
+               impl_->listen_socket,
+               std::max<int>(CPPHTTPLIB_LISTEN_BACKLOG, impl_->config.threads)) == 0;
+}
+
+bool
+Server::listen_after_bind() {
+    return impl_->server->listen_after_bind();
+}
+
+void
+Server::stop() {
+    impl_->server->stop();
+}
+
+}  // namespace nemo_speech::http
