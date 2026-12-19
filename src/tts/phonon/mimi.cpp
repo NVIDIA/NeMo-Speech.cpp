@@ -436,6 +436,15 @@ MimiDecoder::batch_bucket(int n) const {
     return (seanet_ || fused_seanet_) && n > 8 ? (n + 7) / 8 * 8 : pow2_at_least(n);
 }
 
+const char*
+MimiDecoder::decoder_path() const {
+    if (n_slots_ == 1)
+        return "ggml";  // the single-stream graph
+    if (seanet_)
+        return seanet_->has_transformer() ? "cuda" : "ggml-tf";
+    return "ggml";
+}
+
 void
 MimiDecoder::warm_up() {
     // Build and run every batched graph (each batch bucket x frame count) once, largest first:

@@ -349,6 +349,9 @@ class MimiDecoder {
     void decode(int n, const int* slots, const float* latents, int frames, float* pcm);
     size_t state_bytes() const;
     size_t compute_bytes() const;
+    // The decoder that runs: "ggml" (whole decoder as ggml graphs; always with one slot),
+    // "ggml-tf" (ggml transformer, CUDA SEANet) or "cuda" (all raw CUDA).
+    const char* decoder_path() const;
     static constexpr int kMaxBatch = 16;
     static constexpr int kMaxStreamFrames = 4;
 

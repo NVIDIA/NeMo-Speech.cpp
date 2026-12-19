@@ -64,7 +64,17 @@ make(const Model& m, const std::string& path, int slots) {
         std::fprintf(stderr, "unknown path '%s' (ggml | ggml-tf | cuda)\n", path.c_str());
         std::exit(2);
     }
-    return std::make_unique<MimiDecoder>(m, slots);
+    auto d = std::make_unique<MimiDecoder>(m, slots);
+    // The requested path may not run: one slot always uses the single-stream ggml graph, and the
+    // CUDA decoder falls back to ggml when it cannot start. Results under the wrong name would
+    // compare a path with itself.
+    if (path != d->decoder_path()) {
+        std::fprintf(
+            stderr, "path '%s' requested, but the decoder runs '%s' (slots %d)\n", path.c_str(),
+            d->decoder_path(), slots);
+        std::exit(1);
+    }
+    return d;
 }
 
 double
