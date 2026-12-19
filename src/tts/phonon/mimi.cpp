@@ -407,7 +407,7 @@ MimiDecoder::MimiDecoder(const Model& model, int n_slots)
     graphs_.resize(kMaxBatch + 1);
     // Size the shared compute buffer for the largest batched graph first, so smaller ones fit.
     if (n_slots_ > 1 && !cuda_tf)
-        batch_graph_for(pow2_at_least(n_slots_), kMaxStreamFrames);
+        batch_graph_for(batch_bucket(n_slots_), kMaxStreamFrames);
     const char* wu = std::getenv("PHONON_MIMI_WARMUP");
     if (n_slots_ > 1 && !cuda_tf && model.is_gpu() && !(wu && std::atoi(wu) == 0))
         warm_up();
@@ -584,8 +584,9 @@ MimiDecoder::graph_for(int frames) {
     auto& slot = graphs_.at(frames);
     if (slot)
         return *slot;
-    slot = std::make_unique<DecodeGraph>();
-    DecodeGraph& dg = *slot;
+    // Cached only once set up: after a failure the next call builds it again.
+    auto built = std::make_unique<DecodeGraph>();
+    DecodeGraph& dg = *built;
     const Hparams& h = model_.hparams();
     const Weights& w = model_.weights();
     const int C = h.mimi_dim, H = h.tf_heads, hd = C / H;
@@ -670,16 +671,18 @@ MimiDecoder::graph_for(int frames) {
     dg.mask_host.resize((size_t)ring_ * T);
     dg.pos_host.resize(T);
     dg.rows_host.resize(T);
+    slot = std::move(built);
     return dg;
 }
 
 MimiDecoder::DecodeGraph&
 MimiDecoder::batch_graph_for(int streams, int frames) {
-    auto& slot = batch_graphs_[{streams, frames}];
-    if (slot)
-        return *slot;
-    slot = std::make_unique<DecodeGraph>();
-    DecodeGraph& dg = *slot;
+    const std::pair<int, int> key{streams, frames};
+    if (auto it = batch_graphs_.find(key); it != batch_graphs_.end() && it->second)
+        return *it->second;
+    // Cached only once set up: after a failure the next call builds it again.
+    auto built = std::make_unique<DecodeGraph>();
+    DecodeGraph& dg = *built;
     const Hparams& h = model_.hparams();
     const Weights& w = model_.weights();
     const int C = h.mimi_dim, H = h.tf_heads, hd = C / H;
@@ -807,22 +810,14 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
         ggml_set_output(dg.xout);
         ggml_build_forward_expand(gf, dg.xout);
         for (ggml_tensor* t : writes) ggml_build_forward_expand(gf, t);
-        if (!dg.g.allocate_shared(shared_alloc_))
-            throw std::runtime_error("phonon: Mimi alloc failed");
-        const size_t size = ggml_gallocr_get_buffer_size(shared_alloc_, 0);
-        if (size != shared_bytes_) {
-            for (auto it = batch_graphs_.begin(); it != batch_graphs_.end();) {
-                it = it->second.get() == &dg ? std::next(it) : batch_graphs_.erase(it);
-            }
-            shared_bytes_ = size;
-        }
+        allocate_batch_graph(dg);
         dg.pos_host.resize(window_attn_ ? 0 : (size_t)T * B);
         dg.rows_host.resize(window_attn_ ? 0 : (size_t)H * T * B);
         dg.done32_host.resize(window_attn_ ? B : 0);
         dg.slots32_host.resize(B);
         dg.slots64_host.resize(B);
         dg.latents_host.resize((size_t)h.ldim * frames * B);
-        return dg;
+        return *(batch_graphs_[key] = std::move(built));
     }
 
     // SEANet decoder over [C, T, B].
@@ -896,15 +891,7 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
     for (ggml_tensor* t : writes) ggml_build_forward_expand(gf, t);
     // Graphs share one compute buffer and keep their tensor addresses in it. If this graph made
     // the buffer grow, the cached graphs' addresses are stale: drop them (they are rebuilt on use).
-    if (!dg.g.allocate_shared(shared_alloc_))
-        throw std::runtime_error("phonon: Mimi alloc failed");
-    const size_t size = ggml_gallocr_get_buffer_size(shared_alloc_, 0);
-    if (size != shared_bytes_) {
-        for (auto it = batch_graphs_.begin(); it != batch_graphs_.end();) {
-            it = it->second.get() == &dg ? std::next(it) : batch_graphs_.erase(it);
-        }
-        shared_bytes_ = size;
-    }
+    allocate_batch_graph(dg);
     dg.mask_host.resize(window_attn_ ? 0 : (size_t)ring_ * T * B);
     dg.pos_host.resize(window_attn_ ? 0 : (size_t)T * B);
     dg.rows_host.resize(window_attn_ ? 0 : (size_t)H * T * B);
@@ -912,7 +899,22 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
     dg.slots32_host.resize(B);
     dg.slots64_host.resize(B);
     dg.latents_host.resize((size_t)h.ldim * frames * B);
-    return dg;
+    return *(batch_graphs_[key] = std::move(built));
+}
+
+void
+MimiDecoder::allocate_batch_graph(DecodeGraph& dg) {
+    // Graphs share one compute buffer and keep their tensor addresses in it. If this graph made
+    // the buffer grow (even in a failed allocation), the cached graphs' addresses are stale: drop
+    // them (they are rebuilt on use).
+    const bool ok = dg.g.allocate_shared(shared_alloc_);
+    const size_t size = ggml_gallocr_get_buffer_size(shared_alloc_, 0);
+    if (size != shared_bytes_) {
+        batch_graphs_.clear();
+        shared_bytes_ = size;
+    }
+    if (!ok)
+        throw std::runtime_error("phonon: Mimi alloc failed");
 }
 
 void
@@ -966,16 +968,17 @@ MimiDecoder::decode(int n, const int* slots, const float* latents, int frames, f
     if (n <= 0 || n > n_slots_ || frames <= 0 || frames > kMaxStreamFrames) {
         throw std::runtime_error("phonon: bad Mimi batch");
     }
+    // Every slot is checked before any stream's state moves.
+    for (int b = 0; b < n; ++b) {
+        if (slots[b] < 0 || slots[b] >= n_slots_)
+            throw std::runtime_error("phonon: Mimi slot out of range");
+    }
     const Hparams& h = model_.hparams();
     if (seanet_ && seanet_->has_transformer()) {
         // Whole decoder in CUDA; it derives each stream's attention window from its step count.
         const int T = frames * h.upsample_stride;
         std::vector<int64_t> done(n);
-        for (int b = 0; b < n; ++b) {
-            if (slots[b] < 0 || slots[b] >= n_slots_)
-                throw std::runtime_error("phonon: Mimi slot out of range");
-            done[b] = steps_done_[slots[b]];
-        }
+        for (int b = 0; b < n; ++b) done[b] = steps_done_[slots[b]];
         seanet_->decode(n, slots, latents, frames, done.data(), pcm);
         for (int b = 0; b < n; ++b) steps_done_[slots[b]] += T;
         return;
@@ -991,8 +994,6 @@ MimiDecoder::decode(int n, const int* slots, const float* latents, int frames, f
     std::copy(latents, latents + (size_t)n * frames * ldim, dg.latents_host.begin());
     for (int b = 0; b < B; ++b) {
         const int s = b < n ? slots[b] : spare;
-        if (b < n && (s < 0 || s >= n_slots_))
-            throw std::runtime_error("phonon: Mimi slot out of range");
         if (b >= n) {
             // Padding streams restart the spare slot every call.
             ring_head_[s] = 0;

@@ -356,6 +356,7 @@ class MimiDecoder {
     struct DecodeGraph;
     DecodeGraph& graph_for(int frames);
     DecodeGraph& batch_graph_for(int streams, int frames);
+    void allocate_batch_graph(DecodeGraph& dg);
     void fold_layer_scales();
     int batch_bucket(int n) const;
     void warm_up();
