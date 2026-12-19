@@ -57,7 +57,7 @@ index 4cab9eba61e99214ec7410dd90baf893e3a1e929..4472006470952e7221436af251d66fd3
      return last - i;
  }
 diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
-index dc6eafd206bd5b90a7c8660f6c07f0ef90460e2f..a415b227ae905d084de585aa71531d10513d4c7d 100644
+index e47f354168934c2e7329451f64ef200fa2ae3cb9..1129d3fa9e18d3893200bbe283714d00cd2aa827 100644
 --- a/ggml/src/ggml-cuda/mmv-bi.cu
 +++ b/ggml/src/ggml-cuda/mmv-bi.cu
 @@ -17,8 +17,20 @@
@@ -366,7 +366,7 @@ index dc6eafd206bd5b90a7c8660f6c07f0ef90460e2f..a415b227ae905d084de585aa71531d10
  }  // namespace
  
  bool ggml_cuda_mmv_bi_supported(const ggml_tensor * dst) {
-@@ -392,12 +682,18 @@ bool ggml_cuda_mmv_bi_columns_ok(const ggml_tensor * t) {
+@@ -395,12 +685,18 @@ bool ggml_cuda_mmv_bi_columns_ok(const ggml_tensor * t) {
  void ggml_cuda_mul_mat_bi(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                            ggml_tensor * dst) {
      GGML_ASSERT(ggml_cuda_mmv_bi_supported(dst));

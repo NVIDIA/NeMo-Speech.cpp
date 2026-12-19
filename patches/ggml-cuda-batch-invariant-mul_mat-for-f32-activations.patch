@@ -109,10 +109,10 @@ index 65d6eacab5f51b0fb99a35fea6403269fa836dc7..4d681425d327c9e1d315914ab8fa7b89
                  }
 diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa58551452d33c3b90a01b9b10ba46202908b22d
+index 0000000000000000000000000000000000000000..9a50128fed0145e19f6d64e15bd8ce75478e1558
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmv-bi.cu
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,264 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +//
@@ -320,7 +320,10 @@ index 0000000000000000000000000000000000000000..fa58551452d33c3b90a01b9b10ba4620
 +    if (!flat_columns(src1, xs) || !flat_columns(dst, ys) || xs % 4 != 0 || ys % 4 != 0) {
 +        return false;
 +    }
-+    return ggml_nrows(src1) <= (int64_t) 65535 * kMaxGroup && src0->ne[1] <= INT_MAX;
++    // grid.y holds the column groups; long rows make the groups smaller than kMaxGroup
++    const int64_t n = ggml_nrows(src1);
++    const int     g = group_for((int) in, (int) std::min<int64_t>(n, kMaxGroup));
++    return n <= (int64_t) 65535 * g && src0->ne[1] <= INT_MAX;
 +}
 +
 +void ggml_cuda_mul_mat_bi(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,

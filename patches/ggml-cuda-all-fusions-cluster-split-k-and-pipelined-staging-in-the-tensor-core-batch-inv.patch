@@ -25,7 +25,7 @@ are exercised.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/ggml/src/ggml-cuda/mmv-bi.cu b/ggml/src/ggml-cuda/mmv-bi.cu
-index a415b227ae905d084de585aa71531d10513d4c7d..f83484cc5e0758335140620c9f389e4d3d44e3c3 100644
+index 1129d3fa9e18d3893200bbe283714d00cd2aa827..221df1a83ad95eb9d4e0ced39862f12e90e1081b 100644
 --- a/ggml/src/ggml-cuda/mmv-bi.cu
 +++ b/ggml/src/ggml-cuda/mmv-bi.cu
 @@ -21,13 +21,16 @@
