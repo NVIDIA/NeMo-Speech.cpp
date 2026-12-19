@@ -301,6 +301,25 @@ mono_us() {
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+// The request id is the caller's: quote it as an RFC 4180 field when it holds a delimiter, quote
+// or line break (and drop NUL bytes), so every request stays one CSV record.
+std::string
+csv_field(const std::string& v) {
+    std::string clean;
+    clean.reserve(v.size());
+    for (char c : v)
+        if (c != '\0')
+            clean += c;
+    if (clean.find_first_of(",\"\r\n") == std::string::npos)
+        return clean;
+    std::string q = "\"";
+    for (char c : clean) {
+        if (c == '"')
+            q += '"';
+        q += c;
+    }
+    return q + '"';
+}
 void
 log_timing(const std::string& id, double read, double cb, double w1, double wl) {
     static const char* path = std::getenv("RIVA_TTS_TIMING");
@@ -312,7 +331,7 @@ log_timing(const std::string& id, double read, double cb, double w1, double wl) 
     if (!f && (f = std::fopen(path, "w")))
         std::fprintf(f, "id,read_us,first_chunk_us,first_write_done_us,last_write_done_us\n");
     if (f) {
-        std::fprintf(f, "%s,%.1f,%.1f,%.1f,%.1f\n", id.c_str(), read, cb, w1, wl);
+        std::fprintf(f, "%s,%.1f,%.1f,%.1f,%.1f\n", csv_field(id).c_str(), read, cb, w1, wl);
         std::fflush(f);
     }
 }

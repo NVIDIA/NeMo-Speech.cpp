@@ -289,7 +289,7 @@ The codec always hands each request its audio under the request's own lock (what
 | Variable | Effect |
 |---|---|
 | `PHONON_SEANET_CHECK=1` | Runs the fused and unfused SEANet kernels on every decode and reports the first difference (slow). |
-| `RIVA_TTS_TIMING=FILE` | `riva_server` only: writes one CSV row per `SynthesizeOnline` request, keyed by the request's `id`, with steady-clock microseconds for when the request was read, when its first audio chunk was ready, and when its first and last `Write` returned. On Linux these are `CLOCK_MONOTONIC` times, directly comparable with a client's monotonic clock on the same host, so client and server timings can be joined to split time to first audio into gRPC dispatch, synthesis and delivery. |
+| `RIVA_TTS_TIMING=FILE` | `riva_server` only: writes one CSV row per `SynthesizeOnline` request, keyed by the request's `id` (CSV-quoted when it contains a comma, quote or line break), with steady-clock microseconds for when the request was read, when its first audio chunk was ready, and when its first and last `Write` returned. On Linux these are `CLOCK_MONOTONIC` times, directly comparable with a client's monotonic clock on the same host, so client and server timings can be joined to split time to first audio into gRPC dispatch, synthesis and delivery. |
 
 Lower-level evaluation switches (`PHONON_PF_*`, `PHONON_KV_COPY_KERNEL`, `PHONON_GGML_STEP`,
 `PHONON_MIMI_*`) are documented at their definitions in `src/tts/phonon/`. The patched ggml
