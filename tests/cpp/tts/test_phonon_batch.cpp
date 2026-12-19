@@ -20,6 +20,7 @@
 // fused flow step. Exits 77 (skipped) otherwise.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -31,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -468,6 +470,48 @@ main(int argc, char** argv) {
         expect(
             other.latents == want[1].latents,
             "a concurrent request is unaffected by the cancellation");
+
+        // A PCM callback that throws: the error reaches the caller only once the scheduler is done
+        // with the request (no frame of it after synthesize() returned: it borrows the caller's
+        // chunks and callbacks), a concurrent request is unaffected and a later one succeeds.
+        {
+            std::atomic<bool> returned{false};
+            std::atomic<int> late_frames{0};
+            std::string thrown;
+            const phonon::PhononRuntime::FrameCallback on_frame = [&](int, int, const float*,
+                                                                      float) {
+                if (returned.load())
+                    ++late_frames;
+            };
+            std::thread t([&] {
+                phonon::PhononSynthesisOptions opts;
+                opts.voice = names[0];
+                opts.seed = 11;
+                try {
+                    batched.synthesize(
+                        long_text, opts,
+                        [](const float*, size_t) -> bool {
+                            throw std::runtime_error("pcm consumer failed");
+                        },
+                        on_frame);
+                }
+                catch (const std::exception& e) {
+                    thrown = e.what();
+                }
+                returned = true;
+            });
+            Out side = synth(batched, reqs[1].text, reqs[1].voice, reqs[1].seed);
+            t.join();
+            const Out after = synth(batched, reqs[2].text, reqs[2].voice, reqs[2].seed);
+            expect(
+                thrown == "pcm consumer failed" && late_frames.load() == 0,
+                "a throwing PCM callback fails its request after the request completed (" + thrown +
+                    ", " + std::to_string(late_frames.load()) + " late frames)");
+            expect(
+                side.error.empty() && side.latents == want[1].latents && after.error.empty() &&
+                    after.latents == want[2].latents,
+                "requests beside and after a throwing PCM callback are unaffected");
+        }
 
         // KV capacity: the long chunk does not fit 256 rows and fails alone.
         phonon::PhononRuntimeConfig small = sc;

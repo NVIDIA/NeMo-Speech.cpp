@@ -678,19 +678,32 @@ BatchEngine::run(
     if (id < 0) {
         throw std::runtime_error("phonon: too many requests waiting for a stream slot");
     }
-    // Deliver PCM on this thread until the request is done.
+    // Deliver PCM on this thread until the request is done. The request borrows `chunks`,
+    // `on_frame` and the replay noise, so this returns only once the scheduler completed it, also
+    // when on_pcm stops it (returns false or throws).
     double ttfa = 0.0;
     std::vector<float> chunk;
+    std::exception_ptr callback_error;
     while (r->nextPcm(chunk)) {
         if (r->cancelled())
             continue;
         if (ttfa == 0.0)
             ttfa = ms_since(r->t0());
-        if (on_pcm && !on_pcm(chunk.data(), chunk.size())) {
+        bool keep = true;
+        try {
+            keep = !on_pcm || on_pcm(chunk.data(), chunk.size());
+        }
+        catch (...) {
+            callback_error = std::current_exception();
+            keep = false;
+        }
+        if (!keep) {
             r->cancel();
             impl_->scheduler->cancel(id);
         }
     }
+    if (callback_error)
+        std::rethrow_exception(callback_error);
     if (std::exception_ptr e = r->error())
         std::rethrow_exception(e);
     if (!r->ok() && !r->cancelled())
