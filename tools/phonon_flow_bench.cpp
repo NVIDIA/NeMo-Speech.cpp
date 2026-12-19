@@ -36,6 +36,13 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
+#if defined(_WIN32)
+int
+setenv(const char* name, const char* value, int) {
+    return _putenv_s(name, value);
+}
+#endif
+
 #define CUDA_OK(x)                                                               \
     do {                                                                         \
         const cudaError_t e_ = (x);                                              \

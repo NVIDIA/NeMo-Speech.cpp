@@ -32,6 +32,13 @@
 using namespace nemo_speech::tts::phonon;
 using Clock = std::chrono::steady_clock;
 
+#if defined(_WIN32)
+static int
+setenv(const char* name, const char* value, int) {
+    return _putenv_s(name, value);
+}
+#endif
+
 namespace {
 
 bool
