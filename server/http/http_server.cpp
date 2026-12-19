@@ -405,8 +405,13 @@ class TtsPreemptionLease {
             coordinator_->release();
     }
 
+    // Moving hands the claim over (std::make_shared<TtsPreemptionLease>(std::move(lease)) leaves
+    // the source owning it if the allocation throws).
+    TtsPreemptionLease(TtsPreemptionLease&& other) noexcept
+        : coordinator_(std::exchange(other.coordinator_, nullptr)) {}
     TtsPreemptionLease(const TtsPreemptionLease&) = delete;
     TtsPreemptionLease& operator=(const TtsPreemptionLease&) = delete;
+    TtsPreemptionLease& operator=(TtsPreemptionLease&&) = delete;
 
    private:
     TtsPreemptionCoordinator* coordinator_;
@@ -500,6 +505,10 @@ struct Server::Impl {
                                 return open;
                             });
                     }
+                    // Like the buffered route's 409: a request superseded after its last audio
+                    // must not complete (no speech.audio.done, no clean end of the audio body).
+                    if (open && failure.empty() && superseded())
+                        failure = "TTS synthesis was canceled by a newer request";
                     if (open && failure.empty()) {
                         log_tts_benchmark(result);
                         if (sse) {
@@ -934,28 +943,22 @@ struct Server::Impl {
                         return;
                     }
                 }
+                // Owns the claim from here on (nothing between claim() and it can throw), so
+                // every exit, an exception included, releases it.
+                TtsPreemptionLease lease(
+                    this->config.preempt_tts ? &this->tts_preemption : nullptr);
                 if (!stream_format.empty()) {
                     // Validate before the 200 goes out: a streamed response cannot change its
                     // status afterwards.
-                    std::shared_ptr<TtsPreemptionLease> lease;
-                    std::shared_ptr<const tts::PreparedSynthesis> prepared;
-                    try {
-                        lease = std::make_shared<TtsPreemptionLease>(
-                            this->config.preempt_tts ? &this->tts_preemption : nullptr);
-                        prepared = std::make_shared<const tts::PreparedSynthesis>(
-                            synthesizer->prepare(synthesis));
-                    }
-                    catch (...) {
-                        lease.reset();
-                        throw;
-                    }
+                    auto prepared = std::make_shared<const tts::PreparedSynthesis>(
+                        synthesizer->prepare(synthesis));
+                    // The content provider keeps the claim until the stream ends.
+                    auto shared_lease = std::make_shared<TtsPreemptionLease>(std::move(lease));
                     stream_speech(
                         response, synthesizer, prepared, format, stream_format == "sse", generation,
-                        std::move(lease));
+                        std::move(shared_lease));
                     return;
                 }
-                TtsPreemptionLease lease(
-                    this->config.preempt_tts ? &this->tts_preemption : nullptr);
                 std::string pcm;
                 tts::SynthesisResult result;
                 try {

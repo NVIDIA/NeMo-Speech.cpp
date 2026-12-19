@@ -307,7 +307,10 @@ the audio is generated, following OpenAI's `stream_format` parameter:
 The request is validated before anything is sent, so an invalid request still
 gets a 400 JSON error. A failure after streaming has started closes the
 connection (`audio`) or sends `data: {"type": "error", "error": {...}}`
-(`sse`). A client that disconnects cancels its synthesis, and the server frees
+(`sse`), so the 200 status alone does not mean the synthesis succeeded: a
+stream is complete only when an `sse` stream ends with `speech.audio.done`, or
+an `audio` body ends with its final chunk. With `tts.preempt`, a request
+superseded by a newer one ends the same way, even after its last audio. A client that disconnects cancels its synthesis, and the server frees
 the engine resources it held. Concurrent streamed requests are batched like
 any others; each needs its own connection (HTTP/1.1), which keep-alive can
 reuse for later requests.
