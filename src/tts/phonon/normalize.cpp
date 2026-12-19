@@ -923,7 +923,9 @@ map_case(const CaseRun (&runs)[R], const CaseSpecial (&special)[S], char32_t c) 
 // decoded text.
 // =============================================================================================
 
-// The code point starting at byte `i` of `s`, and its length in bytes.
+// The code point starting at byte `i` of `s`, and its length in bytes. The public helpers (trim,
+// split_whitespace, the parsers) also see caller strings: a sequence cut short by the end of `s`
+// is one U+FFFD over the remaining bytes, so no caller steps past the end.
 char32_t
 decode_at(sv s, size_t i, size_t* len) {
     const auto b0 = static_cast<unsigned char>(s[i]);
@@ -932,6 +934,10 @@ decode_at(sv s, size_t i, size_t* len) {
         return b0;
     }
     size_t n = b0 >= 0xF0 ? 4 : b0 >= 0xE0 ? 3 : 2;
+    if (n > s.size() - i) {
+        *len = s.size() - i;
+        return 0xFFFD;
+    }
     char32_t c = b0 & (n == 4 ? 0x07 : n == 3 ? 0x0F : 0x1F);
     for (size_t k = 1; k < n && i + k < s.size(); ++k) {
         c = (c << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);

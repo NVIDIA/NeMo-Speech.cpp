@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "tts/phonon/normalize.h"
 #include "tts/phonon/text.h"
 #include "tts/phonon/tokenizer.h"
 
@@ -82,6 +83,28 @@ test_prepare_text_prompt() {
             std::string("prepare_text_prompt(\"") + c.input + "\") = (\"" + text + "\", " +
                 std::to_string(frames) + "), want (\"" + c.text + "\", " +
                 std::to_string(c.frames_after_eos) + ")");
+    }
+}
+
+// Not reachable from the reference (a Rust &str is valid UTF-8): truncated sequences must not
+// make the trimming and splitting helpers step past the end of the input.
+void
+test_truncated_utf8() {
+    const std::string inputs[] = {"\xE0\xA0", "a \xE0\xA0", "\xF0\x9F\x98", "x\xC3"};
+    for (const std::string& in : inputs) {
+        bool ok = true;
+        try {
+            phonon::prepare_text_prompt(in);
+            phonon::trim(in);
+            phonon::split_whitespace(in);
+            phonon::Normalize norm;
+            std::string err;
+            phonon::parse_normalize(in, &norm, &err);
+        }
+        catch (const std::exception&) {
+            ok = false;
+        }
+        expect(ok, "truncated UTF-8 input of " + std::to_string(in.size()) + " bytes threw");
     }
 }
 
@@ -247,6 +270,7 @@ test_tokenizer() {
 int
 main() {
     test_prepare_text_prompt();
+    test_truncated_utf8();
     test_frame_budget();
     test_tokenizer();
     std::printf("%d checks, %d failures\n", checks, failures);
