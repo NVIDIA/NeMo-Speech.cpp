@@ -94,7 +94,7 @@ index 46926ca42b040dbdd4d8a9ebb644737d3ece29d3..19882c85d79045d7f21bd750a433337a
                     op->src[2]->type == op->src[1]->type &&
                     (!op->src[3] || op->src[3]->type == op->src[1]->type);
 diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
-index 60ada2357913e6e756f3d4c683fb514c905b39eb..c7169a68a0ac9e91221a3009795257c9712030de 100644
+index 60ada2357913e6e756f3d4c683fb514c905b39eb..98e98f61aaf0d20907ba48d1885acbab0c9f8bb5 100644
 --- a/ggml/src/ggml-cuda/fused-attention.cu
 +++ b/ggml/src/ggml-cuda/fused-attention.cu
 @@ -3,6 +3,7 @@
@@ -105,7 +105,7 @@ index 60ada2357913e6e756f3d4c683fb514c905b39eb..c7169a68a0ac9e91221a3009795257c9
  #include <cstdlib>
  #include <type_traits>
  
-@@ -1480,7 +1481,249 @@ static bool relpos_attention_tensor_cores(
+@@ -1480,7 +1481,251 @@ static bool relpos_attention_tensor_cores(
      return true;
  }
  
@@ -343,7 +343,9 @@ index 60ada2357913e6e756f3d4c683fb514c905b39eb..c7169a68a0ac9e91221a3009795257c9
 +    const ggml_tensor * q = op->src[0];
 +    const int ctx_len = ggml_get_op_params_i32(op, 3);
 +    const int kp = fused_attn_window::keys_per_tile(ctx_len, (int) q->ne[2]);
-+    return q->ne[0] == fused_attn_window::kHd && kp <= 32 * fused_attn_window::kMaxPer &&
++    // the attention launch puts the heads in grid.y and the streams in grid.z
++    return q->ne[0] == fused_attn_window::kHd && q->ne[1] <= 65535 && q->ne[3] <= 65535 &&
++           kp <= 32 * fused_attn_window::kMaxPer &&
 +           fused_attn_window::smem_bytes(kp) <= ggml_cuda_info().devices[device].smpbo;
 +}
 +

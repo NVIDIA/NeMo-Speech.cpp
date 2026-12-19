@@ -79,10 +79,10 @@ index 51e16eccd0e798675f6c40bf420eb4d63dbf3817..6f766d8d9677eb059f6e12cec30fb645
      //   y[co][t] = bias[co] + sum_{ci,k} act(xcat[ci][t + k*dilation]) * w[k][ci][co]
      // where xcat = [cache | x] along T (cache holds exactly (kernel - 1) * dilation columns, or
 diff --git a/ggml/src/ggml-cuda/fused-attention.cu b/ggml/src/ggml-cuda/fused-attention.cu
-index c7169a68a0ac9e91221a3009795257c9712030de..476fd354ea0faab21c368f370d0cd96beace18fa 100644
+index 98e98f61aaf0d20907ba48d1885acbab0c9f8bb5..941ef5a14ae56955ef8b67a42a51e38f8ce300e3 100644
 --- a/ggml/src/ggml-cuda/fused-attention.cu
 +++ b/ggml/src/ggml-cuda/fused-attention.cu
-@@ -1719,11 +1719,261 @@ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
+@@ -1721,11 +1721,261 @@ bool ggml_cuda_fused_attn_window_supported(const ggml_tensor * op, int device) {
             fused_attn_window::smem_bytes(kp) <= ggml_cuda_info().devices[device].smpbo;
  }
  
