@@ -30,8 +30,12 @@
 #include <type_traits>
 #include <vector>
 
+#include "ggml-backend.h"
 #include "phonon/flow_step_cuda.h"
 #include "phonon/model.h"
+#if defined(GGML_USE_CUDA)
+#include "ggml-cuda.h"
+#endif
 
 namespace nemo_speech::tts::phonon {
 
@@ -1839,7 +1843,15 @@ bool
 supported(const Model& m, const std::vector<ggml_tensor*>& k, int capacity) {
     const Hparams& h = m.hparams();
     const Weights& w = m.weights();
-    if (!m.is_gpu() || k.empty() || k[0]->type != GGML_TYPE_F16)
+    // The kernels read the model's buffers as CUDA device memory: is_gpu() is also true for
+    // another GPU backend (Vulkan, in a build with both).
+#if defined(GGML_USE_CUDA)
+    if (!m.is_gpu() || !ggml_backend_is_cuda(m.flow_backend()))
+        return false;
+#else
+    return false;
+#endif
+    if (k.empty() || k[0]->type != GGML_TYPE_F16)
         return false;
     if (h.ldim > 64 || h.d_ff > kMaxIn || h.d_model > kMaxIn || h.flow_dim > kMaxIn)
         return false;

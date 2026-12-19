@@ -18,12 +18,27 @@
 // The MimiSeanetCuda interface is plain C++; CPU builds never create one.
 #include "phonon/mimi_cuda.h"
 #include "phonon/ops.h"
+#if defined(GGML_USE_CUDA)
+#include "ggml-cuda.h"
+#endif
 
 namespace nemo_speech::tts::phonon {
 
 namespace {
 constexpr int kKvAlign = 256;
 constexpr int kMaxNodes = 4096;
+
+// The raw CUDA decoder and the CUDA-only graph shortcuts need a CUDA codec backend: is_gpu() is
+// also true for another GPU backend (Vulkan, in a build with both).
+bool
+codec_on_cuda(const Model& model) {
+#if defined(GGML_USE_CUDA)
+    return model.is_gpu() && ggml_backend_is_cuda(model.codec_backend());
+#else
+    (void)model;
+    return false;
+#endif
+}
 
 int
 pow2_at_least(int n) {
@@ -325,7 +340,7 @@ MimiDecoder::MimiDecoder(const Model& model, int n_slots)
     // Batched GPU decoders run the SEANet decoder in CUDA (MimiSeanetCuda) unless
     // PHONON_MIMI_FAST=0. The transformer runs as a ggml graph by default (the ggml path);
     // PHONON_MIMI_TF_CUDA=1 runs it in CUDA too.
-    if (n_slots_ > 1 && model.is_gpu()) {
+    if (n_slots_ > 1 && codec_on_cuda(model)) {
         auto flag = [](const char* name, bool dflt) {
             const char* e = std::getenv(name);
             return e ? std::atoi(e) != 0 : dflt;
@@ -359,10 +374,11 @@ MimiDecoder::MimiDecoder(const Model& model, int n_slots)
             ggml_new_tensor_2d(state_.ctx, GGML_TYPE_F32, w.dec_final.cin, w.dec_final.k - 1);
     } else {
         const int S = n_slots_ + 1;
-        // F16 KV on the GPU: flash-attention converts K/V to F16 anyway, so storing them as F16
-        // drops that conversion and halves the KV write and gather traffic.
+        // F16 KV on a CUDA GPU: flash-attention converts K/V to F16 anyway, so storing them as F16
+        // drops that conversion and halves the KV write and gather traffic. Its gather
+        // (get_rows_f16) relies on ggml-cuda's get_rows writing F16.
         const char* kv = std::getenv("PHONON_MIMI_KV_F16");
-        kv_f16_ = model.is_gpu() && !(kv && std::atoi(kv) == 0);
+        kv_f16_ = codec_on_cuda(model) && !(kv && std::atoi(kv) == 0);
         const ggml_type kt = kv_f16_ ? GGML_TYPE_F16 : GGML_TYPE_F32;
         win_ring_ = (h.tf_context + kMaxStreamFrames * h.upsample_stride + 15) / 16 * 16;
         window_attn_ = !cuda_tf && window_attn_supported(

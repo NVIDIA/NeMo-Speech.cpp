@@ -141,7 +141,7 @@ struct FlowLm::StepGraph {
 
 #if defined(PHONON_CUDA_STEP) && defined(NEMO_SPEECH_GGML_PATCHED)
 namespace {
-bool use_ggml_flow_step();
+bool use_ggml_flow_step(const Model& model);
 // The ggml flow step (below); pad_slot is where padding rows run.
 std::unique_ptr<CudaFlowStep> make_ggml_flow_step(
     const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
@@ -168,7 +168,7 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
 #if defined(NEMO_SPEECH_GGML_PATCHED)
     // One stream; padding (warm-up only) runs on its own slot 0, which every sequence start
     // rewrites (prefill, reset_latent).
-    if (model.is_gpu() && use_ggml_flow_step())
+    if (use_ggml_flow_step(model))
         fast_ = make_ggml_flow_step(model, prev_, k_, v_, capacity_, 1, 0);
     else
 #endif
@@ -1051,11 +1051,19 @@ class GgmlFlowStep final : public CudaFlowStep {
 };
 
 // The ggml step graph is the default (tensor-core step, 30-40% faster than the fused CUDA step
-// from 128 streams up); PHONON_FLOW_GGML=0 selects the fused CUDA step.
+// from 128 streams up); PHONON_FLOW_GGML=0 selects the fused CUDA step. Its slot-cache attention
+// and batch-invariant matmuls are patched ggml-cuda ops: CUDA flow backend only.
 bool
-use_ggml_flow_step() {
+use_ggml_flow_step(const Model& model) {
     const char* e = std::getenv("PHONON_FLOW_GGML");
-    return !(e && std::atoi(e) == 0);
+    if (e && std::atoi(e) == 0)
+        return false;
+#if defined(GGML_USE_CUDA)
+    return model.is_gpu() && ggml_backend_is_cuda(model.flow_backend());
+#else
+    (void)model;
+    return false;
+#endif
 }
 
 std::unique_ptr<CudaFlowStep>
@@ -1082,7 +1090,7 @@ FlowBatch::create(const Model& model, int capacity, int n_slots) {
     fb->n_slots_ = n_slots;
     bool ggml_step = false;
 #if defined(NEMO_SPEECH_GGML_PATCHED)
-    ggml_step = use_ggml_flow_step();
+    ggml_step = use_ggml_flow_step(model);
 #endif
     // The ggml step pads its batch on one extra slot.
     const int alloc_slots = n_slots + (ggml_step ? 1 : 0);
