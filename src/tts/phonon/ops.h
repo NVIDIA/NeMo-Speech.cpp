@@ -21,8 +21,10 @@ linear(ggml_context* ctx, ggml_tensor* w, ggml_tensor* x, ggml_tensor* b = nullp
 inline ggml_tensor*
 layer_norm(ggml_context* ctx, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b, float eps) {
     ggml_tensor* y = ggml_norm(ctx, x, eps);
-    if (w) y = ggml_mul(ctx, y, w);
-    if (b) y = ggml_add(ctx, y, b);
+    if (w)
+        y = ggml_mul(ctx, y, w);
+    if (b)
+        y = ggml_add(ctx, y, b);
     return y;
 }
 
@@ -95,7 +97,8 @@ conv_transpose(
     ggml_tensor* carry = ggml_reshape_2d(ctx, partial, half, 1);
     ggml_tensor* shifted = carry;
     if (T > 1) {
-        ggml_tensor* head = ggml_view_2d(ctx, z, half, T - 1, z->nb[1], (size_t)half * ggml_element_size(z));
+        ggml_tensor* head =
+            ggml_view_2d(ctx, z, half, T - 1, z->nb[1], (size_t)half * ggml_element_size(z));
         shifted = ggml_concat(ctx, carry, head, 1);
     }
     ggml_tensor* y = ggml_add(ctx, first, shifted);  // [s*Cout, T], contiguous

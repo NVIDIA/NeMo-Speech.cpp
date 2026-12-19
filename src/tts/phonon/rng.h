@@ -28,7 +28,7 @@ namespace nemo_speech::tts::phonon {
 // always 0 for seed_from_u64. Words are consumed in buffer order; next_u64 takes the low half
 // first and may straddle a refill (last word of the old buffer + first word of the new one).
 class StdRng {
-public:
+   public:
     using Seed = std::array<uint8_t, 32>;
 
     // rand_core SeedableRng::seed_from_u64: PCG32 expansion of `seed` into the 32-byte key.
@@ -45,7 +45,7 @@ public:
     // rand Open01 for f64: (next_u64() >> 12) as mantissa of [1, 2), minus (1 - EPSILON/2).
     double open01_f64();
 
-private:
+   private:
     StdRng() = default;
     void refill();  // ChaCha12Core::generate: 4 blocks into results_, advance counter by 4.
 
@@ -63,7 +63,7 @@ double standard_normal_f64(StdRng& rng);
 
 // ptts::flow_lm::NormalRng: Normal<f32>(0, sqrt(temperature)) drawn from StdRng(seed).
 class NormalRng {
-public:
+   public:
     // Throws std::invalid_argument when sqrt(temperature) is not finite (negative, NaN or inf
     // temperature), matching rand_distr's Normal::new BadVariance error. temperature == 0 is
     // valid: every sample is 0.0f but RNG draws are still consumed exactly as in Rust.
@@ -76,7 +76,7 @@ public:
     float std_dev() const { return std_dev_; }
     const StdRng& rng() const { return rng_; }
 
-private:
+   private:
     StdRng rng_;
     float mean_ = 0.0f;
     float std_dev_ = 0.0f;

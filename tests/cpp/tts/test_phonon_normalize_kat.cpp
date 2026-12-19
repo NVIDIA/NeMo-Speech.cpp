@@ -23,9 +23,12 @@ namespace phonon = nemo_speech::tts::phonon;
 
 int
 hex_value(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
     return -1;
 }
 
@@ -38,21 +41,33 @@ unescape(const std::string& s, std::string* out) {
             *out += s[i];
             continue;
         }
-        if (++i >= s.size()) return false;
+        if (++i >= s.size())
+            return false;
         switch (s[i]) {
-            case '\\': *out += '\\'; break;
-            case 'n': *out += '\n'; break;
-            case 't': *out += '\t'; break;
-            case 'r': *out += '\r'; break;
+            case '\\':
+                *out += '\\';
+                break;
+            case 'n':
+                *out += '\n';
+                break;
+            case 't':
+                *out += '\t';
+                break;
+            case 'r':
+                *out += '\r';
+                break;
             case 'x': {
-                if (i + 2 >= s.size()) return false;
+                if (i + 2 >= s.size())
+                    return false;
                 const int hi = hex_value(s[i + 1]), lo = hex_value(s[i + 2]);
-                if (hi < 0 || lo < 0) return false;
+                if (hi < 0 || lo < 0)
+                    return false;
                 *out += static_cast<char>(hi * 16 + lo);
                 i += 2;
                 break;
             }
-            default: return false;
+            default:
+                return false;
         }
     }
     return true;
@@ -65,7 +80,8 @@ split_tabs(const std::string& line) {
     while (true) {
         const size_t tab = line.find('\t', start);
         fields.push_back(line.substr(start, tab == std::string::npos ? tab : tab - start));
-        if (tab == std::string::npos) break;
+        if (tab == std::string::npos)
+            break;
         start = tab + 1;
     }
     return fields;
@@ -108,8 +124,9 @@ check_parsers() {
     expect(!phonon::parse_lang("it", &lang, &err) && !err.empty(), "parse_lang(\"it\") fails");
     const char* codes[] = {"en", "fr", "de", "es", "pt"};
     for (const char* code : codes) {
-        expect(phonon::parse_lang(code, &lang) && std::string(phonon::lang_as_str(lang)) == code,
-               std::string("lang round trip ") + code);
+        expect(
+            phonon::parse_lang(code, &lang) && std::string(phonon::lang_as_str(lang)) == code,
+            std::string("lang round trip ") + code);
     }
 
     phonon::Rules rules;
@@ -117,20 +134,23 @@ check_parsers() {
     expect(phonon::parse_rules(" ALL ", &rules) && rules == phonon::Rules::All(), "all");
     expect(phonon::parse_rules("none", &rules) && rules == phonon::Rules::None(), "none");
     expect(phonon::parse_rules("off", &rules) && rules == phonon::Rules::None(), "off");
-    expect(phonon::parse_rules("numbers, emails", &rules) && rules.has("numbers") &&
-               rules.has("emails") && !rules.has("urls"),
-           "rule list");
+    expect(
+        phonon::parse_rules("numbers, emails", &rules) && rules.has("numbers") &&
+            rules.has("emails") && !rules.has("urls"),
+        "rule list");
     expect(!phonon::parse_rules("numbers,bogus", &rules, &err) && !err.empty(), "unknown rule");
-    expect(phonon::rule_names().size() == 10 && phonon::rule_names().front() == "numbers" &&
-               phonon::rule_names().back() == "dates",
-           "rule_names order");
+    expect(
+        phonon::rule_names().size() == 10 && phonon::rule_names().front() == "numbers" &&
+            phonon::rule_names().back() == "dates",
+        "rule_names order");
 
     phonon::Normalize norm;
     expect(phonon::parse_normalize("none", &norm) && !norm.lang, "normalize none");
     expect(norm.apply("Call 911!") == "Call 911!", "normalize off is the identity");
-    expect(phonon::parse_normalize("de", &norm) && norm.lang == phonon::Lang::De &&
-               norm.rules == phonon::Rules::Default(),
-           "normalize de");
+    expect(
+        phonon::parse_normalize("de", &norm) && norm.lang == phonon::Lang::De &&
+            norm.rules == phonon::Rules::Default(),
+        "normalize de");
     expect(norm.language_warning({"en"}).has_value(), "warning for a foreign language");
     expect(!norm.language_warning({"en", "de"}).has_value(), "no warning for a listed language");
     expect(!norm.language_warning({}).has_value(), "no warning for an empty list");
@@ -158,7 +178,8 @@ main(int argc, char** argv) {
     int lineno = 0;
     while (std::getline(file, line)) {
         ++lineno;
-        if (line.empty() || line[0] == '#') continue;
+        if (line.empty() || line[0] == '#')
+            continue;
         const std::vector<std::string> f = split_tabs(line);
         std::string input, expected;
         phonon::Lang lang;
@@ -179,10 +200,11 @@ main(int argc, char** argv) {
         ++per_group[f[0] + "/" + f[1]];
         if (got != expected) {
             if (++failures <= 30) {
-                std::fprintf(stderr,
-                             "FAIL line %d [%s/%s]\n  input:    %s\n  expected: %s\n  got:      %s\n",
-                             lineno, f[0].c_str(), f[1].c_str(), printable(input).c_str(),
-                             printable(expected).c_str(), printable(got).c_str());
+                std::fprintf(
+                    stderr,
+                    "FAIL line %d [%s/%s]\n  input:    %s\n  expected: %s\n  got:      %s\n",
+                    lineno, f[0].c_str(), f[1].c_str(), printable(input).c_str(),
+                    printable(expected).c_str(), printable(got).c_str());
             }
         }
     }
@@ -190,7 +212,7 @@ main(int argc, char** argv) {
         std::fprintf(stderr, "no cases in %s\n", argv[1]);
         return 1;
     }
-    std::printf("%d cases in %zu lang/rules groups, %d failures\n", cases, per_group.size(),
-                failures);
+    std::printf(
+        "%d cases in %zu lang/rules groups, %d failures\n", cases, per_group.size(), failures);
     return failures == 0 ? 0 : 1;
 }

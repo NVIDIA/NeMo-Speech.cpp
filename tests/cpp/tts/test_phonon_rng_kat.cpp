@@ -71,8 +71,9 @@ check_line(const std::string& line, int lineno) {
             const uint32_t got = f32_bits(rng.sample());
             ++checks;
             if (hex(got, 8) != want) {
-                fail(where + " seed " + std::to_string(seed) + " T " + temp + " sample " +
-                     std::to_string(i) + ": got " + hex(got, 8) + " want " + want);
+                fail(
+                    where + " seed " + std::to_string(seed) + " T " + temp + " sample " +
+                    std::to_string(i) + ": got " + hex(got, 8) + " want " + want);
             }
         }
     } else if (kind == "u32" || kind == "u64" || kind == "mixed") {
@@ -86,8 +87,9 @@ check_line(const std::string& line, int lineno) {
             const std::string got = use_u32 ? hex(rng.next_u32(), 8) : hex(rng.next_u64(), 16);
             ++checks;
             if (i >= first && got != want) {
-                fail(where + " seed " + std::to_string(seed) + " word " + std::to_string(i) +
-                     ": got " + got + " want " + want);
+                fail(
+                    where + " seed " + std::to_string(seed) + " word " + std::to_string(i) +
+                    ": got " + got + " want " + want);
             }
         }
     } else if (kind == "probe") {
@@ -104,8 +106,9 @@ check_line(const std::string& line, int lineno) {
         const std::string got = hex(inner.next_u64(), 16);
         ++checks;
         if (got != want) {
-            fail(where + " seed " + std::to_string(seed) + " T " + temp + " after " +
-                 std::to_string(drawn) + " samples: got " + got + " want " + want);
+            fail(
+                where + " seed " + std::to_string(seed) + " T " + temp + " after " +
+                std::to_string(drawn) + " samples: got " + got + " want " + want);
         }
     } else {
         fail(where + ": unknown record");
@@ -133,8 +136,9 @@ check_copy_rewind() {
             ++checks;
             if (std::memcmp(speculative.data(), redrawn.data(), n * sizeof(float)) != 0 ||
                 std::memcmp(redrawn.data(), stream.data() + done, n * sizeof(float)) != 0) {
-                fail("copy/rewind at T " + std::to_string(temperature) + " sample " +
-                     std::to_string(done));
+                fail(
+                    "copy/rewind at T " + std::to_string(temperature) + " sample " +
+                    std::to_string(done));
             }
             done += n;
         }
@@ -162,7 +166,8 @@ check_parameters() {
         try {
             NormalRng r(bad, 1);
             (void)r;
-        } catch (const std::invalid_argument&) {
+        }
+        catch (const std::invalid_argument&) {
             threw = true;
         }
         if (!threw) {

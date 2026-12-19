@@ -63,18 +63,25 @@ test_prepare_text_prompt() {
         {"hello world!", "Hello world!", 3},
         {"call me at 5", "Call me at 5.", 3},
         {"one\r\ntwo   three\nfour five", "One two three four five.", 1},
-        {"\xC3\xA9" "clair au chocolat", "\xC3\x89" "clair au chocolat.", 3},
+        {"\xC3\xA9"
+         "clair au chocolat",
+         "\xC3\x89"
+         "clair au chocolat.",
+         3},
         // Rust char::to_uppercase can expand one code point into several.
-        {"\xC3\x9F" "e", "SSe.", 3},
+        {"\xC3\x9F"
+         "e",
+         "SSe.", 3},
         {"  42  ", "42.", 3},
         {"a b c d e f", "A b c d e f.", 1},
     };
     for (const Case& c : cases) {
         const auto [text, frames] = phonon::prepare_text_prompt(c.input);
-        expect(text == c.text && frames == c.frames_after_eos,
-               std::string("prepare_text_prompt(\"") + c.input + "\") = (\"" + text + "\", " +
-                   std::to_string(frames) + "), want (\"" + c.text + "\", " +
-                   std::to_string(c.frames_after_eos) + ")");
+        expect(
+            text == c.text && frames == c.frames_after_eos,
+            std::string("prepare_text_prompt(\"") + c.input + "\") = (\"" + text + "\", " +
+                std::to_string(frames) + "), want (\"" + c.text + "\", " +
+                std::to_string(c.frames_after_eos) + ")");
     }
 }
 
@@ -88,38 +95,43 @@ test_frame_budget() {
     expect(phonon::frame_budget(0, 12.5) == 25, "frame_budget(0) == 25");
     expect(phonon::frame_budget(50, 12.5) == 234, "frame_budget(50) == 234");
     // frame_budget_follows_the_frame_rate
-    expect(phonon::frame_budget(30, 12.5) == phonon::frame_budget(30, 25.0) / 2,
-           "frame_budget follows the frame rate");
+    expect(
+        phonon::frame_budget(30, 12.5) == phonon::frame_budget(30, 25.0) / 2,
+        "frame_budget follows the frame rate");
 }
 
 phonon::UnigramTokenizer
 tiny_tokenizer() {
     const std::vector<std::pair<std::string, float>> vocab = {
-        {"<unk>", 0.0f},                     // 0
-        {"\xE2\x96\x81", -2.0f},             // 1  "▁"
-        {"\xE2\x96\x81hello", -3.0f},        // 2
-        {"\xE2\x96\x81he", -2.5f},           // 3
-        {"llo", -2.5f},                      // 4
-        {"\xE2\x96\x81world", -3.0f},        // 5
-        {".", -1.0f},                        // 6
-        {"\xE2\x96\x81w", -4.0f},            // 7
-        {"or", -4.0f},                       // 8
-        {"ld", -4.0f},                       // 9
-        {"h", -5.0f},                        // 10
-        {"e", -5.0f},                        // 11
-        {"l", -5.0f},                        // 12
-        {"o", -5.0f},                        // 13
-        {"w", -5.0f},                        // 14
-        {"r", -5.0f},                        // 15
-        {"d", -5.0f},                        // 16
-        {"\xE2\x96\x81" "caf", -3.0f},       // 17
-        {"<0xC3>", -6.0f},                   // 18
-        {"<0xA9>", -6.0f},                   // 19
-        {"<0xE6>", -6.0f},                   // 20
-        {"<0x97>", -6.0f},                   // 21  (no <0xA5>: "日" cannot fall back to bytes)
-        {"!", -1.5f},                        // 22
-        {"\xE2\x96\x81" "a", -3.0f},         // 23
-        {"b", -5.0f},                        // 24
+        {"<unk>", 0.0f},               // 0
+        {"\xE2\x96\x81", -2.0f},       // 1  "▁"
+        {"\xE2\x96\x81hello", -3.0f},  // 2
+        {"\xE2\x96\x81he", -2.5f},     // 3
+        {"llo", -2.5f},                // 4
+        {"\xE2\x96\x81world", -3.0f},  // 5
+        {".", -1.0f},                  // 6
+        {"\xE2\x96\x81w", -4.0f},      // 7
+        {"or", -4.0f},                 // 8
+        {"ld", -4.0f},                 // 9
+        {"h", -5.0f},                  // 10
+        {"e", -5.0f},                  // 11
+        {"l", -5.0f},                  // 12
+        {"o", -5.0f},                  // 13
+        {"w", -5.0f},                  // 14
+        {"r", -5.0f},                  // 15
+        {"d", -5.0f},                  // 16
+        {"\xE2\x96\x81"
+         "caf",
+         -3.0f},            // 17
+        {"<0xC3>", -6.0f},  // 18
+        {"<0xA9>", -6.0f},  // 19
+        {"<0xE6>", -6.0f},  // 20
+        {"<0x97>", -6.0f},  // 21  (no <0xA5>: "日" cannot fall back to bytes)
+        {"!", -1.5f},       // 22
+        {"\xE2\x96\x81"
+         "a",
+         -3.0f},       // 23
+        {"b", -5.0f},  // 24
     };
     std::vector<std::string> pieces;
     std::vector<float> scores;
@@ -152,15 +164,18 @@ test_tokenizer() {
         // Byte fallback for a character without a piece.
         {"caf\xC3\xA9", {17, 18, 19}},
         {"caf\xC3\xA9!", {17, 18, 19, 22}},
-        {"a\xC3\xA9" "b", {23, 18, 19, 24}},
+        {"a\xC3\xA9"
+         "b",
+         {23, 18, 19, 24}},
         {"\xC3\xA9", {1, 18, 19}},
         // A missing byte piece: the whole unknown character is <unk>.
         {"\xE6\x97\xA5", {1, 0}},
     };
     for (const EncodeCase& c : encodes) {
         const std::vector<int32_t> got = tok.encode(c.text);
-        expect(got == c.ids, std::string("encode(\"") + c.text + "\") = " + ids_str(got) +
-                                 ", want " + ids_str(c.ids));
+        expect(
+            got == c.ids, std::string("encode(\"") + c.text + "\") = " + ids_str(got) + ", want " +
+                              ids_str(c.ids));
     }
 
     struct DecodeCase {
@@ -187,36 +202,44 @@ test_tokenizer() {
     };
     for (const DecodeCase& c : decodes) {
         const std::string got = tok.decode(c.ids, c.begin, c.end);
-        expect(got == c.text, "decode(" + ids_str(c.ids) + ", " + std::to_string(c.begin) + ", " +
-                                  std::to_string(c.end) + ") = \"" + got + "\", want \"" + c.text +
-                                  "\"");
+        expect(
+            got == c.text, "decode(" + ids_str(c.ids) + ", " + std::to_string(c.begin) + ", " +
+                               std::to_string(c.end) + ") = \"" + got + "\", want \"" + c.text +
+                               "\"");
     }
 
     bool threw = false;
     try {
         phonon::UnigramTokenizer bad({"a", "b"}, {0.0f}, 0, false);
-    } catch (const std::runtime_error&) {
+    }
+    catch (const std::runtime_error&) {
         threw = true;
     }
     expect(threw, "pieces/scores size mismatch throws");
     threw = false;
     try {
         phonon::UnigramTokenizer bad({"a"}, {0.0f}, 5, false);
-    } catch (const std::runtime_error&) {
+    }
+    catch (const std::runtime_error&) {
         threw = true;
     }
     expect(threw, "unk id out of range throws");
 
     // Without byte fallback an unknown character stays <unk>.
     phonon::UnigramTokenizer plain(
-        {"<unk>", "\xE2\x96\x81", "\xE2\x96\x81" "a"}, {0.0f, -2.0f, -1.0f}, 0, false);
+        {"<unk>", "\xE2\x96\x81",
+         "\xE2\x96\x81"
+         "a"},
+        {0.0f, -2.0f, -1.0f}, 0, false);
     const std::vector<int32_t> got = plain.encode("a \xC3\xA9");
-    expect(got == std::vector<int32_t>({2, 1, 0}),
-           "encode without byte fallback = " + ids_str(got) + ", want [2, 1, 0]");
+    expect(
+        got == std::vector<int32_t>({2, 1, 0}),
+        "encode without byte fallback = " + ids_str(got) + ", want [2, 1, 0]");
     // Consecutive unknown characters fuse into one <unk> (HF Unigram fuse_unk).
     const std::vector<int32_t> fused = plain.encode("xyz");
-    expect(fused == std::vector<int32_t>({1, 0}),
-           "encode(\"xyz\") without byte fallback = " + ids_str(fused) + ", want [1, 0]");
+    expect(
+        fused == std::vector<int32_t>({1, 0}),
+        "encode(\"xyz\") without byte fallback = " + ids_str(fused) + ", want [1, 0]");
 }
 
 }  // namespace

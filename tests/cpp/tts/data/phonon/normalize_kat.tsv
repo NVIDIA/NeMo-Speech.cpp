@@ -3,7 +3,7 @@
 # Escapes: \\ \n \t \r, and \xHH for a raw (possibly invalid UTF-8) byte. Inputs are
 # decoded lossily (String::from_utf8_lossy) before normalization.
 en	default	Hello, world!	Hello, world!
-en	default		
+en	default
 en	default	“hello” world it's	"hello" world it's
 en	default	«hello» ‹world›	"hello" "world
 en	default	a‐b‑c‒d―e	a-b-c-d-e

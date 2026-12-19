@@ -17,25 +17,33 @@ constexpr float kUnkPenalty = 10.0f;
 
 size_t
 utf8_len(unsigned char c) {
-    if (c < 0x80) return 1;
-    if ((c >> 5) == 0x6) return 2;
-    if ((c >> 4) == 0xE) return 3;
-    if ((c >> 3) == 0x1E) return 4;
+    if (c < 0x80)
+        return 1;
+    if ((c >> 5) == 0x6)
+        return 2;
+    if ((c >> 4) == 0xE)
+        return 3;
+    if ((c >> 3) == 0x1E)
+        return 4;
     return 1;
 }
 
 int
 hex_digit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
     return -1;
 }
 
 // "<0xAB>" -> 0xAB, else -1.
 int
 byte_piece_value(const std::string& piece) {
-    if (piece.size() != 6 || piece.compare(0, 3, "<0x") != 0 || piece[5] != '>') return -1;
+    if (piece.size() != 6 || piece.compare(0, 3, "<0x") != 0 || piece[5] != '>')
+        return -1;
     const int hi = hex_digit(piece[3]), lo = hex_digit(piece[4]);
     return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
 }
@@ -61,7 +69,8 @@ UnigramTokenizer::UnigramTokenizer(
         min_score = std::min(min_score, scores_[i]);
         max_piece_bytes_ = std::max(max_piece_bytes_, pieces_[i].size());
         const int b = byte_piece_value(pieces_[i]);
-        if (b >= 0 && byte_ids_[b] < 0) byte_ids_[b] = (int32_t)i;
+        if (b >= 0 && byte_ids_[b] < 0)
+            byte_ids_[b] = (int32_t)i;
     }
     unk_score_ = min_score - kUnkPenalty;
 }
@@ -84,7 +93,8 @@ UnigramTokenizer::encode_word(const std::string& word, std::vector<int32_t>& out
         const size_t max_len = std::min(max_piece_bytes_, n - pos);
         for (size_t len = 1; len <= max_len; ++len) {
             auto it = index_.find(word.substr(pos, len));
-            if (it == index_.end()) continue;
+            if (it == index_.end())
+                continue;
             Node& node = best[pos + len];
             const float cand = scores_[it->second] + base;
             if (node.start < 0 || cand > node.score) {
@@ -92,7 +102,8 @@ UnigramTokenizer::encode_word(const std::string& word, std::vector<int32_t>& out
                 node.start = (int32_t)pos;
                 node.id = it->second;
             }
-            if (len == mblen) single = true;
+            if (len == mblen)
+                single = true;
         }
         if (!single) {
             Node& node = best[pos + mblen];
@@ -137,7 +148,8 @@ UnigramTokenizer::encode_word(const std::string& word, std::vector<int32_t>& out
 std::vector<int32_t>
 UnigramTokenizer::encode(const std::string& text) const {
     std::vector<int32_t> out;
-    if (text.empty()) return out;
+    if (text.empty())
+        return out;
     // Prepend("▁") then Metaspace: spaces become "▁" (prepend_scheme=always is already met).
     std::string s = kMeta;
     s.reserve(text.size() + 16);
@@ -171,7 +183,8 @@ UnigramTokenizer::decode(const std::vector<int32_t>& ids, size_t begin, size_t e
             const unsigned char c = (unsigned char)bytes[i];
             const size_t len = utf8_len(c);
             bool ok = c < 0x80 || (len > 1 && i + len <= bytes.size());
-            for (size_t j = 1; ok && j < len; ++j) ok = ((unsigned char)bytes[i + j] & 0xC0) == 0x80;
+            for (size_t j = 1; ok && j < len; ++j)
+                ok = ((unsigned char)bytes[i + j] & 0xC0) == 0x80;
             if (ok) {
                 out.append(bytes, i, len);
                 i += len;
@@ -184,7 +197,8 @@ UnigramTokenizer::decode(const std::vector<int32_t>& ids, size_t begin, size_t e
     };
     for (size_t k = begin; k < end && k < ids.size(); ++k) {
         const int32_t id = ids[k];
-        if (id < 0 || (size_t)id >= pieces_.size()) continue;
+        if (id < 0 || (size_t)id >= pieces_.size())
+            continue;
         std::string piece = pieces_[id];
         // Metaspace decoder runs on each piece first: "▁" -> " ", and the very first token
         // drops one leading space.
@@ -197,7 +211,8 @@ UnigramTokenizer::decode(const std::vector<int32_t>& ids, size_t begin, size_t e
                 text += piece[i++];
             }
         }
-        if (first && !text.empty() && text[0] == ' ') text.erase(0, 1);
+        if (first && !text.empty() && text[0] == ' ')
+            text.erase(0, 1);
         first = false;
         const int b = byte_piece_value(text);
         if (b >= 0) {

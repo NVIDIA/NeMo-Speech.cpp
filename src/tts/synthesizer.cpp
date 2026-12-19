@@ -170,7 +170,8 @@ Synthesizer::resolve_speaker(const std::string& voice_name) const {
         if (voice >= 0)
             return voice;
         throw std::invalid_argument(
-            "unknown voice_name '" + voice_name + "'; known voices: " + join(speaker_names(), ", "));
+            "unknown voice_name '" + voice_name +
+            "'; known voices: " + join(speaker_names(), ", "));
     }
     std::string wanted = lower_ascii(voice_name);
     const std::string model_prefix = lower_ascii(impl_->runtime->model_name()) + ".";
@@ -223,9 +224,9 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
             prepared.text_chunks.push_back(chunk.text);
             prepared.tokens.insert(prepared.tokens.end(), chunk.tokens.begin(), chunk.tokens.end());
         }
-        prepared.tokenizer_ms = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - start)
-                                    .count();
+        prepared.tokenizer_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                .count();
         prepared.metadata.language_code = lang;
         prepared.metadata.tokenizer_name = "phonon-unigram";
         prepared.metadata.processed_text = join(prepared.text_chunks, " ");
@@ -285,8 +286,7 @@ Synthesizer::synthesize_phonon(
         chunk.text = i < request.text_chunks.size() ? request.text_chunks[i] : std::string();
         chunk.tokens = request.token_chunks[i];
         chunk.frames_after_eos = phonon::prepare_text_prompt(chunk.text).second;
-        chunk.frame_budget =
-            phonon::frame_budget(chunk.tokens.size(), impl_->phonon->frame_rate());
+        chunk.frame_budget = phonon::frame_budget(chunk.tokens.size(), impl_->phonon->frame_rate());
         chunks.push_back(std::move(chunk));
     }
     phonon::PhononSynthesisOptions options;
@@ -297,8 +297,7 @@ Synthesizer::synthesize_phonon(
     if (request.options.override_temperature)
         options.temperature = request.options.temperature;
     const auto st = impl_->phonon->synthesize_chunks(
-        chunks, options,
-        [&](const float* pcm, size_t n) { return process(to_pcm16(pcm, n)); });
+        chunks, options, [&](const float* pcm, size_t n) { return process(to_pcm16(pcm, n)); });
     MagpieSynthesisStats stats;
     stats.sample_rate = sample_rate();
     stats.generated_frames = st.frames;

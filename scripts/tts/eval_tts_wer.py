@@ -24,7 +24,9 @@ from pathlib import Path
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--audio-dir", required=True, type=Path)
     p.add_argument("--refs", required=True, type=Path, help="text file, one reference per line")
     p.add_argument("--out", type=Path, help="write the JSON report here as well as stdout")
@@ -69,7 +71,9 @@ def main() -> None:
     pairs = match_files(args.audio_dir, refs, args.sorted)
 
     dtype = torch.float16 if args.device.startswith("cuda") else torch.float32
-    asr = pipeline("automatic-speech-recognition", model=args.model, torch_dtype=dtype, device=args.device)
+    asr = pipeline(
+        "automatic-speech-recognition", model=args.model, torch_dtype=dtype, device=args.device
+    )
 
     audio = []
     for _, wav in pairs:
@@ -87,19 +91,29 @@ def main() -> None:
     for (index, wav), out in zip(pairs, outputs):
         hyp = out["text"].strip()
         r, h = norm(refs[index]), norm(hyp)
-        rows.append({
-            "line": index + 1, "wav": wav.name, "ref": refs[index], "hyp": hyp,
-            "wer": 100 * jiwer.wer(r, h) if r.strip() else None,
-            "cer": 100 * jiwer.cer(r, h) if r.strip() else None,
-        })
+        rows.append(
+            {
+                "line": index + 1,
+                "wav": wav.name,
+                "ref": refs[index],
+                "hyp": hyp,
+                "wer": 100 * jiwer.wer(r, h) if r.strip() else None,
+                "cer": 100 * jiwer.cer(r, h) if r.strip() else None,
+            }
+        )
         if r.strip():
             ref_norm.append(r)
             hyp_norm.append(h)
 
     report = {
-        "model": args.model, "audio_dir": str(args.audio_dir.resolve()), "refs": str(args.refs.resolve()),
-        "n": len(rows), "wer": 100 * jiwer.wer(ref_norm, hyp_norm), "cer": 100 * jiwer.cer(ref_norm, hyp_norm),
-        "normalizer": "whisper_normalizer.english.EnglishTextNormalizer", "utterances": rows,
+        "model": args.model,
+        "audio_dir": str(args.audio_dir.resolve()),
+        "refs": str(args.refs.resolve()),
+        "n": len(rows),
+        "wer": 100 * jiwer.wer(ref_norm, hyp_norm),
+        "cer": 100 * jiwer.cer(ref_norm, hyp_norm),
+        "normalizer": "whisper_normalizer.english.EnglishTextNormalizer",
+        "utterances": rows,
     }
     text = json.dumps(report, indent=2)
     if args.out:

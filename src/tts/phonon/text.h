@@ -35,9 +35,12 @@ struct EosPolicy {
     int after;
     int countdown = -1;
     bool should_stop(bool is_eos) {
-        if (is_eos && countdown < 0) countdown = after;
-        if (countdown < 0) return false;
-        if (countdown == 0) return true;
+        if (is_eos && countdown < 0)
+            countdown = after;
+        if (countdown < 0)
+            return false;
+        if (countdown == 0)
+            return true;
         --countdown;
         return false;
     }

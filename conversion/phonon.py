@@ -35,8 +35,11 @@ import torch
 ARCH = "phonon"
 GGML_MAX_NAME = 63
 # Linear-layer classes whose dtype follows the requested outtype.
-LINEAR_TYPES = {"f32": gguf.GGMLQuantizationType.F32, "f16": gguf.GGMLQuantizationType.F16,
-                "q8_0": gguf.GGMLQuantizationType.Q8_0}
+LINEAR_TYPES = {
+    "f32": gguf.GGMLQuantizationType.F32,
+    "f16": gguf.GGMLQuantizationType.F16,
+    "q8_0": gguf.GGMLQuantizationType.Q8_0,
+}
 DEFAULT_CONDITIONS = {"num_speakers": "1", "duration_delta": "0.0", "padding_bonus": "0.0"}
 SUPPORTED_LANGS = ("en", "fr", "de", "es", "pt")
 
@@ -86,7 +89,9 @@ def sin_embedding(position: float, dim: int, max_period: float) -> torch.Tensor:
     return torch.cat([phases.cos(), phases.sin()])
 
 
-def summed_conditions(cfg: dict[str, Any], sd: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict]:
+def summed_conditions(
+    cfg: dict[str, Any], sd: dict[str, torch.Tensor]
+) -> tuple[torch.Tensor, dict]:
     d_model = cfg["flow_lm"]["d_model"]
     total = torch.zeros(d_model)
     used = {}
@@ -107,8 +112,9 @@ def summed_conditions(cfg: dict[str, Any], sd: dict[str, torch.Tensor]) -> tuple
             vec = proj @ emb if proj is not None else emb
         else:
             cont = c["continuous"]
-            emb = sin_embedding(cont["scale_factor"] * float(value), cont["dim"],
-                                cont.get("max_period", 10000.0))
+            emb = sin_embedding(
+                cont["scale_factor"] * float(value), cont["dim"], cont.get("max_period", 10000.0)
+            )
             proj = sd.get(prefix + "output_proj.weight")
             vec = proj @ emb if proj is not None else emb
         total = total + vec
@@ -155,8 +161,13 @@ class Writer:
         if len(name) > GGML_MAX_NAME:
             raise ValueError(f"tensor name too long: {name}")
         arr = t.detach().cpu().float().contiguous().numpy()
-        qtype = {"f32": "f32", "linear": self.linear_type, "head": self.head_type,
-                 "mimi": self.mimi_type, "f16": "f16"}[kind]
+        qtype = {
+            "f32": "f32",
+            "linear": self.linear_type,
+            "head": self.head_type,
+            "mimi": self.mimi_type,
+            "f16": "f16",
+        }[kind]
         if qtype == "q8_0" and (arr.ndim != 2 or arr.shape[-1] % 32 != 0):
             qtype = "f16"
         if qtype == "f32":
@@ -169,7 +180,9 @@ class Writer:
         self.count += 1
 
 
-def find_voices(source: Path, voices_dir: Path | None, languages: list[str]) -> list[tuple[str, Path]]:
+def find_voices(
+    source: Path, voices_dir: Path | None, languages: list[str]
+) -> list[tuple[str, Path]]:
     voices: list[tuple[str, Path]] = []
     default = source / "default-voice.safetensors"
     if default.is_file():
@@ -248,7 +261,10 @@ def convert(
     u32("flow_lm.ldim", flow["ldim"])
     u32("flow_lm.flow_dim", flow["flow_dim"])
     u32("flow_lm.flow_depth", flow["flow_depth"])
-    u32("flow_lm.text_vocab", sd["flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight"].shape[0])
+    u32(
+        "flow_lm.text_vocab",
+        sd["flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight"].shape[0],
+    )
     u32("mimi.sample_rate", mimi["sample_rate"])
     f32("mimi.frame_rate", mimi["frame_rate"])
     u32("mimi.dimension", mimi["dimension"])
@@ -288,7 +304,11 @@ def convert(
     # ---- flow LM ----
     cond, used = summed_conditions(cfg, sd)
     g.add_string(f"{ARCH}.conditions", json.dumps(used))
-    w.add("lm.text_embd", sd["flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight"], "f16" if outtype != "f32" else "f32")
+    w.add(
+        "lm.text_embd",
+        sd["flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight"],
+        "f16" if outtype != "f32" else "f32",
+    )
     w.add("lm.input.w", sd["flow_lm.input_linear.weight"])
     w.add("lm.input.b", cond)
     w.add("lm.bos", sd["flow_lm.bos_emb"])
@@ -296,7 +316,10 @@ def convert(
     w.add("lm.out_norm.b", sd["flow_lm.out_norm.bias"])
     w.add("lm.eos.w", sd["flow_lm.out_eos.weight"])
     w.add("lm.eos.b", sd["flow_lm.out_eos.bias"])
-    w.add("lm.spk_proj.w", sd["flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight"])
+    w.add(
+        "lm.spk_proj.w",
+        sd["flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight"],
+    )
     for i in range(flow["num_layers"]):
         p, q = f"flow_lm.transformer.layers.{i}.", f"lm.blk.{i}."
         w.add(q + "ln1.w", sd[p + "norm1.weight"])
@@ -380,7 +403,9 @@ def convert(
     # ---- voices ----
     voices = find_voices(source, voices_dir, cfg.get("languages", []))
     if not voices:
-        raise ValueError("no voices: pass --voices-dir or keep default-voice.safetensors beside the model")
+        raise ValueError(
+            "no voices: pass --voices-dir or keep default-voice.safetensors beside the model"
+        )
     for i, (name, path) in enumerate(voices):
         w.add(f"voice.{i}", load_voice(path, cfg.get("embeddings_ext")))
     g.add_array(f"{ARCH}.voice_names", [n for n, _ in voices])
@@ -389,9 +414,16 @@ def convert(
     g.write_kv_data_to_file()
     g.write_tensors_to_file()
     g.close()
-    info = {"architecture": ARCH, "outtype": outtype, "mimi_outtype": mimi_type,
-            "head_outtype": head_type, "tensors": w.count, "voices": [n for n, _ in voices],
-            "conditions": used, "source": str(source.resolve())}
+    info = {
+        "architecture": ARCH,
+        "outtype": outtype,
+        "mimi_outtype": mimi_type,
+        "head_outtype": head_type,
+        "tensors": w.count,
+        "voices": [n for n, _ in voices],
+        "conditions": used,
+        "source": str(source.resolve()),
+    }
     if metadata_json is not None:
         metadata_json.write_text(json.dumps(info, indent=2) + "\n")
     print(json.dumps(info))

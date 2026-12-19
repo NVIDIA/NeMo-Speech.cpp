@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "phonon/model.h"
-#include "phonon/runtime.h"
 
 #include <ggml-cpu.h>
 #include <gguf.h>
+
+#include "phonon/runtime.h"
 #if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED)
 #include <ggml-cuda.h>
 #endif
@@ -31,7 +32,8 @@ key(const char* k) {
 int64_t
 find_key(const gguf_context* g, const std::string& k, bool required) {
     const int64_t id = gguf_find_key(g, k.c_str());
-    if (id < 0 && required) throw std::runtime_error("phonon GGUF: missing key " + k);
+    if (id < 0 && required)
+        throw std::runtime_error("phonon GGUF: missing key " + k);
     return id;
 }
 
@@ -64,7 +66,8 @@ lower(std::string s) {
 ggml_tensor*
 require(ggml_context* ctx, const std::string& name) {
     ggml_tensor* t = ggml_get_tensor(ctx, name.c_str());
-    if (!t) throw std::runtime_error("phonon GGUF: missing tensor " + name);
+    if (!t)
+        throw std::runtime_error("phonon GGUF: missing tensor " + name);
     return t;
 }
 
@@ -99,7 +102,8 @@ load_conv(ggml_context* ctx, const std::string& p) {
 
 int
 default_threads(int requested, int fallback) {
-    if (requested > 0) return requested;
+    if (requested > 0)
+        return requested;
     const unsigned hc = std::max(1u, std::thread::hardware_concurrency());
     return std::max(1, std::min<int>(fallback, (int)hc));
 }
@@ -110,7 +114,8 @@ bool
 is_phonon_gguf(const std::string& path) {
     gguf_init_params params = {/*.no_alloc =*/true, /*.ctx =*/nullptr};
     gguf_context* g = gguf_init_from_file(path.c_str(), params);
-    if (!g) return false;
+    if (!g)
+        return false;
     const int64_t arch = gguf_find_key(g, "general.architecture");
     const bool ok = arch >= 0 && gguf_get_kv_type(g, arch) == GGUF_TYPE_STRING &&
                     std::string(gguf_get_val_str(g, arch)) == kArch;
@@ -128,7 +133,8 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     std::unique_ptr<Model> m(new Model());
     gguf_init_params params = {/*.no_alloc =*/true, /*.ctx =*/&m->ctx_};
     m->gguf_ = gguf_init_from_file(path.c_str(), params);
-    if (!m->gguf_ || !m->ctx_) throw std::runtime_error("failed to read Phonon GGUF: " + path);
+    if (!m->gguf_ || !m->ctx_)
+        throw std::runtime_error("failed to read Phonon GGUF: " + path);
     const gguf_context* g = m->gguf_;
     {
         const int64_t arch = gguf_find_key(g, "general.architecture");
@@ -181,7 +187,8 @@ Model::load(const std::string& path, const ModelOptions& opts) {
         const auto* sdata = (const float*)gguf_get_arr_data(g, sid);
         std::vector<float> scores(sdata, sdata + gguf_get_arr_n(g, sid));
         const int32_t unk = (int32_t)get_u32(g, "tokenizer.unk_id");
-        const bool fallback = gguf_get_val_bool(g, find_key(g, key("tokenizer.byte_fallback"), true));
+        const bool fallback =
+            gguf_get_val_bool(g, find_key(g, key("tokenizer.byte_fallback"), true));
         m->tok_ = UnigramTokenizer(std::move(pieces), std::move(scores), unk, fallback);
     }
 
@@ -192,7 +199,8 @@ Model::load(const std::string& path, const ModelOptions& opts) {
         int seen = 0;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU)
+                continue;
             if (seen++ == opts.gpu_device) {
                 dev = d;
                 break;
@@ -213,27 +221,34 @@ Model::load(const std::string& path, const ModelOptions& opts) {
         }
     }
     if (!m->is_gpu_) {
-        if (m->flow_backend_) ggml_backend_free(m->flow_backend_);
-        if (m->codec_backend_) ggml_backend_free(m->codec_backend_);
+        if (m->flow_backend_)
+            ggml_backend_free(m->flow_backend_);
+        if (m->codec_backend_)
+            ggml_backend_free(m->codec_backend_);
         m->flow_backend_ = ggml_backend_cpu_init();
         m->codec_backend_ = ggml_backend_cpu_init();
-        if (!m->flow_backend_ || !m->codec_backend_) throw std::runtime_error("failed to init CPU backend");
+        if (!m->flow_backend_ || !m->codec_backend_)
+            throw std::runtime_error("failed to init CPU backend");
         // The flow LM is a chain of small GEMVs and saturates early; the Mimi decoder takes the
         // rest of the machine (half the logical CPUs, about one thread per physical core).
         const int hc = (int)std::max(2u, std::thread::hardware_concurrency());
-        ggml_backend_cpu_set_n_threads(m->flow_backend_, default_threads(opts.flow_threads, std::clamp(hc / 4, 1, 6)));
-        ggml_backend_cpu_set_n_threads(m->codec_backend_, default_threads(opts.codec_threads, std::clamp(hc / 2, 1, 12)));
+        ggml_backend_cpu_set_n_threads(
+            m->flow_backend_, default_threads(opts.flow_threads, std::clamp(hc / 4, 1, 6)));
+        ggml_backend_cpu_set_n_threads(
+            m->codec_backend_, default_threads(opts.codec_threads, std::clamp(hc / 2, 1, 12)));
     }
     if (opts.verbose) {
         fprintf(stderr, "Phonon backend: %s\n", ggml_backend_name(m->flow_backend_));
     }
 
     m->buffer_ = ggml_backend_alloc_ctx_tensors(m->ctx_, m->flow_backend_);
-    if (!m->buffer_) throw std::runtime_error("failed to allocate Phonon weights");
+    if (!m->buffer_)
+        throw std::runtime_error("failed to allocate Phonon weights");
     ggml_backend_buffer_set_usage(m->buffer_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     {
         FILE* f = fopen(path.c_str(), "rb");
-        if (!f) throw std::runtime_error("failed to open " + path);
+        if (!f)
+            throw std::runtime_error("failed to open " + path);
         std::vector<char> buf;
         const int64_t n = gguf_get_n_tensors(g);
         for (int64_t i = 0; i < n; ++i) {
@@ -314,18 +329,24 @@ Model::load(const std::string& path, const ModelOptions& opts) {
 }
 
 Model::~Model() {
-    if (buffer_) ggml_backend_buffer_free(buffer_);
-    if (ctx_) ggml_free(ctx_);
-    if (gguf_) gguf_free(gguf_);
-    if (codec_backend_) ggml_backend_free(codec_backend_);
-    if (flow_backend_) ggml_backend_free(flow_backend_);
+    if (buffer_)
+        ggml_backend_buffer_free(buffer_);
+    if (ctx_)
+        ggml_free(ctx_);
+    if (gguf_)
+        gguf_free(gguf_);
+    if (codec_backend_)
+        ggml_backend_free(codec_backend_);
+    if (flow_backend_)
+        ggml_backend_free(flow_backend_);
 }
 
 int
 Model::find_voice(const std::string& name) const {
     const std::string want = lower(name);
     for (size_t i = 0; i < voice_names_.size(); ++i) {
-        if (lower(voice_names_[i]) == want) return (int)i;
+        if (lower(voice_names_[i]) == want)
+            return (int)i;
     }
     // Bare names ("Easton") match "<locale>_Easton".
     int found = -1;
@@ -333,7 +354,8 @@ Model::find_voice(const std::string& name) const {
         const std::string v = lower(voice_names_[i]);
         if (v.size() > want.size() && v.compare(v.size() - want.size(), want.size(), want) == 0 &&
             v[v.size() - want.size() - 1] == '_') {
-            if (found >= 0) return -1;  // ambiguous
+            if (found >= 0)
+                return -1;  // ambiguous
             found = (int)i;
         }
     }
@@ -351,11 +373,13 @@ Model::voice_embedding(int index) const {
     Graph g;
     g.init(16);
     ggml_tensor* x = raw;
-    if (raw->type != GGML_TYPE_F32) x = ggml_cast(g.ctx, raw, GGML_TYPE_F32);
+    if (raw->type != GGML_TYPE_F32)
+        x = ggml_cast(g.ctx, raw, GGML_TYPE_F32);
     ggml_tensor* y = ggml_mul_mat(g.ctx, w_.spk_proj, x);  // [d, frames]
     ggml_set_output(y);
     ggml_build_forward_expand(g.gf, y);
-    if (!g.allocate(flow_backend_)) throw std::runtime_error("phonon: voice graph alloc failed");
+    if (!g.allocate(flow_backend_))
+        throw std::runtime_error("phonon: voice graph alloc failed");
     ggml_backend_graph_compute(flow_backend_, g.gf);
     std::vector<float> out(ggml_nelements(y));
     ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
@@ -363,13 +387,16 @@ Model::voice_embedding(int index) const {
 }
 
 Graph::~Graph() {
-    if (alloc && owns_alloc) ggml_gallocr_free(alloc);
-    if (ctx) ggml_free(ctx);
+    if (alloc && owns_alloc)
+        ggml_gallocr_free(alloc);
+    if (ctx)
+        ggml_free(ctx);
 }
 
 void
 Graph::init(size_t max_nodes) {
-    const size_t size = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+    const size_t size =
+        ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     ggml_init_params p = {size, nullptr, /*.no_alloc =*/true};
     ctx = ggml_init(p);
     gf = ggml_new_graph_custom(ctx, max_nodes, false);
@@ -394,8 +421,10 @@ Graph::buffer_bytes() const {
 }
 
 StateBuffer::~StateBuffer() {
-    if (buffer) ggml_backend_buffer_free(buffer);
-    if (ctx) ggml_free(ctx);
+    if (buffer)
+        ggml_backend_buffer_free(buffer);
+    if (ctx)
+        ggml_free(ctx);
 }
 
 void
@@ -407,7 +436,8 @@ StateBuffer::init(size_t n_tensors) {
 void
 StateBuffer::allocate(ggml_backend_t backend) {
     buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
-    if (!buffer) throw std::runtime_error("phonon: state allocation failed");
+    if (!buffer)
+        throw std::runtime_error("phonon: state allocation failed");
     clear();
 }
 

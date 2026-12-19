@@ -179,23 +179,30 @@ class PhononVoicesTest(unittest.TestCase):
             voices.mkdir()
             (source / "default-voice.safetensors").write_bytes(b"")
             entries = [
-                {"filename": "voices/a.safetensors", "name": "Easton", "language": "en",
-                 "locale": "en-us"},
-                {"filename": "voices/b.safetensors", "name": "Maeve", "language": "en",
-                 "locale": "en-gb"},
+                {
+                    "filename": "voices/a.safetensors",
+                    "name": "Easton",
+                    "language": "en",
+                    "locale": "en-us",
+                },
+                {
+                    "filename": "voices/b.safetensors",
+                    "name": "Maeve",
+                    "language": "en",
+                    "locale": "en-gb",
+                },
                 {"filename": "voices/c.safetensors", "name": "Jean", "language": "fr"},
             ]
-            (voices / "voices.jsonl").write_text(
-                "\n".join(json.dumps(e) for e in entries) + "\n\n"
-            )
+            (voices / "voices.jsonl").write_text("\n".join(json.dumps(e) for e in entries) + "\n\n")
             found = phonon.find_voices(source, voices, ["en"])
             self.assertEqual([n for n, _ in found], ["default", "en_us_Easton", "en_gb_Maeve"])
             self.assertEqual(found[1][1], voices / "voices/a.safetensors")
             everything = phonon.find_voices(source, voices, [])
             self.assertEqual(everything[-1][0], "fr_Jean")
 
-            (voices / "voices.jsonl").write_text(json.dumps(entries[0]) + "\n" +
-                                                 json.dumps(entries[0]) + "\n")
+            (voices / "voices.jsonl").write_text(
+                json.dumps(entries[0]) + "\n" + json.dumps(entries[0]) + "\n"
+            )
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 phonon.find_voices(source, voices, ["en"])
             with self.assertRaises(FileNotFoundError):

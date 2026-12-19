@@ -17,7 +17,8 @@ std::string
 join(const std::vector<std::string>& words, size_t begin, size_t end) {
     std::string out;
     for (size_t i = begin; i < end; ++i) {
-        if (i > begin) out += ' ';
+        if (i > begin)
+            out += ' ';
         out += words[i];
     }
     return out;
@@ -37,7 +38,8 @@ make_chunk(const std::string& text, const UnigramTokenizer& tok, double frame_ra
 bool
 ends_with_any(const std::string& word, const char* const* marks, size_t n_marks) {
     // A mark can sit inside closing quotes or brackets.
-    static const char* const closers[] = {"\"", "'", ")", "]", "\xE2\x80\x9D", "\xE2\x80\x99", "\xC2\xBB"};
+    static const char* const closers[] = {"\"",           "'",       ")", "]", "\xE2\x80\x9D",
+                                          "\xE2\x80\x99", "\xC2\xBB"};
     std::string w = word;
     for (bool stripped = true; stripped;) {
         stripped = false;
@@ -51,7 +53,8 @@ ends_with_any(const std::string& word, const char* const* marks, size_t n_marks)
     }
     for (size_t i = 0; i < n_marks; ++i) {
         const size_t n = std::char_traits<char>::length(marks[i]);
-        if (w.size() >= n && w.compare(w.size() - n, n, marks[i]) == 0) return true;
+        if (w.size() >= n && w.compare(w.size() - n, n, marks[i]) == 0)
+            return true;
     }
     return false;
 }
@@ -66,15 +69,19 @@ cut(const std::vector<std::string>& words, size_t min_side, const UnigramTokeniz
         total += tok.encode(w).size();
         ends.push_back(total);
     }
-    auto imbalance = [&](size_t end) { return end > total - end ? end - (total - end) : (total - end) - end; };
+    auto imbalance = [&](size_t end) {
+        return end > total - end ? end - (total - end) : (total - end) - end;
+    };
     auto best = [&](const char* const* marks, size_t n_marks, bool any) -> long {
         long found = -1;
         size_t found_imb = 0;
         for (size_t i = 0; i + 1 < words.size(); ++i) {
             const size_t end = ends[i];
             if (!any) {
-                if (!ends_with_any(words[i], marks, n_marks)) continue;
-                if (end < min_side || total - end < min_side) continue;
+                if (!ends_with_any(words[i], marks, n_marks))
+                    continue;
+                if (end < min_side || total - end < min_side)
+                    continue;
             }
             const size_t imb = imbalance(end);
             if (found < 0 || imb < found_imb) {
@@ -87,9 +94,12 @@ cut(const std::vector<std::string>& words, size_t min_side, const UnigramTokeniz
     static const char* const sentence[] = {".", "!", "?"};
     static const char* const clause[] = {",", ";", ":"};
     long i = best(sentence, 3, false);
-    if (i < 0) i = best(clause, 3, false);
-    if (i < 0) i = best(nullptr, 0, true);
-    if (i < 0) throw std::invalid_argument("nothing to cut: fewer than two words");
+    if (i < 0)
+        i = best(clause, 3, false);
+    if (i < 0)
+        i = best(nullptr, 0, true);
+    if (i < 0)
+        throw std::invalid_argument("nothing to cut: fewer than two words");
     return (size_t)i + 1;
 }
 
@@ -131,10 +141,12 @@ fit(std::vector<ChunkPlan> chunks, size_t max, const UnigramTokenizer& tok, doub
 std::pair<std::string, int>
 prepare_text_prompt(const std::string& input) {
     const std::string trimmed = trim(input);
-    if (trimmed.empty()) return {"", 3};
+    if (trimmed.empty())
+        return {"", 3};
     std::string flat = trimmed;
     for (char& c : flat) {
-        if (c == '\n' || c == '\r') c = ' ';
+        if (c == '\n' || c == '\r')
+            c = ' ';
     }
     const std::vector<std::string> words = split_whitespace(flat);
     std::string text = join(words, 0, words.size());
@@ -144,7 +156,8 @@ prepare_text_prompt(const std::string& input) {
         text = to_uppercase(u[0]) + utf8_encode(u.substr(1));
         u = utf8_decode(text);
     }
-    if (!u.empty() && is_alphanumeric(u.back())) text += '.';
+    if (!u.empty() && is_alphanumeric(u.back()))
+        text += '.';
     return {text, frames_after_eos};
 }
 
@@ -169,7 +182,8 @@ split_into_best_sentences(const UnigramTokenizer& tok, const std::string& text, 
         if (is_eos(tokens[i])) {
             prev_eos = true;
         } else {
-            if (prev_eos) bounds.push_back(i);
+            if (prev_eos)
+                bounds.push_back(i);
             prev_eos = false;
         }
     }
@@ -195,7 +209,8 @@ split_into_best_sentences(const UnigramTokenizer& tok, const std::string& text, 
             count += n;
         }
     }
-    if (!current.empty()) chunks.push_back(trim(current));
+    if (!current.empty())
+        chunks.push_back(trim(current));
     return chunks;
 }
 
@@ -205,17 +220,20 @@ plan_chunks(
     double frame_rate, int max_tokens, int fit_tokens) {
     Normalize norm;
     std::string err;
-    if (!parse_normalize(lang, &norm, &err)) throw std::invalid_argument(err);
+    if (!parse_normalize(lang, &norm, &err))
+        throw std::invalid_argument(err);
     const std::string normalized = norm.apply(text);
     std::vector<ChunkPlan> chunks;
     for (const std::string& s : split_into_best_sentences(tok, normalized, max_tokens)) {
         chunks.push_back(make_chunk(s, tok, frame_rate));
     }
-    if (chunks.empty()) throw std::invalid_argument("nothing to synthesize: the text is empty");
+    if (chunks.empty())
+        throw std::invalid_argument("nothing to synthesize: the text is empty");
     chunks = fit(std::move(chunks), (size_t)fit_tokens, tok, frame_rate);
     for (const ChunkPlan& c : chunks) {
         if (c.tokens.size() > (size_t)fit_tokens) {
-            throw std::invalid_argument("a text chunk cannot fit the token limit; shorten or split it");
+            throw std::invalid_argument(
+                "a text chunk cannot fit the token limit; shorten or split it");
         }
     }
     return chunks;

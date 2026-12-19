@@ -66,8 +66,9 @@ struct Run {
 };
 
 Run
-synthesize(phonon::PhononRuntime& rt, const std::string& text, const std::string& voice,
-           float temperature, uint64_t seed) {
+synthesize(
+    phonon::PhononRuntime& rt, const std::string& text, const std::string& voice, float temperature,
+    uint64_t seed) {
     Run run;
     phonon::PhononSynthesisOptions opts;
     opts.voice = voice;
@@ -101,7 +102,8 @@ same_bits(const std::vector<float>& a, const std::vector<float>& b) {
 
 float
 max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
-    if (a.size() != b.size()) return INFINITY;
+    if (a.size() != b.size())
+        return INFINITY;
     float d = 0.0f;
     for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::fabs(a[i] - b[i]));
     return d;
@@ -118,8 +120,9 @@ expect_same_audio(const Run& x, const Run& y, bool exact_pcm, const std::string&
         expect(same_bits(x.pcm, y.pcm), what + ": identical PCM");
     } else {
         const float d = max_abs_diff(x.pcm, y.pcm);
-        expect(d <= 1e-5f, what + ": PCM equal within 1e-5 (f32 Mimi; max diff " +
-                               std::to_string(d) + ")");
+        expect(
+            d <= 1e-5f,
+            what + ": PCM equal within 1e-5 (f32 Mimi; max diff " + std::to_string(d) + ")");
     }
 }
 
@@ -167,12 +170,13 @@ main(int argc, char** argv) {
     try {
         synthesize(rt, "Hi.", "No Such Voice", 0.3f, 1);
         expect(false, "unknown voice throws");
-    } catch (const std::invalid_argument& e) {
+    }
+    catch (const std::invalid_argument& e) {
         const std::string msg = e.what();
         const std::string listed = rt.voice_names().back();
-        expect(msg.find("No Such Voice") != std::string::npos &&
-                   msg.find(listed) != std::string::npos,
-               "unknown voice error names the voice and lists the known voices");
+        expect(
+            msg.find("No Such Voice") != std::string::npos && msg.find(listed) != std::string::npos,
+            "unknown voice error names the voice and lists the known voices");
     }
 
     // ---- tokenizer: ids from HF tokenizers on each checkpoint's tokenizer.json ----
@@ -186,27 +190,30 @@ main(int argc, char** argv) {
         {"en,fr,de,pt,es", {1164, 791, 687, 2546, 663}},
     };
     const std::map<std::string, std::vector<int32_t>> mixed_ids = {
-        {"en", {1463, 961, 1053, 660, 634, 555, 569, 634, 560, 576, 1280, 599, 579, 717, 661, 660,
-                924, 769, 1240, 1367}},
+        {"en", {1463, 961, 1053, 660, 634, 555, 569, 634, 560,  576,
+                1280, 599, 579,  717, 661, 660, 924, 769, 1240, 1367}},
     };
     const phonon::UnigramTokenizer& tok = rt.model().tokenizer();
     const std::string key = join(langs);
     const auto hello = hello_ids.find(key);
     if (hello != hello_ids.end()) {
         const std::vector<int32_t> got = tok.encode("Hello world.");
-        expect(got == hello->second, "encode(\"Hello world.\") = " + ids_str(got) + ", HF " +
-                                         ids_str(hello->second));
-        expect(tok.decode(got, 0, got.size()) == "Hello world.", "decode(encode(\"Hello world.\"))");
+        expect(
+            got == hello->second,
+            "encode(\"Hello world.\") = " + ids_str(got) + ", HF " + ids_str(hello->second));
+        expect(
+            tok.decode(got, 0, got.size()) == "Hello world.", "decode(encode(\"Hello world.\"))");
     } else {
-        std::printf("note: no reference ids for languages [%s]; tokenizer id check skipped\n",
-                    key.c_str());
+        std::printf(
+            "note: no reference ids for languages [%s]; tokenizer id check skipped\n", key.c_str());
     }
     const auto mixed = mixed_ids.find(key);
     if (mixed != mixed_ids.end()) {
         const std::string text = "Caf\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC na\xC3\xAFve, 42%!";
         const std::vector<int32_t> got = tok.encode(text);
-        expect(got == mixed->second, "byte-fallback encode = " + ids_str(got) + ", HF " +
-                                         ids_str(mixed->second));
+        expect(
+            got == mixed->second,
+            "byte-fallback encode = " + ids_str(got) + ", HF " + ids_str(mixed->second));
         expect(tok.decode(got, 0, got.size()) == text, "byte-fallback decode round trip");
     }
 
@@ -218,33 +225,37 @@ main(int argc, char** argv) {
         expect(prepared == "Hello world.", "chunk text prepares to \"Hello world.\"");
         expect(plan[0].tokens == tok.encode(prepared), "chunk tokens encode the prepared text");
         expect(plan[0].frames_after_eos == 3 && after == 3, "short chunk keeps 3 frames after EOS");
-        expect(plan[0].frame_budget == phonon::frame_budget(plan[0].tokens.size(), 12.5),
-               "chunk frame budget");
+        expect(
+            plan[0].frame_budget == phonon::frame_budget(plan[0].tokens.size(), 12.5),
+            "chunk frame budget");
     }
     std::string long_text;
     for (int i = 0; i < 12; ++i) {
-        long_text += "This is sentence number " + std::to_string(i + 1) +
-                     " of a fairly long paragraph. ";
+        long_text +=
+            "This is sentence number " + std::to_string(i + 1) + " of a fairly long paragraph. ";
     }
     const std::vector<phonon::ChunkPlan> long_plan = rt.plan(long_text, "en");
     bool within = long_plan.size() > 1;
     for (const phonon::ChunkPlan& c : long_plan) {
         within = within && !c.tokens.empty() && c.tokens.size() <= phonon::kMaxFitTokens;
     }
-    expect(within, "long text splits into " + std::to_string(long_plan.size()) +
-                       " chunks within the token limit");
+    expect(
+        within, "long text splits into " + std::to_string(long_plan.size()) +
+                    " chunks within the token limit");
 
     // ---- synthesis ----
     const std::string text = "The quick brown fox jumps over the lazy dog.";
     const Run a = synthesize(rt, text, voice, 0.3f, 1234);
     const Run b = synthesize(rt, text, voice, 0.3f, 1234);
-    std::printf("synthesized %zu samples (%d frames, %.2f s audio) in %.0f ms\n", a.pcm.size(),
-                a.stats.frames, a.stats.audio_seconds, a.stats.total_ms);
+    std::printf(
+        "synthesized %zu samples (%d frames, %.2f s audio) in %.0f ms\n", a.pcm.size(),
+        a.stats.frames, a.stats.audio_seconds, a.stats.total_ms);
     expect(!a.pcm.empty(), "synthesis produced audio");
     expect(a.pcm.size() % (size_t)frame_samples == 0, "PCM length is a whole number of frames");
     expect(a.stats.samples == a.pcm.size(), "stats.samples matches the PCM delivered");
-    expect(a.frame_callbacks == a.stats.frames && a.stats.frames > 0,
-           "one frame callback per generated frame");
+    expect(
+        a.frame_callbacks == a.stats.frames && a.stats.frames > 0,
+        "one frame callback per generated frame");
     expect(a.latents_finite, "latents and EOS logits are finite");
     bool finite = true;
     double energy = 0.0;
@@ -267,8 +278,9 @@ main(int argc, char** argv) {
 
     const Run z1 = synthesize(rt, text, voice, 0.0f, 1);
     const Run z2 = synthesize(rt, text, voice, 0.0f, 2);
-    expect(!z1.pcm.empty() && z1.pcm.size() % (size_t)frame_samples == 0,
-           "temperature 0 produces whole frames");
+    expect(
+        !z1.pcm.empty() && z1.pcm.size() % (size_t)frame_samples == 0,
+        "temperature 0 produces whole frames");
     expect_same_audio(z1, z2, exact_pcm, "temperature 0 with different seeds");
 
     std::printf("%d failures\n", failures);
