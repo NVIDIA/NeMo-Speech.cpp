@@ -138,10 +138,10 @@ index 19882c85d79045d7f21bd750a433337a9a654148..dab1a19aea430e62d5fc7c815670eeb5
              if (ggml_get_op_params_i32(op, GGML_FUSED_ATTN_PARAM_MODE) != 0) {
 diff --git a/ggml/src/ggml-cuda/conv1d-stream.cu b/ggml/src/ggml-cuda/conv1d-stream.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..54a5fdf37664c3e889f77e3b21620cea584c3272
+index 0000000000000000000000000000000000000000..7ae8d1746f4110c2c7a2836ebd1ae838b01b864b
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/conv1d-stream.cu
-@@ -0,0 +1,602 @@
+@@ -0,0 +1,603 @@
 +// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +//
@@ -728,8 +728,9 @@ index 0000000000000000000000000000000000000000..54a5fdf37664c3e889f77e3b21620cea
 +        return direct_smem((int) K, (int) cin) <= kDirectSmem;
 +    }
 +#if defined(GGML_CONV1D_STREAM_WMMA)
-+    return cc >= GGML_CUDA_CC_VOLTA && GGML_CUDA_CC_IS_NVIDIA(cc) && cout % 8 == 0 && (K * cin) % kBK == 0 &&
-+           (x->ne[1] * x->ne[2] + kBN - 1) / kBN <= 65535;
++    // the WMMA body exists only in Volta+ device code: check the arch the device will run
++    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA && cout % 8 == 0 &&
++           (K * cin) % kBK == 0 && (x->ne[1] * x->ne[2] + kBN - 1) / kBN <= 65535;
 +#else
 +    GGML_UNUSED(cc);
 +    return false;
