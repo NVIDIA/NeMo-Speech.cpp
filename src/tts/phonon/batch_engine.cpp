@@ -66,8 +66,11 @@ struct Traits {
 // prefix), pipelined steps.
 class FlowBackend final : public batching::IBackend<Traits> {
    public:
-    FlowBackend(const Model& model, FlowLm& staging, FlowBatch& flow, const BatchEngineConfig& cfg)
-        : model_(model), staging_(staging), flow_(flow),
+    // `failed`: set once a device failure leaves the flow step unusable (the engine's health).
+    FlowBackend(
+        const Model& model, FlowLm& staging, FlowBatch& flow, const BatchEngineConfig& cfg,
+        std::atomic<bool>& failed)
+        : model_(model), staging_(staging), flow_(flow), failed_(failed),
           pos0_(static_cast<size_t>(flow.n_slots()), 0) {
         fused_ = cfg.fused_prefill && flow_.can_prefill();
         if (fused_) {
@@ -151,6 +154,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
         catch (const std::exception& e) {
             in_flight_.pop_back();
             std::fprintf(stderr, "phonon: flow step failed: %s\n", e.what());
+            noteFailure();
             return false;
         }
         return true;
@@ -173,6 +177,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
         }
         catch (const std::exception& e) {
             std::fprintf(stderr, "phonon: flow step failed: %s\n", e.what());
+            noteFailure();
             return false;
         }
         out.resize(n);
@@ -203,6 +208,17 @@ class FlowBackend final : public batching::IBackend<Traits> {
         uint64_t ticket = 0;
         std::vector<int> slots;
     };
+
+    // After a failed flow call: a device failure (the step refuses all work from now on) fails
+    // the engine; a rejected call (e.g. a sequence over the KV capacity) fails only its requests.
+    void noteFailure() {
+        if (flow_.unusable() && !failed_.exchange(true)) {
+            std::fprintf(
+                stderr,
+                "phonon: the flow step is unusable after a device failure; the batching "
+                "engine stops\n");
+        }
+    }
 
     static void addShare(const std::vector<PhononSynthesisStats*>& stats, double ms) {
         const double share = stats.empty() ? 0.0 : ms / static_cast<double>(stats.size());
@@ -235,6 +251,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
         catch (...) {
             if (row.error)
                 *row.error = std::current_exception();
+            noteFailure();
             return false;
         }
         return true;
@@ -284,6 +301,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
             catch (...) {
                 if (r.error)
                     *r.error = std::current_exception();
+                noteFailure();
                 continue;
             }
             slot.push_back(slots[i]);
@@ -314,6 +332,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
             for (size_t i : started)
                 if (rows[i]->error)
                     *rows[i]->error = e;
+            noteFailure();
             return;
         }
         for (size_t i : started) ok[i] = 1;
@@ -416,6 +435,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
     const Model& model_;
     FlowLm& staging_;
     FlowBatch& flow_;
+    std::atomic<bool>& failed_;
     bool fused_ = false;
     bool async_ = false;           // fused prefill in skip mode (prefillsAsync)
     std::vector<int> pos0_;        // per slot: KV row of its chunk's first frame
@@ -659,7 +679,7 @@ struct BatchEngine::Impl {
         if (!flow || !mimi || mimi->n_slots() < flow->n_slots()) {
             throw std::invalid_argument("phonon: the batching engine needs flow and Mimi slots");
         }
-        backend = std::make_unique<FlowBackend>(model, staging, *flow, cfg);
+        backend = std::make_unique<FlowBackend>(model, staging, *flow, cfg, failed);
         codec = std::make_unique<MimiCodec>(model, *mimi);
         batching::StreamStageConfig sc;
         sc.min_batch = cfg.codec_min_batch;
@@ -697,9 +717,10 @@ struct BatchEngine::Impl {
     std::unique_ptr<batching::StreamStage> stage;
     std::vector<batching::StreamStage::Frame> outbox;  // scheduler thread
     std::unique_ptr<batching::Scheduler<Traits>> scheduler;
-    int64_t max_requests = 0;         // admitted and not yet completed (0 = unlimited)
-    std::atomic<int> requests{0};     // in run(), submitted
-    std::atomic<bool> failed{false};  // the scheduler or the stream stage stopped on a fault
+    int64_t max_requests = 0;      // admitted and not yet completed (0 = unlimited)
+    std::atomic<int> requests{0};  // admitted, until the scheduler completed them
+    // the scheduler, the flow step or the stream stage stopped on a fault
+    std::atomic<bool> failed{false};
 };
 
 BatchEngine::BatchEngine(
@@ -801,7 +822,7 @@ BatchEngine::run(
     if (std::exception_ptr e = r->error())
         std::rethrow_exception(e);
     if (!r->ok() && !r->cancelled())
-        throw std::runtime_error("phonon: synthesis failed");
+        throw std::runtime_error(impl_->failed.load() ? kEngineFailed : "phonon: synthesis failed");
     PhononSynthesisStats st = r->stats();
     st.ttfa_ms = ttfa;
     st.total_ms = ms_since(r->t0());

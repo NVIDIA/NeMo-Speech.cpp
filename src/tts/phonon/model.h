@@ -349,6 +349,12 @@ class FlowBatch {
     // logits [n] in the same order, and n.
     void submit(int n, const int* slot, const int* pos, const float* noise);
     int collect(float* latents, float* eos);
+    // True once a device failure left the flow step unusable (every later call throws); a
+    // rejected call (bad arguments) does not set it.
+    bool unusable() const;
+    // Testing hook: makes the flow step unusable as a failed device wait does (only while no other
+    // thread uses it).
+    void simulate_failure();
     size_t state_bytes() const;
 
    private:

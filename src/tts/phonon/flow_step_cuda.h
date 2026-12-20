@@ -65,6 +65,12 @@ class CudaFlowStep {
     // Wait for the last start_slot copies (before overwriting their source).
     virtual void wait_copies() = 0;
     virtual void synchronize() = 0;
+    // True once a device failure left the step unusable: every later submit, start_slot and
+    // prefill throws (request-local rejections, such as a bad batch size, never set it).
+    virtual bool unusable() const { return false; }
+    // Testing hook: makes the step unusable as a failed step wait does. Call it only while no
+    // other thread uses the step.
+    virtual void simulate_failure() {}
 
     // Single-stream forms (slot 0), the contract of FlowLm::step / submit / collect.
     float step(int pos, const float* noise, float* latent) {

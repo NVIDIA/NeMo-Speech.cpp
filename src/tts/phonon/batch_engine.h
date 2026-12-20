@@ -52,8 +52,9 @@ class BatchEngine {
     BatchEngine& operator=(const BatchEngine&) = delete;
 
     int max_streams() const;
-    // False once the shared scheduler or Mimi stage stopped on a fault: every later request fails
-    // until the engine is rebuilt (readiness probes should report it).
+    // False once the shared scheduler, the flow step (a device failure) or the Mimi stage stopped
+    // on a fault: every later request fails until the engine is rebuilt (readiness probes should
+    // report it). A request-local error (e.g. a sequence over the KV capacity) leaves it true.
     bool healthy() const;
     // Runs one request to completion; blocks the calling thread, which also runs on_pcm. on_frame
     // (a testing hook) runs on the scheduler thread. Throws std::runtime_error when the wait queue

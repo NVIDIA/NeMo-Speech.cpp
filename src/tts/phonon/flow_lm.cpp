@@ -1232,6 +1232,16 @@ FlowBatch::collect(float* latents, float* eos) {
     return step_->collect(latents, eos);
 }
 
+bool
+FlowBatch::unusable() const {
+    return step_->unusable();
+}
+
+void
+FlowBatch::simulate_failure() {
+    step_->simulate_failure();
+}
+
 size_t
 FlowBatch::state_bytes() const {
     return state_.buffer ? ggml_backend_buffer_get_size(state_.buffer) : 0;

@@ -1380,6 +1380,9 @@ class CudaFlowStepImpl final : public CudaFlowStep {
 
     void synchronize() override { PHONON_CUDA_CHECK(cudaStreamSynchronize(stream_)); }
 
+    bool unusable() const override { return failed_; }
+    void simulate_failure() override { failed_ = true; }
+
    private:
     // Fixed K split per prefill GEMM shape (never per row count), so results do not depend on R:
     // qkv, out, ff1, ff2. PHONON_PF_SPLITS=a,b,c,d overrides them.

@@ -15,7 +15,9 @@
 //     (max_streams = 1) and the same sample counts; a cancelled request stops early without
 //     disturbing the others; a sequence that does not fit the KV capacity fails alone; a full wait
 //     queue rejects requests; a request counts against the queue only until the scheduler
-//     completed it, not while a slow consumer still drains its audio.
+//     completed it, not while a slow consumer still drains its audio;
+//   * the batching engine's health: a request-local error leaves it healthy, a device failure of
+//     the flow step makes it unhealthy and later requests fail fast.
 //
 // Needs a Phonon GGUF (NEMO_SPEECH_TEST_PHONON_GGUF or the first argument) and a CUDA GPU with the
 // fused flow step. Exits 77 (skipped) otherwise.
@@ -38,9 +40,11 @@
 #include <thread>
 #include <vector>
 
+#include "tts/phonon/batch_engine.h"
 #include "tts/phonon/model.h"
 #include "tts/phonon/rng.h"
 #include "tts/phonon/runtime.h"
+#include "tts/phonon/text.h"
 
 namespace {
 
@@ -107,6 +111,19 @@ synth(
         o.error = e.what();
     }
     return o;
+}
+
+// Sets (value non-null) or removes an environment variable.
+void
+set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+#endif
 }
 
 double
@@ -793,6 +810,66 @@ main(int argc, char** argv) {
                 "a request is admitted while 3 slow consumers drain finished requests (" +
                     std::to_string(attempts) + " attempts" +
                     (fourth.error.empty() ? std::string() : ": " + fourth.error) + ")");
+        }
+    }
+
+    // Engine health: a request-local error (a sequence over the KV capacity) leaves the engine
+    // healthy; a device failure of the flow step (simulated) makes it unhealthy, and later
+    // requests fail fast. The fused CUDA step (PHONON_FLOW_GGML=0) is the one that survives a
+    // failed device wait (the ggml step aborts the process).
+    {
+        phonon::FlowLm hstaging(*model, kCap);
+        const char* prev_env = std::getenv("PHONON_FLOW_GGML");
+        const std::string prev = prev_env ? prev_env : "";
+        set_env("PHONON_FLOW_GGML", "0");
+        auto hflow = phonon::FlowBatch::create(*model, kCap, 2);
+        set_env("PHONON_FLOW_GGML", prev_env ? prev.c_str() : nullptr);
+        phonon::FlowBatch* hraw = hflow.get();
+        auto hmimi = std::make_unique<phonon::MimiDecoder>(*model, 2);
+        phonon::BatchEngine engine(
+            *model, hstaging, std::move(hflow), std::move(hmimi), phonon::BatchEngineConfig{});
+        const auto plan = [&](const std::string& t) {
+            return phonon::plan_chunks(model->tokenizer(), t, "en", h.frame_rate);
+        };
+        auto run = [&](const std::vector<phonon::ChunkPlan>& chunks) {
+            std::string err;
+            size_t samples = 0;
+            try {
+                engine.run(
+                    chunks, 0, phonon::PhononSynthesisOptions{},
+                    [&](const float*, size_t n) {
+                        samples += n;
+                        return true;
+                    },
+                    nullptr);
+            }
+            catch (const std::exception& e) {
+                err = e.what();
+            }
+            return std::make_pair(err, samples);
+        };
+        const auto ok1 = run(plan(texts[0]));
+        expect(ok1.first.empty() && ok1.second > 0 && engine.healthy(), "engine runs a request");
+        std::vector<phonon::ChunkPlan> too_long = plan(texts[0]);
+        too_long[0].frame_budget = kCap + 1;
+        const auto local = run(too_long);
+        const auto ok2 = run(plan(texts[0]));
+        expect(
+            local.first.find("KV capacity") != std::string::npos && engine.healthy() &&
+                ok2.first.empty() && ok2.second > 0,
+            "a request-local error leaves the engine healthy (" + local.first + ")");
+        hraw->simulate_failure();  // the engine is idle
+        if (!hraw->unusable()) {
+            std::printf("skipped: the flow step cannot simulate a device failure\n");
+        } else {
+            const auto dev = run(plan(texts[0]));
+            const bool unhealthy = !engine.healthy();
+            const auto after = run(plan(texts[0]));
+            expect(
+                !dev.first.empty() && unhealthy &&
+                    after.first.find("stopped after a fatal error") != std::string::npos,
+                "a flow step device failure makes the engine unhealthy (" + dev.first + "; then " +
+                    after.first + ")");
         }
     }
 
