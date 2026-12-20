@@ -1401,7 +1401,8 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         const int in[4] = {d, d, d, F}, out[4] = {3 * d, d, F, d};
         const int* sp = pf_splits();
         for (int i = 0; i < 4; ++i) {
-            if (sp[i] < 1 || in[i] % (sp[i] * kTcK) != 0 ||
+            // sp[i] <= in[i] / kTcK first: sp[i] * kTcK must not overflow.
+            if (sp[i] < 1 || sp[i] > in[i] / kTcK || in[i] % (sp[i] * kTcK) != 0 ||
                 (sp[i] > 1 && (size_t)sp[i] * out[i] > pf_partials()))
                 return false;
         }
