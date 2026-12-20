@@ -944,7 +944,9 @@ class GgmlFlowStep final : public CudaFlowStep {
         const Hparams& h = m_.hparams();
         const int H = h.n_heads, hd = h.head_dim();
         auto s = std::make_unique<StartG>();
-        s->g.init(8 * k.size() + 16);
+        // Per layer, K and V each add a reshape, a view, a cont, a reshape and a set_rows (10),
+        // plus idx, pidx, the bos reshape and its set_rows. (8 per layer only fit 6 layers.)
+        s->g.init(10 * k.size() + 16);
         ggml_context* ctx = s->g.ctx;
         s->idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t)rows * H);
         s->pidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
