@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -105,6 +106,23 @@ struct Synthesizer::Impl {
             // tts.speaker defaults to 0; any other value is an explicit choice to keep.
             if (config.runtime.speaker == 0)
                 default_speaker = std::max(0, phonon->find_voice(phonon->default_voice()));
+            if (config.runtime.phonon_normalizer == "nemo") {
+                if (!text_normalizer.enabled()) {
+                    throw std::invalid_argument(
+                        "tts.phonon-normalizer=nemo needs a TN grammar (tts.tn-model-dir) in a "
+                        "build with NEMO_SPEECH_WITH_NORM=ON");
+                }
+                phonon_nemo_tn = true;
+            } else if (config.runtime.phonon_normalizer != "phonon") {
+                throw std::invalid_argument(
+                    "tts.phonon-normalizer must be 'phonon' or 'nemo', not '" +
+                    config.runtime.phonon_normalizer + "'");
+            } else if (text_normalizer.enabled()) {
+                std::fprintf(
+                    stderr,
+                    "[tts] Phonon uses its own text normalizer; the TN grammar is not used "
+                    "(set tts.phonon-normalizer=nemo to use it)\n");
+            }
             default_seed = config.runtime.seed;
             override_temperature = config.runtime.override_temperature;
             default_temperature = config.runtime.temperature;
@@ -136,6 +154,7 @@ struct Synthesizer::Impl {
     float default_temperature = 0.0f;
     std::unique_ptr<MagpieTtsRuntime> runtime;
     std::unique_ptr<phonon::PhononRuntime> phonon;
+    bool phonon_nemo_tn = false;  // tts.phonon-normalizer=nemo
     std::unique_ptr<MagpieNativeTokenizer> tokenizer;
     preproc::TextNormalizer text_normalizer;
 };
@@ -232,10 +251,10 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
     if (impl_->phonon) {
         const auto start = std::chrono::steady_clock::now();
         const std::string lang = phonon_language(prepared.metadata.language_code);
-        // With a TN grammar configured, NeMo (Sparrowhawk) TN verbalizes the text first; Phonon's
-        // own normalizer still runs inside plan() and only tidies the already-spoken form.
+        // With tts.phonon-normalizer=nemo, NeMo (Sparrowhawk) TN verbalizes the text first;
+        // Phonon's own normalizer still runs inside plan() and only tidies the spoken form.
         std::string text = request.text;
-        if (impl_->text_normalizer.enabled()) {
+        if (impl_->phonon_nemo_tn) {
             const auto normalizer_start = std::chrono::steady_clock::now();
             text = impl_->text_normalizer.normalize(text, prepared.metadata.language_code);
             prepared.normalizer_ms = std::chrono::duration<double, std::milli>(

@@ -4,8 +4,9 @@
 text-to-speech model family (`gradium/phonon-31m-en`, `gradium/phonon-40m-*`). It serves
 through the same CLI, HTTP and Riva gRPC paths as MagpieTTS, but a Phonon GGUF is
 self-contained: it carries its own audio decoder (Mimi), tokenizer, text normalizer and voices.
-It needs no `--tts.codec-model` or `--tts.tokenizer-model-dir`. `--tts.tn-model-dir` is
-optional and recommended; see [Text normalization](#text-normalization).
+It needs no `--tts.codec-model` or `--tts.tokenizer-model-dir`. NeMo text normalization
+(`--tts.tn-model-dir`) is optional and off by default; see
+[Text normalization](#text-normalization).
 
 | Property | Value |
 |---|---|
@@ -136,19 +137,24 @@ the model to read (`7`, `1945`, `3:30 pm`, `15%`, `1st`, `12/31/2023`). The mode
 numbers, years, ordinals and times well, but not dates, fractions or decimal percentages
 (`12/31/2023` → "twelve thirty one twenty twenty three", `1/2 cup` → "one hundred cup").
 
-With a TN grammar directory configured, the request text first goes through NeMo's Sparrowhawk
-text normalization, exactly as for MagpieTTS, and then through Phonon's normalizer, which only
-tidies the spoken form:
+`tts.phonon-normalizer` selects the normalizer for Phonon models:
+
+| Value | Effect |
+|---|---|
+| `phonon` (default) | Phonon's own normalizer only. A configured `tts.tn-model-dir` is not used for Phonon (startup says so). |
+| `nemo` | NeMo's Sparrowhawk text normalization runs first, as for MagpieTTS, then Phonon's normalizer, which only tidies the spoken form. Needs `tts.tn-model-dir` and a `-DNEMO_SPEECH_WITH_NORM=ON` build; startup fails without them. |
 
 ```bash
-nemo-speech serve --tts-model phonon-31m-en.q8_0.gguf --tts.tn-model-dir models/tn_configs
+nemo-speech serve --tts-model phonon-31m-en.q8_0.gguf \
+    --tts.tn-model-dir models/tn_configs --tts.phonon-normalizer nemo
 nemo-speech synthesize --model phonon-31m-en.q8_0.gguf --tn-model-dir models/tn_configs \
-    "I paid \$12.50 on 12/31/2023." -o tn.wav
+    --tts.phonon-normalizer nemo "I paid \$12.50 on 12/31/2023." -o tn.wav
 ```
 
-This needs a `-DNEMO_SPEECH_WITH_NORM=ON` build and the `tn_configs` grammars; see
-[TTS text normalization](configuration.md#text-normalization). Without a grammar, behaviour is
-unchanged. The `language` of the request picks the grammar (`en-US` → `en/`).
+The environment variable is `NEMO_SPEECH_TTS_PHONON_NORMALIZER`. The `language` of the request
+picks the grammar (`en-US` → `en/`); see [TTS text normalization](configuration.md#text-normalization)
+for the grammar layout. The setting applies to every language the server handles, so check the
+language you serve: NeMo TN helps English and hurts German (below).
 
 Measured with an ASR round trip (61 English sentences across 16 classes such as money, dates,
 times, measures, fractions, phone numbers and abbreviations; 3 seeds each; `phonon-31m-en`
@@ -167,6 +173,19 @@ which the model reads correctly from digits. Neither handles uncommon abbreviati
 `MB`) or all-caps names such as `NVIDIA`. TN costs about 4.5 ms per sentence on one CPU core,
 plus about 2 s to load the grammars at startup.
 
+German is the opposite case. The same round trip with `phonon-40m-de` (43 sentences, 3 seeds,
+German ASR, character error rate with spaces ignored, since compounds split inconsistently):
+
+| Text given to Phonon | CER | Clips transcribed exactly |
+|---|---|---|
+| Phonon's normalizer only (default) | 7.7% | 69 / 129 |
+| NeMo TN, then Phonon's normalizer | 21.8% | 60 / 129 |
+| Hand-written spoken form (floor) | 6.1% | 91 / 129 |
+
+The German model reads digits, dates, ordinals and times well by itself, while the German TN
+grammar (release `tn_configs`) reads `.` thousands separators as "punkt" (`45.000` → "vier
+fünf punkt null null null"), spells dates digit by digit and turns years into ordinals.
+
 ## APIs
 
 ### HTTP: `POST /v1/audio/speech`
@@ -175,7 +194,7 @@ plus about 2 s to load the grammars at startup.
 |---|---|
 | `input` | Text to speak (required). Long text is split into sentence-aligned chunks and spoken as one stream. |
 | `voice` | A voice name: full (`en_us_Easton`) or bare (`Easton`), case-insensitive. Empty, `default`, or an OpenAI built-in name (`alloy`, `echo`, `nova`, ...) uses `tts.voice-name`, then the model's default voice. Any other unknown name is an error that lists the available voices. |
-| `language` | Selects the normalizer: the NeMo TN grammar for the locale when one is configured, then Phonon's own normalizer for the language (`en-US` → `en`). |
+| `language` | Selects Phonon's normalizer for the language (`en-US` → `en`), and with `tts.phonon-normalizer=nemo` also the NeMo TN grammar for the locale. |
 | `response_format` | `wav` (default) or `pcm` (s16le). |
 | `sample_rate` | Optional, 8000–24000 Hz; downsampled from 24 kHz. |
 | `speed` | Only `1.0`. |
@@ -236,6 +255,7 @@ else is running.
 |---|---|---|
 | `tts.max-streams` | 16 | Requests generated concurrently (up to 2048). `1` runs one request at a time; the CPU backend always does. |
 | `tts.max-queue` | 0 (no limit) | Requests that may wait for a free stream; later ones fail. |
+| `tts.phonon-normalizer` | `phonon` | `phonon` or `nemo`; see [Text normalization](#text-normalization). |
 
 `nemo-speech serve` raises its HTTP worker count to at least `max-streams + 2` for Phonon on
 CUDA, so every stream can be fed.

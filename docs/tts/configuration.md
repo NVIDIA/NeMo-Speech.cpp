@@ -39,7 +39,7 @@ unpatched builds.
 [TTS models](models.md) for how to obtain it.
 
 `--tts.tn-model-dir` optionally enables Sparrowhawk text normalization before
-tokenization, for MagpieTTS and Phonon models alike (written form to spoken form, for example `I have 2 apples` to
+tokenization (for Phonon models only with `--tts.phonon-normalizer nemo`) (written form to spoken form, for example `I have 2 apples` to
 `I have two apples`). It requires a `-DNEMO_SPEECH_WITH_NORM=ON` build and a TN
 grammar directory containing `tokenize_and_classify.far` and `verbalize.far`.
 For multiple languages, pass a parent containing language-named children such
@@ -125,9 +125,10 @@ If a TN model directory is set in a build without
 `NEMO_SPEECH_WITH_NORM=ON`, startup logs a warning and text passes through
 unchanged.
 
-With a Phonon model, TN runs on the request text before Phonon's own normalizer, which then only
-tidies the spoken form; see [Phonon text normalization](phonon.md#text-normalization) for what
-it changes and an ASR comparison.
+Phonon models use their own normalizer by default and ignore the grammar. With
+`tts.phonon-normalizer: nemo`, TN runs on the request text before Phonon's own normalizer, which
+then only tidies the spoken form; see [Phonon text normalization](phonon.md#text-normalization)
+for what it changes, by language, with an ASR comparison.
 
 ## Local synthesis
 
@@ -159,7 +160,8 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 | `tts.codec-model` | - | - | NanoCodec decoder GGUF (required for MagpieTTS; not used by Phonon) |
 | `tts.tokenizer-model-dir` | - | - | extracted Magpie `.nemo` dir (required for MagpieTTS; not used by Phonon) |
 | `tts.tokenizer.sentence-limit.<lang>` | - | per language (`en` 45 ... `ja` 40) | sentence-chunking threshold in words (characters for `zh`/`ja`); subkeys `en`, `es`, `fr`, `vi`, `it`, `de`, `zh`, `hi`, `ja`, `ar`, `ko`, `pt` |
-| `tts.tn-model-dir` | - | - | enables Sparrowhawk TN with this grammar dir; requires `NEMO_SPEECH_WITH_NORM=ON` |
+| `tts.tn-model-dir` | - | - | enables Sparrowhawk TN with this grammar dir; requires `NEMO_SPEECH_WITH_NORM=ON` (for Phonon, also `tts.phonon-normalizer=nemo`) |
+| `tts.phonon-normalizer` | - | `phonon` | Phonon text normalization: `phonon` (its own) or `nemo` (Sparrowhawk TN from `tts.tn-model-dir` first); see [Phonon](phonon.md#text-normalization) |
 | `tts.language-code` | - | `en-US` | default text language code |
 | `tts.voice-name` | - | - | default voice name or speaker index |
 | `tts.speaker` | - | `0` | default baked speaker index |

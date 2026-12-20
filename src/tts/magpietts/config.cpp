@@ -150,6 +150,10 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
     p.Register(
         "max-queue", &c.max_queue,
         "Phonon on GPU: requests that may wait for a free stream; 0 = no limit");
+    p.Register(
+        "phonon-normalizer", &c.phonon_normalizer,
+        "Phonon text normalization: phonon (its own, default) or nemo (Sparrowhawk TN from "
+        "tn-model-dir, then Phonon's)");
     p.Register("seed", &c.seed, "Default RNG seed; -1 uses current time");
     p.Register("steps", &c.steps, "Maximum decoder frames; -1 uses model default");
     p.Register("top-k", &c.top_k, "Top-k sampling; -1 uses model default");

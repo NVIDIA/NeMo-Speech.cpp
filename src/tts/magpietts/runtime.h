@@ -39,6 +39,9 @@ struct MagpieRuntimeConfig {
     // limit, otherwise later requests fail).
     int max_streams = 16;
     int max_queue = 0;
+    // Phonon text normalization: "phonon" (the model's own normalizer; default) or "nemo"
+    // (Sparrowhawk TN from the TN grammar dir first, then Phonon's normalizer on its output).
+    std::string phonon_normalizer = "phonon";
     int seed = -1;
     int steps = -1;
     int top_k = -1;

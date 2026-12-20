@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 //
-// NeMo (Sparrowhawk) text normalization in front of Phonon. With a TN grammar configured, the
-// Synthesizer verbalizes the request text before Phonon's own planner, as it does for MagpieTTS;
-// without one, Phonon's normalizer alone runs and digits reach the model unchanged.
+// tts.phonon-normalizer: by default Phonon uses only its own normalizer, even with a TN grammar
+// configured, and digits reach the model. With "nemo", the Synthesizer runs NeMo (Sparrowhawk)
+// TN on the request text before Phonon's planner, as it does for MagpieTTS. "nemo" without a
+// usable grammar, or an unknown value, fails at construction.
 //
 // Needs NEMO_SPEECH_TEST_PHONON_GGUF (a Phonon GGUF) and NEMO_SPEECH_TEST_TN_MODEL_DIR (or
 // TN_MODEL_DIR: a TN grammar root such as tn_configs/, or its en/ directory), and a build with
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "tts/synthesizer.h"
@@ -40,12 +42,14 @@ env(const char* name) {
 }
 
 std::unique_ptr<tts::Synthesizer>
-make_synthesizer(const std::string& gguf, const std::string& tn_dir) {
+make_synthesizer(
+    const std::string& gguf, const std::string& tn_dir, const std::string& normalizer) {
     tts::SynthesizerConfig config;
     config.runtime.magpie_model = gguf;
     config.runtime.magpie_cpu = true;  // only prepare() runs; no GPU needed
     config.runtime.threads = 1;
     config.runtime.max_streams = 1;
+    config.runtime.phonon_normalizer = normalizer;
     config.text_normalizer_model_dir = tn_dir;
     return std::make_unique<tts::Synthesizer>(std::move(config));
 }
@@ -73,46 +77,57 @@ main() {
     }
     const std::string text = "I paid $12.50 for 2 tickets on 12/31/2023.";
     try {
-        const auto with_tn_ptr = make_synthesizer(gguf, tn_dir);
-        const tts::Synthesizer& with_tn = *with_tn_ptr;
-        if (!with_tn.text_normalization_enabled()) {
+        // Default: a configured grammar is loaded but Phonon keeps its own normalizer.
+        const auto native_ptr = make_synthesizer(gguf, tn_dir, "phonon");
+        const tts::Synthesizer& native = *native_ptr;
+        if (!native.text_normalization_enabled()) {
             std::fprintf(stderr, "skip: built without NEMO_SPEECH_WITH_NORM\n");
             return 77;
         }
-        const tts::PreparedSynthesis tn = prepare(with_tn, text);
+        const tts::PreparedSynthesis plain = prepare(native, text);
+        std::fprintf(stderr, "phonon: %s\n", plain.metadata.processed_text.c_str());
+        expect(
+            contains(plain.metadata.processed_text, "12 dollars and 50 cents"),
+            "by default Phonon's own normalizer runs alone and keeps the digits");
+        expect(plain.normalizer_ms == 0.0, "no TN time by default");
+
+        const auto nemo_ptr = make_synthesizer(gguf, tn_dir, "nemo");
+        const tts::Synthesizer& nemo = *nemo_ptr;
+        const tts::PreparedSynthesis tn = prepare(nemo, text);
         const std::string& spoken = tn.metadata.processed_text;
-        std::fprintf(stderr, "with TN: %s\n", spoken.c_str());
+        std::fprintf(stderr, "nemo: %s\n", spoken.c_str());
         expect(contains(spoken, "twelve dollars fifty cents"), "TN verbalizes the amount");
         expect(contains(spoken, "two tickets"), "TN verbalizes the count");
         expect(contains(spoken, "thirty first"), "TN verbalizes the date");
         expect(
             spoken.find_first_of("0123456789$/") == std::string::npos,
             "no digits, currency or slashes reach Phonon");
+        size_t chunk_tokens = 0;
+        for (const auto& c : tn.token_chunks) chunk_tokens += c.size();
         expect(
-            !tn.tokens.empty() && tn.tokens.size() ==
-                                      [&] {
-                                          size_t n = 0;
-                                          for (const auto& c : tn.token_chunks) n += c.size();
-                                          return n;
-                                      }(),
+            !tn.tokens.empty() && tn.tokens.size() == chunk_tokens,
             "the chunks carry all the tokens");
         expect(tn.normalizer_ms > 0.0, "the TN time is reported");
 
-        // Without a grammar the Phonon path is unchanged: its own normalizer keeps the digits.
-        const auto without_tn_ptr = make_synthesizer(gguf, "");
-        const tts::Synthesizer& without_tn = *without_tn_ptr;
-        expect(!without_tn.text_normalization_enabled(), "no grammar, no TN");
-        const tts::PreparedSynthesis plain = prepare(without_tn, text);
-        std::fprintf(stderr, "without TN: %s\n", plain.metadata.processed_text.c_str());
-        expect(
-            contains(plain.metadata.processed_text, "12 dollars and 50 cents"),
-            "Phonon's normalizer alone keeps the digits");
-        expect(plain.normalizer_ms == 0.0, "no TN time without a grammar");
-
         // Text TN has nothing to do with passes through unchanged.
-        const tts::PreparedSynthesis words = prepare(with_tn, "Hello there, how are you?");
-        const tts::PreparedSynthesis words_plain = prepare(without_tn, "Hello there, how are you?");
-        expect(words.tokens == words_plain.tokens, "plain words tokenize the same with TN");
+        const std::string words = "Hello there, how are you?";
+        expect(
+            prepare(nemo, words).tokens == prepare(native, words).tokens,
+            "plain words tokenize the same either way");
+
+        auto rejects = [&](const std::string& dir, const std::string& normalizer) {
+            try {
+                make_synthesizer(gguf, dir, normalizer);
+            }
+            catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "  rejected: %s\n", e.what());
+                return true;
+            }
+            return false;
+        };
+        expect(rejects("", "nemo"), "nemo without a TN grammar is rejected");
+        expect(rejects(tn_dir, "wfst"), "an unknown normalizer is rejected");
+        expect(!rejects("", "phonon"), "phonon needs no TN grammar");
     }
     catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
