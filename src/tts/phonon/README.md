@@ -5,7 +5,9 @@ A ggml port of Gradium's Phonon text-to-speech models (`gradium/phonon-31m-en`,
 [xn-ptts](https://github.com/gradium-ai/xn-ptts) (`ptts`). Phonon GGUFs plug into the
 regular `nemo-speech` TTS paths (`synthesize`, `bench tts`, the HTTP/gRPC servers) through
 `src/tts/synthesizer.cpp`. A Phonon GGUF carries its own codec, tokenizer, and text
-normalization, so it needs no `--codec-model` or `--tokenizer-dir`. For the Riva gRPC server,
+normalization, so it needs no `--codec-model` or `--tokenizer-dir`. A TN grammar
+(`--tn-model-dir`) is optional: with one, the Synthesizer runs NeMo's Sparrowhawk TN on the text
+before `plan_chunks` (see `docs/tts/phonon.md`, "Text normalization"). For the Riva gRPC server,
 `riva_server --tts.model phonon.gguf` is enough; `SynthesizeOnline` streams one message
 per codec decode (the first is a single 80 ms frame), and `voice_name` picks the voice.
 
@@ -219,6 +221,7 @@ step: with the decoder skipped, 16 streams of 31m reach about 880x RTF.
 | `phonon_normalize_kat` | 868 `normalize_text` known answers (`tests/cpp/tts/data/phonon/normalize_kat.tsv`): every language, the `default`/`all`/`none` rule sets, and invalid UTF-8 |
 | `phonon_text` | `prepare_text_prompt` and `frame_budget` (mirroring the xn-ptts unit tests), and `UnigramTokenizer` on a tiny vocabulary (results verified with HF `tokenizers`) |
 | `phonon_runtime` | Runs only when `NEMO_SPEECH_TEST_PHONON_GGUF` is set (exit 77 skips it otherwise). Checks voice lookup, tokenizer ids against HF, planning, and seeded CPU synthesis: repeatable, finite, non-silent, whole frames, and seed-independent at T=0 |
+| `phonon_tn` | Needs the GGUF variable, `NEMO_SPEECH_TEST_TN_MODEL_DIR` (a TN grammar dir) and a `NEMO_SPEECH_WITH_NORM=ON` build (exit 77 skips it otherwise). Checks that with a grammar the Synthesizer hands Phonon fully verbalized text (money, counts, dates; no digits left), that without one Phonon's own normalizer runs alone, and that plain words tokenize the same either way |
 | `phonon_batch` | Needs the GGUF variable and a CUDA GPU (exit 77 skips it otherwise). Checks that 16 batched flow streams (staggered joins, shuffled slots and order, pipelined) are bit-identical to solo steps; that multi-stream Mimi is as accurate as single-stream Mimi against fp32 CPU; and that the scheduler matches the serial runtime bit for bit (6 concurrent requests on 4 streams, multi-chunk text, mixed voices and seeds). Also covers cancellation, KV-capacity failures that stay isolated, and wait-queue rejection |
 
 `tests/conversion/phonon_converter_test.py` covers the converter contract: detection, outtypes,

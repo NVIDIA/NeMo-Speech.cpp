@@ -4,7 +4,8 @@
 text-to-speech model family (`gradium/phonon-31m-en`, `gradium/phonon-40m-*`). It serves
 through the same CLI, HTTP and Riva gRPC paths as MagpieTTS, but a Phonon GGUF is
 self-contained: it carries its own audio decoder (Mimi), tokenizer, text normalizer and voices.
-It needs no `--tts.codec-model`, `--tts.tokenizer-model-dir` or `--tts.tn-model-dir`.
+It needs no `--tts.codec-model` or `--tts.tokenizer-model-dir`. `--tts.tn-model-dir` is
+optional and recommended; see [Text normalization](#text-normalization).
 
 | Property | Value |
 |---|---|
@@ -127,6 +128,45 @@ or `--model` for `synthesize` and `bench tts`). The server recognizes a Phonon G
 contents. `tts.model` and the older MagpieTTS-named `tts.magpie-model` set the same field, so
 existing configs keep working.
 
+## Text normalization
+
+Phonon's own normalizer (a port of Gradium's) runs on every request. In English it does little:
+it spells out currency symbols and a few abbreviations, and leaves most numbers as digits for
+the model to read (`7`, `1945`, `3:30 pm`, `15%`, `1st`, `12/31/2023`). The model reads plain
+numbers, years, ordinals and times well, but not dates, fractions or decimal percentages
+(`12/31/2023` → "twelve thirty one twenty twenty three", `1/2 cup` → "one hundred cup").
+
+With a TN grammar directory configured, the request text first goes through NeMo's Sparrowhawk
+text normalization, exactly as for MagpieTTS, and then through Phonon's normalizer, which only
+tidies the spoken form:
+
+```bash
+nemo-speech serve --tts-model phonon-31m-en.q8_0.gguf --tts.tn-model-dir models/tn_configs
+nemo-speech synthesize --model phonon-31m-en.q8_0.gguf --tn-model-dir models/tn_configs \
+    "I paid \$12.50 on 12/31/2023." -o tn.wav
+```
+
+This needs a `-DNEMO_SPEECH_WITH_NORM=ON` build and the `tn_configs` grammars; see
+[TTS text normalization](configuration.md#text-normalization). Without a grammar, behaviour is
+unchanged. The `language` of the request picks the grammar (`en-US` → `en/`).
+
+Measured with an ASR round trip (61 English sentences across 16 classes such as money, dates,
+times, measures, fractions, phone numbers and abbreviations; 3 seeds each; `phonon-31m-en`
+q8_0, Nemotron 3.5 streaming ASR, WER against hand-written spoken forms):
+
+| Text given to Phonon | WER | Clips transcribed exactly |
+|---|---|---|
+| Phonon's normalizer only (default) | 5.2% | 144 / 183 |
+| NeMo TN, then Phonon's normalizer | 3.6% | 152 / 183 |
+| Hand-written spoken form (floor) | 3.4% | 160 / 183 |
+
+TN fixes dates, fractions, decimal percentages, `£` amounts (Phonon's normalizer says "pounds
+and 99 cents") and abbreviations such as `St.` (read "saints"). It is worse on number ranges
+(`9-5` loses the "to") and on some telephone numbers (`911` becomes "nine hundred and eleven"),
+which the model reads correctly from digits. Neither handles uncommon abbreviations (`Prof.`,
+`MB`) or all-caps names such as `NVIDIA`. TN costs about 4.5 ms per sentence on one CPU core,
+plus about 2 s to load the grammars at startup.
+
 ## APIs
 
 ### HTTP: `POST /v1/audio/speech`
@@ -135,7 +175,7 @@ existing configs keep working.
 |---|---|
 | `input` | Text to speak (required). Long text is split into sentence-aligned chunks and spoken as one stream. |
 | `voice` | A voice name: full (`en_us_Easton`) or bare (`Easton`), case-insensitive. Empty, `default`, or an OpenAI built-in name (`alloy`, `echo`, `nova`, ...) uses `tts.voice-name`, then the model's default voice. Any other unknown name is an error that lists the available voices. |
-| `language` | Selects the normalizer; a locale is reduced to its language (`en-US` → `en`). |
+| `language` | Selects the normalizer: the NeMo TN grammar for the locale when one is configured, then Phonon's own normalizer for the language (`en-US` → `en`). |
 | `response_format` | `wav` (default) or `pcm` (s16le). |
 | `sample_rate` | Optional, 8000–24000 Hz; downsampled from 24 kHz. |
 | `speed` | Only `1.0`. |

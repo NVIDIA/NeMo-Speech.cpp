@@ -39,7 +39,7 @@ unpatched builds.
 [TTS models](models.md) for how to obtain it.
 
 `--tts.tn-model-dir` optionally enables Sparrowhawk text normalization before
-tokenization (written form to spoken form, for example `I have 2 apples` to
+tokenization, for MagpieTTS and Phonon models alike (written form to spoken form, for example `I have 2 apples` to
 `I have two apples`). It requires a `-DNEMO_SPEECH_WITH_NORM=ON` build and a TN
 grammar directory containing `tokenize_and_classify.far` and `verbalize.far`.
 For multiple languages, pass a parent containing language-named children such
@@ -124,6 +124,10 @@ children (`en/`, `fr/`, `vi/`, and so on). Each language directory must contain
 If a TN model directory is set in a build without
 `NEMO_SPEECH_WITH_NORM=ON`, startup logs a warning and text passes through
 unchanged.
+
+With a Phonon model, TN runs on the request text before Phonon's own normalizer, which then only
+tidies the spoken form; see [Phonon text normalization](phonon.md#text-normalization) for what
+it changes and an ASR comparison.
 
 ## Local synthesis
 

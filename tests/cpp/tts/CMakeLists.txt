@@ -232,6 +232,13 @@ target_link_libraries(test_phonon_runtime PRIVATE nemo_speech_tts)
 add_test(NAME phonon_runtime COMMAND test_phonon_runtime)
 set_tests_properties(phonon_runtime PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+# NeMo TN in front of Phonon: same GGUF variable plus NEMO_SPEECH_TEST_TN_MODEL_DIR (a TN
+# grammar dir) in a NEMO_SPEECH_WITH_NORM=ON build; skipped (exit 77) otherwise.
+add_executable(test_phonon_tn test_phonon_tn.cpp)
+target_link_libraries(test_phonon_tn PRIVATE nemo_speech_tts)
+add_test(NAME phonon_tn COMMAND test_phonon_tn)
+set_tests_properties(phonon_tn PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 # In-flight batching blocks on the GPU (same GGUF variable; skipped without a model or a GPU).
 add_executable(test_phonon_batch test_phonon_batch.cpp)
 target_link_libraries(test_phonon_batch PRIVATE nemo_speech_tts)

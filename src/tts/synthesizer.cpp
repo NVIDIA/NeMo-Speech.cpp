@@ -232,16 +232,27 @@ Synthesizer::prepare(const SynthesisRequest& request) const {
     if (impl_->phonon) {
         const auto start = std::chrono::steady_clock::now();
         const std::string lang = phonon_language(prepared.metadata.language_code);
-        const auto chunks = impl_->phonon->plan(request.text, lang);
+        // With a TN grammar configured, NeMo (Sparrowhawk) TN verbalizes the text first; Phonon's
+        // own normalizer still runs inside plan() and only tidies the already-spoken form.
+        std::string text = request.text;
+        if (impl_->text_normalizer.enabled()) {
+            const auto normalizer_start = std::chrono::steady_clock::now();
+            text = impl_->text_normalizer.normalize(text, prepared.metadata.language_code);
+            prepared.normalizer_ms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - normalizer_start)
+                                         .count();
+        }
+        const auto chunks = impl_->phonon->plan(text, lang);
         std::vector<std::string> texts;
         for (const auto& chunk : chunks) {
             prepared.token_chunks.push_back(chunk.tokens);
             prepared.text_chunks.push_back(chunk.text);
             prepared.tokens.insert(prepared.tokens.end(), chunk.tokens.begin(), chunk.tokens.end());
         }
-        prepared.tokenizer_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-                .count();
+        prepared.tokenizer_ms = std::max(
+            0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                         .count() -
+                     prepared.normalizer_ms);
         prepared.metadata.language_code = lang;
         prepared.metadata.tokenizer_name = "phonon-unigram";
         prepared.metadata.processed_text = join(prepared.text_chunks, " ");
