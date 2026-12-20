@@ -71,6 +71,7 @@ prime(const phonon::Model& m, phonon::FlowLm& staging, const Stream& s) {
     const std::vector<float> emb = m.voice_embedding(s.voice);
     staging.prefill_embeddings(emb.data(), m.voice_frames(s.voice), 0);
     staging.prefill_tokens(s.tokens, m.voice_frames(s.voice));
+    staging.set_voice(s.voice);
 }
 
 struct Out {
@@ -215,7 +216,7 @@ main(int argc, char** argv) {
             if (s.join != t)
                 continue;
             prime(*model, staging, s);
-            batch->start(s.slot, staging, s.rows);
+            batch->start(s.slot, staging, s.rows, s.voice);
             batch->wait_staging();
             live.push_back(std::make_unique<Live>(Live{i, 0, 0, phonon::NormalRng(0.3f, s.seed)}));
             s.batch_lat.resize((size_t)s.steps * ldim);

@@ -163,7 +163,27 @@ main(int argc, char** argv) {
     const std::vector<std::string>& langs = rt.languages();
     const bool english = !langs.empty() && langs.front() == "en";
     std::string voice = rt.default_voice();
-    if (english) {
+    const phonon::Model& model = rt.model();
+    if (!model.voice_prompt()) {
+        // A voice-table checkpoint (phonon-4.5m-en-9voices): every voice is an input bias with no
+        // prompt, named after the catalog or by its voice id, and found by its table value too.
+        const std::vector<std::string>& names = rt.voice_names();
+        const std::vector<std::string>& ids = model.voice_ids();
+        expect(ids.size() == names.size(), "every table voice has its table value");
+        bool lookup = ids.size() == names.size(), no_prompt = true;
+        for (size_t i = 0; lookup && i < names.size(); ++i) {
+            const int v = (int)i;
+            lookup = rt.find_voice(names[i]) == v && rt.find_voice(ids[i]) == v &&
+                     rt.find_voice(ids[i].substr(0, ids[i].find('.'))) == v;
+            no_prompt = no_prompt && model.voice_frames(v) == 0 &&
+                        model.voice_condition(v).size() == (size_t)model.hparams().d_model;
+        }
+        expect(lookup, "table voices resolve by name, table value and voice id");
+        expect(no_prompt, "table voices have no prompt frames and one input bias each");
+        expect(rt.default_voice() == names.front(), "the table's default voice is the default");
+        if (names.size() > 1)
+            voice = names[1];  // exercise a voice other than the one folded into lm.input.b
+    } else if (english) {
         const int bare = rt.find_voice("Easton");
         const int full = rt.find_voice("en_us_Easton");
         expect(bare >= 0 && bare == full, "\"Easton\" and \"en_us_Easton\" resolve to one voice");
@@ -286,6 +306,11 @@ main(int argc, char** argv) {
         !z1.pcm.empty() && z1.pcm.size() % (size_t)frame_samples == 0,
         "temperature 0 produces whole frames");
     expect_same_audio(z1, z2, exact_pcm, "temperature 0 with different seeds");
+    if (!model.voice_prompt() && voice != rt.default_voice()) {
+        // The voice is only the input bias: at temperature 0 it alone changes the latents.
+        const Run d = synthesize(rt, text, rt.default_voice(), 0.0f, 1);
+        expect(!same_bits(z1.frames, d.frames), "another table voice gives different latents");
+    }
 
     std::printf("%d failures\n", failures);
     return failures == 0 ? 0 : 1;

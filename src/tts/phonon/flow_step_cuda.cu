@@ -100,7 +100,12 @@ struct GemvArgs {
     int lanes;          // lanes per row (power of two <= 32)
     int rows_per_warp;  // rows each lane group computes in turn (set per launch)
     const float* bias;  // optional
-    float* y;           // output [out] (in place for residual epilogues)
+    // Optional per-slot bias [slot][bias_slot_stride] (voice-table checkpoints: the input
+    // projection's bias is the stream's voice); replaces `bias`.
+    const float* bias_slot;
+    int bias_slot_stride;
+    int final_noise;  // EPI_FINAL: 1 adds the noise to the output (LSD, pointwise), 0 not
+    float* y;         // output [out] (in place for residual epilogues)
     int y_stride;
     const float* gate;     // EPI_GATE_RESID
     const Params* params;  // stream count; EPI_FINAL: noise and KV slots
@@ -291,7 +296,9 @@ row_dot(const GemvArgs& a, const float* xs, int row, int sub, float (&acc)[G]) {
 template <int EPI>
 __device__ __forceinline__ void
 epilogue(const GemvArgs& a, int row, float acc, int b) {
-    const float v = acc + (a.bias ? a.bias[row] : 0.0f);
+    const float v =
+        acc + (a.bias_slot ? a.bias_slot[(size_t)a.params->slot[b] * a.bias_slot_stride + row]
+                           : (a.bias ? a.bias[row] : 0.0f));
     float* y = a.y + (size_t)b * a.y_stride;
     if (EPI == EPI_BIAS) {
         y[row] = v;
@@ -304,7 +311,7 @@ epilogue(const GemvArgs& a, int row, float acc, int b) {
     } else if (EPI == EPI_GATE_RESID) {
         y[row] += a.gate[(size_t)b * a.mod_stride + row] * v;
     } else {
-        const float lat = a.params->noise[b][row] + v;
+        const float lat = a.final_noise ? a.params->noise[b][row] + v : v;
         y[row] = lat;
         a.prev[(size_t)a.params->slot[b] * a.ldim + row] = lat;
     }
@@ -921,9 +928,10 @@ __launch_bounds__(kThreads) pf_attn_kernel(
 class CudaFlowStepImpl final : public CudaFlowStep {
    public:
     CudaFlowStepImpl(
-        const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+        const Model& m, ggml_tensor* prev, ggml_tensor* cond, const std::vector<ggml_tensor*>& k,
         const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int max_batch)
-        : m_(m), prev_((float*)prev->data), cap_(capacity), n_slots_(n_slots) {
+        : m_(m), prev_((float*)prev->data), cond_(cond ? (float*)cond->data : nullptr),
+          cap_(capacity), n_slots_(n_slots) {
         // The destructor does not run when the constructor throws: release what was created.
         try {
             init(k, v, max_batch);
@@ -1138,11 +1146,12 @@ class CudaFlowStepImpl final : public CudaFlowStep {
     }
 
     void start_slot(
-        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v,
-        int rows) override {
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows,
+        int voice) override {
         const Hparams& h = m_.hparams();
         const int hd = h.head_dim();
-        if (slot < 0 || slot >= n_slots_ || rows <= 0 || rows > cap_ || k.size() != kc_.size()) {
+        if (slot < 0 || slot >= n_slots_ || rows < 0 || rows > cap_ || k.size() != kc_.size() ||
+            (cond_ && (voice < 0 || voice >= (int)m_.voice_names().size()))) {
             throw std::runtime_error("phonon CUDA: bad KV prefix copy");
         }
         check_usable();
@@ -1157,7 +1166,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
             const char* e = std::getenv("PHONON_KV_COPY_KERNEL");
             return !(e && *e == '0');
         }();
-        bool one_launch = copy_kernel && 2 * kc_.size() <= (size_t)kMaxKvCopies &&
+        bool one_launch = copy_kernel && rows > 0 && 2 * kc_.size() <= (size_t)kMaxKvCopies &&
                           (rows * row_bytes) % 16 == 0 && ((size_t)cap_ * row_bytes) % 16 == 0 &&
                           slot_stride_ * sizeof(__half) % 16 == 0;
         for (size_t l = 0; l < kc_.size(); ++l) {
@@ -1189,7 +1198,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
             kv_prefix_copy_kernel<<<dim3(h.n_heads, a.n_copies), 256, 0, side_stream_>>>(a);
             PHONON_CUDA_CHECK(cudaGetLastError());
         } else {
-            for (size_t l = 0; l < kc_.size(); ++l) {
+            for (size_t l = 0; l < kc_.size() && rows > 0; ++l) {
                 for (int kv = 0; kv < 2; ++kv) {
                     const ggml_tensor* src = kv ? v[l] : k[l];
                     __half* dst = (kv ? vc_[l] : kc_[l]) + (size_t)slot * slot_stride_;
@@ -1201,6 +1210,12 @@ class CudaFlowStepImpl final : public CudaFlowStep {
             PHONON_CUDA_CHECK(cudaMemcpyAsync(
                 prev_ + (size_t)slot * ldim, m_.weights().bos->data, ldim * sizeof(float),
                 cudaMemcpyDeviceToDevice, side_stream_));
+        }
+        if (cond_) {  // the slot's input bias: its voice's row of voice_cond
+            const ggml_tensor* vc = m_.weights().voice_cond;
+            PHONON_CUDA_CHECK(cudaMemcpyAsync(
+                cond_ + (size_t)slot * h.d_model, (const char*)vc->data + (size_t)voice * vc->nb[1],
+                (size_t)h.d_model * sizeof(float), cudaMemcpyDeviceToDevice, side_stream_));
         }
         PHONON_CUDA_CHECK(cudaEventRecord(copied_, side_stream_));
         PHONON_CUDA_CHECK(cudaStreamWaitEvent(stream_, copied_, 0));
@@ -1465,6 +1480,10 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         a.x = prev_;
         a.x_stride = -1;  // gathered by slot
         a.bias = (const float*)w.input_b->data;
+        if (cond_) {  // voice-table checkpoints: the stream's voice, per slot
+            a.bias_slot = cond_;
+            a.bias_slot_stride = d;
+        }
         a.y = x_;
         a.y_stride = sd;
         ph.push_back(gemv(PRO_NONE, EPI_BIAS, w.input_w, a));
@@ -1577,6 +1596,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
         a.y = out_;
         a.y_stride = 64;
         a.prev = prev_;
+        a.final_noise = h.latent_adds_noise() ? 1 : 0;
         ph.push_back(gemv(PRO_LN_MOD, EPI_FINAL, w.fn_final_w, a));
     }
 
@@ -1787,6 +1807,7 @@ class CudaFlowStepImpl final : public CudaFlowStep {
 
     const Model& m_;
     float* prev_ = nullptr;
+    float* cond_ = nullptr;  // [slot][d_model] per-slot input bias (voice-table checkpoints)
     int cap_ = 0;
     int n_slots_ = 1;
     size_t slot_stride_ = 0;
@@ -1884,11 +1905,12 @@ supported(const Model& m, const std::vector<ggml_tensor*>& k, int capacity) {
 
 std::unique_ptr<CudaFlowStep>
 make_cuda_flow_step(
-    const Model& model, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+    const Model& model, ggml_tensor* prev, ggml_tensor* cond, const std::vector<ggml_tensor*>& k,
     const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int max_batch) {
     if (std::getenv("PHONON_GGML_STEP") || !supported(model, k, capacity))
         return nullptr;
-    return std::make_unique<CudaFlowStepImpl>(model, prev, k, v, capacity, n_slots, max_batch);
+    return std::make_unique<CudaFlowStepImpl>(
+        model, prev, cond, k, v, capacity, n_slots, max_batch);
 }
 
 }  // namespace nemo_speech::tts::phonon

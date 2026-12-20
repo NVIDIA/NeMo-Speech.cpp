@@ -76,7 +76,8 @@ backbone(
     return x;
 }
 
-// One-step LSD flow head: latent = noise + flow_net(h, s=0, t=1, noise).
+// One-evaluation flow head: latent = noise + flow_net(h, noise) (LSD with its one step's time
+// embedding folded into fn.cond.b, or pointwise), or flow_net(h, noise) alone (drifting).
 ggml_tensor*
 flow_head(ggml_context* ctx, const Model& m, ggml_tensor* h, ggml_tensor* noise) {
     const Weights& w = m.weights();
@@ -100,7 +101,7 @@ flow_head(ggml_context* ctx, const Model& m, ggml_tensor* h, ggml_tensor* noise)
     }
     ggml_tensor* hh = ops::modulate(ctx, ggml_norm(ctx, x, 1e-6f), chunk(0), chunk(1));
     ggml_tensor* out = ops::linear(ctx, w.fn_final_w, hh, w.fn_final_b);
-    return ggml_add(ctx, noise, out);
+    return m.hparams().latent_adds_noise() ? ggml_add(ctx, noise, out) : out;
 }
 
 void
@@ -144,7 +145,7 @@ namespace {
 bool use_ggml_flow_step(const Model& model);
 // The ggml flow step (below); pad_slot is where padding rows run.
 std::unique_ptr<CudaFlowStep> make_ggml_flow_step(
-    const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+    const Model& m, ggml_tensor* prev, ggml_tensor* cond, const std::vector<ggml_tensor*>& k,
     const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int pad_slot);
 }  // namespace
 #endif
@@ -152,7 +153,7 @@ std::unique_ptr<CudaFlowStep> make_ggml_flow_step(
 FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
     const Hparams& h = model.hparams();
     capacity_ = (capacity + kKvAlign - 1) / kKvAlign * kKvAlign;
-    state_.init(2 * h.n_layers + 1);
+    state_.init(2 * h.n_layers + 2);
     for (int l = 0; l < h.n_layers; ++l) {
         k_.push_back(
             ggml_new_tensor_3d(state_.ctx, model.kv_type(), h.head_dim(), capacity_, h.n_heads));
@@ -160,7 +161,11 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
             ggml_new_tensor_3d(state_.ctx, model.kv_type(), h.head_dim(), capacity_, h.n_heads));
     }
     prev_ = ggml_new_tensor_1d(state_.ctx, GGML_TYPE_F32, h.ldim);
+    if (!model.voice_prompt())
+        cond_ = ggml_new_tensor_2d(state_.ctx, GGML_TYPE_F32, h.d_model, 1);
     state_.allocate(model.flow_backend());
+    if (cond_)
+        set_voice(0);
     bos_.resize(h.ldim);
     ggml_backend_tensor_get(model.weights().bos, bos_.data(), 0, bos_.size() * sizeof(float));
     steps_.resize(capacity_ / kKvAlign);
@@ -169,10 +174,10 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
     // One stream; padding (warm-up only) runs on its own slot 0, which every sequence start
     // rewrites (prefill, reset_latent).
     if (use_ggml_flow_step(model))
-        fast_ = make_ggml_flow_step(model, prev_, k_, v_, capacity_, 1, 0);
+        fast_ = make_ggml_flow_step(model, prev_, cond_, k_, v_, capacity_, 1, 0);
     else
 #endif
-        fast_ = make_cuda_flow_step(model, prev_, k_, v_, capacity_);
+        fast_ = make_cuda_flow_step(model, prev_, cond_, k_, v_, capacity_);
 #endif
 }
 
@@ -218,6 +223,15 @@ FlowLm::bucket(int needed) const {
 void
 FlowLm::reset_latent() {
     ggml_backend_tensor_set(prev_, bos_.data(), 0, bos_.size() * sizeof(float));
+}
+
+void
+FlowLm::set_voice(int voice) {
+    if (!cond_ || voice == cond_voice_)
+        return;
+    const std::vector<float>& c = model_.voice_condition(voice);
+    ggml_backend_tensor_set(cond_, c.data(), 0, ggml_nbytes(cond_));
+    cond_voice_ = voice;
 }
 
 void
@@ -343,8 +357,8 @@ FlowLm::step(int pos, int n_kv, const float* noise, float* latent) {
         s.noise_host.resize(h.ldim);
         for (ggml_tensor* t : {s.in.pos, s.in.rows, s.in.mask, s.noise}) ggml_set_input(t);
         const Weights& w = model_.weights();
-        ggml_tensor* x =
-            ops::linear(ctx, w.input_w, ggml_reshape_2d(ctx, prev_, h.ldim, 1), w.input_b);
+        ggml_tensor* x = ops::linear(
+            ctx, w.input_w, ggml_reshape_2d(ctx, prev_, h.ldim, 1), cond_ ? cond_ : w.input_b);
         x = backbone(ctx, s.g.gf, model_, x, s.in, k_, v_, n_kv, true);
         ggml_tensor* hid = ops::layer_norm(ctx, x, w.out_norm_w, w.out_norm_b, 1e-5f);
         s.eos = ops::linear(ctx, w.eos_w, hid, w.eos_b);
@@ -398,10 +412,11 @@ class GgmlFlowStep final : public CudaFlowStep {
     static constexpr int kDepth = 3;
 
     GgmlFlowStep(
-        const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+        const Model& m, ggml_tensor* prev, ggml_tensor* cond, const std::vector<ggml_tensor*>& k,
         const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int pad_slot,
         bool own_streams)
-        : m_(m), prev_(prev), k_(k), v_(v), cap_(capacity), n_slots_(n_slots), pad_slot_(pad_slot) {
+        : m_(m), prev_(prev), cond_(cond), k_(k), v_(v), cap_(capacity), n_slots_(n_slots),
+          pad_slot_(pad_slot) {
         // The destructor does not run when the constructor throws: release what was created.
         try {
             init(own_streams);
@@ -562,14 +577,15 @@ class GgmlFlowStep final : public CudaFlowStep {
     }
 
     void start_slot(
-        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v,
-        int rows) override {
-        if (slot < 0 || slot >= n_slots_ || rows <= 0 || rows > cap_ || k.size() != k_.size())
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows,
+        int voice) override {
+        if (slot < 0 || slot >= n_slots_ || rows < 0 || rows > cap_ || k.size() != k_.size() ||
+            (cond_ && (voice < 0 || voice >= (int)m_.voice_names().size())))
             throw std::runtime_error("phonon: bad KV prefix copy");
         // Rows copied in multiples of 64 (the rows past `rows` are overwritten by the stream's
-        // steps before any query reads them).
+        // steps before any query reads them). No rows: only BOS (and the voice's bias) is set.
         const int src_cap = (int)k[0]->ne[1];
-        const int padded = std::min({(rows + 63) / 64 * 64, cap_, src_cap});
+        const int padded = rows == 0 ? 0 : std::min({(rows + 63) / 64 * 64, cap_, src_cap});
         auto& g = starts_[{k[0], padded}];
         if (!g)
             g = build_start(k, v, padded);
@@ -580,7 +596,7 @@ class GgmlFlowStep final : public CudaFlowStep {
         if (!start_host_) {
             // All or nothing: published once every piece exists, so a failure is retried.
             ggml_backend_dev_t dev = ggml_backend_get_device(copy_be_);
-            const size_t block = (size_t)H * cap_ + 1;
+            const size_t block = (size_t)H * cap_ + 2;
             ggml_backend_event_t ev[kStartRing] = {};
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(
                 ggml_backend_dev_host_buffer_type(dev), kStartRing * block * sizeof(int32_t));
@@ -609,10 +625,15 @@ class GgmlFlowStep final : public CudaFlowStep {
             for (int j = 0; j < padded; ++j)
                 idx[hh * padded + j] = (int32_t)((int64_t)cap_ * (H * slot + hh) + j);
         idx[H * padded] = slot;
-        ggml_backend_tensor_set_async(
-            copy_be_, g->idx, idx, 0, (size_t)H * padded * sizeof(int32_t));
+        idx[H * padded + 1] = voice;
+        if (padded > 0)
+            ggml_backend_tensor_set_async(
+                copy_be_, g->idx, idx, 0, (size_t)H * padded * sizeof(int32_t));
         ggml_backend_tensor_set_async(
             copy_be_, g->pidx, idx + (size_t)H * padded, 0, sizeof(int32_t));
+        if (g->vidx)
+            ggml_backend_tensor_set_async(
+                copy_be_, g->vidx, idx + (size_t)H * padded + 1, 0, sizeof(int32_t));
         if (ggml_backend_graph_compute_async(copy_be_, g->g.gf) != GGML_STATUS_SUCCESS)
             throw std::runtime_error("phonon: slot start failed");
         ggml_backend_event_record(start_ev_[ri], copy_be_);
@@ -705,7 +726,7 @@ class GgmlFlowStep final : public CudaFlowStep {
     };
     struct StartG {
         Graph g;
-        ggml_tensor *idx = nullptr, *pidx = nullptr;
+        ggml_tensor *idx = nullptr, *pidx = nullptr, *vidx = nullptr;
     };
     struct PrefillG {
         Graph g;
@@ -882,7 +903,12 @@ class GgmlFlowStep final : public CudaFlowStep {
         s->pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
         s->noise = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h.ldim, B);
         for (ggml_tensor* t : {s->slots, s->pos, s->noise}) ggml_set_input(t);
-        ggml_tensor* x = lin(ctx, w.input_w, ggml_get_rows(ctx, prev_, s->slots), w.input_b);
+        // Voice-table checkpoints: each slot's own input bias (its voice), gathered by slot.
+        ggml_tensor* x = cond_
+                             ? ggml_add(
+                                   ctx, lin(ctx, w.input_w, ggml_get_rows(ctx, prev_, s->slots)),
+                                   ggml_get_rows(ctx, cond_, s->slots))
+                             : lin(ctx, w.input_w, ggml_get_rows(ctx, prev_, s->slots), w.input_b);
         for (int l = 0; l < h.n_layers; ++l) {
             const TfLayer& L = w.lm[l];
             ggml_tensor* y = ops::layer_norm(ctx, x, L.ln1_w, L.ln1_b, 1e-5f);
@@ -928,7 +954,9 @@ class GgmlFlowStep final : public CudaFlowStep {
             xf = ggml_add(ctx, xf, ggml_mul(ctx, hh, gate));
         }
         ggml_tensor* hh = modulate(ggml_norm(ctx, xf, 1e-6f), chunks[ci], chunks[ci + 1]);
-        s->latent = ggml_add(ctx, s->noise, lin(ctx, w.fn_final_w, hh, w.fn_final_b));
+        s->latent = lin(ctx, w.fn_final_w, hh, w.fn_final_b);
+        if (h.latent_adds_noise())
+            s->latent = ggml_add(ctx, s->noise, s->latent);
         ggml_set_output(s->latent);
         ggml_set_output(s->eos);
         ggml_build_forward_expand(s->g.gf, s->eos);
@@ -945,17 +973,20 @@ class GgmlFlowStep final : public CudaFlowStep {
         const int H = h.n_heads, hd = h.head_dim();
         auto s = std::make_unique<StartG>();
         // Per layer, K and V each add a reshape, a view, a cont, a reshape and a set_rows (10),
-        // plus idx, pidx, the bos reshape and its set_rows. (8 per layer only fit 6 layers.)
-        s->g.init(10 * k.size() + 16);
+        // plus idx, pidx, vidx, the bos reshape and its set_rows, and the voice bias gather and
+        // set_rows. (8 per layer only fit 6 layers.)
+        s->g.init(10 * k.size() + 20);
         ggml_context* ctx = s->g.ctx;
-        s->idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t)rows * H);
         s->pidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        ggml_set_input(s->idx);
         ggml_set_input(s->pidx);
+        if (rows > 0) {
+            s->idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t)rows * H);
+            ggml_set_input(s->idx);
+        }
         // The slot caches [hd, cap, H, n_slots + 1] as one list of rows: row j of head h of slot s
         // is row cap * (H * s + h) + j. The source rows [hd, rows, H] are packed head-major and
         // scattered to those rows (the index list).
-        for (size_t l = 0; l < k.size(); ++l) {
+        for (size_t l = 0; l < k.size() && rows > 0; ++l) {
             for (int kv = 0; kv < 2; ++kv) {
                 ggml_tensor* dst = kv ? v_[l] : k_[l];
                 const ggml_tensor* src = kv ? v[l] : k[l];
@@ -968,6 +999,12 @@ class GgmlFlowStep final : public CudaFlowStep {
         }
         ggml_tensor* bos = ggml_reshape_2d(ctx, m_.weights().bos, h.ldim, 1);
         ggml_build_forward_expand(s->g.gf, ggml_set_rows(ctx, prev_, bos, s->pidx));
+        if (cond_) {  // the slot's input bias: its voice's row of voice_cond
+            s->vidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_input(s->vidx);
+            ggml_tensor* c = ggml_get_rows(ctx, m_.weights().voice_cond, s->vidx);
+            ggml_build_forward_expand(s->g.gf, ggml_set_rows(ctx, cond_, c, s->pidx));
+        }
         if (!s->g.allocate(copy_be_))
             throw std::runtime_error("phonon: ggml slot start alloc failed");
         return s;
@@ -1020,6 +1057,7 @@ class GgmlFlowStep final : public CudaFlowStep {
 
     const Model& m_;
     ggml_tensor* prev_;
+    ggml_tensor* cond_;  // [d, slots] per-slot input bias, or null (the model's)
     std::vector<ggml_tensor*> k_, v_;
     int cap_, n_slots_, pad_slot_;
     ggml_backend_t be_ = nullptr;       // steps
@@ -1070,10 +1108,11 @@ use_ggml_flow_step(const Model& model) {
 
 std::unique_ptr<CudaFlowStep>
 make_ggml_flow_step(
-    const Model& m, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+    const Model& m, ggml_tensor* prev, ggml_tensor* cond, const std::vector<ggml_tensor*>& k,
     const std::vector<ggml_tensor*>& v, int capacity, int n_slots, int pad_slot) {
     // The batched step (more than one slot) gets streams of its own.
-    return std::make_unique<GgmlFlowStep>(m, prev, k, v, capacity, n_slots, pad_slot, n_slots > 1);
+    return std::make_unique<GgmlFlowStep>(
+        m, prev, cond, k, v, capacity, n_slots, pad_slot, n_slots > 1);
 }
 
 }  // namespace
@@ -1096,7 +1135,7 @@ FlowBatch::create(const Model& model, int capacity, int n_slots) {
 #endif
     // The ggml step pads its batch on one extra slot.
     const int alloc_slots = n_slots + (ggml_step ? 1 : 0);
-    fb->state_.init(2 * h.n_layers + 1);
+    fb->state_.init(2 * h.n_layers + 2);
     for (int l = 0; l < h.n_layers; ++l) {
         fb->k_.push_back(ggml_new_tensor_4d(
             fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, alloc_slots));
@@ -1104,17 +1143,19 @@ FlowBatch::create(const Model& model, int capacity, int n_slots) {
             fb->state_.ctx, model.kv_type(), h.head_dim(), fb->capacity_, h.n_heads, alloc_slots));
     }
     fb->prev_ = ggml_new_tensor_2d(fb->state_.ctx, GGML_TYPE_F32, h.ldim, alloc_slots);
+    if (!model.voice_prompt())
+        fb->cond_ = ggml_new_tensor_2d(fb->state_.ctx, GGML_TYPE_F32, h.d_model, alloc_slots);
     fb->state_.allocate(model.flow_backend());
 #if defined(NEMO_SPEECH_GGML_PATCHED)
     if (ggml_step) {
         fb->state_.clear();
-        fb->step_ =
-            make_ggml_flow_step(model, fb->prev_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
+        fb->step_ = make_ggml_flow_step(
+            model, fb->prev_, fb->cond_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
         return fb;
     }
 #endif
-    fb->step_ =
-        make_cuda_flow_step(model, fb->prev_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
+    fb->step_ = make_cuda_flow_step(
+        model, fb->prev_, fb->cond_, fb->k_, fb->v_, fb->capacity_, n_slots, n_slots);
     if (!fb->step_)
         return nullptr;
     return fb;
@@ -1165,14 +1206,15 @@ FlowBatch::prefill_wait(uint64_t ticket) {
 }
 
 void
-FlowBatch::start(int slot, const FlowLm& staging, int rows) {
-    step_->start_slot(slot, staging.k_cache(), staging.v_cache(), rows);
+FlowBatch::start(int slot, const FlowLm& staging, int rows, int voice) {
+    step_->start_slot(slot, staging.k_cache(), staging.v_cache(), rows, voice);
 }
 
 void
 FlowBatch::start(
-    int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows) {
-    step_->start_slot(slot, k, v, rows);
+    int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows,
+    int voice) {
+    step_->start_slot(slot, k, v, rows, voice);
 }
 
 void

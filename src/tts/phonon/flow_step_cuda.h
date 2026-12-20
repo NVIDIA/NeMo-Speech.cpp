@@ -38,10 +38,12 @@ class CudaFlowStep {
     // Start `slot` on a new sequence: KV rows [0, rows) of every layer come from a single-sequence
     // f16 cache (k/v [head_dim, cap, heads] on the same device) and its next step is conditioned
     // on the BOS latent. No queued step may still use `slot`. The copies run right away on a side
-    // stream; steps submitted later are ordered after them.
+    // stream; steps submitted later are ordered after them. rows may be 0 (a checkpoint without a
+    // voice prompt). With a per-slot condition tensor (voice-table checkpoints), the slot's input
+    // bias becomes voice `voice`'s.
     virtual void start_slot(
-        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v,
-        int rows) = 0;
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows,
+        int voice) = 0;
     // Batched text prefill straight into KV slots (evaluation prototype): sequence s writes KV rows
     // [pos0[s], pos0[s] + n_tok[s]) of slot[s] from tokens[s], attending to the slot's rows
     // [0, pos0[s]) (the voice prefix, already copied by start_slot) and its own earlier rows.
@@ -82,9 +84,10 @@ class CudaFlowStep {
 
 // nullptr when CUDA is unavailable, the model is not on a CUDA backend, or a weight/cache type is
 // not supported by the fused kernels. k/v: per layer [head_dim, capacity, heads, n_slots] f16;
-// prev: [ldim, n_slots] f32.
+// prev: [ldim, n_slots] f32; cond: [d_model, n_slots] f32 per-slot input bias, or null (the
+// model's input bias, for checkpoints with a voice prompt).
 std::unique_ptr<CudaFlowStep> make_cuda_flow_step(
-    const Model& model, ggml_tensor* prev, const std::vector<ggml_tensor*>& k,
+    const Model& model, ggml_tensor* prev, ggml_tensor* cond, const std::vector<ggml_tensor*>& k,
     const std::vector<ggml_tensor*>& v, int capacity, int n_slots = 1, int max_batch = 1);
 
 }  // namespace nemo_speech::tts::phonon

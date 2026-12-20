@@ -112,8 +112,9 @@ start_all(
         const int vr = m.voice_frames(ss[i].voice);
         staging.prefill_embeddings(emb.data(), vr, 0);
         staging.prefill_tokens(ss[i].tokens, vr);
+        staging.set_voice(ss[i].voice);
         const int rows = vr + (int)ss[i].tokens.size();
-        for (FlowBatch* fb : fbs) fb->start((int)i, staging, rows);
+        for (FlowBatch* fb : fbs) fb->start((int)i, staging, rows, ss[i].voice);
         pos[i] = rows;
     }
     for (FlowBatch* fb : fbs) fb->wait_staging();

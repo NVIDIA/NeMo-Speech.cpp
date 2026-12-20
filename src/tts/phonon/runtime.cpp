@@ -175,6 +175,7 @@ PhononRuntime::prime_voice(int voice) {
     const std::vector<float> emb = model_->voice_embedding(voice);
     const int rows = model_->voice_frames(voice);
     flow_->prefill_embeddings(emb.data(), rows, 0);
+    flow_->set_voice(voice);  // voice-table checkpoints: the voice is the input bias
     primed_voice_ = voice;
     voice_rows_ = rows;
 }

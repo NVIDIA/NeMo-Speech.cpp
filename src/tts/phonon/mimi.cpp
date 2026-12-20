@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Streaming Mimi decoder: latent -> 1x1 projection -> depthwise ConvTranspose upsample ->
-// windowed transformer -> SEANet (ELU, transposed convs, residual causal convs) -> PCM.
+// windowed transformer (with input/output projections when its width differs from the codec's
+// and the SEANet's) -> SEANet (ELU, transposed convs, residual causal convs) -> PCM.
 //
 // Batched decoding (n_slots > 1) runs the same network over [C, T, B] activations of B streams.
 // Each stream's conv/convtr state is gathered from its slot of an [elements, slots] arena with
@@ -329,7 +330,7 @@ MimiDecoder::MimiDecoder(const Model& model, int n_slots)
     : model_(model), n_slots_(std::max(1, n_slots)) {
     const Hparams& h = model.hparams();
     const Weights& w = model.weights();
-    const int C = h.mimi_dim, hd = C / h.tf_heads;
+    const int C = h.mimi_dim, hd = h.tf_head_dim();
     // Keys are stored post-RoPE in a ring; attention order does not matter, so the window is a
     // mask over ring slots and nothing is ever shifted or copied.
     ring_ = (h.tf_context + kMaxBatch * h.upsample_stride + kKvAlign - 1) / kKvAlign * kKvAlign;
@@ -346,9 +347,11 @@ MimiDecoder::MimiDecoder(const Model& model, int n_slots)
             return e ? std::atoi(e) != 0 : dflt;
         };
         if (flag("PHONON_MIMI_FAST", true)) {
+            // The CUDA transformer has no input/output projections (transformer width = codec
+            // width = SEANet width, as in 31m/40m): for the small decoders it stays in ggml.
+            const bool tf_cuda = flag("PHONON_MIMI_TF_CUDA", false) && !w.mm_tf_in && !w.mm_tf_out;
             seanet_ = MimiSeanetCuda::create(
-                model, n_slots_, kMaxStreamFrames * h.upsample_stride,
-                flag("PHONON_MIMI_TF_CUDA", false));
+                model, n_slots_, kMaxStreamFrames * h.upsample_stride, tf_cuda);
         }
     }
 #endif
@@ -614,7 +617,7 @@ MimiDecoder::graph_for(int frames) {
     DecodeGraph& dg = *built;
     const Hparams& h = model_.hparams();
     const Weights& w = model_.weights();
-    const int C = h.mimi_dim, H = h.tf_heads, hd = C / H;
+    const int C = h.mimi_dim, D = h.tf_dim, H = h.tf_heads, hd = D / H;
     const int S = h.upsample_stride;
     dg.frames = frames;
     dg.steps = frames * S;
@@ -639,16 +642,18 @@ MimiDecoder::graph_for(int frames) {
     ggml_tensor* new_partial = nullptr;
     x = ops::conv_transpose(ctx, z, nullptr, S, C, up_partial_, &new_partial);  // [C, T]
     writes.push_back(ggml_cpy(ctx, new_partial, up_partial_));
+    if (w.mm_tf_in)
+        x = ggml_mul_mat(ctx, w.mm_tf_in, x);  // [D, T]
 
     // Windowed transformer over the KV ring (the window is in the mask).
     const size_t es = sizeof(float);
     for (int l = 0; l < h.tf_layers; ++l) {
         const TfLayer& L = w.mm_tf[l];
         ggml_tensor* y = ops::layer_norm(ctx, x, L.ln1_w, L.ln1_b, 1e-5f);
-        ggml_tensor* qkv = ggml_mul_mat(ctx, L.qkv, y);  // [3C, T]
+        ggml_tensor* qkv = ggml_mul_mat(ctx, L.qkv, y);  // [3D, T]
         ggml_tensor* q = ggml_view_3d(ctx, qkv, hd, H, T, hd * es, qkv->nb[1], 0);
-        ggml_tensor* k = ggml_view_3d(ctx, qkv, hd, H, T, hd * es, qkv->nb[1], (size_t)C * es);
-        ggml_tensor* v = ggml_view_3d(ctx, qkv, hd, H, T, hd * es, qkv->nb[1], (size_t)2 * C * es);
+        ggml_tensor* k = ggml_view_3d(ctx, qkv, hd, H, T, hd * es, qkv->nb[1], (size_t)D * es);
+        ggml_tensor* v = ggml_view_3d(ctx, qkv, hd, H, T, hd * es, qkv->nb[1], (size_t)2 * D * es);
         q = ops::rope(ctx, q, dg.pos, hd, h.tf_max_period);
         k = ops::rope(ctx, k, dg.pos, hd, h.tf_max_period);
         ggml_tensor* kw =
@@ -663,12 +668,14 @@ MimiDecoder::graph_for(int frames) {
             ctx, ggml_permute(ctx, q, 0, 2, 1, 3), K, V, dg.mask, 1.0f / std::sqrt((float)hd), 0.0f,
             0.0f);
         ggml_prec_set_acc(a, GGML_PREC_F32);
-        a = ggml_reshape_2d(ctx, a, C, T);
+        a = ggml_reshape_2d(ctx, a, D, T);
         x = ggml_add(ctx, x, ggml_mul(ctx, ggml_mul_mat(ctx, L.out, a), L.ls1));
         y = ops::layer_norm(ctx, x, L.ln2_w, L.ln2_b, 1e-5f);
         y = ggml_mul_mat(ctx, L.ff2, ggml_gelu_erf(ctx, ggml_mul_mat(ctx, L.ff1, y)));
         x = ggml_add(ctx, x, ggml_mul(ctx, y, L.ls2));
     }
+    if (w.mm_tf_out)
+        x = ggml_mul_mat(ctx, w.mm_tf_out, x);  // [dec_dim, T]
 
     // SEANet decoder.
     ggml_tensor* prev = nullptr;
@@ -710,7 +717,7 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
     DecodeGraph& dg = *built;
     const Hparams& h = model_.hparams();
     const Weights& w = model_.weights();
-    const int C = h.mimi_dim, H = h.tf_heads, hd = C / H;
+    const int C = h.mimi_dim, D = h.tf_dim, H = h.tf_heads, hd = D / H;
     const int S = h.upsample_stride;
     const int B = streams;
     const int n_arena = n_slots_ + 1;
@@ -765,6 +772,8 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
         scatter(up_partial_, new_carry);
     }
     x = ggml_reshape_2d(ctx, x, C, (int64_t)T * B);
+    if (w.mm_tf_in)
+        x = ggml_mul_mat(ctx, w.mm_tf_in, x);  // [D, T*B]
 
     // Windowed transformer: each stream's keys/values go to its plane of the KV arena, and the
     // batch's planes are gathered for attention.
@@ -773,12 +782,12 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
     for (int l = 0; l < h.tf_layers; ++l) {
         const TfLayer& L = w.mm_tf[l];
         ggml_tensor* y = ops::layer_norm(ctx, x, L.ln1_w, L.ln1_b, 1e-5f);
-        ggml_tensor* qkv = ggml_mul_mat(ctx, L.qkv, y);  // [3C, T*B]
+        ggml_tensor* qkv = ggml_mul_mat(ctx, L.qkv, y);  // [3D, T*B]
         ggml_tensor* q = ggml_view_3d(ctx, qkv, hd, H, (int64_t)T * B, hd * es, qkv->nb[1], 0);
         ggml_tensor* k =
-            ggml_view_3d(ctx, qkv, hd, H, (int64_t)T * B, hd * es, qkv->nb[1], (size_t)C * es);
+            ggml_view_3d(ctx, qkv, hd, H, (int64_t)T * B, hd * es, qkv->nb[1], (size_t)D * es);
         ggml_tensor* v =
-            ggml_view_3d(ctx, qkv, hd, H, (int64_t)T * B, hd * es, qkv->nb[1], (size_t)2 * C * es);
+            ggml_view_3d(ctx, qkv, hd, H, (int64_t)T * B, hd * es, qkv->nb[1], (size_t)2 * D * es);
         ggml_tensor* a = nullptr;
 #if defined(NEMO_SPEECH_GGML_PATCHED)
         if (window_attn_) {
@@ -786,7 +795,7 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
             // in place, straight from the QKV projection.
             auto part = [&](int i) {
                 return ggml_view_4d(
-                    ctx, qkv, hd, H, T, B, hd * es, qkv->nb[1], qkv->nb[1] * T, (size_t)i * C * es);
+                    ctx, qkv, hd, H, T, B, hd * es, qkv->nb[1], qkv->nb[1] * T, (size_t)i * D * es);
             };
             a = ggml_fused_attn_window(
                 ctx, part(0), part(1), part(2), win_kv_[l], dg.slots32, dg.done32, h.tf_context,
@@ -813,7 +822,7 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
                 ctx, q4, K, V, dg.mask, 1.0f / std::sqrt((float)hd), 0.0f, 0.0f);
             ggml_prec_set_acc(a, GGML_PREC_F32);
         }
-        a = ggml_reshape_2d(ctx, a, C, (int64_t)T * B);
+        a = ggml_reshape_2d(ctx, a, D, (int64_t)T * B);
         if (!tf_out_ls_.empty()) {
             // Layer scales folded into the weights; x is the residual stream's own buffer from
             // here on, so the adds can be in place.
@@ -828,6 +837,8 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
             x = ggml_add(ctx, x, ggml_mul(ctx, y, L.ls2));
         }
     }
+    if (w.mm_tf_out)
+        x = ggml_mul_mat(ctx, w.mm_tf_out, x);  // [dec_dim, T*B]
 
     if (seanet_) {
         // The SEANet decoder runs as CUDA kernels on this output (MimiSeanetCuda).
@@ -845,8 +856,8 @@ MimiDecoder::batch_graph_for(int streams, int frames) {
         return *(batch_graphs_[key] = std::move(built));
     }
 
-    // SEANet decoder over [C, T, B].
-    x = ggml_reshape_3d(ctx, x, C, T, B);
+    // SEANet decoder over [dec_dim, T, B].
+    x = ggml_reshape_3d(ctx, x, h.dec_dim, T, B);
 #if defined(NEMO_SPEECH_GGML_PATCHED)
     if (fused_seanet_) {
         // Each conv reads its stream's [history | input] window in place and updates the history

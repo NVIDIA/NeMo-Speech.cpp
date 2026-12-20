@@ -43,7 +43,8 @@ elu(float v) {
 
 // ---- Conv as GEMM. Output column n = (stream b, step t) = b * T + t; its im2col vector is the
 // K * Cin contiguous halves at X + (b * Tp + t) * Cin (Tp = history + T steps per stream), so the
-// window is read in place. W is [Coutp][K * Cin] (rows padded to the tile with zeros).
+// window is read in place. W is [Coutp][K * Cin] (rows padded to the tile with zeros). K * Cin is
+// a multiple of 16; past K * Cin (a last partial kBK tile) both operands load as zeros.
 constexpr int kBM = 64, kBN = 128, kBK = 32, kThreads = 256;
 constexpr int kLA = kBK + 8, kLB = kBK + 8, kLC = kBM + 4;
 constexpr size_t kConvSmem = std::max<size_t>(
@@ -87,10 +88,11 @@ __launch_bounds__(kThreads) conv_gemm_kernel(ConvArgs a) {
     }
     uint4 ra, rb[2];
     auto gload = [&](int k0) {
-        ra = *(const uint4*)(ap + k0);
+        const bool kv = k0 + lk < a.KC;
+        ra = kv ? *(const uint4*)(ap + k0) : make_uint4(0, 0, 0, 0);
 #pragma unroll
         for (int j = 0; j < 2; ++j)
-            rb[j] = bv[j] ? *(const uint4*)(bp[j] + k0) : make_uint4(0, 0, 0, 0);
+            rb[j] = bv[j] && kv ? *(const uint4*)(bp[j] + k0) : make_uint4(0, 0, 0, 0);
     };
     auto sstore = [&](int buf) {
         *(uint4*)(As + buf * kBM * kLA + lr * kLA + lk) = ra;
@@ -106,7 +108,7 @@ __launch_bounds__(kThreads) conv_gemm_kernel(ConvArgs a) {
     gload(0);
     sstore(0);
     __syncthreads();
-    const int nk = a.KC / kBK;
+    const int nk = (a.KC + kBK - 1) / kBK;
     for (int kt = 0; kt < nk; ++kt) {
         const int cur = kt & 1;
         if (kt + 1 < nk)
@@ -912,7 +914,7 @@ class Impl final : public MimiSeanetCuda {
         const int max_steps = max_steps_, n_slots = n_slots_;
         const Weights& w = m.weights();
         const Hparams& h = m.hparams();
-        C_ = h.mimi_dim;
+        C_ = w.dec_init.cin;  // the SEANet's input width (decoder_dimension)
         MIMI_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
         init_ = conv(w.dec_init.w, w.dec_init.b, w.dec_init.cin, w.dec_init.cout, w.dec_init.k);
         for (const SeanetStage& st : w.dec_stages) {
@@ -929,8 +931,9 @@ class Impl final : public MimiSeanetCuda {
             stages_.push_back(s);
         }
         const ConvW& df = w.dec_final;
-        if (df.cout != 1 || df.cin != 64 || df.k != 3)
+        if (df.cout != 1 || (df.cin != 64 && df.cin != 32) || df.k != 3)
             throw std::runtime_error("phonon Mimi CUDA: final conv layout");
+        final_cin_ = df.cin;
         final_w_ = upload(host_f32(df.w));  // [cin, 1, K]: tap k at k * cin
         final_b_ = host_f32(df.b)[0];
         // Buffers sized for every slot at the longest call.
@@ -1215,12 +1218,18 @@ class Impl final : public MimiSeanetCuda {
         }
         // Last conv over [history | ELU(x)] (xr_ now holds that window).
         const int Hf = 2;
-        gather_hist_kernel<<<grid_for((size_t)n * Hf * 64), 256, 0, stream_>>>(
-            xr_, hist_final_, slots_dev_, Hf, 64, Hf + T, n);
-        scatter_hist_kernel<<<grid_for((size_t)n * Hf * 64), 256, 0, stream_>>>(
-            hist_final_, xr_, slots_dev_, Hf, 64, Hf + T, n);
-        final_conv_kernel<64, 3><<<std::min(n * ((T + 255) / 256), 65535), 256, 0, stream_>>>(
-            xr_, final_w_, final_b_, T, n, pcm_);
+        const int Cf = final_cin_;
+        gather_hist_kernel<<<grid_for((size_t)n * Hf * Cf), 256, 0, stream_>>>(
+            xr_, hist_final_, slots_dev_, Hf, Cf, Hf + T, n);
+        scatter_hist_kernel<<<grid_for((size_t)n * Hf * Cf), 256, 0, stream_>>>(
+            hist_final_, xr_, slots_dev_, Hf, Cf, Hf + T, n);
+        const int fblocks = std::min(n * ((T + 255) / 256), 65535);
+        if (Cf == 64)
+            final_conv_kernel<64, 3>
+                <<<fblocks, 256, 0, stream_>>>(xr_, final_w_, final_b_, T, n, pcm_);
+        else
+            final_conv_kernel<32, 3>
+                <<<fblocks, 256, 0, stream_>>>(xr_, final_w_, final_b_, T, n, pcm_);
         MIMI_CUDA_CHECK(cudaGetLastError());
         MIMI_CUDA_CHECK(cudaMemcpyAsync(
             pcm, pcm_, (size_t)n * T * sizeof(float), cudaMemcpyDeviceToHost, stream_));
@@ -1297,7 +1306,9 @@ class Impl final : public MimiSeanetCuda {
         S_ = h.upsample_stride;
         ldim_ = h.ldim;
         ctx_ = h.tf_context;
-        if (C_ != H_ * kHd || max_steps_ % 16 || max_steps_ % S_)
+        // No input/output projections: the transformer, the codec and the SEANet share one width.
+        if (C_ != H_ * kHd || h.mimi_dim != C_ || h.tf_dim != C_ || max_steps_ % 16 ||
+            max_steps_ % S_)
             throw std::runtime_error("phonon Mimi CUDA: transformer layout");
         // A query tile's keys: ctx before its first query plus the tile; the ring keeps the window
         // and the current call's steps.
@@ -1422,7 +1433,7 @@ class Impl final : public MimiSeanetCuda {
     }
 
     Conv conv(const ggml_tensor* w, const ggml_tensor* b, int cin, int cout, int k) {
-        if (cin % 8 || (k * cin) % kBK)
+        if (cin % 8 || (k * cin) % 16)
             throw std::runtime_error("phonon Mimi CUDA: conv shape");
         const std::vector<float> wf = host_f32(w);  // [cin, cout, k]
         Conv c;
@@ -1478,6 +1489,7 @@ class Impl final : public MimiSeanetCuda {
     std::vector<Stage> stages_;
     float* final_w_ = nullptr;
     float final_b_ = 0.0f;
+    int final_cin_ = 64;  // final conv input channels (64: 31m/40m, 32: the small decoders)
     __half *xp0_ = nullptr, *z_ = nullptr, *x_ = nullptr, *xr_ = nullptr, *r_ = nullptr,
            *e_ = nullptr;
     __half *hist_init_ = nullptr, *hist_final_ = nullptr;

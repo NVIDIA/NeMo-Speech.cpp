@@ -28,6 +28,11 @@ struct gguf_context;
 
 namespace nemo_speech::tts::phonon {
 
+// The flow head's sampler (ptts FlowType). Lsd: one solver step conditioned on two times (folded
+// into fn.cond.b), latent = noise + head. Drifting: one time-free evaluation, latent = head.
+// Pointwise: one time-free evaluation, latent = noise + head.
+enum class FlowType { Lsd = 0, Drifting = 1, Pointwise = 2 };
+
 struct Hparams {
     int d_model = 512;
     int n_heads = 8;
@@ -38,6 +43,9 @@ struct Hparams {
     int flow_dim = 512;
     int flow_depth = 6;
     int text_vocab = 4001;
+    FlowType flow_type = FlowType::Lsd;
+    // Whether the latent is the noise plus the head's output (Lsd, Pointwise) or the output alone.
+    bool latent_adds_noise() const { return flow_type != FlowType::Drifting; }
 
     int sample_rate = 24000;
     float frame_rate = 12.5f;
@@ -54,6 +62,11 @@ struct Hparams {
     float tf_max_period = 10000.0f;
     int tf_ff = 2048;
     int upsample_stride = 16;
+    // Mimi transformer width (mm.tf.in.w projects mimi_dim to it when they differ) and the SEANet
+    // decoder's input width (mm.tf.out.w projects to it); both default to mimi_dim.
+    int tf_dim = 512;
+    int dec_dim = 512;
+    int tf_head_dim() const { return tf_dim / tf_heads; }
 
     float eos_threshold = 4.0f;
     float default_temperature = 0.3f;
@@ -118,7 +131,10 @@ struct Weights {
     ggml_tensor* out_norm_b = nullptr;
     ggml_tensor* eos_w = nullptr;
     ggml_tensor* eos_b = nullptr;
-    ggml_tensor* spk_proj = nullptr;  // [mimi_dim, d]
+    ggml_tensor* spk_proj = nullptr;  // [mimi_dim, d]; null without a voice prompt
+    // Without a voice prompt: one summed-conditioner vector per voice [d, n_voices] (the bias of
+    // input_linear for that voice; input_b holds the default voice's). Null otherwise.
+    ggml_tensor* voice_cond = nullptr;
     std::vector<TfLayer> lm;
     // flow head
     ggml_tensor* fn_in_w = nullptr;
@@ -133,12 +149,14 @@ struct Weights {
     // Mimi
     ggml_tensor* mm_qproj_w = nullptr;  // de-normalization folded in
     ggml_tensor* mm_qproj_b = nullptr;
-    ggml_tensor* mm_up_w = nullptr;  // [C, 2*stride]
+    ggml_tensor* mm_up_w = nullptr;    // [C, 2*stride]
+    ggml_tensor* mm_tf_in = nullptr;   // [mimi_dim -> tf_dim] or null
+    ggml_tensor* mm_tf_out = nullptr;  // [tf_dim -> dec_dim] or null
     std::vector<TfLayer> mm_tf;
     ConvW dec_init;
     std::vector<SeanetStage> dec_stages;
     ConvW dec_final;
-    // voices: raw speaker latents [mimi_dim, frames]
+    // voices: raw speaker latents [mimi_dim, frames] (empty without a voice prompt)
     std::vector<ggml_tensor*> voices;
 };
 
@@ -163,9 +181,14 @@ class Model {
     const Weights& weights() const { return w_; }
     const UnigramTokenizer& tokenizer() const { return tok_; }
     const std::vector<std::string>& voice_names() const { return voice_names_; }
+    // Voice-table checkpoints: each voice's table value ("<voice id>.<ext>"); empty otherwise.
+    const std::vector<std::string>& voice_ids() const { return voice_ids_; }
     const std::string& name() const { return name_; }
     const std::vector<std::string>& languages() const { return languages_; }
     int find_voice(const std::string& name) const;  // -1 if unknown
+    // False for checkpoints conditioned on a voice table instead of a voice prompt: every voice
+    // then has 0 prompt frames and its own input bias (Weights::voice_cond).
+    bool voice_prompt() const { return w_.voice_cond == nullptr; }
 
     ggml_backend_t flow_backend() const { return flow_backend_; }
     ggml_backend_t codec_backend() const { return codec_backend_; }
@@ -175,6 +198,8 @@ class Model {
     // Projects voice `index` into flow-LM space: [frames * d_model] row-major (frame-major).
     std::vector<float> voice_embedding(int index) const;
     int voice_frames(int index) const;
+    // Voice `index`'s input bias [d_model] (Weights::voice_cond row); empty with a voice prompt.
+    const std::vector<float>& voice_condition(int index) const;
 
    private:
     Model() = default;
@@ -183,6 +208,8 @@ class Model {
     Weights w_;
     UnigramTokenizer tok_;
     std::vector<std::string> voice_names_;
+    std::vector<std::string> voice_ids_;  // voice-table values (phonon.voice_ids), else empty
+    std::vector<std::vector<float>> voice_conds_;
     std::vector<std::string> languages_;
     std::string name_;
 
@@ -241,6 +268,9 @@ class FlowLm {
     void prefill_tokens(const std::vector<int32_t>& tokens, int pos);
     // Start a new sequence: the next step is conditioned on the BOS latent.
     void reset_latent();
+    // Condition the following steps on voice `voice`'s input bias (voice-table checkpoints; a
+    // no-op with a voice prompt, whose voice is in the KV prefix).
+    void set_voice(int voice);
     // One sampling step at KV row `pos` (the KV holds rows [0, pos)) with the already scaled
     // noise [ldim]; writes latent [ldim] and returns the raw EOS logit.
     float step(int pos, int n_kv, const float* noise, float* latent);
@@ -267,6 +297,8 @@ class FlowLm {
     std::vector<ggml_tensor*> k_;
     std::vector<ggml_tensor*> v_;
     ggml_tensor* prev_ = nullptr;
+    ggml_tensor* cond_ = nullptr;  // [d, 1] the voice's input bias (voice-table checkpoints)
+    int cond_voice_ = -1;
     std::vector<std::unique_ptr<StepGraph>> steps_;
     std::map<std::pair<int, int>, std::unique_ptr<PrefillGraph>> prefill_;
     std::vector<float> bos_;
@@ -302,12 +334,14 @@ class FlowBatch {
     bool prefill_done(uint64_t ticket);
     void prefill_wait(uint64_t ticket);
 
-    // Start `slot` (no queued step may use it) on a sequence whose KV rows [0, rows) are those of
-    // `staging`; its next step is conditioned on BOS.
-    void start(int slot, const FlowLm& staging, int rows);
+    // Start `slot` (no queued step may use it) on a sequence of voice `voice` whose KV rows
+    // [0, rows) are those of `staging` (rows may be 0: no voice prompt); its next step is
+    // conditioned on BOS.
+    void start(int slot, const FlowLm& staging, int rows, int voice);
     // As above, from per-layer caches [head_dim, >= rows, heads] (a cached voice prefix).
     void start(
-        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows);
+        int slot, const std::vector<ggml_tensor*>& k, const std::vector<ggml_tensor*>& v, int rows,
+        int voice);
     // Wait until the last start() no longer reads the staging caches.
     void wait_staging();
     // Queue one step for n streams (distinct slots): stream b samples row pos[b] of slot slot[b]
@@ -327,6 +361,7 @@ class FlowBatch {
     std::vector<ggml_tensor*> k_;  // [head_dim, capacity, heads, n_slots]
     std::vector<ggml_tensor*> v_;
     ggml_tensor* prev_ = nullptr;  // [ldim, n_slots]
+    ggml_tensor* cond_ = nullptr;  // [d, n_slots] per-slot input bias (voice-table checkpoints)
     std::unique_ptr<CudaFlowStep> step_;
 };
 

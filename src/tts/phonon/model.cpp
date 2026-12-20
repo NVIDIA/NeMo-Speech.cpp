@@ -67,6 +67,11 @@ get_f32(const gguf_context* g, const char* k) {
     return gguf_get_val_f32(g, find_typed(g, key(k), GGUF_TYPE_FLOAT32));
 }
 
+uint32_t
+get_u32_or(const gguf_context* g, const char* k, uint32_t fallback) {
+    return find_key(g, key(k), false) < 0 ? fallback : get_u32(g, k);
+}
+
 std::vector<std::string>
 get_str_array(const gguf_context* g, const char* k) {
     const int64_t id = find_array(g, key(k), GGUF_TYPE_STRING);
@@ -198,13 +203,29 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     h.tf_max_period = get_f32(g, "mimi.tf_max_period");
     h.tf_ff = (int)get_u32(g, "mimi.tf_dim_feedforward");
     h.upsample_stride = (int)get_u32(g, "mimi.upsample_stride");
+    // Keys newer conversions write only when they differ from the defaults.
+    h.tf_dim = (int)get_u32_or(g, "mimi.tf_d_model", (uint32_t)h.mimi_dim);
+    h.dec_dim = (int)get_u32_or(g, "mimi.decoder_dimension", (uint32_t)h.mimi_dim);
+    if (find_key(g, key("flow_lm.flow_type"), false) >= 0) {
+        const std::string ft =
+            gguf_get_val_str(g, find_typed(g, key("flow_lm.flow_type"), GGUF_TYPE_STRING));
+        if (ft == "lsd")
+            h.flow_type = FlowType::Lsd;
+        else if (ft == "drifting")
+            h.flow_type = FlowType::Drifting;
+        else if (ft == "pointwise")
+            h.flow_type = FlowType::Pointwise;
+        else
+            throw std::runtime_error("phonon GGUF: unknown flow_lm.flow_type " + ft);
+    }
     h.eos_threshold = get_f32(g, "eos_threshold");
     h.default_temperature = get_f32(g, "default_temperature");
     // Reject geometry the runtime would divide by or size buffers from inconsistently.
     if (h.d_model <= 0 || h.n_heads <= 0 || h.d_model % h.n_heads != 0)
         throw std::runtime_error("phonon GGUF: flow_lm.num_heads must divide flow_lm.d_model");
-    if (h.mimi_dim <= 0 || h.tf_heads <= 0 || h.mimi_dim % h.tf_heads != 0)
-        throw std::runtime_error("phonon GGUF: mimi.tf_num_heads must divide mimi.dimension");
+    if (h.mimi_dim <= 0 || h.dec_dim <= 0 || h.tf_heads <= 0 || h.tf_dim <= 0 ||
+        h.tf_dim % h.tf_heads != 0)
+        throw std::runtime_error("phonon GGUF: mimi.tf_num_heads must divide mimi.tf_d_model");
     if (h.ratios.empty() || h.sample_rate <= 0 || h.upsample_stride <= 0 ||
         !(h.frame_rate > 0.0f) || !(h.sample_rate / h.frame_rate < 1e7f))
         throw std::runtime_error("phonon GGUF: invalid Mimi frame geometry");
@@ -226,6 +247,14 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     }
     m->languages_ = get_str_array(g, "languages");
     m->voice_names_ = get_str_array(g, "voice_names");
+    bool voice_prompt = true;
+    if (find_key(g, key("voice_prompt"), false) >= 0)
+        voice_prompt = gguf_get_val_bool(g, find_typed(g, key("voice_prompt"), GGUF_TYPE_BOOL));
+    if (find_key(g, key("voice_ids"), false) >= 0) {
+        m->voice_ids_ = get_str_array(g, "voice_ids");
+        if (m->voice_ids_.size() != m->voice_names_.size())
+            throw std::runtime_error("phonon GGUF: voice_ids and voice_names differ in length");
+    }
 
     // Tokenizer.
     {
@@ -323,7 +352,20 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     w.out_norm_b = require(c, "lm.out_norm.b");
     w.eos_w = require(c, "lm.eos.w");
     w.eos_b = require(c, "lm.eos.b");
-    w.spk_proj = require(c, "lm.spk_proj.w");
+    if (voice_prompt) {
+        w.spk_proj = require(c, "lm.spk_proj.w");
+    } else {
+        w.voice_cond = require(c, "lm.voice_cond");
+        if (w.voice_cond->type != GGML_TYPE_F32 || w.voice_cond->ne[0] != h.d_model ||
+            w.voice_cond->ne[1] != (int64_t)m->voice_names_.size())
+            throw std::runtime_error("phonon GGUF: lm.voice_cond must be F32 [d_model, voices]");
+        std::vector<float> all(ggml_nelements(w.voice_cond));
+        ggml_backend_tensor_get(w.voice_cond, all.data(), 0, ggml_nbytes(w.voice_cond));
+        for (size_t i = 0; i < m->voice_names_.size(); ++i)
+            m->voice_conds_.emplace_back(
+                all.begin() + (ptrdiff_t)(i * h.d_model),
+                all.begin() + (ptrdiff_t)((i + 1) * h.d_model));
+    }
     for (int i = 0; i < h.n_layers; ++i) {
         w.lm.push_back(load_layer(c, "lm.blk." + std::to_string(i) + ".", false));
     }
@@ -349,6 +391,14 @@ Model::load(const std::string& path, const ModelOptions& opts) {
     w.mm_qproj_w = require(c, "mm.qproj.w");
     w.mm_qproj_b = require(c, "mm.qproj.b");
     w.mm_up_w = require(c, "mm.up.w");
+    w.mm_tf_in = ggml_get_tensor(c, "mm.tf.in.w");
+    w.mm_tf_out = ggml_get_tensor(c, "mm.tf.out.w");
+    if ((w.mm_tf_in != nullptr) != (h.tf_dim != h.mimi_dim) ||
+        (w.mm_tf_in && (w.mm_tf_in->ne[0] != h.mimi_dim || w.mm_tf_in->ne[1] != h.tf_dim)))
+        throw std::runtime_error("phonon GGUF: mm.tf.in.w does not match mimi.tf_d_model");
+    if ((w.mm_tf_out != nullptr) != (h.dec_dim != h.tf_dim) ||
+        (w.mm_tf_out && (w.mm_tf_out->ne[0] != h.tf_dim || w.mm_tf_out->ne[1] != h.dec_dim)))
+        throw std::runtime_error("phonon GGUF: mm.tf.out.w does not match mimi.decoder_dimension");
     for (int i = 0; i < h.tf_layers; ++i) {
         w.mm_tf.push_back(load_layer(c, "mm.tf." + std::to_string(i) + ".", true));
     }
@@ -366,7 +416,9 @@ Model::load(const std::string& path, const ModelOptions& opts) {
         w.dec_stages.push_back(st);
     }
     w.dec_final = load_conv(c, "mm.dec.final");
-    for (size_t i = 0; i < m->voice_names_.size(); ++i) {
+    if (w.dec_init.cin != h.dec_dim)
+        throw std::runtime_error("phonon GGUF: the SEANet input is not mimi.decoder_dimension");
+    for (size_t i = 0; voice_prompt && i < m->voice_names_.size(); ++i) {
         w.voices.push_back(require(c, "voice." + std::to_string(i)));
     }
     if (h.upsample_stride * 2 != (int)w.mm_up_w->ne[1]) {
@@ -395,6 +447,13 @@ Model::find_voice(const std::string& name) const {
         if (lower(voice_names_[i]) == want)
             return (int)i;
     }
+    // A voice-table checkpoint's voices also answer to their table value
+    // ("4rdlkbxRv4m3UQTW.ba7a5a45@300") and its voice id ("4rdlkbxRv4m3UQTW").
+    for (size_t i = 0; i < voice_ids_.size(); ++i) {
+        const std::string id = lower(voice_ids_[i]);
+        if (id == want || id.substr(0, id.find('.')) == want)
+            return (int)i;
+    }
     // Bare names ("Easton") match "<locale>_Easton".
     int found = -1;
     for (size_t i = 0; i < voice_names_.size(); ++i) {
@@ -411,11 +470,25 @@ Model::find_voice(const std::string& name) const {
 
 int
 Model::voice_frames(int index) const {
+    if (!voice_prompt()) {
+        (void)voice_names_.at(index);
+        return 0;
+    }
     return (int)w_.voices.at(index)->ne[1];
+}
+
+const std::vector<float>&
+Model::voice_condition(int index) const {
+    static const std::vector<float> none;
+    return voice_prompt() ? none : voice_conds_.at(index);
 }
 
 std::vector<float>
 Model::voice_embedding(int index) const {
+    if (!voice_prompt()) {
+        (void)voice_names_.at(index);
+        return {};
+    }
     ggml_tensor* raw = w_.voices.at(index);
     Graph g;
     g.init(16);

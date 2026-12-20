@@ -77,7 +77,9 @@ class FlowBackend final : public batching::IBackend<Traits> {
         }
         if (cfg.verbose)
             std::fprintf(stderr, "phonon: fused batched prefill %s\n", fused_ ? "on" : "off");
-        if (fused_ && cfg.voice_cache)
+        // Voice-table checkpoints have no voice prefix to cache: a stream starts from BOS and its
+        // voice's input bias alone.
+        if (fused_ && cfg.voice_cache && model_.voice_prompt())
             buildVoiceCache(cfg.verbose);
     }
     ~FlowBackend() override { retireCopies(); }  // before the voice cache they read is freed
@@ -226,7 +228,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
                 throw std::runtime_error("phonon: sequence exceeds the KV capacity");
             }
             staging_.prefill_tokens(c.tokens, staging_rows_);
-            flow_.start(slot, staging_, rows);
+            flow_.start(slot, staging_, rows, row.voice);
             pos0_[static_cast<size_t>(slot)] = rows;
         }
         catch (...) {
@@ -273,9 +275,9 @@ class FlowBackend final : public batching::IBackend<Traits> {
                 if (cached)  // voice prefix (cached) + BOS
                     flow_.start(
                         slots[i], voice_k_[static_cast<size_t>(r.voice)],
-                        voice_v_[static_cast<size_t>(r.voice)], voice_rows);
-                else
-                    flow_.start(slots[i], staging_, staging_rows_);  // voice prefix + BOS
+                        voice_v_[static_cast<size_t>(r.voice)], voice_rows, r.voice);
+                else  // voice prefix (none for a voice-table checkpoint) + BOS
+                    flow_.start(slots[i], staging_, staging_rows_, r.voice);
                 pos0_[static_cast<size_t>(slots[i])] = total;
             }
             catch (...) {
@@ -391,7 +393,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
             // stream).
             flow_.start(
                 0, voice_k_[static_cast<size_t>(vo)], voice_v_[static_cast<size_t>(vo)],
-                voice_rows_[static_cast<size_t>(vo)]);
+                voice_rows_[static_cast<size_t>(vo)], vo);
         }
         flow_.wait_staging();
         staging_voice_ = n_voices - 1;  // the staging sequence now holds the last voice's prefix
