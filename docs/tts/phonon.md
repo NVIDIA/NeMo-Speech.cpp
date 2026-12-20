@@ -282,7 +282,9 @@ else is running.
 | `tts.phonon-normalizer` | `phonon` | `phonon` or `nemo`; see [Text normalization](#text-normalization). |
 
 `nemo-speech serve` raises its HTTP worker count to at least `max-streams + 2` for Phonon on
-CUDA, so every stream can be fed.
+CUDA, so every stream can be fed. An explicit `--threads` is kept as given; when it is below
+`max-streams`, the server prints a warning, since the HTTP workers then limit how many streams
+run at once.
 
 **GPU memory** is about 23 MiB per stream plus about 1.1 GiB (31m, q8_0, H100): 1.8 GiB at 32
 streams, 12.7 GiB at 512, 25 GiB at 1024.
@@ -318,8 +320,8 @@ streams). Arrivals spread over time are much easier than simultaneous starts.
 
 ## Performance
 
-H100 80GB HBM3, 31m q8_0, defaults (plus the two recommended settings below), 100 English
-sentences, Easton voice, 3 repetitions (medians):
+H100 80GB HBM3, 31m q8_0, defaults (plus `PHONON_CODEC_RESIDUE=pad`, recommended below), 100
+English sentences, Easton voice, 3 repetitions (medians):
 
 | Streams | Aggregate RTFx | TTFA p95 / p99 (ms) | ICL p95 / p99 (ms) | Headroom (ms) | Peak GPU memory |
 |---|---|---|---|---|---|
