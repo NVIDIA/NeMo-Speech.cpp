@@ -659,10 +659,19 @@ run_server(int argc, char** argv) {
         tts_config.runtime.magpie_model = magpie_path;
         tts_config.runtime.verbose = cli_verbose();
         // Phonon batches concurrent requests on the GPU: give it enough HTTP workers to feed
-        // its streams.
-        if (!http_threads_set && tts_cuda && nemo_speech::tts::is_phonon_model(magpie_path))
-            server_config.threads =
-                std::max(server_config.threads, tts_config.runtime.max_streams + 2);
+        // its streams (an explicit --threads is kept, with a warning when it is too low).
+        if (tts_cuda && nemo_speech::tts::is_phonon_model(magpie_path)) {
+            if (!http_threads_set) {
+                server_config.threads =
+                    std::max(server_config.threads, tts_config.runtime.max_streams + 2);
+            } else if (server_config.threads < tts_config.runtime.max_streams) {
+                std::fprintf(
+                    stderr,
+                    "warning: HTTP worker count (%d) is below tts.max_streams (%d); "
+                    "concurrent Phonon streams will be limited by HTTP workers\n",
+                    server_config.threads, tts_config.runtime.max_streams);
+            }
+        }
         nemo_speech::tts::SynthesizerConfig config;
         config.runtime = tts_config.runtime;
         config.tokenizer_model_dir = tts_config.tokenizer_model_dir;
