@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <exception>
@@ -676,7 +677,7 @@ struct BatchEngine::Impl {
         // max_queue is enforced by run() (requests beyond the stream slots): the scheduler's
         // queue also counts requests about to take an idle slot.
         sched.max_queue_depth = std::numeric_limits<size_t>::max();
-        max_requests = cfg.max_queue > 0 ? flow->n_slots() + cfg.max_queue : 0;
+        max_requests = cfg.max_queue > 0 ? int64_t{flow->n_slots()} + int64_t{cfg.max_queue} : 0;
         // a stream's Mimi state lives in its slot's index until its audio drained
         sched.hold_slot_until_finished = true;
         scheduler = std::make_unique<batching::Scheduler<Traits>>(*backend, sched);
@@ -696,7 +697,7 @@ struct BatchEngine::Impl {
     std::unique_ptr<batching::StreamStage> stage;
     std::vector<batching::StreamStage::Frame> outbox;  // scheduler thread
     std::unique_ptr<batching::Scheduler<Traits>> scheduler;
-    int max_requests = 0;             // submitted and not yet returned (0 = unlimited)
+    int64_t max_requests = 0;         // admitted and not yet completed (0 = unlimited)
     std::atomic<int> requests{0};     // in run(), submitted
     std::atomic<bool> failed{false};  // the scheduler or the stream stage stopped on a fault
 };
@@ -734,7 +735,7 @@ BatchEngine::run(
     // it returns here).
     int n = impl_->requests.load();
     do {
-        if (impl_->max_requests > 0 && n >= impl_->max_requests)
+        if (impl_->max_requests > 0 && int64_t{n} >= impl_->max_requests)
             throw std::runtime_error("phonon: too many requests waiting for a stream slot");
     } while (!impl_->requests.compare_exchange_weak(n, n + 1));
     struct Admitted {

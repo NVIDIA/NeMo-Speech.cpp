@@ -235,7 +235,7 @@ PhononRuntime::synthesize_chunks(
     // One request runs at a time; at most max_queue wait for it.
     int n = serial_requests_.load();
     do {
-        if (cfg_.max_queue > 0 && n >= 1 + cfg_.max_queue)
+        if (cfg_.max_queue > 0 && int64_t{n} >= int64_t{1} + cfg_.max_queue)
             throw std::runtime_error("phonon: too many requests waiting for a stream slot");
     } while (!serial_requests_.compare_exchange_weak(n, n + 1));
     struct Admitted {
