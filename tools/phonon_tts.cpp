@@ -15,8 +15,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -88,6 +90,13 @@ close_output(FILE* f, const std::string& path) {
     if (fclose(f) != 0 || write_err)
         throw std::runtime_error("cannot write " + path + " (write failed)");
 }
+
+// A report file opened before the run (so a bad path fails before any synthesis), written at the
+// end; closed without a check if the run throws first.
+struct FileCloser {
+    void operator()(FILE* f) const { fclose(f); }
+};
+using OutputFile = std::unique_ptr<FILE, FileCloser>;
 
 double
 percentile(std::vector<double> xs, double q) {
@@ -213,8 +222,8 @@ int
 run_concurrent(
     PhononRuntime& rt, const std::vector<std::string>& lines, const PhononSynthesisOptions& opts,
     int concurrency, int requests, int warmup, int passes, bool check_solo,
-    const std::string& out_dir, const std::string& json_path, const PhononRuntimeConfig& cfg,
-    const std::string& voice, const RivaCompat& riva) {
+    const std::string& out_dir, OutputFile json, const std::string& json_path,
+    const PhononRuntimeConfig& cfg, const std::string& voice, const RivaCompat& riva) {
     const int rate = rt.sample_rate();
     if (requests <= 0)
         requests = std::max<int>((int)lines.size(), concurrency);
@@ -404,8 +413,8 @@ run_concurrent(
             riva_percentile(gaps_raw, 0.99), gaps_raw.size(), audio / wall, riva_samples, wall);
         riva_json = buf;
     }
-    if (!json_path.empty()) {
-        FILE* j = open_output(json_path, "w");
+    if (json) {
+        FILE* j = json.get();
         fprintf(
             j,
             "{\"concurrency\":%d,\"requests\":%d,\"passes\":%d,\"utterances\":%zu,\"total_audio_"
@@ -443,7 +452,7 @@ run_concurrent(
             rt.max_streams(), identical, compared, worst_snr, latents_identical, kSoloPcmSnrFloorDb,
             json_escape(cfg.model_path).c_str(), cfg.use_gpu ? "gpu" : "cpu",
             json_escape(voice).c_str(), (unsigned long long)opts.seed, warmup);
-        close_output(j, json_path);
+        close_output(json.release(), json_path);
     }
     return check_solo && identical != compared ? 1 : 0;
 }
@@ -605,12 +614,17 @@ main(int argc, char** argv) {
                 throw std::runtime_error("cannot read " + replay_path);
             opts.replay_noise = &replay;
         }
+        // Output paths are checked before the model loads and anything runs: a bad one must not
+        // cost a whole benchmark.
+        if (!out_dir.empty() && !std::filesystem::is_directory(out_dir))
+            throw std::runtime_error("--out-dir " + out_dir + ": not an existing directory");
+        OutputFile json(json_path.empty() ? nullptr : open_output(json_path, "w"));
         PhononRuntime rt(cfg);
         const int rate = rt.sample_rate();
         if (concurrency > 0 || check_solo) {
             return run_concurrent(
                 rt, lines, opts, std::max(1, concurrency), requests, warmup, passes, check_solo,
-                out_dir, json_path, cfg, opts.voice, riva);
+                out_dir, std::move(json), json_path, cfg, opts.voice, riva);
         }
         FILE* dump = dump_frames.empty() ? nullptr : open_output(dump_frames, "wb");
         for (int w = 0; w < warmup; ++w) {
@@ -710,8 +724,8 @@ main(int argc, char** argv) {
         fprintf(
             stderr, "ICL mean %.2f ms p95 %.2f ms max %.2f ms, %.1f ms of audio per chunk\n", imean,
             percentile(icls, 0.95), percentile(icls, 1.0), chunk_ms);
-        if (!json_path.empty()) {
-            FILE* j = open_output(json_path, "w");
+        if (json) {
+            FILE* j = json.get();
             fprintf(
                 j,
                 "{\"utterances\":%zu,\"passes\":%d,\"total_audio_s\":%.6f,\"total_generation_s\":%."
@@ -733,7 +747,7 @@ main(int argc, char** argv) {
                 cfg.use_gpu ? "gpu" : "cpu", json_escape(opts.voice).c_str(),
                 (unsigned long long)opts.seed, cfg.flow_threads, cfg.codec_threads, warmup,
                 rows.c_str());
-            close_output(j, json_path);
+            close_output(json.release(), json_path);
         }
     }
     catch (const std::exception& e) {
