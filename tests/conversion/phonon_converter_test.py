@@ -77,14 +77,19 @@ class PhononDetectionTest(unittest.TestCase):
                     "huggingface_hub.snapshot_download", return_value=str(snapshot)
                 ) as download,
             ):
+                # Each path downloads the snapshot itself (with the tokenizer), not only the
+                # config: automatic detection first, then an explicit architecture.
                 request = ConversionRequest("gradium/phonon-x", snapshot / "x")
                 self.assertEqual(detect_architecture(request), ("phonon", snapshot))
+                download.assert_called_once()
+                self.assertIn("tokenizer.json", download.call_args.kwargs["allow_patterns"])
+                download.reset_mock()
                 request = ConversionRequest(
                     "gradium/phonon-x", snapshot / "x", architecture="phonon"
                 )
                 self.assertEqual(detect_architecture(request), ("phonon", snapshot))
-            for call in download.call_args_list:
-                self.assertIn("tokenizer.json", call.kwargs["allow_patterns"])
+                download.assert_called_once()
+                self.assertIn("tokenizer.json", download.call_args.kwargs["allow_patterns"])
 
     def test_other_directories_are_not_phonon(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
