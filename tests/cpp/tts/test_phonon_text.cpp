@@ -265,6 +265,55 @@ test_tokenizer() {
         "encode(\"xyz\") without byte fallback = " + ids_str(fused) + ", want [1, 0]");
 }
 
+// A period between digits is part of the number, not a sentence end (C40: "3.14" used to be
+// split there and come back as "3. 14"). Real sentence ends still get one joining space.
+void
+test_sentence_split_keeps_decimals() {
+    const char* M = "\xE2\x96\x81";  // "▁"
+    const std::vector<std::string> pieces = {
+        "<unk>",
+        M,
+        ".",
+        "!",
+        "?",
+        std::string(M) + "Pi",
+        std::string(M) + "is",
+        std::string(M) + "ok",
+        std::string(M) + "Next",
+        std::string(M) + "one",
+        "1",
+        "3",
+        "4",
+    };
+    const phonon::UnigramTokenizer tok(
+        pieces, std::vector<float>(pieces.size(), -1.0f), /*unk_id=*/0, /*byte_fallback=*/false);
+    auto split = [&](const char* text, int max_tokens) {
+        std::string joined;
+        for (const std::string& c : phonon::split_into_best_sentences(tok, text, max_tokens))
+            joined += "[" + c + "]";
+        return joined;
+    };
+    struct Case {
+        const char* text;
+        int max_tokens;
+        const char* want;
+    };
+    const Case cases[] = {
+        {"Pi is 3.14", 1000, "[Pi is 3.14.]"},
+        {"Pi is 3.14 ok. Next one.", 1000, "[Pi is 3.14 ok. Next one.]"},
+        // 8 + 3 tokens: the split falls at the real sentence end, never inside the number.
+        {"Pi is 3.14 ok. Next one.", 8, "[Pi is 3.14 ok.][Next one.]"},
+        {"Pi is 3.14 ok. Next one.", 4, "[Pi is 3.14 ok.][Next one.]"},
+        {"Pi is 3. Next one.", 4, "[Pi is 3.][Next one.]"},
+    };
+    for (const Case& c : cases) {
+        const std::string got = split(c.text, c.max_tokens);
+        expect(
+            got == c.want, std::string("split_into_best_sentences(\"") + c.text + "\", " +
+                               std::to_string(c.max_tokens) + ") = " + got + ", want " + c.want);
+    }
+}
+
 }  // namespace
 
 int
@@ -273,6 +322,7 @@ main() {
     test_truncated_utf8();
     test_frame_budget();
     test_tokenizer();
+    test_sentence_split_keeps_decimals();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

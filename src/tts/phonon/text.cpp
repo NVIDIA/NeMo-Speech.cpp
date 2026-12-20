@@ -3,6 +3,7 @@
 #include "phonon/text.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -176,10 +177,20 @@ split_into_best_sentences(const UnigramTokenizer& tok, const std::string& text, 
     auto is_eos = [&](int32_t t) {
         return std::find(eos_tokens.begin(), eos_tokens.end(), t) != eos_tokens.end();
     };
+    // A period between two digits ("1.2") is a decimal or grouping separator, not a sentence end.
+    auto is_digit_period = [&](size_t i) {
+        if (i == 0 || i + 1 >= tokens.size())
+            return false;
+        const size_t lead = tok.decode(tokens, i - 1, i).size();
+        const std::string around = tok.decode(tokens, i - 1, i + 2);
+        return lead > 0 && around.size() > lead + 1 && around[lead] == '.' &&
+               std::isdigit((unsigned char)around[lead - 1]) &&
+               std::isdigit((unsigned char)around[lead + 1]);
+    };
     std::vector<size_t> bounds = {0};
     bool prev_eos = false;
     for (size_t i = 0; i < tokens.size(); ++i) {
-        if (is_eos(tokens[i])) {
+        if (is_eos(tokens[i]) && !is_digit_period(i)) {
             prev_eos = true;
         } else {
             if (prev_eos)
