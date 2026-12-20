@@ -1,7 +1,9 @@
 # Phonon TTS
 
 [Phonon](https://huggingface.co/gradium/phonon-31m-en) is Gradium's small streaming
-text-to-speech model family (`gradium/phonon-31m-en`, `gradium/phonon-40m-*`). It serves
+text-to-speech model family (`gradium/phonon-31m-en`, `gradium/phonon-40m-*`, and the smaller
+English `gradium/phonon-13.3m-en`, `gradium/phonon-6.8m-en` and `gradium/phonon-4.5m-en-9voices`;
+see [Checkpoints](#checkpoints)). It serves
 through the same CLI, HTTP and Riva gRPC paths as MagpieTTS, but a Phonon GGUF is
 self-contained: it carries its own audio decoder (Mimi), tokenizer, text normalizer and voices.
 It needs no `--tts.codec-model` or `--tts.tokenizer-model-dir`. NeMo text normalization
@@ -13,7 +15,7 @@ It needs no `--tts.codec-model` or `--tts.tokenizer-model-dir`. NeMo text normal
 | Output | 24 kHz mono, 16-bit PCM over the APIs |
 | Frame | 80 ms of audio (12.5 frames/s); audio is generated and delivered in whole frames |
 | Languages | those the checkpoint declares (`en` for `phonon-31m-en`); the text normalizer covers `en`, `fr`, `de`, `es`, `pt` |
-| Voices | the precomputed voices embedded at conversion (38 for `phonon-31m-en` with the full `gradium/phonon-voices` catalog) |
+| Voices | the precomputed voices embedded at conversion (38 for `phonon-31m-en`, `13.3m-en` and `6.8m-en` with the full `gradium/phonon-voices` catalog); `phonon-4.5m-en-9voices` has its 9 built-in voices |
 | Sampling | temperature 0.3 by default, seeded; for a fixed seed, latents are bit-identical across runs and batch sizes |
 | Backends | CUDA (with in-flight batching of concurrent requests), CPU |
 
@@ -35,6 +37,27 @@ python3 convert_model.py phonon-31m-en -o phonon-31m-en.q8_0.gguf \
 `q8_0` is the default and is what the GPU benchmarks use. See
 [Model conversion](../model-conversion.md) for the Python environment, and the engine README
 for the other `--outtype` options.
+
+### Checkpoints
+
+| Checkpoint | Flow LM | Flow head | Mimi decoder | Voices |
+|---|---|---|---|---|
+| `phonon-40m-*` | d 512, 9 layers | LSD | 2-layer transformer at 512, SEANet 64 filters, kernel 7 | prompt (catalog) |
+| `phonon-31m-en` | d 512, 6 layers | LSD | as 40m | prompt (catalog) |
+| `phonon-13.3m-en` | d 384, 6 layers | drifting | 12-layer transformer at 128, SEANet 32 filters, kernel 3 | prompt (catalog) |
+| `phonon-6.8m-en` | d 256, 6 layers | drifting | as 13.3m | prompt (catalog) |
+| `phonon-4.5m-en-9voices` | d 256, 6 layers | LSD | as 13.3m | 9 built in |
+
+All convert with the same command (`--voices-dir` is optional for `phonon-4.5m-en-9voices`).
+`phonon-4.5m-en-9voices` takes no voice prompt: its voices are built into the model (a
+`voice_name` table), so the voice catalog only names them. Four match catalog voices
+(`en_us_Harper`, `en_us_Russell`, `en_gb_Freya`, `en_gb_Toby`); the others keep their voice id
+(`4rdlkbxRv4m3UQTW`, the default, `6MFfc37kq0sBjBjy`, `Bla6SbVMczYnOhfK`, `CF0NgaMwHMMrHZn0`,
+`D6COLz20Hw7uh3UK`). A voice is also found by its id or by the table value the reference
+runtime uses (`4rdlkbxRv4m3UQTW.ba7a5a45@300`). Every checkpoint runs on the CPU and on CUDA
+with in-flight batching; the small decoders use the generic CUDA SEANet kernels rather than the
+fused last-stage kernel, and keep the Mimi transformer in ggml even with `PHONON_MIMI_TF_CUDA=1`
+(see the engine README).
 
 ## Building the servers
 
@@ -244,6 +267,7 @@ next section.
   alignment. Sentence (text-chunk) boundaries are exact multiples of 80 ms; for word timings,
   force-align the output with an ASR model (the ASR server returns word time offsets).
 - Speed control, SSML, custom pronunciation dictionaries, voice cloning from audio.
+- New voices for `phonon-4.5m-en-9voices`: its voices are built into the model.
 
 ## Concurrency and capacity (GPU)
 
@@ -309,7 +333,13 @@ sentences, Easton voice, 3 repetitions (medians):
 ICL is the gap between consecutive audio messages; headroom is the worst margin by which any
 stream's audio arrived ahead of playback. Quality is the same at every stream count: WER 0.42%
 (Whisper large-v3), UTMOS 4.42, DNSMOS OVRL 3.38, NISQA 5.02. One stream on the CPU (AMD EPYC
-7413) runs at 45× real time with TTFA p95 12.5 ms. Earlier RTX A4500 and CPU comparisons with
+7413) runs at 45× real time with TTFA p95 12.5 ms.
+
+The smaller checkpoints are not much faster on the GPU at low stream counts, where per-frame
+kernel launches rather than arithmetic set the pace (H100, q8_0, 10 English sentences, single
+runs): at 1 stream 31m 155×, 13.3m 163×, 6.8m 188×, 4.5m 175× real time; at 16 streams 31m
+1351×, 13.3m 1328×, 6.8m 1564×, 4.5m 1444×. On the CPU (one stream, 48-core host) they run at
+56× (13.3m), 58× (6.8m) and 60× (4.5m) against 41× for 31m. Earlier RTX A4500 and CPU comparisons with
 the reference runtime are in [BENCHMARK.md](../../BENCHMARK.md#speech-synthesis-phonon).
 
 ## Runtime settings

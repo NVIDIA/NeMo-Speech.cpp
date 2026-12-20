@@ -1,10 +1,12 @@
 # Phonon TTS engine
 
 A ggml port of Gradium's Phonon text-to-speech models (`gradium/phonon-31m-en`,
-`gradium/phonon-40m-*`). The port follows the reference Rust runtime
-[xn-ptts](https://github.com/gradium-ai/xn-ptts) (`ptts`). Phonon GGUFs plug into the
-regular `nemo-speech` TTS paths (`synthesize`, `bench tts`, the HTTP/gRPC servers) through
-`src/tts/synthesizer.cpp`. A Phonon GGUF carries its own codec, tokenizer, and text
+`gradium/phonon-40m-*`, `gradium/phonon-13.3m-en`, `gradium/phonon-6.8m-en`,
+`gradium/phonon-4.5m-en-9voices`). The port follows the reference Rust runtime
+[xn-ptts](https://github.com/gradium-ai/xn-ptts) (`ptts`); the small checkpoints' features (flow
+head types, `decoder_dimension`, voice tables) follow its main branch as of 18b05be. Phonon
+GGUFs plug into the regular `nemo-speech` TTS paths (`synthesize`, `bench tts`, the HTTP/gRPC
+servers) through `src/tts/synthesizer.cpp`. A Phonon GGUF carries its own codec, tokenizer, and text
 normalization, so it needs no `--codec-model` or `--tokenizer-dir`. With
 `tts.phonon-normalizer=nemo` and a TN grammar (`--tn-model-dir`), the Synthesizer runs NeMo's
 Sparrowhawk TN on the text before `plan_chunks`; the default, `phonon`, uses only the port's
@@ -18,9 +20,24 @@ per codec decode (the first is a single 80 ms frame), and `voice_name` picks the
 | --- | --- | --- |
 | Text | Normalizes the text (`en`/`fr`/`de`/`es`/`pt`, or `none`), splits it into sentence-aligned chunks of at most 50 tokens, and cuts any chunk longer than 200 tokens. `prepare_text_prompt` then capitalizes the chunk and adds the final full stop. | `normalize.*`, `text.*` |
 | Tokenizer | Unigram with Prepend + Metaspace pre-tokenization and byte fallback, the same pipeline as the checkpoint's `tokenizer.json` | `tokenizer.*` |
-| Flow LM | A causal transformer (d=512, 6 layers for 31m and 9 for 40m), primed with the voice's speaker latents and then the text tokens. Each 80 ms frame produces one EOS logit and one 32-d latent from a one-step flow-matching MLP head (LSD, 6 adaLN res-blocks). The noise is `Normal(0, sqrt(T))` from `StdRng(seed)`. | `flow_lm.cpp`, `rng.*` |
-| Mimi decoder | A 1x1 projection, then a depthwise ConvTranspose upsample (x16), then a 2-layer windowed transformer (250-frame context), then SEANet (ratios 6/5/4). Each latent becomes 1920 PCM samples at 24 kHz. | `mimi.cpp` |
+| Flow LM | A causal transformer (see the table below), primed with the voice's speaker latents (none for a voice-table checkpoint) and then the text tokens. Each 80 ms frame produces one EOS logit and one 32-d latent from a one-evaluation flow-matching MLP head (adaLN res-blocks). The noise is `Normal(0, sqrt(T))` from `StdRng(seed)`. | `flow_lm.cpp`, `rng.*` |
+| Mimi decoder | A 1x1 projection, then a depthwise ConvTranspose upsample (x16), then a windowed transformer (250-frame context; with input/output projections when it is narrower than the codec), then SEANet (ratios 6/5/4). Each latent becomes 1920 PCM samples at 24 kHz. | `mimi.cpp` |
 | Runtime | Plans the request, primes the voice, steps the flow LM until EOS plus the tail frames (or the frame budget), and streams PCM through a callback | `runtime.*` |
+
+| Checkpoint | Flow LM (d, layers, heads, FF) | Flow head (type, width x depth) | Mimi transformer (d, layers, heads) | SEANet (filters, kernel, input) | Voices |
+|---|---|---|---|---|---|
+| 40m-* | 512, 9, 8, 2048 | LSD, 512 x 6 | 512, 2, 8 | 64, 7, 512 | prompt |
+| 31m-en | 512, 6, 8, 2048 | LSD, 512 x 6 | 512, 2, 8 | 64, 7, 512 | prompt |
+| 13.3m-en | 384, 6, 6, 1536 | drifting, 192 x 4 | 128, 12, 2 (512 -> 128 projection) | 32, 3, 128 | prompt |
+| 6.8m-en | 256, 6, 4, 1024 | drifting, 192 x 4 | as 13.3m | as 13.3m | prompt |
+| 4.5m-en-9voices | 256, 6, 4, 480 (64-d text table) | LSD, 192 x 4 | as 13.3m | as 13.3m | 9-entry table |
+
+The flow head's sampler (`flow_lm.flow_type`, ptts `FlowType`): **LSD** (the default) conditions
+the head on the solver step's two times, and the latent is the noise plus the head's output;
+**drifting** has no time conditioning and the head's output *is* the latent; **pointwise** has no
+time conditioning and adds the output to the noise. The 13.3m config also carries
+`flow_lm.flow_decode: "direct"`, which the reference does not read; the converter ignores it, as
+it ignores `fuser.trim_prepend` (4.5m).
 
 One RNG serves a whole request and is shared across its chunks. Each chunk restarts from the
 voice-primed KV prefix with a fresh Mimi state, as `ptts::synth` does. A short chunk (four
@@ -44,6 +61,18 @@ python convert_model.py /path/to/phonon-31m-en -o phonon-31m-en.q8_0.gguf \
   voices and 184 tensors.
 - Detection is automatic: a directory whose `config.json` has both `flow_lm` and `mimi` is
   converted as `--architecture phonon`.
+- **Voice-table checkpoints** (`phonon-4.5m-en-9voices`): a checkpoint whose fuser prepends no
+  `speaker_wavs` and that sums a `voice_name` lookup-table conditioner takes no voice prompt. Its
+  voices are the table's values, the default (`default_value`) first, as in ptts
+  `TTSConfig::table_voices`. Each voice becomes one row of `lm.voice_cond` (its summed
+  conditioners, the input bias of every step); `lm.input.b` holds the default voice's. A voice is
+  named `<locale>_<name>` when the `--voices-dir` catalog lists its voice id, else by the id, and
+  `phonon.voice_ids` keeps the table values for lookup. These GGUFs have `phonon.voice_prompt =
+  false`, no `voice.N` tensors and no `lm.spk_proj.w`.
+- Keys only some checkpoints need are written only when they differ from the default, so older
+  conversions stay byte-identical: `phonon.flow_lm.flow_type` (`drifting` or `pointwise`),
+  `phonon.mimi.tf_d_model` and `phonon.mimi.decoder_dimension` (with the tensors `mm.tf.in.w` and
+  `mm.tf.out.w` for the transformer's projections).
 
 The GGUF stores the hyperparameters under `phonon.*` (`phonon.flow_lm.*`, `phonon.mimi.*`,
 `phonon.eos_threshold`, `phonon.languages`, `phonon.voice_names`). It also holds the full
@@ -74,10 +103,10 @@ riva_server --tts.model phonon-31m-en.q8_0.gguf [--tts.max-streams 16]
 ```
 
 A voice can be given by its full name (`en_us_Easton`) or, when the name is unambiguous, by
-its bare name (`Easton`). Lookup ignores case. An unknown voice is an error, and the error
-lists the voices the model has. The language code picks the normalizer, and a locale such as
-`en-US` is reduced to `en`. The default temperature is 0.3. Temperature 0 adds no noise, so
-the output does not depend on the seed.
+its bare name (`Easton`); a voice-table voice also by its voice id or table value. Lookup
+ignores case. An unknown voice is an error, and the error lists the voices the model has. The
+language code picks the normalizer, and a locale such as `en-US` is reduced to `en`. The default
+temperature is 0.3. Temperature 0 adds no noise, so the output does not depend on the seed.
 
 ## Design notes
 
@@ -124,9 +153,10 @@ the output does not depend on the seed.
   Mimi `hardware_concurrency/2` (up to 12).
 - **Folded constants.** The converter folds the summed conditioners into the bias of
   `flow_lm.input_linear` (`num_speakers="1"`, `duration_delta=0`). It also folds the averaged
-  time embedding of the single LSD step into `cond_embed`, and Mimi's latent de-normalization
-  into its 1x1 output projection. It concatenates the seven adaLN projections of the flow head,
-  which all read `silu(y)`, into one matrix.
+  time embedding of the single LSD step into `cond_embed` (drifting and pointwise heads have
+  none), a low-rank text table's `output_proj` into the text embedding (4.5m: 64 -> 256), and
+  Mimi's latent de-normalization into its 1x1 output projection. It concatenates the seven adaLN
+  projections of the flow head, which all read `silu(y)`, into one matrix.
 
 ## In-flight batching (GPU)
 
@@ -149,6 +179,10 @@ one-request-at-a-time runtime, and the CPU backend always uses it.
   `FlowBatch`, keeping up to three steps in flight. Every stream draws its own noise, keeps its
   own EOS countdown and frame budget, and rewinds its own RNG when it stops, exactly as a solo
   run does.
+- **Voice-table checkpoints.** A stream has no voice prefix (its text starts at KV row 0) and
+  its voice is its input bias: the flow state keeps one bias row per slot (`FlowBatch` /
+  `FlowLm` `cond_`), written by the slot start from `lm.voice_cond` and gathered by slot in the
+  step, so streams of different voices share a step. The voice-prefix cache is skipped.
 - **Batched step.** By default the step is a ggml graph (`PHONON_FLOW_GGML=0` selects the fused
   CUDA step, `flow_step_cuda.cu`). Its matrix products are batch-invariant: the tensor-core GEMM
   form of the patched `MUL_MAT` (F16 inputs, F32 accumulation, a K split fixed by the weight
@@ -172,12 +206,12 @@ one-request-at-a-time runtime, and the CPU backend always uses it.
 
 **Memory at 16 streams:**
 
-| Part | 31m | 40m |
-|---|---|---|
-| Flow KV slots | 240 MiB | 360 MiB |
-| Mimi slot state | 69 MiB | 69 MiB |
-| Shared Mimi compute buffer | 265 MiB | 265 MiB |
-| Peak GPU memory (whole process) | 0.93 GiB | 1.05 GiB |
+| Part | 31m | 40m | 13.3m | 6.8m, 4.5m |
+|---|---|---|---|---|
+| Flow KV slots | 240 MiB | 360 MiB | 191 MiB | 128 MiB |
+| Mimi slot state | 69 MiB | 69 MiB | 33 MiB | 33 MiB |
+| Shared Mimi compute buffer | 265 MiB | 265 MiB | 46 MiB | 46 MiB |
+| Peak GPU memory (whole process) | 0.93 GiB | 1.05 GiB | not measured | not measured |
 
 For comparison, peak GPU memory with `max_streams 1` is 0.48 GiB.
 
@@ -197,6 +231,16 @@ step: with the decoder skipped, 16 streams of 31m reach about 880x RTF.
 - **Model** (CPU, f32 GGUF, same seed as the reference): the latents differ from the Rust
   reference by a mean absolute error of about 1e-5. Frame counts are identical, and the audio
   SNR against the reference is 67 to 77 dB.
+- **Small checkpoints** (CPU, f32 GGUF, against xn-ptts 18b05be built with `--features hf`, f32
+  on the CPU, plus a local debug hook that dumps each frame's latent and EOS logit; seed 42,
+  temperature 0.3, default voice, one 18-word English sentence): frame counts identical; latent
+  MAE 6e-6 (13.3m), 3e-5 (6.8m), 1.4e-5 (4.5m), first frames within 1e-5; 16-bit PCM SNR 52.7,
+  52.0 and 48.5 dB (31m in the same harness: latent MAE 9e-6, 49.4 dB). Other voices (Easton,
+  Freya, and the 4.5m table voices Toby and `6MFfc37kq0sBjBjy`) at seed 7, temperature 0.5 also
+  give identical frame counts; the 4.5m latents start within 1e-5 and drift to MAE 4e-4 to 8e-4
+  over the utterance as sampling amplifies rounding differences (33 to 34 dB). The reference now
+  fades in the first 20 ms of every chunk (`plan::FadeIn`), which the port does not do; the SNR
+  figures apply that fade to the port's output first.
 - For a fixed seed, the flow-LM latents are bit-identical from run to run. With f16 or q8_0
   Mimi weights the PCM is bit-identical too. With f32 Mimi weights on the CPU, the PCM can
   differ at the 1e-7 level between runs: the codec batch partition depends on timing, and
@@ -207,9 +251,18 @@ step: with the decoder skipped, 16 streams of 31m reach about 880x RTF.
 - No voice cloning from audio. Voices are the precomputed speaker latents embedded at
   conversion time.
 - No classifier-free guidance, and only one LSD decode step (`lsd_decode_steps == 1`).
-- Conditioners are fixed at conversion time to `num_speakers=1` and `duration_delta=0`.
-- Checkpoints with `prefix_sinks`, baked-in voices, a tanh GELU, or a non-summed conditioner
-  fuser are rejected by the converter.
+- Conditioners are fixed at conversion time to `num_speakers=1` and `duration_delta=0` (and,
+  for a voice-table checkpoint, one `voice_name` value per voice).
+- Checkpoints with `prefix_sinks`, a config `voices` list (baked voices with prompts), a
+  `voice_name` table together with a voice prompt, `z_dim` / `attn_dim` / `num_kv_heads`, a tanh
+  GELU, or a non-summed conditioner fuser are rejected by the converter.
+- No 20 ms chunk fade-in (the reference's `plan::FadeIn`).
+- CUDA fast paths for the small decoders (13.3m, 6.8m, 4.5m): the fused SEANet last stage
+  (`seanet_tail_kernel`, built for 64 stage channels) is skipped and the generic CUDA SEANet
+  kernels run instead (at 16 streams the fused stage makes no measurable difference on 31m).
+  The CUDA Mimi transformer (`PHONON_MIMI_TF_CUDA=1`, opt-in) has no input/output projection,
+  so with these decoders the flag is ignored and the transformer stays a ggml graph. The flow
+  LM's fused CUDA step (`PHONON_FLOW_GGML=0`) and the batched prefill support every checkpoint.
 - The `UnigramTokenizer` ByteFallback decoder replaces only the invalid bytes of a broken UTF-8
   run, where HF replaces the whole run. The published checkpoints cannot reach this case: their
   vocabularies contain all 256 byte pieces, and decoding only re-joins whole sentences.
@@ -221,12 +274,19 @@ step: with the decoder skipped, 16 streams of 31m reach about 880x RTF.
 | `phonon_rng_kat` | NormalRng and StdRng known answers from the Rust reference (3 seeds x T in {0.3, 1.0, 0}), stream consumption, and copy/rewind |
 | `phonon_normalize_kat` | 868 `normalize_text` known answers (`tests/cpp/tts/data/phonon/normalize_kat.tsv`): every language, the `default`/`all`/`none` rule sets, and invalid UTF-8 |
 | `phonon_text` | `prepare_text_prompt` and `frame_budget` (mirroring the xn-ptts unit tests), and `UnigramTokenizer` on a tiny vocabulary (results verified with HF `tokenizers`) |
-| `phonon_runtime` | Runs only when `NEMO_SPEECH_TEST_PHONON_GGUF` is set (exit 77 skips it otherwise). Checks voice lookup, tokenizer ids against HF, planning, and seeded CPU synthesis: repeatable, finite, non-silent, whole frames, and seed-independent at T=0 |
+| `phonon_runtime` | Runs only when `NEMO_SPEECH_TEST_PHONON_GGUF` is set (exit 77 skips it otherwise). Checks voice lookup, tokenizer ids against HF, planning, and seeded CPU synthesis: repeatable, finite, non-silent, whole frames, and seed-independent at T=0. With a voice-table GGUF (4.5m) it also checks lookup by name, voice id and table value, that voices have no prompt, and that a non-default voice changes the latents |
 | `phonon_tn` | Needs the GGUF variable, `NEMO_SPEECH_TEST_TN_MODEL_DIR` (a TN grammar dir) and a `NEMO_SPEECH_WITH_NORM=ON` build (exit 77 skips it otherwise). Checks `tts.phonon-normalizer`: by default Phonon's own normalizer runs alone even with a grammar configured; `nemo` hands Phonon fully verbalized text (money, counts, dates; no digits left); plain words tokenize the same either way; `nemo` without a grammar and unknown values are rejected |
 | `phonon_batch` | Needs the GGUF variable and a CUDA GPU (exit 77 skips it otherwise). Checks that 16 batched flow streams (staggered joins, shuffled slots and order, pipelined) are bit-identical to solo steps; that multi-stream Mimi is as accurate as single-stream Mimi against fp32 CPU; and that the scheduler matches the serial runtime bit for bit (6 concurrent requests on 4 streams, multi-chunk text, mixed voices and seeds). Also covers cancellation, KV-capacity failures that stay isolated, and wait-queue rejection |
 
 `tests/conversion/phonon_converter_test.py` covers the converter contract: detection, outtypes,
-config validation, conv layouts, `sin_embedding`, and the voice catalog. When
-`NEMO_SPEECH_TEST_PHONON_DIR` is set, it also runs a real f32 conversion.
+config validation, conv layouts, `sin_embedding`, and the voice catalog. It also converts two
+tiny random checkpoints: a 31m-style one (no new keys or tensors, LSD time embedding folded)
+and one with the small checkpoints' formats (drifting head, low-rank text table, voice table
+named from a catalog, narrower Mimi transformer and SEANet). When `NEMO_SPEECH_TEST_PHONON_DIR`
+is set, it also runs a real f32 conversion (any of the checkpoints above).
+
+Every ctest above passes with each of the five checkpoints' q8_0 GGUFs (`phonon_batch` with
+`PHONON_FUSED_PREFILL=0`; with the default it has the same two serial-runtime comparisons
+failing for every checkpoint, 31m included).
 `test_phonon_rng` and `test_phonon_normalize` are built but not registered. They are
 stdin/argument drivers whose output matches the Rust dumpers, for diffing at scale.
