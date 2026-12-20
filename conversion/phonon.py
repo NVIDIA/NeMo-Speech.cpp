@@ -14,10 +14,14 @@ Constant subgraphs are folded here so the runtime does less per frame:
   * the summed conditioners (num_speakers="1", duration_delta=0.0) become the bias of
     flow_lm.input_linear, which only the sampling step uses;
   * the flow head's averaged time embedding (s=0, t=1; one LSD step) is added to the bias of
-    cond_embed;
+    cond_embed (drifting and pointwise heads have no time conditioning);
+  * a low-rank text embedding (lut_dim < d_model) is multiplied out by its output_proj;
   * the six ResBlock and the FinalLayer adaLN projections, which all read silu(y), are
     concatenated into one matrix;
   * Mimi's latent de-normalization (x * emb_std + emb_mean) is folded into the 1x1 output_proj.
+Checkpoints that take no voice prompt and are conditioned on a `voice_name` table instead (the
+reference's VOICE_CONDITIONER) get one voice per table value, each a summed-conditioner vector
+(`lm.voice_cond`) rather than speaker latents.
 Activations are channel-major (each frame a contiguous channel vector); conv weights are re-laid
 out for that, see `conv_weight` and `convtr_weight`.
 """
@@ -42,6 +46,12 @@ LINEAR_TYPES = {
 }
 DEFAULT_CONDITIONS = {"num_speakers": "1", "duration_delta": "0.0", "padding_bonus": "0.0"}
 SUPPORTED_LANGS = ("en", "fr", "de", "es", "pt")
+# The conditioner whose values name the voices of a checkpoint without a voice prompt.
+VOICE_CONDITIONER = "voice_name"
+# The flow head's sampler (ptts FlowType): lsd (one solver step, conditioned on two times),
+# drifting (one time-free evaluation whose output is the latent) or pointwise (one time-free
+# evaluation whose output is added to the noise).
+FLOW_TYPES = ("lsd", "drifting", "pointwise")
 
 
 def is_phonon_dir(path: Path) -> bool:
@@ -61,6 +71,39 @@ def load_safetensors(path: Path) -> dict[str, torch.Tensor]:
     return {k: v.float() for k, v in load_file(str(path)).items()}
 
 
+def flow_type(cfg: dict[str, Any]) -> str:
+    return cfg["flow_lm"].get("flow_type", "lsd")
+
+
+def takes_voice_prompt(cfg: dict[str, Any]) -> bool:
+    """As ptts TTSConfig::takes_voice_prompt: a fuser that does not list what it prepends is taken
+    to prepend the `speaker_wavs` voice prompt, as every older config does."""
+    prepend = (cfg.get("fuser") or {}).get("prepend")
+    return prepend is None or "speaker_wavs" in prepend
+
+
+def voice_table(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    for c in cfg.get("conditioners", []):
+        if c["name"] == VOICE_CONDITIONER and c["type"] == "lut":
+            return c["lut"]
+    return None
+
+
+def table_voices(cfg: dict[str, Any]) -> list[str]:
+    """As ptts TTSConfig::table_voices: the `voice_name` table's values, the default first (its
+    `default_value` when that is one of them, else the first listed). Empty for a checkpoint that
+    takes a voice prompt or has no table."""
+    lut = voice_table(cfg)
+    if takes_voice_prompt(cfg) or lut is None:
+        return []
+    values = list(lut.get("possible_values") or [])
+    default = lut.get("default_value")
+    if default in values:
+        values.remove(default)
+        values.insert(0, default)
+    return values
+
+
 def validate_config(cfg: dict[str, Any]) -> None:
     if cfg.get("lsd_decode_steps", 1) != 1:
         raise ValueError(f"only lsd_decode_steps == 1 is supported, got {cfg['lsd_decode_steps']}")
@@ -71,6 +114,19 @@ def validate_config(cfg: dict[str, Any]) -> None:
     flow = cfg["flow_lm"]
     if flow.get("gelu", "erf") != "erf" or cfg["mimi"].get("gelu", "erf") != "erf":
         raise ValueError("only the erf GELU is supported")
+    if flow_type(cfg) not in FLOW_TYPES:
+        raise ValueError(f"unsupported flow_type {flow_type(cfg)!r}")
+    for k in ("z_dim", "attn_dim", "num_kv_heads"):
+        if flow.get(k) is not None:
+            raise ValueError(f"flow_lm.{k} is not supported")
+    # flow_lm.flow_decode (in some exports) is not read by the reference: ignored.
+    if voice_table(cfg) is not None and takes_voice_prompt(cfg):
+        raise ValueError(
+            f"a {VOICE_CONDITIONER!r} table on a checkpoint that takes a voice prompt is not "
+            "supported"
+        )
+    if not takes_voice_prompt(cfg) and voice_table(cfg) is not None and not table_voices(cfg):
+        raise ValueError(f"the {VOICE_CONDITIONER!r} table lists no values")
     fuser = cfg.get("fuser") or {}
     for c in cfg.get("conditioners", []):
         if fuser and c["name"] not in fuser.get("sum", []):
@@ -90,15 +146,17 @@ def sin_embedding(position: float, dim: int, max_period: float) -> torch.Tensor:
 
 
 def summed_conditions(
-    cfg: dict[str, Any], sd: dict[str, torch.Tensor]
+    cfg: dict[str, Any], sd: dict[str, torch.Tensor], values: dict[str, str] | None = None
 ) -> tuple[torch.Tensor, dict]:
+    """The summed conditioner vector (as ptts Conditioners::sum): each conditioner at its value in
+    `values`, else its default."""
     d_model = cfg["flow_lm"]["d_model"]
     total = torch.zeros(d_model)
     used = {}
     for c in cfg.get("conditioners", []):
         name = c["name"]
         prefix = f"flow_lm.condition_provider.conditioners.{name}."
-        value = DEFAULT_CONDITIONS.get(name)
+        value = (values or {}).get(name, DEFAULT_CONDITIONS.get(name))
         if value is None:
             raise ValueError(f"conditioner {name!r} has no default value")
         used[name] = value
@@ -205,6 +263,30 @@ def find_voices(
     return voices
 
 
+def table_voice_names(values: list[str], voices_dir: Path | None) -> list[tuple[str, str]]:
+    """(name, table value) for each `voice_name` table value. A value is `<voice_id>.<ext>`; it is
+    named `<locale>_<name>` when the phonon-voices catalog lists that voice id, else by the id."""
+    catalog: dict[str, str] = {}
+    if voices_dir is not None:
+        path = voices_dir / "voices.jsonl"
+        if not path.is_file():
+            raise FileNotFoundError(f"no voices.jsonl in {voices_dir}")
+        for line in path.read_text().splitlines():
+            if line.strip():
+                e = json.loads(line)
+                if "voice_id" in e:
+                    locale = e.get("locale", e.get("language", "xx")).replace("-", "_")
+                    catalog[e["voice_id"]] = f"{locale}_{e['name']}"
+    out = []
+    for value in values:
+        vid = value.split(".", 1)[0]
+        out.append((catalog.get(vid, vid), value))
+    names = [n for n, _ in out]
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate voice names")
+    return out
+
+
 def load_voice(path: Path, embeddings_ext: list[str] | None) -> torch.Tensor:
     from safetensors import safe_open
 
@@ -234,15 +316,24 @@ def convert(
     source = Path(source)
     cfg = json.loads((source / "config.json").read_text())
     validate_config(cfg)
+    prompted = takes_voice_prompt(cfg)
     # Resolve the voice catalog before the (slow) weight load so a bad --voices-dir fails fast.
-    voices = find_voices(source, voices_dir, cfg.get("languages", []))
-    if not voices:
-        raise ValueError(
-            "no voices: pass --voices-dir or keep default-voice.safetensors beside the model"
-        )
-    for _, path in voices:
-        if not path.is_file():
-            raise FileNotFoundError(f"voice file not found: {path}")
+    voices: list[tuple[str, Path]] = []
+    table: list[tuple[str, str]] = []
+    if prompted:
+        voices = find_voices(source, voices_dir, cfg.get("languages", []))
+        if not voices:
+            raise ValueError(
+                "no voices: pass --voices-dir or keep default-voice.safetensors beside the model"
+            )
+        for _, path in voices:
+            if not path.is_file():
+                raise FileNotFoundError(f"voice file not found: {path}")
+    else:
+        # No voice prompt: the voices are the voice_name table's values (or one unconditioned
+        # voice); a catalog only names them.
+        values = table_voices(cfg)
+        table = table_voice_names(values, voices_dir) if values else [("default", "")]
     weights = source / cfg.get("weights_name", "model.safetensors")
     if weights.suffix != ".safetensors":
         weights = source / "model.safetensors"
@@ -255,6 +346,15 @@ def convert(
     head_type = head_outtype or outtype
     flow, mimi = cfg["flow_lm"], cfg["mimi"]
     d = flow["d_model"]
+    ftype = flow_type(cfg)
+    mimi_dim = mimi["dimension"]
+    tf_dim = mimi["transformer_d_model"]
+    dec_dim = mimi.get("decoder_dimension") or mimi_dim
+    tp = "mimi.decoder_transformer."
+    if (tp + "input_proj.weight" in sd) != (tf_dim != mimi_dim):
+        raise ValueError("Mimi transformer input_proj does not match transformer_d_model")
+    if (tp + "output_proj.0.weight" in sd) != (dec_dim != tf_dim):
+        raise ValueError("Mimi transformer output_proj does not match decoder_dimension")
 
     w = Writer(outfile, outtype, mimi_type, head_type)
     g = w.w
@@ -270,10 +370,15 @@ def convert(
     u32("flow_lm.ldim", flow["ldim"])
     u32("flow_lm.flow_dim", flow["flow_dim"])
     u32("flow_lm.flow_depth", flow["flow_depth"])
-    u32(
-        "flow_lm.text_vocab",
-        sd["flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight"].shape[0],
-    )
+    if ftype != "lsd":
+        g.add_string(f"{ARCH}.flow_lm.flow_type", ftype)
+    tc = "flow_lm.condition_provider.conditioners.transcript_in_segment."
+    text_embd = sd[tc + "embed.weight"]
+    if tc + "output_proj.weight" in sd:  # low-rank table: [vocab, lut_dim] -> [vocab, d_model]
+        text_embd = text_embd @ sd[tc + "output_proj.weight"].t()
+    if text_embd.shape[1] != d:
+        raise ValueError(f"text embedding width {text_embd.shape[1]} is not d_model {d}")
+    u32("flow_lm.text_vocab", text_embd.shape[0])
     u32("mimi.sample_rate", mimi["sample_rate"])
     f32("mimi.frame_rate", mimi["frame_rate"])
     u32("mimi.dimension", mimi["dimension"])
@@ -288,6 +393,11 @@ def convert(
     u32("mimi.tf_context", mimi["transformer_context"])
     f32("mimi.tf_max_period", mimi["transformer_max_period"])
     u32("mimi.tf_dim_feedforward", mimi["transformer_dim_feedforward"])
+    # Written only when they differ from mimi.dimension, so older conversions stay byte-identical.
+    if tf_dim != mimi_dim:
+        u32("mimi.tf_d_model", tf_dim)
+    if dec_dim != mimi_dim:
+        u32("mimi.decoder_dimension", dec_dim)
     hop = int(np.prod(mimi["ratios"]))
     upsample = int(round(mimi["sample_rate"] / hop / mimi["frame_rate"]))
     u32("mimi.upsample_stride", upsample)
@@ -311,13 +421,19 @@ def convert(
     g.add_bool(f"{ARCH}.tokenizer.byte_fallback", bool(model.get("byte_fallback", False)))
 
     # ---- flow LM ----
-    cond, used = summed_conditions(cfg, sd)
+    voice_conds: list[torch.Tensor] = []
+    if table:
+        # One summed-conditioner vector per table voice; the default voice's is the bias.
+        for _, value in table:
+            values = {VOICE_CONDITIONER: value} if value else {}
+            voice_conds.append(summed_conditions(cfg, sd, values)[0])
+        cond, used = summed_conditions(
+            cfg, sd, {VOICE_CONDITIONER: table[0][1]} if table[0][1] else {}
+        )
+    else:
+        cond, used = summed_conditions(cfg, sd)
     g.add_string(f"{ARCH}.conditions", json.dumps(used))
-    w.add(
-        "lm.text_embd",
-        sd["flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight"],
-        "f16" if outtype != "f32" else "f32",
-    )
+    w.add("lm.text_embd", text_embd, "f16" if outtype != "f32" else "f32")
     w.add("lm.input.w", sd["flow_lm.input_linear.weight"])
     w.add("lm.input.b", cond)
     w.add("lm.bos", sd["flow_lm.bos_emb"])
@@ -325,10 +441,13 @@ def convert(
     w.add("lm.out_norm.b", sd["flow_lm.out_norm.bias"])
     w.add("lm.eos.w", sd["flow_lm.out_eos.weight"])
     w.add("lm.eos.b", sd["flow_lm.out_eos.bias"])
-    w.add(
-        "lm.spk_proj.w",
-        sd["flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight"],
-    )
+    if prompted:
+        w.add(
+            "lm.spk_proj.w",
+            sd["flow_lm.condition_provider.conditioners.speaker_wavs.output_proj.weight"],
+        )
+    else:
+        w.add("lm.voice_cond", torch.stack(voice_conds))  # [n_voices, d]
     for i in range(flow["num_layers"]):
         p, q = f"flow_lm.transformer.layers.{i}.", f"lm.blk.{i}."
         w.add(q + "ln1.w", sd[p + "norm1.weight"])
@@ -342,12 +461,17 @@ def convert(
 
     # ---- flow head ----
     fp = "flow_lm.flow_net."
-    norm = flow.get("time_rms_norm", "rms_var")
-    t_const = 0.5 * (time_embedding(sd, 0, 0.0, norm) + time_embedding(sd, 1, 1.0, norm))
     w.add("fn.in.w", sd[fp + "input_proj.weight"], "head")
     w.add("fn.in.b", sd[fp + "input_proj.bias"])
     w.add("fn.cond.w", sd[fp + "cond_embed.weight"], "head")
-    w.add("fn.cond.b", sd[fp + "cond_embed.bias"] + t_const)
+    if ftype == "lsd":
+        norm = flow.get("time_rms_norm", "rms_var")
+        t_const = 0.5 * (time_embedding(sd, 0, 0.0, norm) + time_embedding(sd, 1, 1.0, norm))
+        w.add("fn.cond.b", sd[fp + "cond_embed.bias"] + t_const)
+    else:  # drifting / pointwise: conditioned on the backbone output alone
+        if any(k.startswith(fp + "time_embed.") for k in sd):
+            raise ValueError(f"a {ftype} flow head with time embeddings is not supported")
+        w.add("fn.cond.b", sd[fp + "cond_embed.bias"])
     depth = flow["flow_depth"]
     ada_w = [sd[f"{fp}res_blocks.{i}.adaLN_modulation.1.weight"] for i in range(depth)]
     ada_b = [sd[f"{fp}res_blocks.{i}.adaLN_modulation.1.bias"] for i in range(depth)]
@@ -378,6 +502,10 @@ def convert(
     if up.shape[1] != 1 or up.shape[2] != 2 * upsample:
         raise ValueError(f"unexpected Mimi upsample weight {tuple(up.shape)}")
     w.add("mm.up.w", up[:, 0, :].t().contiguous())  # [K, C]: channel-fastest per tap
+    if tf_dim != mimi_dim:  # ProjectedTransformer: dimension -> transformer_d_model
+        w.add("mm.tf.in.w", sd[tp + "input_proj.weight"], "mimi")
+    if dec_dim != tf_dim:  # ... and transformer_d_model -> decoder_dimension
+        w.add("mm.tf.out.w", sd[tp + "output_proj.0.weight"], "mimi")
     for i in range(mimi["transformer_num_layers"]):
         p, q = f"mimi.decoder_transformer.transformer.layers.{i}.", f"mm.tf.{i}."
         w.add(q + "ln1.w", sd[p + "norm1.weight"])
@@ -412,7 +540,14 @@ def convert(
     # ---- voices ----
     for i, (name, path) in enumerate(voices):
         w.add(f"voice.{i}", load_voice(path, cfg.get("embeddings_ext")))
-    g.add_array(f"{ARCH}.voice_names", [n for n, _ in voices])
+    if prompted:
+        voice_names = [n for n, _ in voices]
+    else:
+        voice_names = [n for n, _ in table]
+        # Voices are lm.voice_cond rows, not speaker latents; the table values select them too.
+        g.add_bool(f"{ARCH}.voice_prompt", False)
+        g.add_array(f"{ARCH}.voice_ids", [v for _, v in table])
+    g.add_array(f"{ARCH}.voice_names", voice_names)
 
     g.write_header_to_file()
     g.write_kv_data_to_file()
@@ -424,7 +559,7 @@ def convert(
         "mimi_outtype": mimi_type,
         "head_outtype": head_type,
         "tensors": w.count,
-        "voices": [n for n, _ in voices],
+        "voices": voice_names,
         "conditions": used,
         "source": str(source.resolve()),
     }
