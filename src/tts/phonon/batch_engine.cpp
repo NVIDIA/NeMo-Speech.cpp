@@ -731,22 +731,38 @@ BatchEngine::run(
         opts.replay_noise && !opts.replay_noise->empty() ? opts.replay_noise : nullptr;
     if (impl_->failed.load())
         throw std::runtime_error(kEngineFailed);
-    // Admission: every stream slot plus max_queue waiting requests (a request holds its slot until
-    // it returns here).
+    // Admission: every stream slot plus max_queue waiting requests. A request counts until the
+    // scheduler completed it (its slot is free again), not until its PCM drained through on_pcm
+    // here, so slow consumers do not hold capacity of idle slots. If it is never submitted, it
+    // stops counting when this returns.
+    struct Admission {
+        explicit Admission(std::atomic<int>& count) : n(count) {}
+        ~Admission() { release(); }
+        void release() noexcept {
+            if (held.exchange(false))
+                --n;
+        }
+        std::atomic<int>& n;
+        std::atomic<bool> held{false};
+    };
+    const auto admission = std::make_shared<Admission>(impl_->requests);  // before it counts
     int n = impl_->requests.load();
     do {
         if (impl_->max_requests > 0 && int64_t{n} >= impl_->max_requests)
             throw std::runtime_error("phonon: too many requests waiting for a stream slot");
     } while (!impl_->requests.compare_exchange_weak(n, n + 1));
-    struct Admitted {
-        std::atomic<int>& n;
-        ~Admitted() { --n; }
-    } admitted{impl_->requests};
+    admission->held = true;
     auto r = std::make_shared<Request>(
         h, *impl_->stage, impl_->outbox, chunks, voice, temperature, opts.seed, replay,
         on_frame ? &on_frame : nullptr);
     batching::SubmitRejection rejection = batching::SubmitRejection::QueueFull;
-    const int64_t id = impl_->scheduler->submit(r, [r](bool ok) { r->setDone(ok); }, &rejection);
+    const int64_t id = impl_->scheduler->submit(
+        r,
+        [r, admission](bool ok) {
+            admission->release();  // before run() can return
+            r->setDone(ok);
+        },
+        &rejection);
     if (id < 0) {
         if (rejection == batching::SubmitRejection::Stopped) {
             impl_->failed = true;  // the scheduler failed (it stops only so, or when destroyed)

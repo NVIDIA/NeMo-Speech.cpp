@@ -14,7 +14,8 @@
 //     multi-chunk text, mixed voices and seeds give latents bit-identical to the serial runtime
 //     (max_streams = 1) and the same sample counts; a cancelled request stops early without
 //     disturbing the others; a sequence that does not fit the KV capacity fails alone; a full wait
-//     queue rejects requests.
+//     queue rejects requests; a request counts against the queue only until the scheduler
+//     completed it, not while a slow consumer still drains its audio.
 //
 // Needs a Phonon GGUF (NEMO_SPEECH_TEST_PHONON_GGUF or the first argument) and a CUDA GPU with the
 // fused flow step. Exits 77 (skipped) otherwise.
@@ -724,6 +725,74 @@ main(int argc, char** argv) {
                 ok_held && ok_rejected && rejected1 == 2 && done1 == 2,
                 "max_streams 1: a full wait queue rejects requests (" + std::to_string(rejected1) +
                     " rejected, " + std::to_string(done1) + " done)");
+        }
+        // Admission ends when the scheduler completed a request, not when its consumer drained
+        // the audio: with 2 streams and 1 waiting request, 3 requests whose consumers are blocked
+        // (their audio fully generated) must not keep a 4th from being admitted.
+        {
+            phonon::PhononRuntimeConfig sq = sc;
+            sq.max_streams = 2;
+            sq.max_queue = 1;
+            phonon::PhononRuntime slow(sq);
+            std::mutex sm;
+            std::condition_variable scv;
+            int blocked = 0;
+            bool gate = false;
+            std::vector<Out> so(3);
+            std::vector<std::thread> st;
+            for (int i = 0; i < 3; ++i) {
+                st.emplace_back([&, i] {
+                    phonon::PhononSynthesisOptions opts;
+                    opts.voice = names[0];
+                    opts.seed = 50 + i;
+                    try {
+                        so[i].st = slow.synthesize(texts[0], opts, [&, i](const float*, size_t n) {
+                            std::unique_lock<std::mutex> l(sm);
+                            if (so[i].samples == 0) {
+                                ++blocked;
+                                scv.notify_all();
+                            }
+                            so[i].samples += n;
+                            scv.wait(l, [&] { return gate; });
+                            return true;
+                        });
+                    }
+                    catch (const std::exception& e) {
+                        std::lock_guard<std::mutex> l(sm);
+                        so[i].error = e.what();
+                        scv.notify_all();
+                    }
+                });
+                // One at a time, so none is rejected while the others wait for a slot.
+                std::unique_lock<std::mutex> l(sm);
+                scv.wait_for(l, std::chrono::seconds(60), [&] {
+                    return blocked > i || !so[i].error.empty();
+                });
+            }
+            // The 4th is rejected while the three still hold admission; retry until admitted.
+            Out fourth;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            int attempts = 0;
+            do {
+                ++attempts;
+                fourth = synth(slow, texts[0], names[0], 60);
+                if (fourth.error.find("too many requests") == std::string::npos)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            } while (std::chrono::steady_clock::now() < deadline);
+            {
+                std::lock_guard<std::mutex> l(sm);
+                gate = true;
+                scv.notify_all();
+            }
+            for (auto& t : st) t.join();
+            int slow_ok = 0;
+            for (const Out& o : so) slow_ok += o.error.empty() && o.samples > 0;
+            expect(
+                blocked == 3 && fourth.error.empty() && fourth.samples > 0 && slow_ok == 3,
+                "a request is admitted while 3 slow consumers drain finished requests (" +
+                    std::to_string(attempts) + " attempts" +
+                    (fourth.error.empty() ? std::string() : ": " + fourth.error) + ")");
         }
     }
 
