@@ -12,6 +12,10 @@ add_library(nemo_speech_tts_phonon_obj OBJECT
     tokenizer.cpp
 )
 set_target_properties(nemo_speech_tts_phonon_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# normalize.cpp holds UTF-8 string literals (the accent-folding table, French/German/Spanish
+# words). MSVC reads sources in the system code page unless told otherwise, which garbles them.
+target_compile_options(nemo_speech_tts_phonon_obj PRIVATE
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>")
 target_include_directories(nemo_speech_tts_phonon_obj PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${CMAKE_CURRENT_SOURCE_DIR}/../..
