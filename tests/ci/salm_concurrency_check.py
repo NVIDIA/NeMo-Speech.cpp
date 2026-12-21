@@ -292,6 +292,10 @@ def main() -> int:
             raise SystemExit(f"{args.audio_dir}: need at least 2 WAV clips, found {len(clips)}")
         work = args.work_dir or pathlib.Path(tempfile.mkdtemp(prefix="salm-check-"))
         work.mkdir(parents=True, exist_ok=True)
+        # the work directory is cleared below, so the inputs must not be inside it
+        for option, given in (("--audio-dir", args.audio_dir), ("--refs", args.refs)):
+            if given and work.resolve() in (given.resolve(), *given.resolve().parents):
+                parser.error(f"{option} {given} is inside the work directory {work}")
         subset = work / "clips"
         # a reused work directory must not keep clips of an earlier run
         shutil.rmtree(subset, ignore_errors=True)
