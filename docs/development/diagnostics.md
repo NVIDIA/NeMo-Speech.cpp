@@ -38,6 +38,7 @@ Upstream switches that are useful for bisecting a CUDA problem:
 - `NEMO_SPEECH_MODEL_DIR`, `NEMO_SPEECH_MODEL_INDEX`, `NEMO_SPEECH_HF_BASE_URL`: the CLI model store.
 - `NEMO_SPEECH_<CONFIG_KEY>`: overrides one configuration key.
 - `S2S_*`: VoiceChat tuning; see [VoiceChat configuration](../s2s/configuration.md).
+- `PHONON_*`: Phonon TTS tuning and diagnostics; see [Phonon](../tts/phonon.md#runtime-settings).
 - `MAGPIETTS_LOGIT_DUMP` and `MAGPIETTS_FORCE_CODES`: file paths used for MagpieTTS parity testing.
 - `EDGE_SHIM_TRACE_SHAPES`: logs every call in the cuBLAS shim.
 

@@ -1,7 +1,8 @@
 # TTS models
 
 The TTS pipeline loads two GGUFs: a **MagpieTTS** token generator and a **NeMo
-NanoCodec** decoder. The CLI downloads the complete default stack, including
+NanoCodec** decoder. Gradium's **Phonon** models are a single self-contained
+GGUF instead; see [Phonon](phonon.md). The CLI downloads the complete default stack, including
 Magpie's tokenizer assets, with one command:
 
 ```bash
@@ -60,8 +61,8 @@ is needed when serving `zh` or `zh-CN`. Run `git lfs pull` in the checkout
 before `docker build` as well, because the build context does not include
 `.git`.
 
-**Text normalization.** TTS can optionally run Sparrowhawk TN before Magpie
-tokenization. Build with `-DNEMO_SPEECH_WITH_NORM=ON`, install the WFST
+**Text normalization.** TTS can optionally run Sparrowhawk TN before MagpieTTS
+tokenization, and before Phonon's with `tts.phonon-normalizer=nemo`. Build with `-DNEMO_SPEECH_WITH_NORM=ON`, install the WFST
 dependencies with `scripts/build_itn_deps.sh`, and pass a TN grammar directory
 such as `models/tn_configs` through `--tts.tn-model-dir`. The expected
 multilingual layout matches ASR ITN: immediate language-named children such as

@@ -1,7 +1,8 @@
 # TTS configuration
 
 Configuration for MagpieTTS + NanoCodec. `nemo-speech serve` hosts HTTP; the
-separate `riva_server` hosts Riva-compatible gRPC.
+separate `riva_server` hosts Riva-compatible gRPC. For Phonon models, which need
+only the GGUF, see [Phonon](phonon.md).
 Either process can load ASR, TTS, and NMT together. For how keys are set (YAML,
 environment, and CLI precedence), see
 [Server configuration](../server.md#engine-and-listener-configuration). To
@@ -38,7 +39,7 @@ unpatched builds.
 [TTS models](models.md) for how to obtain it.
 
 `--tts.tn-model-dir` optionally enables Sparrowhawk text normalization before
-tokenization (written form to spoken form, for example `I have 2 apples` to
+tokenization (for Phonon models only with `--tts.phonon-normalizer nemo`) (written form to spoken form, for example `I have 2 apples` to
 `I have two apples`). It requires a `-DNEMO_SPEECH_WITH_NORM=ON` build and a TN
 grammar directory containing `tokenize_and_classify.far` and `verbalize.far`.
 For multiple languages, pass a parent containing language-named children such
@@ -67,8 +68,9 @@ voice names in `voices_by_language`. The legacy `voice_name`, `subvoices`, and
 `voices` parameters remain available for clients that assemble voice names
 themselves.
 
-TTS auto-enables when `tts.magpie-model`, `tts.codec-model`, and
-`tts.tokenizer-model-dir` are all set; force with `tts.enabled`.
+TTS auto-enables when `tts.model` (or `tts.magpie-model`), `tts.codec-model`, and
+`tts.tokenizer-model-dir` are all set, or when `tts.model` is a Phonon GGUF; force with
+`tts.enabled`.
 
 ## Voices
 
@@ -123,6 +125,11 @@ If a TN model directory is set in a build without
 `NEMO_SPEECH_WITH_NORM=ON`, startup logs a warning and text passes through
 unchanged.
 
+Phonon models use their own normalizer by default and ignore the grammar. With
+`tts.phonon-normalizer: nemo`, TN runs on the request text before Phonon's own normalizer, which
+then only tidies the spoken form; see [Phonon text normalization](phonon.md#text-normalization)
+for what it changes, by language, with an ASR comparison.
+
 ## Local synthesis
 
 Use the unified CLI for synthesis without a server:
@@ -148,11 +155,13 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 | key | CLI alias | default | meaning |
 |---|---|---|---|
 | `tts.enabled` | - | `auto` | `true` / `false` / `auto` |
-| `tts.magpie-model` | - | - | MagpieTTS GGUF token generator (required) |
-| `tts.codec-model` | - | - | NanoCodec decoder GGUF (required) |
-| `tts.tokenizer-model-dir` | - | - | extracted Magpie `.nemo` dir (required) |
+| `tts.model` | - | - | TTS model GGUF: a MagpieTTS token generator, or a self-contained [Phonon](phonon.md) model (required) |
+| `tts.magpie-model` | - | - | Same as `tts.model` (the original MagpieTTS name; still accepted) |
+| `tts.codec-model` | - | - | NanoCodec decoder GGUF (required for MagpieTTS; not used by Phonon) |
+| `tts.tokenizer-model-dir` | - | - | extracted Magpie `.nemo` dir (required for MagpieTTS; not used by Phonon) |
 | `tts.tokenizer.sentence-limit.<lang>` | - | per language (`en` 45 ... `ja` 40) | sentence-chunking threshold in words (characters for `zh`/`ja`); subkeys `en`, `es`, `fr`, `vi`, `it`, `de`, `zh`, `hi`, `ja`, `ar`, `ko`, `pt` |
-| `tts.tn-model-dir` | - | - | enables Sparrowhawk TN with this grammar dir; requires `NEMO_SPEECH_WITH_NORM=ON` |
+| `tts.tn-model-dir` | - | - | enables Sparrowhawk TN with this grammar dir; requires `NEMO_SPEECH_WITH_NORM=ON` (for Phonon, also `tts.phonon-normalizer=nemo`) |
+| `tts.phonon-normalizer` | - | `phonon` | Phonon text normalization: `phonon` (its own) or `nemo` (Sparrowhawk TN from `tts.tn-model-dir` first); see [Phonon](phonon.md#text-normalization) |
 | `tts.language-code` | - | `en-US` | default text language code |
 | `tts.voice-name` | - | - | default voice name or speaker index |
 | `tts.speaker` | - | `0` | default baked speaker index |

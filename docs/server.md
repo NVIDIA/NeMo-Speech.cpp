@@ -165,7 +165,7 @@ A command-line client built on the `openai` SDK covers these routes: **[clients/
 - `POST /v1/audio/transcriptions` - speech-to-text (OpenAI-compatible subset)
 - `POST /v1/chat/completions` - speech-LLM transcription with a custom instruction (SALM models;
   one user message with an `input_audio` part)
-- `POST /v1/audio/speech` - text-to-speech (OpenAI-compatible subset)
+- `POST /v1/audio/speech` - text-to-speech (OpenAI-compatible subset; streams with `stream_format`)
 - `POST /v1/translations` - text translation
 - `POST /v1/audio/translations` - speech translation (ASR -> NMT; without NMT a speech-LLM model
   translates the speech itself)
