@@ -144,6 +144,10 @@ if(TARGET nemo_speech_cli)
                 list(APPEND salm_concurrency_args
                     --encoder $ENV{NEMO_SPEECH_TEST_SALM_ENCODER})
             endif()
+            # Other builds have only the llama.cpp path, and the check fails a run that falls back.
+            if(NOT (GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED))
+                list(APPEND salm_concurrency_args --variants upstream)
+            endif()
             add_test(
                 NAME salm_concurrency
                 COMMAND ${Python3_EXECUTABLE}

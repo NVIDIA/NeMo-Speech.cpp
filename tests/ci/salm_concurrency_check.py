@@ -15,9 +15,13 @@ reference texts.
 
 Text is compared by word error rate after normalization, with tolerances, because
 greedy decoding may pick another word when the batch composition changes.
+
+Each concurrent run must also have used the configuration it is named after. The engine
+reports the path it ran, and a run that fell back to another one fails the check.
 """
 import argparse
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +34,17 @@ VARIANTS = {
     "no-mtp": ["--asr.salm.mtp_draft", "0"],
     "upstream": ["--asr.salm.batched=false"],
 }
+
+# What the engine must report for a run to count as the named configuration: (batched path,
+# drafting, DFlash2 drafter). The engine falls back without an error: to the llama.cpp path on a
+# build or GPU without the batched one, and to no drafting when the GGUF has no MTP layers.
+EXPECTED = {
+    "batched": (True, True, False),
+    "no-mtp": (True, False, False),
+    "upstream": (False, False, False),
+}
+# "[salm] path=batched (patched ggml, CUDA) mtp_draft=7 (DFlash2 drafter) slots=..."
+_ENGINE = re.compile(r"\[salm\] path=(\w+).*?\bmtp_draft=(\d+)( \(DFlash2 drafter\))?")
 
 
 # Han and kana are written without spaces, so each character is a token. Other scripts
@@ -127,6 +142,36 @@ def compare(
     return problems
 
 
+def engine_report(log: str) -> tuple[bool, bool, bool] | None:
+    """(batched path, drafting, DFlash2 drafter) from the engine's configuration line."""
+    found = _ENGINE.findall(log)
+    if not found:
+        return None
+    path, drafts, dflash = found[-1]
+    return (path == "batched", int(drafts) > 0, bool(dflash))
+
+
+def describe(report: tuple[bool, bool, bool]) -> str:
+    batched, drafting, dflash = report
+    drafts = "DFlash2 drafts" if dflash else "MTP drafts" if drafting else "no drafts"
+    return f"{'batched' if batched else 'llama.cpp'} path with {drafts}"
+
+
+def check_engine(name: str, log: str) -> list[str]:
+    """A run counts only when the engine used the configuration the run is named after."""
+    got = engine_report(log)
+    if got is None:
+        return [f"{name}: the engine did not report the path it ran"]
+    print(f"  {name}: the engine ran the {describe(got)}", flush=True)
+    want = EXPECTED[name]
+    if got != want:
+        return [
+            f"{name}: the engine ran the {describe(got)}, not the {describe(want)}; this build, "
+            "GPU or model cannot run this configuration (name the ones it can with --variants)"
+        ]
+    return []
+
+
 def check_distinct(baseline: dict[str, list[str]], min_clips: int) -> list[str]:
     """The clips must have different, non-empty transcripts, or a swap would go unnoticed."""
     problems = []
@@ -151,7 +196,10 @@ def transcribe(
     model_args: list[str],
     extra: list[str],
     concurrency: int,
-) -> None:
+) -> str:
+    """Runs the CLI and returns its log, which carries the engine's configuration line."""
+    # a reused work directory must not keep transcripts of an earlier run
+    shutil.rmtree(output, ignore_errors=True)
     command = [
         cli,
         "transcribe",
@@ -170,6 +218,7 @@ def transcribe(
     if result.returncode != 0:
         sys.stderr.write(result.stderr[-4000:])
         raise SystemExit(f"nemo-speech transcribe failed with exit code {result.returncode}")
+    return result.stderr
 
 
 def main() -> int:
@@ -244,15 +293,18 @@ def main() -> int:
         work = args.work_dir or pathlib.Path(tempfile.mkdtemp(prefix="salm-check-"))
         work.mkdir(parents=True, exist_ok=True)
         subset = work / "clips"
-        subset.mkdir(exist_ok=True)
+        # a reused work directory must not keep clips of an earlier run
+        shutil.rmtree(subset, ignore_errors=True)
+        subset.mkdir()
         for clip in clips:
-            if not (subset / clip.name).exists():
-                shutil.copyfile(clip, subset / clip.name)
+            shutil.copyfile(clip, subset / clip.name)
         model_args = ["--model", args.model] + (
             ["--salm-encoder", args.encoder] if args.encoder else []
         )
 
-        transcribe(args.cli, subset, work / "single", model_args, [], 1)
+        single = engine_report(transcribe(args.cli, subset, work / "single", model_args, [], 1))
+        if single:
+            print(f"  single requests: the engine ran the {describe(single)}", flush=True)
         baseline = read_transcripts(work / "single")
         if len(baseline) != len(clips):
             problems.append(f"single requests: {len(baseline)} transcripts for {len(clips)} clips")
@@ -275,7 +327,10 @@ def main() -> int:
                     f"single requests: WER {100 * wer:.2f}% (limit {100 * args.max_wer:.1f}%)"
                 )
         for name in names:
-            transcribe(args.cli, subset, work / name, model_args, VARIANTS[name], args.concurrency)
+            log = transcribe(
+                args.cli, subset, work / name, model_args, VARIANTS[name], args.concurrency
+            )
+            problems += check_engine(name, log)
             problems += compare(
                 name,
                 read_transcripts(work / name),
