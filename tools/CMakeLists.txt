@@ -19,6 +19,9 @@ if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR)
 endif()
 
 if(NEMO_SPEECH_BUILD_TTS)
+    add_executable(phonon-tts phonon_tts.cpp)
+    target_link_libraries(phonon-tts PRIVATE nemo_speech_tts)
+
     add_executable(nanocodec nanocodec.cpp)
     target_link_libraries(nanocodec PRIVATE nemo_speech_tts_nanocodec_obj)
     if(GGML_CUDA)
