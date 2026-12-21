@@ -10,7 +10,7 @@ servers) through `src/tts/synthesizer.cpp`. A Phonon GGUF carries its own codec,
 normalization, so it needs no `--codec-model` or `--tokenizer-dir`. With
 `tts.phonon-normalizer=nemo` and a TN grammar (`--tn-model-dir`), the Synthesizer runs NeMo's
 Sparrowhawk TN on the text before `plan_chunks`; the default, `phonon`, uses only the port's
-normalizer (see `docs/tts/phonon.md`, "Text normalization"). For the Riva gRPC server,
+normalizer (see `docs/tts/models.md`, "Phonon text normalization"). For the Riva gRPC server,
 `riva_server --tts.model phonon.gguf` is enough; `SynthesizeOnline` streams one message
 per codec decode (the first is a single 80 ms frame), and `voice_name` picks the voice.
 
@@ -82,7 +82,7 @@ Unigram vocabulary (`phonon.tokenizer.pieces/scores/unk_id/byte_fallback`) and t
 ## Running
 
 For the CLI, the HTTP and gRPC servers and their settings, see
-[Phonon](../../../docs/tts/phonon.md). The developer tool `phonon-tts`
+[Phonon serving](../../../docs/tts/configuration.md#phonon). The developer tool `phonon-tts`
 (`-DNEMO_SPEECH_BUILD_TOOLS=ON`) writes WAVs and reports per-request timings:
 
 ```bash
@@ -183,7 +183,7 @@ one-request-at-a-time runtime, and the CPU backend always uses it.
   each, default 1), then streams due their second decode (`PHONON_CODEC_RAMP` frames, default 2:
   the second audio must arrive before the first 80 ms finishes playing, and waiting for a full
   batch there was what limited headroom at high stream counts). After that, up to 4 frames per
-  stream per call. See [Phonon](../../../docs/tts/phonon.md#concurrency-and-capacity-gpu) for
+  stream per call. See [Phonon serving](../../../docs/tts/configuration.md#phonon) for
   sizing `max_streams` and trading time to first audio for concurrency. This audio is not bit-identical to single-stream decoding,
   because ggml picks other GPU kernels for other shapes. Both are about 50 dB from an fp32 CPU
   decode.

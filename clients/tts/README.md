@@ -6,7 +6,7 @@ A client and load tester for the HTTP text-to-speech endpoint (`POST /v1/audio/s
 `nemo-speech serve`, with or without streaming (`stream_format`). It needs only the Python
 standard library; `--openai` uses the official `openai` package.
 
-Start a server first, for example with [Phonon](../../docs/tts/phonon.md):
+Start a server first, for example with [Phonon](../../docs/tts/configuration.md#phonon):
 
 ```bash
 nemo-speech serve --tts-model phonon-31m-en.q8_0.gguf --tts.max-streams 256 --port 8080
