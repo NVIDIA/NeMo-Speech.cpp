@@ -338,6 +338,9 @@ fused_attn_window_supports(const ggml_tensor* op, int device, int cc, int highes
 //             fixed by p alone (kSplit equal chunks), writing an unnormalized softmax partial
 //             (values, max, sum);
 //   merge:    combines a row's kSplit partials per head.
+// When the device has no memory for the partials, attn_direct replaces attn and merge: one block
+// per (head, row) over all keys in tiles of kMaxChunk, with a running softmax. Its result is close
+// to the split path's but not bit-identical (another summation order).
 // A row reads only its own slot, so its result does not depend on the other rows. The arithmetic
 // (RoPE, scores, softmax and the partial merge) follows the attention of Phonon's CUDA flow step.
 namespace slot_attn_impl {
@@ -508,6 +511,103 @@ __launch_bounds__(kThreads) attn(args a) {
     }
 }
 
+// attn and merge in one pass without partials (the device is out of memory for them): one block
+// per (head, row) over keys [0, p] in tiles of kMaxChunk, rescaling the running sums at each tile.
+static __global__ void
+__launch_bounds__(kThreads) attn_direct(args a) {
+    __shared__ __align__(16) float scores[kMaxChunk];
+    __shared__ float q[kMaxHd];
+    __shared__ float partial[2 * kThreads];
+    __shared__ float red[2 * kWarps];
+    const int h = blockIdx.x, r = blockIdx.y;
+    const int tid = threadIdx.x, hd = a.hd, lane = tid % 32, warp = tid / 32;
+    const int pos = a.pos[r];
+    const float* qh = a.q + r * a.qs2 + h * a.qs1;
+    const size_t base = (size_t)a.slots[r] * a.slot_stride + (size_t)h * a.cap * hd;
+    const half* kcache = a.kc + base;
+    const half* vcache = a.vc + base;
+    if (tid < hd / 2) {
+        const float q0 = qh[2 * tid], q1 = qh[2 * tid + 1];
+        if (a.inv_freq) {
+            float sn, cs;
+            sincosf((float)pos * a.inv_freq[tid], &sn, &cs);
+            q[2 * tid] = q0 * cs - q1 * sn;
+            q[2 * tid + 1] = q0 * sn + q1 * cs;
+        } else {
+            q[2 * tid] = q0;
+            q[2 * tid + 1] = q1;
+        }
+    }
+    __syncthreads();
+    float run_max = -INFINITY, run_sum = 0.0f;
+    float2 acc = make_float2(0.0f, 0.0f);
+    for (int j0 = 0; j0 <= pos; j0 += kMaxChunk) {
+        const int j1 = min(pos + 1, j0 + kMaxChunk);
+        float mx = -INFINITY;
+        for (int j = j0 + tid; j < j1; j += kThreads) {
+            const uint4* kr = (const uint4*)(kcache + (size_t)j * hd);
+            float sc = 0.0f;
+            for (int c = 0; c < hd / 8; ++c) {
+                const uint4 raw = kr[c];
+                const half2* hv = (const half2*)&raw;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 f = __half22float2(hv[e]);
+                    sc += f.x * q[c * 8 + 2 * e] + f.y * q[c * 8 + 2 * e + 1];
+                }
+            }
+            sc *= a.scale;
+            scores[j - j0] = sc;
+            mx = fmaxf(mx, sc);
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        }
+        __syncthreads();
+        if (lane == 0) {
+            red[warp] = mx;
+        }
+        __syncthreads();
+        mx = run_max;
+        for (int i = 0; i < kWarps; ++i) {
+            mx = fmaxf(mx, red[i]);
+        }
+        const float rescale = __expf(run_max - mx);  // 0 on the first tile
+        __syncthreads();
+        float sum = 0.0f;
+        for (int j = tid; j < j1 - j0; j += kThreads) {
+            const float e = __expf(scores[j] - mx);
+            scores[j] = e;
+            sum += e;
+        }
+        run_sum = run_sum * rescale + block_sum(sum, red);
+        run_max = mx;
+        __syncthreads();
+        acc.x *= rescale;
+        acc.y *= rescale;
+        if (lane < hd / 2) {
+            for (int j = j0 + warp; j < j1; j += kWarps) {
+                const float p = scores[j - j0];
+                const float2 vv = __half22float2(((const half2*)(vcache + (size_t)j * hd))[lane]);
+                acc.x += p * vv.x;
+                acc.y += p * vv.y;
+            }
+        }
+        __syncthreads();  // the next tile overwrites scores
+    }
+    partial[2 * (warp * 32 + lane)] = acc.x;
+    partial[2 * (warp * 32 + lane) + 1] = acc.y;
+    __syncthreads();
+    if (tid < hd) {
+        const int pr = tid / 2, e = tid % 2;
+        float v = 0.0f;
+        for (int w = 0; w < kWarps; ++w) {
+            v += partial[2 * (w * 32 + pr) + e];
+        }
+        a.out[(size_t)r * a.H * hd + (size_t)h * hd + tid] = v / run_sum;
+    }
+}
+
 // Merges a row's per-split partials: stride hd + 2 = [acc..., max, sum].
 static __global__ void
 merge(args a) {
@@ -565,12 +665,17 @@ run(const ggml_cuda_custom_op_ctx* ctx, ggml_tensor* dst) {
     std::memcpy(&prm, ggml_custom_op_ext_params(dst), sizeof(prm));
     a.scale = prm.scale;
     a.out = (float*)dst->data;
-    PoolAlloc<float> part(ctx, (size_t)a.R * a.H * kSplit * (a.hd + 2));
-    a.part = part.get();
+    // Out of memory for the partials: the single-pass form, rather than ending the process.
+    PoolAlloc<float> part(ctx);
+    a.part = part.try_alloc((size_t)a.R * a.H * kSplit * (a.hd + 2));
     cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
     kv_write<<<dim3(a.R, a.H), 64, 0, stream>>>(a);
-    attn<<<dim3(kSplit, a.H, a.R), kThreads, 0, stream>>>(a);
-    merge<<<a.R, 256, 0, stream>>>(a);
+    if (a.part) {
+        attn<<<dim3(kSplit, a.H, a.R), kThreads, 0, stream>>>(a);
+        merge<<<a.R, 256, 0, stream>>>(a);
+    } else {
+        attn_direct<<<dim3(a.H, a.R), kThreads, 0, stream>>>(a);
+    }
     NEMO_CUDA_CHECK(cudaGetLastError());
 }
 

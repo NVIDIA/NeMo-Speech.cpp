@@ -275,7 +275,9 @@ Model::load(const std::string& path, const ModelOptions& opts) {
         int seen = 0;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU)
+            // Integrated GPUs (Jetson) report IGPU and are counted like discrete ones.
+            const auto type = ggml_backend_dev_type(d);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)
                 continue;
             if (seen++ == opts.gpu_device) {
                 dev = d;

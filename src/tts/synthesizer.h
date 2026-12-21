@@ -91,6 +91,9 @@ class Synthesizer {
     const std::string& default_language_code() const;
     int default_speaker() const;
     bool text_normalization_enabled() const;
+    // False once a Phonon batch engine has failed: it refuses every later request, so the
+    // server must stop reporting itself ready.
+    bool healthy() const;
 
    private:
     int resolve_speaker(const std::string& voice_name) const;

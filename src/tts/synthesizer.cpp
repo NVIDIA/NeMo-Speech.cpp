@@ -512,4 +512,9 @@ Synthesizer::text_normalization_enabled() const {
     return impl_->text_normalizer.enabled();
 }
 
+bool
+Synthesizer::healthy() const {
+    return !impl_->phonon || impl_->phonon->healthy();
+}
+
 }  // namespace nemo_speech::tts

@@ -311,10 +311,12 @@ connection (`audio`) or sends `data: {"type": "error", "error": {...}}`
 stream is complete only when an `sse` stream ends with `speech.audio.done`, or
 an `audio` body ends with its final chunk. With `tts.preempt`, a request
 superseded by a newer one ends the same way (an `error` event, or a closed
-connection), also after its last audio, if the newer request reaches the
-server before the older one's last check, made just before it sends
-`speech.audio.done` or the final chunk. A newer request that arrives after
-that check waits for the older one, which completes normally. A client that
+connection), also after its last audio, if the newer request claims the TTS
+runtime (after its own validation passes) before the older one's last check,
+made just before it sends `speech.audio.done` or the final chunk. A newer
+request that claims the runtime after that check waits for the older one,
+which completes normally, and a request that fails validation supersedes
+nothing. A client that
 disconnects cancels its synthesis, and the server frees the engine resources
 it held. Concurrent streamed requests are batched like
 any others; each needs its own connection (HTTP/1.1), which keep-alive can

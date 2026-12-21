@@ -803,9 +803,10 @@ main(int argc, char** argv) {
 
     // Engine health: a request-local error (a sequence over the KV capacity) leaves the engine
     // healthy and later requests run.
-    {
+    if (auto hflow = phonon::FlowBatch::create(*model, kCap, 2); !hflow) {
+        std::printf("SKIP: engine health (no batched flow step)\n");
+    } else {
         phonon::FlowLm hstaging(*model, kCap);
-        auto hflow = phonon::FlowBatch::create(*model, kCap, 2);
         auto hmimi = std::make_unique<phonon::MimiDecoder>(*model, 2);
         phonon::BatchEngine engine(
             *model, hstaging, std::move(hflow), std::move(hmimi), phonon::BatchEngineConfig{});

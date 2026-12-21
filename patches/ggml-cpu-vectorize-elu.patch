@@ -45,15 +45,16 @@ index f5d57d6f941a62439f8690f254aa764eead3f130..3ab3b52290aaf370c7adbd90b8929389
  
  void ggml_compute_forward_relu(const ggml_compute_params * params, ggml_tensor * dst) {
 diff --git a/ggml/src/ggml-cpu/vec.cpp b/ggml/src/ggml-cpu/vec.cpp
-index 9ff7335b8f7ba6cacd11dfe2cfbcbba384541ca2..6e57c2812c51bbe8184e5084c606a8fdbeac2d69 100644
+index 9ff7335b8f7ba6cacd11dfe2cfbcbba384541ca2..e5ca68557413cc635332388ff24f85e0230cae34 100644
 --- a/ggml/src/ggml-cpu/vec.cpp
 +++ b/ggml/src/ggml-cpu/vec.cpp
-@@ -497,6 +497,49 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
+@@ -497,6 +497,50 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
      }
  }
  
 +// ELU (alpha 1) as x > 0 ? x : exp(x) - 1 with the vectorized expf; the scalar path called
-+// expm1f per element and dominated audio decoders that apply ELU to every sample.
++// expm1f per element and dominated audio decoders that apply ELU to every sample. The vector
++// branches keep x where !(x <= 0), so a NaN input stays NaN as in the scalar tail.
 +void ggml_vec_elu_f32(const int n, float * y, const float * x) {
 +    int i = 0;
 +#if defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -62,7 +63,7 @@ index 9ff7335b8f7ba6cacd11dfe2cfbcbba384541ca2..6e57c2812c51bbe8184e5084c606a8fd
 +    for (; i + 15 < n; i += 16) {
 +        const __m512 v = _mm512_loadu_ps(x + i);
 +        const __m512 e = _mm512_sub_ps(ggml_v_expf(_mm512_min_ps(v, zero16)), one16);
-+        _mm512_storeu_ps(y + i, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v, zero16, _CMP_GT_OQ), e, v));
++        _mm512_storeu_ps(y + i, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v, zero16, _CMP_NLE_UQ), e, v));
 +    }
 +#elif defined(__AVX2__) && defined(__FMA__)
 +    const __m256 one8 = _mm256_set1_ps(1.0f);
@@ -70,7 +71,7 @@ index 9ff7335b8f7ba6cacd11dfe2cfbcbba384541ca2..6e57c2812c51bbe8184e5084c606a8fd
 +    for (; i + 7 < n; i += 8) {
 +        const __m256 v = _mm256_loadu_ps(x + i);
 +        const __m256 e = _mm256_sub_ps(ggml_v_expf(_mm256_min_ps(v, zero8)), one8);
-+        _mm256_storeu_ps(y + i, _mm256_blendv_ps(e, v, _mm256_cmp_ps(v, zero8, _CMP_GT_OQ)));
++        _mm256_storeu_ps(y + i, _mm256_blendv_ps(e, v, _mm256_cmp_ps(v, zero8, _CMP_NLE_UQ)));
 +    }
 +#elif defined(__SSE2__)
 +    const __m128 one4 = _mm_set1_ps(1.0f);
@@ -78,7 +79,7 @@ index 9ff7335b8f7ba6cacd11dfe2cfbcbba384541ca2..6e57c2812c51bbe8184e5084c606a8fd
 +    for (; i + 3 < n; i += 4) {
 +        const __m128 v = _mm_loadu_ps(x + i);
 +        const __m128 e = _mm_sub_ps(ggml_v_expf(_mm_min_ps(v, zero4)), one4);
-+        const __m128 m = _mm_cmpgt_ps(v, zero4);
++        const __m128 m = _mm_cmpnle_ps(v, zero4);
 +        _mm_storeu_ps(y + i, _mm_or_ps(_mm_and_ps(m, v), _mm_andnot_ps(m, e)));
 +    }
 +#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__ARM_FEATURE_SVE)
@@ -87,7 +88,7 @@ index 9ff7335b8f7ba6cacd11dfe2cfbcbba384541ca2..6e57c2812c51bbe8184e5084c606a8fd
 +    for (; i + 3 < n; i += 4) {
 +        const float32x4_t v = vld1q_f32(x + i);
 +        const float32x4_t e = vsubq_f32(ggml_v_expf(vminq_f32(v, zero4)), one4);
-+        vst1q_f32(y + i, vbslq_f32(vcgtq_f32(v, zero4), v, e));
++        vst1q_f32(y + i, vbslq_f32(vcleq_f32(v, zero4), e, v));
 +    }
 +#endif
 +    for (; i < n; ++i) {

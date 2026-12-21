@@ -199,14 +199,14 @@ snr_db(const std::vector<float>& ref, const std::vector<float>& x) {
 int
 run_concurrent(
     PhononRuntime& rt, const std::vector<std::string>& lines, const PhononSynthesisOptions& opts,
-    int concurrency, int requests, int warmup, int passes, bool check_solo,
+    int concurrency, int requests, int warmup, int passes, bool check_solo, const std::string& out,
     const std::string& out_dir, OutputFile json, const std::string& json_path,
     const PhononRuntimeConfig& cfg, const std::string& voice) {
     const int rate = rt.sample_rate();
     if (requests <= 0)
         requests = std::max<int>((int)lines.size(), concurrency);
-    auto pass = [&](bool keep, std::vector<Result>& out) {
-        out.assign(requests, Result{});
+    auto pass = [&](bool keep, std::vector<Result>& results) {
+        results.assign(requests, Result{});
         std::atomic<int> next{0};
         std::atomic<bool> stop{false};  // set if a worker cannot be launched
         std::vector<std::thread> workers;
@@ -215,8 +215,8 @@ run_concurrent(
         const auto t0 = Clock::now();
         auto one = [&](int k) {
             try {
-                out[k] = run_one(rt, lines[k % lines.size()], opts, keep);
-                out[k].line = k % lines.size();
+                results[k] = run_one(rt, lines[k % lines.size()], opts, keep);
+                results[k].line = k % lines.size();
             }
             catch (...) {
                 std::lock_guard<std::mutex> lk(err_mu);
@@ -247,9 +247,10 @@ run_concurrent(
     std::vector<double> pass_rtfx, ttfa, ttfa_adm, latency, queue, gaps, stream_rtfx, plan;
     double audio = 0.0, wall = 0.0, min_slack = 1e30;
     size_t callbacks = 0;
-    std::vector<Result> first;
+    std::vector<Result> first;  // the first pass's audio, only for outputs and the solo check
+    const bool keep = check_solo || !out.empty() || !out_dir.empty();
     for (int p = 0; p < passes; ++p) {
-        const double secs = pass(p == 0, res);
+        const double secs = pass(keep && p == 0, res);
         double pa = 0.0;
         for (const Result& r : res) {
             pa += r.st.audio_seconds;
@@ -267,7 +268,7 @@ run_concurrent(
         pass_rtfx.push_back(pa / secs);
         audio += pa;
         wall += secs;
-        if (p == 0)
+        if (keep && p == 0)
             first = std::move(res);
     }
     if (gaps.empty())
@@ -290,6 +291,8 @@ run_concurrent(
         mean(stream_rtfx), mean(ttfa), percentile(ttfa, 0.95), percentile(ttfa_adm, 0.5),
         percentile(ttfa_adm, 0.95), mean(queue), percentile(gaps, 0.95), percentile(gaps, 1.0),
         min_slack);
+    if (!out.empty() && !first.empty())  // one input line (checked before the model loads)
+        write_wav(out, first[0].pcm, rate);
     if (!out_dir.empty()) {
         std::vector<bool> written(lines.size(), false);
         for (const Result& r : first) {
@@ -369,7 +372,7 @@ run_concurrent(
             callbacks ? 1e3 * audio / callbacks : 0.0, min_slack, percentile(plan, 0.5),
             percentile(plan, 0.9), percentile(plan, 0.99), percentile(plan, 1.0), rt.max_streams(),
             identical, compared, worst_snr, latents_identical, kSoloPcmSnrFloorDb,
-            json_escape(cfg.model_path).c_str(), cfg.use_gpu ? "gpu" : "cpu",
+            json_escape(cfg.model_path).c_str(), rt.model().is_gpu() ? "gpu" : "cpu",
             json_escape(voice).c_str(), (unsigned long long)opts.seed, warmup);
         close_output(json.release(), json_path);
     }
@@ -505,13 +508,32 @@ main(int argc, char** argv) {
         // cost a whole benchmark.
         if (!out_dir.empty() && !std::filesystem::is_directory(out_dir))
             throw std::runtime_error("--out-dir " + out_dir + ": not an existing directory");
+        if (!out.empty() && lines.size() != 1)
+            throw std::runtime_error("-o writes one WAV: use --out-dir for several input lines");
+        // The report must not be one of the WAVs: both would write the same file.
+        if (!json_path.empty()) {
+            namespace fs = std::filesystem;
+            const fs::path jp = fs::weakly_canonical(json_path);
+            std::vector<std::string> wavs;
+            if (!out.empty())
+                wavs.push_back(out);
+            if (!out_dir.empty())
+                for (size_t li = 0; li < lines.size(); ++li) {
+                    char name[32];
+                    snprintf(name, sizeof(name), "/%04zu.wav", li + 1);
+                    wavs.push_back(out_dir + name);
+                }
+            for (const std::string& w : wavs)
+                if (fs::weakly_canonical(w) == jp)
+                    throw std::runtime_error("--json " + json_path + " is also a WAV output");
+        }
         OutputFile json(json_path.empty() ? nullptr : open_output(json_path, "w"));
         PhononRuntime rt(cfg);
         const int rate = rt.sample_rate();
         if (concurrency > 0 || check_solo) {
             return run_concurrent(
                 rt, lines, opts, std::max(1, concurrency), requests, warmup, passes, check_solo,
-                out_dir, std::move(json), json_path, cfg, opts.voice);
+                out, out_dir, std::move(json), json_path, cfg, opts.voice);
         }
         for (int w = 0; w < warmup; ++w) {
             auto st = rt.synthesize(lines[0], opts, [](const float*, size_t) { return true; });
@@ -560,7 +582,7 @@ main(int argc, char** argv) {
                     p, li + 1, lines.size(), st.audio_seconds, gen, st.audio_seconds / gen,
                     st.ttfa_ms, st.frames, st.chunks, st.flow_ms, st.codec_ms);
                 if (record) {
-                    if (!out.empty() && lines.size() == 1)
+                    if (!out.empty())  // one input line (checked before the model loads)
                         write_wav(out, pcm, rate);
                     if (!out_dir.empty()) {
                         char name[32];
@@ -618,7 +640,7 @@ main(int argc, char** argv) {
                 tmean, percentile(ttfas, 0.5), percentile(ttfas, 0.95), percentile(ttfas, 0.0),
                 percentile(ttfas, 1.0), imean, percentile(icls, 0.5), percentile(icls, 0.95),
                 percentile(icls, 1.0), chunk_ms, json_escape(cfg.model_path).c_str(),
-                cfg.use_gpu ? "gpu" : "cpu", json_escape(opts.voice).c_str(),
+                rt.model().is_gpu() ? "gpu" : "cpu", json_escape(opts.voice).c_str(),
                 (unsigned long long)opts.seed, cfg.flow_threads, cfg.codec_threads, warmup,
                 rows.c_str());
             close_output(json.release(), json_path);

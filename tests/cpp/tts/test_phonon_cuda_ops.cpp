@@ -436,7 +436,7 @@ run(ggml_backend_t be) {
     const int sizes[] = {1, 2, 3, 4, 5, 8, 9, 13, 16, 31, 64, 129, 255};
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    int failed = 0;
+    int failed = 0, ran = 0;
     for (bool gemm : {false, true}) {
         for (ggml_type wt : {GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32}) {
             for (const Shape& s : shapes) {
@@ -450,8 +450,9 @@ run(ggml_backend_t be) {
                 std::iota(all.begin(), all.end(), 0);
                 std::vector<float> ref;
                 const int r = product(be, wt, gemm, s.k, s.m, wb, X, all, ref);
-                if (r == 77)
-                    return 77;
+                if (r == 77)  // this form or shape is unsupported here: check the others
+                    continue;
+                ++ran;
                 if (r != 1) {
                     std::printf(
                         "FAIL: %s %s [%d x %d], reference compute failed\n", gemm ? "gemm" : "gemv",
@@ -486,7 +487,8 @@ run(ggml_backend_t be) {
             }
         }
     }
-    return failed ? 0 : 1;
+    // 77 only when no case ran: an unsupported case must not hide the failures of the others
+    return failed ? 0 : ran ? 1 : 77;
 }
 
 // The fused prologues and epilogues the Phonon step uses, against a host reference (double
@@ -600,7 +602,7 @@ run_fused(ggml_backend_t be) {
     for (float& v : sc) v = 1.0f + 0.2f * nd(rng);
     std::vector<int> all(kN);
     std::iota(all.begin(), all.end(), 0);
-    int failed = 0;
+    int failed = 0, ran = 0;
     for (ggml_type wt : {GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
         std::vector<uint8_t> wb(ggml_row_size(wt, k) * m);
         ggml_quantize_chunk(wt, wf.data(), wb.data(), 0, m, k, nullptr);
@@ -615,7 +617,8 @@ run_fused(ggml_backend_t be) {
                 const int r = fused_product(
                     be, wt, gemm, c, k, m, wb, X, lnw, lnb, sc, sh, bias, gate, res, all, got);
                 if (r == 77)
-                    return 77;
+                    continue;
+                ++ran;
                 double worst = 0.0;
                 bool ok = r == 1;
                 for (int col = 0; ok && col < kN; ++col) {
@@ -687,7 +690,7 @@ run_fused(ggml_backend_t be) {
             }
         }
     }
-    return failed ? 0 : 1;
+    return failed ? 0 : ran ? 1 : 77;
 }
 
 }  // namespace batch_invariant
@@ -717,8 +720,8 @@ main() {
     for (bool rope : {false, true})
         if (!record("fused_attn_slot", slot::run(be, rope)))
             break;
-    if (record("matmul_bi", batch_invariant::run(be)))
-        record("matmul_bi (fused)", batch_invariant::run_fused(be));
+    record("matmul_bi", batch_invariant::run(be));
+    record("matmul_bi (fused)", batch_invariant::run_fused(be));
     ggml_backend_free(be);
     if (!ran)
         return 77;

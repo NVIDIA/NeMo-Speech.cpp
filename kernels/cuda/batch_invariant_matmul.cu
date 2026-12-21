@@ -28,6 +28,7 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -147,14 +148,19 @@ template <int PRO>
 __device__ void
 prologue(const BiArgs& a, float* xs, float* red, int c) {
     const int tid = threadIdx.x;
-    float s = 0.0f, q = 0.0f;
+    // two passes (the mean, then the centered second moment), as the GEMM form: E[x^2] - mean^2
+    // cancels when the mean is large against the spread
+    float s = 0.0f;
     for (int i = tid; i < a.in; i += kThreads) {
         s += xs[i];
-        q += xs[i] * xs[i];
     }
-    const float2 sq = block_sum2(s, q, red);
-    const float mean = sq.x / a.in;
-    const float inv = rsqrtf(fmaxf(sq.y / a.in - mean * mean, 0.0f) + a.eps);
+    const float mean = block_sum2(s, 0.0f, red).x / a.in;
+    float q = 0.0f;
+    for (int i = tid; i < a.in; i += kThreads) {
+        const float t = xs[i] - mean;
+        q = __fmaf_rn(t, t, q);
+    }
+    const float inv = rsqrtf(block_sum2(q, 0.0f, red).x / a.in + a.eps);
     const float* scale = PRO == PRO_LN_MOD ? a.mod_scale[c] : nullptr;
     const float* shift = PRO == PRO_LN_MOD ? a.mod_shift[c] : nullptr;
     for (int i = tid; i < a.in; i += kThreads) {
@@ -702,11 +708,47 @@ tc_ksplit(int in) {
     return s;
 }
 
+// The largest cluster of the kernel's blocks the device runs (0 when unknown or none): the maximum
+// is below 8 on some GPU and MIG configurations. Queried once per kernel and device.
+template <int PRO, int EPI>
+int
+tc_max_cluster(int device) {
+    static std::atomic<int> cached[64] = {};  // the maximum + 1, 0 not yet queried
+    if (device < 0 || device >= 64) {
+        return 0;
+    }
+    int v = cached[device].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(1, 1, 8);
+        cfg.blockDim = dim3(128);
+        int n = 0;
+        if (cudaOccupancyMaxPotentialClusterSize(&n, mmv_bi_tc_kernel<PRO, EPI, true>, &cfg) !=
+            cudaSuccess) {
+            (void)cudaGetLastError();
+            n = 0;
+        }
+        v = n + 1;
+        cached[device].store(v, std::memory_order_relaxed);
+    }
+    return v - 1;
+}
+
 template <int PRO, int EPI>
 void
-tc_launch(const TcArgs& a, cudaStream_t stream, bool cluster) {
+tc_launch(TcArgs a, const ggml_cuda_custom_op_ctx* ctx, bool cluster) {
+    cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
+    cluster = cluster && a.ksplit > 1 && tc_max_cluster<PRO, EPI>(ctx->device) >= a.ksplit;
+    // Without the cluster, the K parts are summed by a second kernel from a partials buffer. When
+    // the device is out of memory for it, the product runs as one part (no partials): same
+    // result for every batch size, a different summation order than with the parts.
+    PoolAlloc<float> part(ctx);
+    if (!cluster && a.ksplit > 1 && part.try_alloc((size_t)a.ksplit * a.n * a.out) == nullptr) {
+        a.ksplit = 1;
+    }
+    a.part = part.get();
     const dim3 grid((a.out + kTcOuts - 1) / kTcOuts, (a.n + kTcCols - 1) / kTcCols, a.ksplit);
-    if (cluster && a.ksplit > 1) {
+    if (cluster) {
         cudaLaunchConfig_t cfg = {};
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeClusterDimension;
@@ -732,34 +774,34 @@ tc_launch(const TcArgs& a, cudaStream_t stream, bool cluster) {
 
 template <int PRO>
 void
-tc_launch(const TcArgs& a, cudaStream_t stream, bool cl, int epi) {
+tc_launch(const TcArgs& a, const ggml_cuda_custom_op_ctx* ctx, bool cl, int epi) {
     switch (epi) {
         case EPI_BIAS:
-            tc_launch<PRO, EPI_BIAS>(a, stream, cl);
+            tc_launch<PRO, EPI_BIAS>(a, ctx, cl);
             break;
         case EPI_BIAS_GELU:
-            tc_launch<PRO, EPI_BIAS_GELU>(a, stream, cl);
+            tc_launch<PRO, EPI_BIAS_GELU>(a, ctx, cl);
             break;
         case EPI_BIAS_SILU:
-            tc_launch<PRO, EPI_BIAS_SILU>(a, stream, cl);
+            tc_launch<PRO, EPI_BIAS_SILU>(a, ctx, cl);
             break;
         case EPI_RES:
-            tc_launch<PRO, EPI_RES>(a, stream, cl);
+            tc_launch<PRO, EPI_RES>(a, ctx, cl);
             break;
         case EPI_GELU:
-            tc_launch<PRO, EPI_GELU>(a, stream, cl);
+            tc_launch<PRO, EPI_GELU>(a, ctx, cl);
             break;
         case EPI_SILU:
-            tc_launch<PRO, EPI_SILU>(a, stream, cl);
+            tc_launch<PRO, EPI_SILU>(a, ctx, cl);
             break;
         case EPI_BIAS_RES:
-            tc_launch<PRO, EPI_BIAS_RES>(a, stream, cl);
+            tc_launch<PRO, EPI_BIAS_RES>(a, ctx, cl);
             break;
         case EPI_BIAS_GATE_RES:
-            tc_launch<PRO, EPI_BIAS_GATE_RES>(a, stream, cl);
+            tc_launch<PRO, EPI_BIAS_GATE_RES>(a, ctx, cl);
             break;
         default:
-            tc_launch<PRO, EPI_STORE>(a, stream, cl);
+            tc_launch<PRO, EPI_STORE>(a, ctx, cl);
             break;
     }
 }
@@ -832,18 +874,16 @@ tc_run(
     // gated on the compiled arch the device runs: below Hopper the kernel has no cluster code
     const bool cl =
         cluster_env && NEMO_CUDA_CC_IS_NVIDIA(ctx->cc) && ctx->highest_compiled_arch >= 900;
-    PoolAlloc<float> part(ctx, a.ksplit > 1 && !cl ? (size_t)a.ksplit * a.n * a.out : 0);
-    a.part = part.get();
     const int epi = epi_of(f);
     switch (pro_of(f)) {
         case PRO_LN:
-            tc_launch<PRO_LN>(a, static_cast<cudaStream_t>(ctx->stream), cl, epi);
+            tc_launch<PRO_LN>(a, ctx, cl, epi);
             break;
         case PRO_LN_MOD:
-            tc_launch<PRO_LN_MOD>(a, static_cast<cudaStream_t>(ctx->stream), cl, epi);
+            tc_launch<PRO_LN_MOD>(a, ctx, cl, epi);
             break;
         default:
-            tc_launch<PRO_NONE>(a, static_cast<cudaStream_t>(ctx->stream), cl, epi);
+            tc_launch<PRO_NONE>(a, ctx, cl, epi);
             break;
     }
     NEMO_CUDA_CHECK(cudaGetLastError());

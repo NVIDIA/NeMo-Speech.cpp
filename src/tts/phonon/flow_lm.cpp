@@ -4,6 +4,7 @@
 // (backbone + EOS logit + one-step flow-matching head).
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -178,6 +179,7 @@ class GgmlFlowStep {
 
    private:
     void init(bool own_streams) {
+        slot_pf_.assign((size_t)n_slots_ + 1, 0);  // + the pad slot
         const Model& m = m_;
         const Hparams& h = m.hparams();
         ggml_backend_dev_t dev = ggml_backend_get_device(m.flow_backend());
@@ -330,7 +332,7 @@ class GgmlFlowStep {
     // logits [n]. Returns n.
     int collect(float* latents, float* eos) {
         if (pending_ == 0)
-            throw std::runtime_error("phonon: collect without a queued step");
+            throw FlowDeviceError("phonon: collect without a queued step");
         const int i = (head_ + kDepth - pending_) % kDepth;
         ggml_backend_event_synchronize(ev_[i]);
         const int ldim = m_.hparams().ldim, n = n_[i];
@@ -408,8 +410,14 @@ class GgmlFlowStep {
         if (g->vidx)
             ggml_backend_tensor_set_async(
                 copy_be_, g->vidx, idx + (size_t)H * padded + 1, 0, sizeof(int32_t));
+        // The slot's last text prefill can still be writing its rows when its request was
+        // cancelled before its first step: the copy must not overlap it. (A launch kPfRing
+        // tickets back is done: acquire_meta() waited for it.)
+        const uint64_t pt = slot_pf_[(size_t)slot];
+        if (pt > 0 && pt + kPfRing > pf_ticket_)
+            ggml_backend_event_wait(copy_be_, pf_ev_[(pt - 1) % kPfRing]);
         if (ggml_backend_graph_compute_async(copy_be_, g->g.gf) != GGML_STATUS_SUCCESS)
-            throw std::runtime_error("phonon: slot start failed");
+            throw FlowDeviceError("phonon: slot start failed");
         ggml_backend_event_record(start_ev_[ri], copy_be_);
         ++start_n_;
         if (copied_) {
@@ -463,6 +471,7 @@ class GgmlFlowStep {
                     }
                 }
                 launch_prefill(pb, Rb, R);
+                for (int s = s0; s < s1; ++s) slot_pf_[(size_t)slot[s]] = pf_ticket_;
             }
             s0 = s1;
         }
@@ -613,7 +622,7 @@ class GgmlFlowStep {
         ggml_backend_tensor_set_async(b, pg->slots, sl, 0, (size_t)Rb * sizeof(int32_t));
         ggml_backend_tensor_set_async(b, pg->pos, ps, 0, (size_t)Rb * sizeof(int32_t));
         if (ggml_backend_graph_compute_async(b, pg->g.gf) != GGML_STATUS_SUCCESS)
-            throw std::runtime_error("phonon: ggml prefill failed");
+            throw FlowDeviceError("phonon: ggml prefill failed");
         ggml_backend_event_record(pf_ev_[pf_ticket_ % kPfRing], b);
         ++pf_ticket_;
     }
@@ -820,7 +829,7 @@ class GgmlFlowStep {
         ggml_backend_tensor_set_async(be_, sg->pos, hp, 0, (size_t)B * sizeof(int32_t));
         ggml_backend_tensor_set_async(be_, sg->noise, hn, 0, (size_t)B * h.ldim * sizeof(float));
         if (ggml_backend_graph_compute_async(be_, sg->g.gf) != GGML_STATUS_SUCCESS)
-            throw std::runtime_error("phonon: ggml flow step failed");
+            throw FlowDeviceError("phonon: ggml flow step failed");
         ggml_backend_tensor_get_async(
             be_, sg->latent, out_lat(i), 0, (size_t)B * h.ldim * sizeof(float));
         ggml_backend_tensor_get_async(be_, sg->eos, out_eos(i), 0, (size_t)B * sizeof(float));
@@ -843,7 +852,8 @@ class GgmlFlowStep {
     int last_batch_ = 0;
     ggml_backend_buffer_t pf_host_ = nullptr;
     ggml_backend_event_t pf_ev_[kPfRing] = {};
-    uint64_t pf_ticket_ = 0;  // launches so far; launch t uses pf_ev_[t % kPfRing]
+    uint64_t pf_ticket_ = 0;         // launches so far; launch t uses pf_ev_[t % kPfRing]
+    std::vector<uint64_t> slot_pf_;  // per slot: the ticket of the last prefill that wrote it
     std::map<int, std::unique_ptr<PrefillG>> pfs_;
     ggml_backend_event_t copied_ = nullptr;
     bool start_pending_ = false;
@@ -868,11 +878,55 @@ namespace {
 // The ggml step graph's slot-cache attention and batch-invariant matmuls are CUDA custom ops:
 // CUDA flow backend only.
 bool
-use_ggml_flow_step(const Model& model) {
+use_ggml_flow_step(const Model& model, int capacity) {
 #if defined(GGML_USE_CUDA)
-    return model.is_gpu() && ggml_backend_is_cuda(model.flow_backend());
+    if (!model.is_gpu() || !ggml_backend_is_cuda(model.flow_backend()))
+        return false;
+    // The step's custom ops have no other implementation: check that the backend runs each of
+    // its products and the attention at this KV capacity, else use the plain graph.
+    const Hparams& h = model.hparams();
+    const Weights& w = model.weights();
+    const int H = h.n_heads, hd = h.head_dim();
+    // per product its input and node, then the attention's ten (with room to spare)
+    const size_t n_lin = 4 * w.lm.size() + 6 + 2 * w.fn_res.size();
+    ggml_init_params gp = {ggml_tensor_overhead() * (4 * n_lin + 32), nullptr, true};
+    ggml_context* ctx = ggml_init(gp);
+    if (ctx == nullptr)
+        return false;
+    ggml_backend_t be = model.flow_backend();
+    bool ok = true;
+    auto check_lin = [&](ggml_tensor* wt) {
+        if (ok && wt) {
+            ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, wt->ne[0], 1);
+            ok = ggml_backend_supports_op(be, kernels::matmul_bi(ctx, wt, x));
+        }
+    };
+    for (const TfLayer& L : w.lm)
+        for (ggml_tensor* wt : {L.qkv, L.out, L.ff1, L.ff2}) check_lin(wt);
+    for (ggml_tensor* wt : {w.input_w, w.eos_w, w.fn_cond_w, w.fn_ada_w, w.fn_in_w, w.fn_final_w})
+        check_lin(wt);
+    for (const ResBlockW& r : w.fn_res)
+        for (ggml_tensor* wt : {r.mlp0_w, r.mlp2_w}) check_lin(wt);
+    if (ok) {
+        auto qkv = [&] { return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, H, 1); };
+        ggml_tensor* kc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hd, capacity, H);
+        ggml_tensor* vc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, hd, capacity, H);
+        ggml_tensor* slots = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ok = ggml_backend_supports_op(
+            be,
+            kernels::fused_attn_slot(ctx, qkv(), qkv(), qkv(), kc, vc, slots, pos, nullptr, 1.0f));
+    }
+    ggml_free(ctx);
+    if (!ok)
+        std::fprintf(
+            stderr,
+            "phonon: the batched flow step does not support this model or KV "
+            "capacity on this GPU; using the plain graph\n");
+    return ok;
 #else
     (void)model;
+    (void)capacity;
     return false;
 #endif
 }
@@ -931,7 +985,7 @@ FlowLm::FlowLm(const Model& model, int capacity) : model_(model) {
 #if defined(PHONON_GGML_STEP)
     // One stream; padding (warm-up only) runs on its own slot 0, which every sequence start
     // rewrites (prefill, reset_latent).
-    if (use_ggml_flow_step(model))
+    if (use_ggml_flow_step(model, capacity_))
         fast_ = make_ggml_flow_step(model, prev_, cond_, k_, v_, capacity_, 1, 0);
 #endif
 }
@@ -1154,7 +1208,8 @@ FlowBatch::FlowBatch(const Model& model) : model_(model) {}
 std::unique_ptr<FlowBatch>
 FlowBatch::create(const Model& model, int capacity, int n_slots) {
 #if defined(PHONON_CUDA_STEP) && defined(NEMO_SPEECH_GGML_PATCHED)
-    if (!model.is_gpu() || n_slots < 1 || !use_ggml_flow_step(model))
+    if (!model.is_gpu() || n_slots < 1 ||
+        !use_ggml_flow_step(model, (capacity + kKvAlign - 1) / kKvAlign * kKvAlign))
         return nullptr;
     const Hparams& h = model.hparams();
     std::unique_ptr<FlowBatch> fb(new FlowBatch(model));

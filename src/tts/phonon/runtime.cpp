@@ -243,11 +243,21 @@ PhononRuntime::synthesize_chunks(
         std::atomic<int>& n;
         ~Admitted() { --n; }
     } admitted{serial_requests_};
+    const auto t_wait = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
+    // The wait for the one stream (the request before this one), as the batch engine reports the
+    // wait for a free stream slot.
+    const double queue_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait)
+            .count();
+    auto run = [&] {
+        PhononSynthesisStats st = synthesize_locked(chunks, opts, on_pcm, on_frame);
+        st.queue_ms = queue_ms;
+        return st;
+    };
     if (!executor_.joinable())
-        return synthesize_locked(chunks, opts, on_pcm, on_frame);
-    std::packaged_task<PhononSynthesisStats()> task(
-        [&] { return synthesize_locked(chunks, opts, on_pcm, on_frame); });
+        return run();
+    std::packaged_task<PhononSynthesisStats()> task(run);
     auto result = task.get_future();
     {
         std::lock_guard<std::mutex> lk(executor_mutex_);

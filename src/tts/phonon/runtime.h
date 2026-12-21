@@ -52,7 +52,7 @@ struct PhononSynthesisOptions {
 struct PhononSynthesisStats {
     double ttfa_ms = 0.0;
     double total_ms = 0.0;
-    double queue_ms = 0.0;  // in-flight batching: wait for a free stream
+    double queue_ms = 0.0;  // wait for a free stream (slot, or the serial runtime's one stream)
     double prep_ms = 0.0;
     double plan_ms = 0.0;  // text planning in synthesize() (part of prep_ms and ttfa_ms)
     double flow_ms = 0.0;

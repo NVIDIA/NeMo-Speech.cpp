@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,12 @@
 struct gguf_context;
 
 namespace nemo_speech::tts::phonon {
+
+// A flow-step failure of the device rather than of one request (a graph launch failed): the step's
+// queue no longer matches the device's, so no later request can use it.
+struct FlowDeviceError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 // The flow head's sampler (ptts FlowType). Lsd: one solver step conditioned on two times (folded
 // into fn.cond.b), latent = noise + head. Drifting: one time-free evaluation, latent = head.

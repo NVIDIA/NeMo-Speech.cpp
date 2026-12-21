@@ -66,8 +66,10 @@ struct Traits {
 // prefix), pipelined steps.
 class FlowBackend final : public batching::IBackend<Traits> {
    public:
-    FlowBackend(const Model& model, FlowLm& staging, FlowBatch& flow, const BatchEngineConfig& cfg)
-        : model_(model), staging_(staging), flow_(flow),
+    FlowBackend(
+        const Model& model, FlowLm& staging, FlowBatch& flow, const BatchEngineConfig& cfg,
+        std::atomic<bool>& failed)
+        : model_(model), staging_(staging), flow_(flow), failed_(failed),
           pos0_(static_cast<size_t>(flow.n_slots()), 0) {
         // Voice-table checkpoints have no voice prefix to cache: a stream starts from BOS and its
         // voice's input bias alone.
@@ -115,6 +117,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
         catch (const std::exception& e) {
             in_flight_.pop_back();
             std::fprintf(stderr, "phonon: flow step failed: %s\n", e.what());
+            noteDeviceError(e);
             return false;
         }
         return true;
@@ -137,6 +140,7 @@ class FlowBackend final : public batching::IBackend<Traits> {
         }
         catch (const std::exception& e) {
             std::fprintf(stderr, "phonon: flow step failed: %s\n", e.what());
+            noteDeviceError(e);
             return false;
         }
         out.resize(n);
@@ -231,6 +235,14 @@ class FlowBackend final : public batching::IBackend<Traits> {
         }
         catch (...) {
             const std::exception_ptr e = std::current_exception();
+            try {
+                std::rethrow_exception(e);
+            }
+            catch (const std::exception& x) {
+                noteDeviceError(x);
+            }
+            catch (...) {
+            }
             // Launches this call already queued still write these slots' KV rows: wait for them
             // before the failed requests can return their slots (an empty prefill returns the
             // ticket of the last queued launch).
@@ -342,6 +354,13 @@ class FlowBackend final : public batching::IBackend<Traits> {
     const Model& model_;
     FlowLm& staging_;
     FlowBatch& flow_;
+    std::atomic<bool>& failed_;  // the engine's: set on a device error of the flow step
+
+    // A device error ends the engine (healthy() turns false); a request's own error does not.
+    void noteDeviceError(const std::exception& e) {
+        if (dynamic_cast<const FlowDeviceError*>(&e))
+            failed_ = true;
+    }
     std::vector<int> pos0_;  // per slot: KV row of its chunk's first frame
     std::deque<std::vector<PhononSynthesisStats*>> in_flight_;  // per queued step: its rows' stats
     int staging_voice_ = -1;
@@ -573,7 +592,7 @@ struct BatchEngine::Impl {
         if (!flow || !mimi || mimi->n_slots() < flow->n_slots()) {
             throw std::invalid_argument("phonon: the batching engine needs flow and Mimi slots");
         }
-        backend = std::make_unique<FlowBackend>(model, staging, *flow, cfg);
+        backend = std::make_unique<FlowBackend>(model, staging, *flow, cfg, failed);
         codec = std::make_unique<MimiCodec>(model, *mimi);
         batching::StreamStageConfig sc;
         sc.min_batch = cfg.codec_min_batch;

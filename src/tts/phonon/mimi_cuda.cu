@@ -60,6 +60,9 @@ struct ConvArgs {
 
 __global__ void
 __launch_bounds__(kThreads) conv_gemm_kernel(ConvArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __trap();  // unreachable: create() refuses devices without Volta+ code (WMMA)
+#else
     using namespace nvcuda;
     extern __shared__ __align__(16) unsigned char smem[];
     __half* As = (__half*)smem;
@@ -183,6 +186,7 @@ __launch_bounds__(kThreads) conv_gemm_kernel(ConvArgs a) {
             *(uint4*)(a.out_elu + ((size_t)b * (a.Hn + a.T) + a.Hn + t) * a.Cout + o) = w;
         }
     }
+#endif
 }
 
 // Transformer output F32 [C][n * T] -> F16 window [history | T] per stream.
@@ -219,29 +223,8 @@ scatter_hist_kernel(
 // Transposed conv (kernel 2s, stride s): Z [n*T][2h] (h = s * Cout). Output step t*s + j, channel
 // c (e = j * Cout + c) = Z[t][e] + (t ? Z[t-1][h + e] : carry[e]) + bias[c]. Writes x [n*s*T][Cout]
 // and ELU(x) into the next conv's [2 | s*T] window.
-__global__ void
-overlap_add_kernel(
-    const __half* Z, const __half* carry, const int* slots, const float* bias, int Cout, int h,
-    int T, int n, __half* x, __half* xr, int Hr) {
-    const int sT = T * (h / Cout), h2 = h / 2;
-    for (int col = blockIdx.x; col < n * T; col += gridDim.x) {  // one input step of one stream
-        const int b = col / T, t = col - b * T;
-        const __half2* z = (const __half2*)(Z + (size_t)col * 2 * h);
-        const __half2* prev = t ? (const __half2*)(Z + (size_t)(col - 1) * 2 * h + h)
-                                : (const __half2*)(carry + (size_t)slots[b] * h);
-        __half2* xo = (__half2*)(x + (size_t)col * h);
-        __half2* ro = (__half2*)(xr + ((size_t)b * (Hr + sT) + Hr) * Cout + (size_t)t * h);
-        for (int e2 = threadIdx.x; e2 < h2; e2 += blockDim.x) {
-            const int c = (2 * e2) % Cout;
-            const float2 a = __half22float2(z[e2]), p = __half22float2(prev[e2]);
-            const float v0 = a.x + p.x + bias[c], v1 = a.y + p.y + bias[c + 1];
-            xo[e2] = __floats2half2_rn(v0, v1);
-            ro[e2] = __floats2half2_rn(elu(v0), elu(v1));
-        }
-    }
-}
-// As overlap_add_kernel, 8 channels (16 bytes) per thread over a flat (column, channel-group)
-// range: no idle threads when h / 2 is not a multiple of the block size. Same arithmetic.
+// 8 channels (16 bytes) per thread over a flat (column, channel-group) range; Cout is a multiple of
+// 8 (conv() requires it of the stage's r2, whose width it is).
 __global__ void
 overlap_add_v8_kernel(
     const __half* Z, const __half* carry, const int* slots, const float* bias, int Cout, int h,
@@ -384,6 +367,9 @@ struct FusedArgs {
 
 __global__ void
 __launch_bounds__(256) seanet_tail_kernel(FusedArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __trap();  // unreachable: create() refuses devices without Volta+ code (WMMA)
+#else
     using namespace nvcuda;
     extern __shared__ __align__(128) unsigned char smem[];
     __half* R0 = (__half*)smem;
@@ -411,7 +397,8 @@ __launch_bounds__(256) seanet_tail_kernel(FusedArgs a) {
     const int r0 = t0 / 4;
     float* cw = Cs + warp * 256;  // this warp's 16 x 16 tile, column n at cw + n * 16
     __syncthreads();
-    // Overlap-add (as overlap_add_kernel): input rows r0 - 1 .. r0 + L/4 - 1 -> window rows 0..L+3.
+    // Overlap-add (as overlap_add_v8_kernel): input rows r0 - 1 .. r0 + L/4 - 1 -> window rows
+    // 0..L+3.
     const __half2 zero2 = __floats2half2_rn(0.0f, 0.0f);
     // 8 channels (16 bytes) per thread and iteration; the arithmetic per element is unchanged.
     for (int i = tid; i < (kFL / 4 + 1) * (h / 8); i += 256) {
@@ -539,6 +526,7 @@ __launch_bounds__(256) seanet_tail_kernel(FusedArgs a) {
         }
         a.pcm[(size_t)b * a.T + t0 + tid] = acc;
     }
+#endif
 }
 
 __global__ void
@@ -594,6 +582,14 @@ class Impl final : public MimiSeanetCuda {
 
    private:
     void init(const Model& m) {
+        // The GEMM and fused tail kernels use WMMA (Volta+). A build that also targets older GPUs
+        // compiles them as stubs: run them only when the device runs Volta+ code.
+        for (const void* k : {(const void*)conv_gemm_kernel, (const void*)seanet_tail_kernel}) {
+            cudaFuncAttributes fa;
+            MIMI_CUDA_CHECK(cudaFuncGetAttributes(&fa, k));
+            if (fa.binaryVersion < 70)
+                throw std::runtime_error("needs a Volta or newer GPU");
+        }
         const int max_steps = max_steps_, n_slots = n_slots_;
         const Weights& w = m.weights();
         const Hparams& h = m.hparams();
@@ -761,13 +757,8 @@ class Impl final : public MimiSeanetCuda {
                 return;
             }
             const int Hr = s.r1.k - 1;
-            if (s.cout % 8 == 0) {
-                overlap_add_v8_kernel<<<grid_for((size_t)n * T * (h / 8)), 256, 0, stream_>>>(
-                    z_, s.carry, slots_dev_, s.up_b, s.cout, h, T, n, x_, xr_, Hr);
-            } else {
-                overlap_add_kernel<<<std::min(n * T, 65535), 256, 0, stream_>>>(
-                    z_, s.carry, slots_dev_, s.up_b, s.cout, h, T, n, x_, xr_, Hr);
-            }
+            overlap_add_v8_kernel<<<grid_for((size_t)n * T * (h / 8)), 256, 0, stream_>>>(
+                z_, s.carry, slots_dev_, s.up_b, s.cout, h, T, n, x_, xr_, Hr);
             save_carry_kernel<<<grid_for((size_t)n * h), 256, 0, stream_>>>(
                 s.carry, z_, slots_dev_, h, T, n);
             gather_hist_kernel<<<grid_for((size_t)n * Hr * s.cout), 256, 0, stream_>>>(
@@ -848,7 +839,8 @@ class Impl final : public MimiSeanetCuda {
     }
 
     Conv conv(const ggml_tensor* w, const ggml_tensor* b, int cin, int cout, int k) {
-        if (cin % 8 || (k * cin) % 16)
+        // the GEMM epilogue stores 8 output channels at a time
+        if (cin % 8 || (k * cin) % 16 || cout % 8)
             throw std::runtime_error("phonon Mimi CUDA: conv shape");
         const std::vector<float> wf = host_f32(w);  // [cin, cout, k]
         Conv c;
@@ -922,6 +914,7 @@ MimiSeanetCuda::create(const Model& model, int n_slots, int max_steps) {
         return std::make_unique<Impl>(model, n_slots, max_steps);
     }
     catch (const std::exception& e) {
+        (void)cudaGetLastError();  // the ggml fallback must not see this error
         std::fprintf(
             stderr, "phonon: CUDA Mimi decoder unavailable (%s); using the ggml graph\n", e.what());
         return nullptr;

@@ -255,8 +255,10 @@ next section.
 ## Concurrency and capacity (GPU)
 
 On a CUDA GPU, concurrent requests share every model step and every audio decode (in-flight
-batching). Each request keeps its own seed and sampling, so its audio does not depend on what
-else is running.
+batching). Each request keeps its own seed and sampling, so its latents (the model's output
+before the audio decoder) do not depend on what else is running. Its audio can differ slightly:
+the batched Mimi decode picks GPU kernels by batch size, so a fixed seed does not guarantee
+bit-identical PCM across different concurrent loads.
 
 | Key | Default | Effect |
 |---|---|---|
@@ -348,10 +350,12 @@ The patched ggml CUDA backend's own variables are listed in [Diagnostics](../dev
 
 - **`unknown voice_name`**: the error lists the voices the GGUF contains; voices are fixed at
   conversion (`--voices-dir`).
-- **Requests fail under load**: `tts.max-queue` is set and full, or KV capacity was exceeded by
-  very long text chunks. Raise `max-queue`, or `max-streams` if GPU memory allows.
-- **Audio gaps at high stream counts**: measure headroom with `phonon-tts --concurrency N
-  --max-streams N --input lines.txt --json out.json` (`min_slack_ms`), then lower `max-streams`
+- **Requests fail under load**: `tts.max-queue` is set and full; raise `max-queue`.
+- **`sequence exceeds the KV capacity`**: one text chunk is too long for a stream's KV cache.
+  Shorten or split the text; `max-queue` and `max-streams` do not change this limit.
+- **Audio gaps at high stream counts**: measure headroom with `phonon-tts --model
+  phonon-31m-en.q8_0.gguf --concurrency N --max-streams N --input lines.txt --json out.json`
+  (`min_slack_ms`), then lower `max-streams`
   or raise `PHONON_CODEC_FIRST`.
 - **Different audio between GPU and CPU**: expected. The GPU step uses F16 tensor-core math;
   both are deterministic and score the same on quality metrics.
