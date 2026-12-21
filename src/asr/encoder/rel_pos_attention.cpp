@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "custom_ops.h"
+
 namespace ggml_runtime {
 
 
@@ -262,11 +264,11 @@ RelPositionMultiHeadAttention::build_graph_masked(
         auto k_can = ggml_cast(bf_ctx.ctx, k_multi_head, kv_type);
         auto v_can = ggml_cast(bf_ctx.ctx, v_view, kv_type);
         auto p_can = ggml_cast(bf_ctx.ctx, ggml_permute(bf_ctx.ctx, p, 0, 2, 1, 3), kv_type);
-        auto out = ggml_fused_relpos_attn(
+        auto out = nemo_speech::kernels::fused_relpos_attn(
             bf_ctx.ctx, q_can, k_can, v_can, p_can, pos_bias_u_tensor.tensor,
             pos_bias_v_tensor.tensor, attn_mask, scale_factor, /*merge_heads=*/true);
         if (tc) {
-            ggml_fused_attn_set_tensor_cores(out, true);
+            nemo_speech::kernels::fused_attn_set_tensor_cores(out, true);
         }
         attn = ggml_permute(bf_ctx.ctx, out, 0, 2, 1, 3);  // [d_k, n_head, q, batch]
         attn_heads_merged = true;

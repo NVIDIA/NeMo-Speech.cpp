@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include "custom_ops.h"
 #include "decoder.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -192,7 +193,7 @@ MagpieBatchLocalTransformer::buildBucket(int bucket, Bucket& b) {
                     static_cast<size_t>(d_head) * element, qkv->nb[2], offset);
             };
 #if defined(NEMO_SPEECH_GGML_PATCHED)
-            ggml_tensor* heads = ggml_fused_attn_cached(
+            ggml_tensor* heads = nemo_speech::kernels::fused_attn_cached(
                 ctx, split_heads(0), split_heads(static_cast<size_t>(n) * element),
                 split_heads(static_cast<size_t>(2 * n) * element), nullptr, b.arenas[il],
                 b.lane_slots, b.states[static_cast<size_t>(c)], rounds,

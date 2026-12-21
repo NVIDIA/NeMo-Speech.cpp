@@ -193,7 +193,6 @@ struct magpietts_transformer {
     int n_cross_dhead = 0;
     int kernel = 1;
     bool causal = true;
-    bool portable_causal_mask = false;
     bool has_cross = false;
     bool apply_attention_prior = false;
     std::vector<int32_t> estimate_alignment_from_layers;
@@ -430,8 +429,7 @@ const char* magpietts_uma_mode_name(magpietts_uma_mode mode);
 bool parse_uma_mode(const std::string& value, magpietts_uma_mode& mode);
 
 bool magpietts_backend_is_cuda(ggml_backend_t backend);
-// ggml_fused_attn_cached comes from the "fused attention op" patch in patches/ and has a CUDA
-// kernel only.
+// fused_attn_cached is a custom op from kernels/cuda (custom_ops.h) and has a CUDA kernel only.
 bool magpietts_fused_cached_attention_available(ggml_backend_t backend);
 
 std::vector<int32_t> parse_token_list(const std::string& text);

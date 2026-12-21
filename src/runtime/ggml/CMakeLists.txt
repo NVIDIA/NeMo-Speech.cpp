@@ -31,7 +31,7 @@ target_include_directories(nemo_speech_runtime_ggml PRIVATE
     ${NEMO_SPEECH_LLAMA_CPP_DIR}/include
 )
 
-target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${GGML_DEPENDENCIES})
+target_link_libraries(nemo_speech_runtime_ggml PUBLIC ${GGML_DEPENDENCIES} nemo_speech_cuda_kernels)
 
 # Consumers use the patched operations only when patches/ was applied; runtime.h
 # derives NEMO_SPEECH_CUDA_FAST_PATHS from this and GGML_USE_CUDA.

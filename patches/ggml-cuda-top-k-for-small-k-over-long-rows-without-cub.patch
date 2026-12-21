@@ -10,26 +10,13 @@ paths.
 
 Upstream: candidate (needs test-backend-ops top-k cases with long rows).
 
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8fd810d1c7b2e2223bb457b161e883ed3d9290ea..c5b7df92fc623609d4fb875b47c8282f6d56775a 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -6271,7 +6271,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
- #if defined(GGML_USE_HIP) || defined(GGML_CUDA_USE_CUB)
-             return true;
- #else
--            return op->src[0]->ne[0] <= 1024;
-+            return op->src[0]->ne[0] <= 1024 || ggml_cuda_top_k_small_rows_supported(op);
- #endif // defined(GGML_USE_HIP) || defined(GGML_CUDA_USE_CUB)
-         case GGML_OP_ARGSORT:
- #ifndef GGML_CUDA_USE_CUB
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index c7a0c831788df8547ffd86c8a68e6d53aff61130..475fc1c9ac09c57d7b449c31c3e8e473b62261e2 100644
+index 2639a664d034c1cc3250426e4799b38c8b721378..db66b6132f56b5dbddd9682b72f45c37ce5364cf 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
-@@ -210,6 +210,110 @@ static void top_k_radix_cuda(
- 
- #endif // !defined(GGML_CUDA_USE_CUB) && defined(GGML_USE_HIP)
+@@ -317,6 +317,134 @@ static void top_k_argsort_cuda(
+     }
+ }
  
 +// Small k over long rows (DFlash2 candidates: 16 of 131072 logits per drafted row), one block per row: each thread
 +// keeps its K largest values sorted in registers, then K rounds of a block-wide argmax over the threads' list heads
@@ -66,6 +53,30 @@ index c7a0c831788df8547ffd86c8a68e6d53aff61130..475fc1c9ac09c57d7b449c31c3e8e473
 +        insert(q.y, 4*j + 1);
 +        insert(q.z, 4*j + 2);
 +        insert(q.w, 4*j + 3);
++    }
++    // -INFINITY and NaN never pass the test in insert(). A list with room takes them last, lowest column first,
++    // so that a row with fewer than K larger values still yields K different columns.
++    if (c[K - 1] == INT_MAX) {
++        auto append = [&](float val, int col) {
++            if (val > -INFINITY) {
++                return;
++            }
++            bool placed = false;
++#pragma unroll
++            for (int i = 0; i < K; ++i) {
++                if (!placed && c[i] == INT_MAX) {
++                    c[i]   = col;
++                    placed = true;
++                }
++            }
++        };
++        for (int j = threadIdx.x; j < ncols/4; j += blockDim.x) {
++            const float4 q = x[j];
++            append(q.x, 4*j + 0);
++            append(q.y, 4*j + 1);
++            append(q.z, 4*j + 2);
++            append(q.w, 4*j + 3);
++        }
 +    }
 +
 +    __shared__ float s_v[32];
@@ -138,16 +149,19 @@ index c7a0c831788df8547ffd86c8a68e6d53aff61130..475fc1c9ac09c57d7b449c31c3e8e473
  void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * src0   = dst->src[0];
      const float *       src0_d = (const float *) src0->data;
-@@ -225,6 +329,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -332,9 +460,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const int64_t    nrows = ggml_nrows(src0);
      const int64_t    k     = dst->ne[0];
      ggml_cuda_pool & pool  = ctx.pool();
 +    if (top_k_small_rows_launch(src0_d, dst_d, ncols, nrows, k, stream)) {
 +        return;
 +    }
+ 
+     const int device = ggml_cuda_get_device();
+-
  #ifdef CUB_TOP_K_AVAILABLE
-     // TODO: Switch to `DeviceSegmentedTopK` for multi-row TopK once implemented
-     // https://github.com/NVIDIA/cccl/issues/6391
+     // a single row always uses DeviceTopK if available
+     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
 diff --git a/ggml/src/ggml-cuda/top-k.cuh b/ggml/src/ggml-cuda/top-k.cuh
 index f4d8f61e5b3f14a823641883750f764c4b785024..22b3ff83fb7ffa0362703ec2993e979be5f58ec4 100644
 --- a/ggml/src/ggml-cuda/top-k.cuh

@@ -36,6 +36,7 @@
 #include <cstring>
 #include <vector>
 
+#include "custom_ops.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 
@@ -72,6 +73,7 @@ align_up(size_t v, size_t a) {
 
 int
 main() {
+    nemo_speech::kernels::register_cuda_ops();
     ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
     if (!backend) {
         std::fprintf(stderr, "no GPU backend available; skipping\n");

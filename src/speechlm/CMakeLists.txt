@@ -5,6 +5,7 @@
 # ggml leak through this lib's public ABI (same discipline as nmt).
 find_package(Threads REQUIRED)
 add_library(nemo_speech_speechlm SHARED salm_engine.cpp salm_recognizer.cpp salm_policy.cpp salm_guards.cpp
+    salm_drafter.cpp
     pee/pee_model.cpp pee/pee_rope_transformer.cpp pee/ctc_timestamp.cpp pee/timestamp_alignment.cpp)
 
 if(WIN32)
@@ -19,7 +20,8 @@ set_source_files_properties(pee/timestamp_alignment.cpp PROPERTIES COMPILE_OPTIO
 target_include_directories(nemo_speech_speechlm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(nemo_speech_speechlm
     PUBLIC nemo_speech_asr nemo_speech_common
-    PRIVATE llama llama-common Threads::Threads
+    # the runtime archive before llama: its llama_mmap copy is linked in, not taken from libllama
+    PRIVATE nemo_speech_runtime_ggml llama Threads::Threads
 )
 
 include(${CMAKE_SOURCE_DIR}/cmake/sentencepiece.cmake)
@@ -41,11 +43,3 @@ endif()
 install(TARGETS nemo_speech_speechlm
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
-
-# MTP uses llama-common. Shared builds need that runtime library beside llama.
-get_target_property(_salm_common_type llama-common TYPE)
-if(_salm_common_type STREQUAL "SHARED_LIBRARY")
-    install(TARGETS llama-common
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
-endif()

@@ -290,7 +290,7 @@ class ConformerConv : public ggml_runtime::Module {
 
     // GPU: feed F16-weight pointwise convolutions F16 activations, as BF16 weights already are.
     void set_f16_inputs(bool on) { f16_inputs_ = on; }
-    // CUDA, offline BatchNorm modules: GLU through SiLU as one fused op (ggml_conformer_conv_dw).
+    // CUDA, offline BatchNorm modules: GLU through SiLU as one fused op (conformer_conv_dw).
     void set_fused_core(bool on) { fused_core_ = on; }
 
    private:

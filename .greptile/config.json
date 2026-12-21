@@ -18,6 +18,7 @@
         "server/**",
         "include/**",
         "patches/**",
+        "kernels/**",
         "conversion/**",
         "convert_model.py",
         "scripts/**",
@@ -34,6 +35,7 @@
         "server/**",
         "include/**",
         "patches/**",
+        "kernels/**",
         "conversion/**",
         "convert_model.py"
       ],
@@ -47,6 +49,7 @@
         "app/**",
         "server/**",
         "patches/**",
+        "kernels/**",
         "conversion/**",
         "convert_model.py",
         "clients/**"
@@ -61,7 +64,8 @@
         "app/**",
         "server/**",
         "include/**",
-        "patches/**"
+        "patches/**",
+        "kernels/**"
       ],
       "severity": "high",
       "rule": "Report a new or newly reachable path where a recoverable failure (out of memory, failed runtime instantiation, bad client input, a missing file) reaches CUDA_CHECK, GGML_ASSERT, GGML_ABORT, abort or an uncaught exception. Report a recovery path that leaves a sticky backend error such as cudaGetLastError() set."
@@ -70,6 +74,7 @@
       "id": "patch-series-and-unpatched-builds",
       "scope": [
         "patches/**",
+        "kernels/**",
         "src/**",
         "server/**",
         "include/**",
@@ -85,7 +90,8 @@
       "scope": [
         "src/**",
         "server/**",
-        "patches/**"
+        "patches/**",
+        "kernels/**"
       ],
       "severity": "medium",
       "rule": "Report a hot-path regression: added host-device or cross-thread synchronization, allocations per chunk or step, redundant conversions or copies, a silent CPU fallback, a cache that does not hit, or a lock that serializes work that ran in parallel before."
@@ -100,6 +106,7 @@
         "server/**",
         "include/**",
         "patches/**",
+        "kernels/**",
         "scripts/**",
         "docker/**",
         ".github/workflows/**",
@@ -120,6 +127,7 @@
         "server/**",
         "include/**",
         "patches/**",
+        "kernels/**",
         "conversion/**",
         "convert_model.py",
         "scripts/**"
@@ -134,6 +142,7 @@
         "app/**",
         "server/**",
         "patches/**",
+        "kernels/**",
         "conversion/**",
         "scripts/**",
         "docs/**",

@@ -1,0 +1,25 @@
+From: Prabhsimran Singh <prabhsimrans@nvidia.com>
+Subject: ggml-cuda: accept F32 to F16 ROPE in supports_op
+
+The ROPE kernels can write an F16 result from an F32 input. Upstream uses the
+pair through its ROPE + SET_ROWS fusion only, and supports_op accepts equal
+types, so a plain node with this pair goes to the CPU backend, which has no
+mixed-type ROPE. The SALM encoder builds such a node for its F16 keys.
+
+Upstream: not planned (upstream reaches this pair only through its fusion).
+
+Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e327e28b293bb0ea6cfcfd9559eb7d94ab97d6b2..0f6cb08c3109ae42414eb953cf5d6409763f2e39 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -7225,7 +7225,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+         case GGML_OP_ROPE:
+         case GGML_OP_ROPE_BACK: {
+             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) &&
+-                   op->type == op->src[0]->type &&
++                   (op->type == op->src[0]->type || (op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F16 && ggml_get_op_params_i32(op, 2) != GGML_ROPE_TYPE_VISION)) &&
+                    op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && ggml_is_contiguous_2(op->src[0]);
+         }
+         case GGML_OP_IM2COL:

@@ -994,13 +994,6 @@ magpietts_model_load_impl(
     load_transformer(
         model, model.local, "local_transformer", h.lt_layers, h.lt_hidden, h.lt_heads, 1, true,
         false, 0, 0);
-#if defined(GGML_USE_METAL)
-    if (ggml_backend_is_metal(model.backend)) {
-        model.encoder.portable_causal_mask = true;
-        model.decoder.portable_causal_mask = true;
-        model.local.portable_causal_mask = true;
-    }
-#endif
 
     model.lt_out_w.resize(h.stacked_audio_codebooks());
     model.lt_out_b.resize(h.stacked_audio_codebooks());
@@ -1094,9 +1087,6 @@ causal_soft_max(
     if (!tr.causal) {
         return ggml_soft_max(ctx, scores);
     }
-    if (!tr.portable_causal_mask) {
-        return ggml_soft_max(ctx, ggml_diag_mask_inf(ctx, scores, n_past));
-    }
 
     const int64_t n_keys = scores->ne[0];
     const int64_t n_queries = scores->ne[1];
@@ -1104,9 +1094,8 @@ causal_soft_max(
         return ggml_soft_max(ctx, scores);
     }
 
-    // Metal does not implement GGML_OP_DIAG_MASK_INF. Build an equivalent
-    // additive mask from portable operations without changing other backends'
-    // graphs. A finite value avoids 0 * infinity in triangular kernels.
+    // Build an additive causal mask from portable operations (ggml removed
+    // GGML_OP_DIAG_MASK_INF). A finite value avoids 0 * infinity in triangular kernels.
     ggml_tensor* storage = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_keys, n_keys);
     ggml_tensor* upper = ggml_tri(ctx, ggml_fill(ctx, storage, -1.0e9f), GGML_TRI_TYPE_UPPER);
     ggml_tensor* mask =

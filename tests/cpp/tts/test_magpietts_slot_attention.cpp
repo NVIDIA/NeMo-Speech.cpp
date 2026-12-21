@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-// ggml_fused_attn_cached over a slot arena, the layout the MagpieTTS in-flight batching decoder
+// fused_attn_cached over a slot arena, the layout the MagpieTTS in-flight batching decoder
 // uses: L query lanes, each mapped by slot_ids to its own circular K/V row of a larger arena,
 // with its own ring head, valid length and key-mask column. Checks the CPU forward against a
 // scalar reference (output and cache append), and the CUDA kernel against the CPU forward when a
@@ -13,6 +13,7 @@
 #include <random>
 #include <vector>
 
+#include "custom_ops.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -150,7 +151,7 @@ run_backend(ggml_backend_t backend, const Case& c, const Inputs& in, Outputs& re
     ggml_tensor* state = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.lanes, 2);
     ggml_tensor* mask =
         c.mask ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.cache_len + 1, c.lanes) : nullptr;
-    ggml_tensor* out = ggml_fused_attn_cached(
+    ggml_tensor* out = nemo_speech::kernels::fused_attn_cached(
         ctx, q, k, v, mask, cache, slot_ids, state, c.cache_len,
         1.0f / std::sqrt(static_cast<float>(kHeadDim)), false);
     ggml_cgraph* graph = ggml_new_graph(ctx);

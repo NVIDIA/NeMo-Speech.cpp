@@ -11,10 +11,10 @@ the sampled ids of many rows after one synchronization.
 Upstream: candidate.
 
 diff --git a/include/llama.h b/include/llama.h
-index cb44212bbbec65af3f64402da3893bbdabf1bbd1..4d3f9349a12dee00462dc8575139c04b5e19c75c 100644
+index a39fd7e375afa72814200ab63ca659d1c4c81568..6b6c03b13615db8463369cb8af5f1a2e83f5c4ad 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1102,6 +1102,10 @@ extern "C" {
+@@ -1261,6 +1261,10 @@ extern "C" {
      // Returns LLAMA_TOKEN_NULL if no token was sampled.
      LLAMA_API llama_token llama_get_sampled_token_ith(struct llama_context * ctx, int32_t i);
  
@@ -26,18 +26,24 @@ index cb44212bbbec65af3f64402da3893bbdabf1bbd1..4d3f9349a12dee00462dc8575139c04b
      // The index matches llama_get_sampled_token_ith().
      // Returns NULL if no probabilities were generated.
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index f94865905a0a1be3b1a332d88b64eed66d6517bc..2cf84f88a4b1695f74607959eae49b295906248d 100644
+index c73b9ccf718d306870dd01c11848e62d95a312e7..4b4d2e535889b74304ebf8b3f427deb747fbe8a2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1251,6 +1251,7 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
+@@ -1457,12 +1457,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
  
      cparams.embeddings_nextn        = value;
      cparams.embeddings_nextn_masked = masked;
+-
+     // the device rows are batch rows of the unmasked extraction
+     if (cparams.embeddings_nextn_dev && (!value || masked)) {
+         cparams.embeddings_nextn_dev = false;
+         h_nextn_dev_alloc();
+     }
 +    if (cparams.serving.batched) output_reserve(cparams.n_outputs_max);
  }
  
  void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
-@@ -1688,6 +1689,22 @@ static void copy_tensor_async_rows(
+@@ -2133,6 +2133,22 @@ static void copy_tensor_async_rows(
              continue;
          }
  
@@ -60,7 +66,7 @@ index f94865905a0a1be3b1a332d88b64eed66d6517bc..2cf84f88a4b1695f74607959eae49b29
          const uint32_t row = row_offset + i;
          const size_t n_elements = ggml_nelements(tensor);
          GGML_ASSERT(ggml_is_contiguous(tensor) && "sampling tensor must be contiguous for async copy");
-@@ -2125,7 +2142,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -2648,7 +2664,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      const auto & hparams = model.hparams;
      const auto & vocab   = model.vocab;
  
@@ -71,10 +77,15 @@ index f94865905a0a1be3b1a332d88b64eed66d6517bc..2cf84f88a4b1695f74607959eae49b29
  
      const auto n_batch    = cparams.n_batch;
      const auto n_vocab    = vocab.n_tokens();
-@@ -4041,6 +4060,14 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
-     return ctx->get_sampled_token_ith(i);
+diff --git a/src/llama-context.nemo.inc b/src/llama-context.nemo.inc
+index 3a19216b1dc4ce1e6b60bc7051e3b06204ebb674..84118214b5322df0797b7948c99cee91028f473e 100644
+--- a/src/llama-context.nemo.inc
++++ b/src/llama-context.nemo.inc
+@@ -4,3 +4,11 @@
+ llama_serving_params llama_get_serving_params(const llama_context * ctx) {
+     return ctx->get_cparams().serving;
  }
- 
++
 +void llama_get_sampled_tokens_ith(llama_context * ctx, const int32_t * idx, int32_t n, llama_token * out) {
 +    ctx->synchronize();
 +
@@ -82,15 +93,11 @@ index f94865905a0a1be3b1a332d88b64eed66d6517bc..2cf84f88a4b1695f74607959eae49b29
 +        out[i] = ctx->get_sampled_token_ith(idx[i]);
 +    }
 +}
-+
- float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
-     ctx->synchronize();
- 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 2dc4e8f82b8e03e17f592a0e58849f3ed758417f..aee9ee4b3dc59a2e96274209b23db5e64341a286 100644
+index b025387b4ba634c7729dd81e8219c2a4349fc357..1c7935e54b8f9f640227e3788a4e12d90f6ece75 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3944,6 +3944,52 @@ void llm_graph_context::build_sampling() const {
+@@ -4854,6 +4854,52 @@ void llm_graph_context::build_sampling() const {
      res->t_sampled_logits.resize(n_rows, nullptr);
      res->t_candidates.resize(n_rows, nullptr);
  
@@ -144,10 +151,10 @@ index 2dc4e8f82b8e03e17f592a0e58849f3ed758417f..aee9ee4b3dc59a2e96274209b23db5e6
      GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
  
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index b797c50bef62980594a907d94f7adb44f8de29a0..46eb382c3fdbc7bcb2111ff5d48d99bdab076b3d 100644
+index d8cd441a55838e9b5b53ecf23a0f2be901787504..956df937c896523072077824297059d01e6e4532 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
-@@ -1483,7 +1483,9 @@ static void llama_sampler_top_k_backend_apply(
+@@ -1490,7 +1490,9 @@ static void llama_sampler_top_k_backend_apply(
  
      struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
  

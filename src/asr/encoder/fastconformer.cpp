@@ -12,6 +12,7 @@ using namespace nemo_speech::asr;
 #include <cmath>
 #include <cstring>
 
+#include "custom_ops.h"
 #include "runtime.h"
 
 // CUDA implements asymmetric left padding directly. Other builds retain the
@@ -197,7 +198,8 @@ SubSampling::build_graph_masked(
         };
         ggml_tensor* mask = !stage_masks.empty() ? stage_masks[0].tensor : nullptr;
         bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-            ggml_conv_stem(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+            nemo_speech::kernels::conv_stem(
+                bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
             x.buft));
         first_module = 2;  // Conv2D, ReLU
         stage = 1;
@@ -219,7 +221,8 @@ SubSampling::build_graph_masked(
             };
             ggml_tensor* mask = stage < stage_masks.size() ? stage_masks[stage].tensor : nullptr;
             bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-                ggml_conv_pointwise(bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+                nemo_speech::kernels::conv_pointwise(
+                    bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
                 x.buft));
             ++stage;
             ++mi;  // its ReLU
@@ -545,7 +548,7 @@ ConformerConv::build_graph(
         const bool f16_out = f16_inputs_ && w2->type == GGML_TYPE_F16;
         ggml_tensor* valid =
             input_tensors.tensor_count() >= 2 ? input_tensors.get_tensor(1).tensor : nullptr;
-        ggml_tensor* y_ct = ggml_conformer_conv_dw(
+        ggml_tensor* y_ct = nemo_speech::kernels::conformer_conv_dw(
             bf_ctx.ctx, x_ct, valid, tensor(".depthwise_conv.weight"),
             use_bias_ ? tensor(".depthwise_conv.bias") : nullptr,
             tensor(".batch_norm.running_mean"), tensor(".batch_norm.running_var"),
@@ -1085,12 +1088,12 @@ ConformerLayer::build_mha_cached(
         auto mask_2d = ggml_reshape_2d(bf_ctx.ctx, cache->attn_mask, kv_len, batch);
         auto ctx_heads =
             direct_kv_cache
-                ? ggml_fused_relpos_attn_cached(
+                ? nemo_speech::kernels::fused_relpos_attn_cached(
                       bf_ctx.ctx, q_heads, k_heads, v_heads, p_p, bias_u.tensor, bias_v.tensor,
                       mask_2d, cache->kv_cache_arena, cache->kv_cache_slot_ids,
                       cache->kv_cache_ring_heads, cache_len, scale,
                       /*merge_heads=*/true)
-                : ggml_fused_relpos_attn(
+                : nemo_speech::kernels::fused_relpos_attn(
                       bf_ctx.ctx, q_heads, k_heads, v_heads, p_p, bias_u.tensor, bias_v.tensor,
                       mask_2d, scale, /*merge_heads=*/true);
         // Head-merged layout: this permute view is contiguous (n_feat, chunk).

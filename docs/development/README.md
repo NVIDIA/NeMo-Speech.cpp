@@ -7,8 +7,9 @@ the server want [ASR configuration](../asr/configuration.md),
 
 ## Contents
 
-- [`diagnostics.md`](diagnostics.md) - build switches, runtime knobs, and
-  `check_backend_coverage` for catching silent CPU fallbacks on a new backend.
+- [`diagnostics.md`](diagnostics.md) - build switches, runtime knobs,
+  `check_backend_coverage` for catching silent CPU fallbacks on a new backend,
+  and the speech-LLM concurrency check with real weights.
 - [`batching.md`](batching.md) - the shared static and in-flight batching
   library for autoregressive decoders (Canary, MagpieTTS): scheduler, static
   runner, slot pool and K/V arenas.

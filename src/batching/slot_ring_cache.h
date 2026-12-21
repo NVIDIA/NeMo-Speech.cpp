@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Per-lane circular K/V caches of a batched autoregressive decoder (in-flight and static
-// batching), in the layout ggml_fused_attn_cached reads and appends to: one
+// batching), in the layout fused_attn_cached reads and appends to: one
 // [row_dim * cache_len, lanes, 2] F32 tensor per layer (plane 0 = K, plane 1 = V).
 //
 // Logical row j of a lane lives at physical (ring_head + j) % cache_len, oldest first. A seeded

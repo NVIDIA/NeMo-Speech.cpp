@@ -9,10 +9,10 @@ decode() restores output order. Used by the S2S NemotronH backbone.
 Upstream: candidate once split_seq is kept for pooled embeddings.
 
 diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
-index 06f7fd5428c4e92c445b5c0170e92e557b2f62df..eaaa5a9fa87227f1f9f7e8ea3ef32b4e042328de 100644
+index 569a09ee2192d0a7926db01e63d9f4184e5781cd..23ed0142dc5df181a565ed989a72bd81711a55a5 100644
 --- a/src/llama-memory-hybrid-iswa.cpp
 +++ b/src/llama-memory-hybrid-iswa.cpp
-@@ -73,20 +73,20 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
+@@ -75,20 +75,20 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
          while (true) {
              llama_ubatch ubatch;
  
@@ -48,10 +48,10 @@ index 06f7fd5428c4e92c445b5c0170e92e557b2f62df..eaaa5a9fa87227f1f9f7e8ea3ef32b4e
              if (ubatch.n_tokens == 0) {
                  break;
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index 42c7381a9e6fa507c925ba66a35a7e433c4447b8..577844e070989eb6a541ef773bddc57b53dcfc22 100644
+index a93e256b05a72012d032597425ecbbbe49384b97..1bd798fa56547e575dec5dc2a2077af0de85a8c6 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
-@@ -74,20 +74,22 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+@@ -77,20 +77,22 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
          while (true) {
              llama_ubatch ubatch;
  
@@ -89,10 +89,10 @@ index 42c7381a9e6fa507c925ba66a35a7e433c4447b8..577844e070989eb6a541ef773bddc57b
              if (ubatch.n_tokens == 0) {
                  break;
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 57919accf09569e129ab35b5b2bd4dab7dbe8a3a..954b86fe52425658959c07fb0c0ef8543355b550 100644
+index bab6276f65d26cc0ef3d1c6fdafac7c1d08714f4..919a74282abdb9b8df9a6c05fe101402fcfe1853 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
-@@ -433,17 +433,23 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
+@@ -485,17 +485,23 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
          while (true) {
              llama_ubatch ubatch;
  

@@ -27,7 +27,7 @@ add_test(NAME audio_ingest COMMAND test_audio_ingest)
 
 if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_cuda_gemm_epilogue common/test_cuda_gemm_epilogue.cpp)
-    target_link_libraries(test_cuda_gemm_epilogue PRIVATE ggml CUDA::cuda_driver)
+    target_link_libraries(test_cuda_gemm_epilogue PRIVATE ggml nemo_speech_cuda_kernels CUDA::cuda_driver)
     add_test(NAME cuda_gemm_epilogue COMMAND test_cuda_gemm_epilogue)
     set_tests_properties(cuda_gemm_epilogue PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 120
@@ -128,6 +128,32 @@ if(TARGET nemo_speech_cli)
                         ${NEMO_SPEECH_POWERSHELL_EXECUTABLE}
                         $<TARGET_FILE:nemo_speech_cli>)
             set_tests_properties(cli_install_windows PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+        endif()
+        # Speech-LLM with real weights: concurrent requests keep their own transcripts.
+        # Registered when the environment names a decoder GGUF (or model index alias)
+        # and a directory of WAV clips with different content at configure time.
+        if(NEMO_SPEECH_BUILD_SPEECHLM AND
+           DEFINED ENV{NEMO_SPEECH_TEST_SALM_MODEL} AND
+           DEFINED ENV{NEMO_SPEECH_TEST_SALM_AUDIO_DIR})
+            set(salm_concurrency_args
+                --cli $<TARGET_FILE:nemo_speech_cli>
+                --model $ENV{NEMO_SPEECH_TEST_SALM_MODEL}
+                --audio-dir $ENV{NEMO_SPEECH_TEST_SALM_AUDIO_DIR})
+            if(DEFINED ENV{NEMO_SPEECH_TEST_SALM_ENCODER} AND
+               NOT "$ENV{NEMO_SPEECH_TEST_SALM_ENCODER}" STREQUAL "")
+                list(APPEND salm_concurrency_args
+                    --encoder $ENV{NEMO_SPEECH_TEST_SALM_ENCODER})
+            endif()
+            # Other builds have only the llama.cpp path, and the check fails a run that falls back.
+            if(NOT (GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED))
+                list(APPEND salm_concurrency_args --variants upstream)
+            endif()
+            add_test(
+                NAME salm_concurrency
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_SOURCE_DIR}/tests/ci/salm_concurrency_check.py
+                        ${salm_concurrency_args})
+            set_tests_properties(salm_concurrency PROPERTIES TIMEOUT 1800)
         endif()
         if(NEMO_SPEECH_BUILD_HTTP AND NEMO_SPEECH_BUILD_ASR AND
            DEFINED ENV{NEMO_SPEECH_TEST_ASR_MODEL} AND

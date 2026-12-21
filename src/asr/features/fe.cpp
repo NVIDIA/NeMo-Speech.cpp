@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "custom_ops.h"
 #include "nvtx_utils.h"
 #include "runtime.h"
 
@@ -134,8 +135,8 @@ fft_radix2_inplace(
 // (ggml_runtime::Params).
 enum class GpuFft {
     None,       // the CPU frontend
-    Radix2,     // ggml_stft_power, radix-2 FFT (CUDA builds with the patched ggml)
-    Bluestein,  // ggml_stft_power, Bluestein FFT (CUDA builds with the patched ggml)
+    Radix2,     // stft_power, radix-2 FFT (CUDA builds with the patched ggml)
+    Bluestein,  // stft_power, Bluestein FFT (CUDA builds with the patched ggml)
     Dft,        // im2col framing and DFT matrix products: standard ggml ops, any GPU backend
 };
 
@@ -178,7 +179,7 @@ resolve_gpu_fft(const ggml_runtime::BackendManager* bm) {
 }
 
 // GPU graph: framed, windowed power spectrum → mel projection → log. The spectrum comes from
-// ggml_stft_power (radix-2 or Bluestein FFT, FP32 throughout, with an FP32 mel projection) or from
+// stft_power (radix-2 or Bluestein FFT, FP32 throughout, with an FP32 mel projection) or from
 // DFT matrix products (ggml matmuls in strict FP32, GGML_PREC_F32).
 class FeModule : public ggml_runtime::Module {
    public:
@@ -295,9 +296,10 @@ class FeModule : public ggml_runtime::Module {
         if (fft_ == GpuFft::Radix2 || fft_ == GpuFft::Bluestein) {
 #ifdef NEMO_SPEECH_CUDA_FAST_PATHS
             // [n_bins, frame, batch] power spectrum, FP32 throughout.
-            ggml_tensor* power = ggml_stft_power(
+            ggml_tensor* power = nemo_speech::kernels::stft_power(
                 g, audio_batch, window.tensor, hop, p0,
-                fft_ == GpuFft::Bluestein ? GGML_STFT_ALGO_BLUESTEIN : GGML_STFT_ALGO_RADIX2);
+                fft_ == GpuFft::Bluestein ? nemo_speech::kernels::kStftAlgoBluestein
+                                          : nemo_speech::kernels::kStftAlgoRadix2);
             // FP32 products: TF32 rounding of near-silent bins is amplified by the log and the
             // per-feature normalization.
             mel = ggml_mul_mat(g, mel_basis.tensor, power);
