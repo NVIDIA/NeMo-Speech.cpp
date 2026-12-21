@@ -65,12 +65,16 @@ make_synthesizer_config(
     nemo_speech::tts::MagpieTtsServerConfig parsed, const std::string& device_name,
     bool device_set) {
     parsed.runtime.magpie_model =
-        resolve_model_file(parsed.runtime.magpie_model, "tts", "MagpieTTS model").string();
-    parsed.runtime.codec_model =
-        resolve_model_file(parsed.runtime.codec_model, "codec", "NanoCodec model").string();
-    parsed.tokenizer_model_dir =
-        resolve_model_directory(parsed.tokenizer_model_dir, "tokenizer", "tokenizer model")
-            .string();
+        resolve_model_file(parsed.runtime.magpie_model, "tts", "TTS model").string();
+    // Phonon GGUFs carry their own decoder, tokenizer and text normalization.
+    const bool phonon = nemo_speech::tts::is_phonon_model(parsed.runtime.magpie_model);
+    if (!phonon) {
+        parsed.runtime.codec_model =
+            resolve_model_file(parsed.runtime.codec_model, "codec", "NanoCodec model").string();
+        parsed.tokenizer_model_dir =
+            resolve_model_directory(parsed.tokenizer_model_dir, "tokenizer", "tokenizer model")
+                .string();
+    }
     if (!parsed.tn_model_dir.empty())
         parsed.tn_model_dir =
             require_model_directory(parsed.tn_model_dir, "text normalization model").string();
@@ -111,8 +115,10 @@ print_synthesize_help(const char* program) {
         "Usage: %s synthesize TEXT [options]\n\n"
         "Pass TEXT as one argument. Quote text containing spaces.\n\n"
         "Options:\n"
-        "  --magpie-model MODEL      MagpieTTS GGUF path or indexed HF repo\n"
-        "                            (default: nvidia/magpie_tts_multilingual_357m)\n"
+        "  -m, --model MODEL         TTS model: MagpieTTS or Phonon GGUF path, or indexed HF\n"
+        "                            repo (default: nvidia/magpie_tts_multilingual_357m;\n"
+        "                            --magpie-model is an alias). A Phonon GGUF needs no\n"
+        "                            codec or tokenizer options.\n"
         "  --codec-model MODEL       NanoCodec GGUF path or indexed HF repo\n"
         "                            (default: nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps)\n"
         "  --tokenizer-dir MODEL     Tokenizer directory or indexed HF repo\n"
@@ -179,7 +185,7 @@ command_synthesize(int argc, char** argv) {
             const std::string arg = argv[i];
             if (arg == "--config")
                 ++i;
-            else if (arg == "--magpie-model")
+            else if (arg == "--magpie-model" || arg == "--model" || arg == "-m")
                 parsed.runtime.magpie_model = value(i, arg);
             else if (arg == "--codec-model")
                 parsed.runtime.codec_model = value(i, arg);

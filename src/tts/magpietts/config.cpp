@@ -132,7 +132,11 @@ stream_longform_from_string(const std::string& key, const std::string& value) {
 
 void
 register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
-    p.Register("magpie-model", &c.magpie_model, "MagpieTTS GGUF token generator path");
+    p.Register(
+        "model", &c.magpie_model,
+        "TTS model GGUF path: a MagpieTTS token generator or a self-contained Phonon model");
+    p.Register(
+        "magpie-model", &c.magpie_model, "MagpieTTS GGUF token generator path (same as model)");
     p.Register("codec-model", &c.codec_model, "NanoCodec decoder GGUF path");
     p.Register("speaker", &c.speaker, "Default baked speaker index");
     p.Register(
@@ -140,6 +144,16 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
         "CPU thread limit for Magpie and codec (default 8, 0 = use all detected hardware threads)",
         {"--threads"});
     p.Register("codec-threads", &c.codec_threads, "Codec CPU threads; 0 uses threads");
+    p.Register(
+        "max-streams", &c.max_streams,
+        "Phonon on GPU: concurrent requests batched together (1 = one at a time)");
+    p.Register(
+        "max-queue", &c.max_queue,
+        "Phonon on GPU: requests that may wait for a free stream; 0 = no limit");
+    p.Register(
+        "phonon-normalizer", &c.phonon_normalizer,
+        "Phonon text normalization: phonon (its own, default) or nemo (Sparrowhawk TN from "
+        "tn-model-dir, then Phonon's)");
     p.Register("seed", &c.seed, "Default RNG seed; -1 uses current time");
     p.Register("steps", &c.steps, "Maximum decoder frames; -1 uses model default");
     p.Register("top-k", &c.top_k, "Top-k sampling; -1 uses model default");

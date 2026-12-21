@@ -105,7 +105,7 @@ inspect_gguf_json(const fs::path& path) {
         role = "vad";
     else if (architecture == "pnc")
         role = "pnc";
-    else if (architecture == "magpietts")
+    else if (architecture == "magpietts" || architecture == "phonon")
         role = "tts";
     else if (architecture == "nemo-nano-codec")
         role = "codec";
@@ -171,7 +171,7 @@ inspect_gguf_json(const fs::path& path) {
     if (architecture == "llama" && role.empty())
         warnings.emplace_back(
             "generic llama.cpp models are not validated as Riva-Translate models");
-    if (role == "tts")
+    if (architecture == "magpietts")
         warnings.emplace_back("text synthesis also requires codec and tokenizer companions");
     result["runtime_compatible"] = compiled;
     result["errors"] = std::move(errors);

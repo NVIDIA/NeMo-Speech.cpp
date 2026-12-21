@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -225,6 +226,36 @@ uploaded_file(const httplib::Request& request) {
 }
 #endif
 
+#if defined(NEMO_SPEECH_REGISTRY_TTS)
+std::string
+encode_base64(const std::string& data) {
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string output;
+    output.reserve((data.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < data.size(); i += 3) {
+        const uint32_t a = static_cast<uint8_t>(data[i]);
+        const uint32_t b = i + 1 < data.size() ? static_cast<uint8_t>(data[i + 1]) : 0;
+        const uint32_t c = i + 2 < data.size() ? static_cast<uint8_t>(data[i + 2]) : 0;
+        const uint32_t triple = (a << 16) | (b << 8) | c;
+        output.push_back(alphabet[(triple >> 18) & 63]);
+        output.push_back(alphabet[(triple >> 12) & 63]);
+        output.push_back(i + 1 < data.size() ? alphabet[(triple >> 6) & 63] : '=');
+        output.push_back(i + 2 < data.size() ? alphabet[triple & 63] : '=');
+    }
+    return output;
+}
+
+// A WAV header for a stream of unknown length: the RIFF and data sizes are 0xFFFFFFFF, as
+// streaming encoders write them; players read the data chunk until the stream ends.
+std::string
+streaming_wav_header(int sample_rate) {
+    std::string header = audio::pcm16_wav({}, sample_rate);
+    for (const size_t offset : {size_t{4}, size_t{40}}) std::memset(&header[offset], 0xFF, 4);
+    return header;
+}
+#endif
+
 #if defined(NEMO_SPEECH_REGISTRY_ASR)
 std::string
 decode_base64(const std::string& input) {
@@ -374,8 +405,13 @@ class TtsPreemptionLease {
             coordinator_->release();
     }
 
+    // Moving hands the claim over (std::make_shared<TtsPreemptionLease>(std::move(lease)) leaves
+    // the source owning it if the allocation throws).
+    TtsPreemptionLease(TtsPreemptionLease&& other) noexcept
+        : coordinator_(std::exchange(other.coordinator_, nullptr)) {}
     TtsPreemptionLease(const TtsPreemptionLease&) = delete;
     TtsPreemptionLease& operator=(const TtsPreemptionLease&) = delete;
+    TtsPreemptionLease& operator=(TtsPreemptionLease&&) = delete;
 
    private:
     TtsPreemptionCoordinator* coordinator_;
@@ -397,6 +433,121 @@ struct Server::Impl {
         served.insert(served.end(), config.asr_model_names.begin(), config.asr_model_names.end());
         return served;
     }
+
+#if defined(NEMO_SPEECH_REGISTRY_TTS)
+    void log_tts_benchmark(const tts::SynthesisResult& result) const {
+        if (!config.tts_benchmark)
+            return;
+        const auto& stats = result.stats;
+        std::cerr << "[nemo_http][tts_benchmark]"
+                  << " text_chars=" << result.metadata.original_text.size()
+                  << " frames=" << stats.generated_frames << " audio_s=" << stats.audio_s
+                  << " decoder_ttft_ms=" << stats.decoder_ttft_ms
+                  << " decoder_itl_avg_ms=" << stats.decoder_itl_avg_ms
+                  << " decoder_itl_p95_ms=" << stats.decoder_itl_p95_ms
+                  << " decoder_itl_p99_ms=" << stats.decoder_itl_p99_ms
+                  << " codec_ttfa_ms=" << stats.codec_ttfa_ms
+                  << " codec_icl_avg_ms=" << stats.codec_icl_avg_ms
+                  << " codec_icl_p95_ms=" << stats.codec_icl_p95_ms
+                  << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
+                  << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms << " e2e_rtfx=" << stats.e2e_rtfx << '\n';
+    }
+
+    // Streams one synthesis as chunked transfer: the audio body itself (stream_format "audio";
+    // WAV starts with a header of unknown length) or server-sent events (stream_format "sse":
+    // speech.audio.delta with base64 audio, then speech.audio.done). The synthesis runs on this
+    // request's worker thread inside the content provider and joins the engine's batching like
+    // any other request. A client that disconnects, or a newer request under tts.preempt, stops
+    // it; the engine then frees its stream.
+    void stream_speech(
+        httplib::Response& response, std::shared_ptr<tts::Synthesizer> synthesizer,
+        std::shared_ptr<const tts::PreparedSynthesis> prepared, const std::string& format, bool sse,
+        uint64_t generation, std::shared_ptr<TtsPreemptionLease> lease) {
+        response.set_header("Cache-Control", "no-cache");
+        response.set_header("X-Accel-Buffering", "no");  // ask proxies not to buffer the stream
+        const std::string content_type = sse               ? "text/event-stream"
+                                         : format == "pcm" ? "audio/pcm"
+                                                           : "audio/wav";
+        response.set_chunked_content_provider(
+            content_type, [this, synthesizer, prepared, format, sse, generation, lease](
+                              size_t /*offset*/, httplib::DataSink& sink) {
+                auto send_event = [&](const Value& event) {
+                    const std::string line = "data: " + event.dump() + "\n\n";
+                    return sink.write(line.data(), line.size());
+                };
+                auto emit = [&](const std::string& bytes) {
+                    if (bytes.empty())
+                        return true;
+                    if (!sse)
+                        return sink.write(bytes.data(), bytes.size());
+                    Value event(Value::Object{});
+                    event["type"] = "speech.audio.delta";
+                    event["audio"] = encode_base64(bytes);
+                    return send_event(event);
+                };
+                auto superseded = [&] {
+                    return config.preempt_tts && tts_preemption.superseded(generation);
+                };
+                bool open = true;  // the client is still reading
+                std::string failure;
+                try {
+                    if (format == "wav")
+                        open = emit(streaming_wav_header(prepared->metadata.sample_rate));
+                    tts::SynthesisResult result;
+                    if (open) {
+                        result = synthesizer->synthesize(
+                            *prepared, [&](const auto&, const std::string& chunk) {
+                                if (superseded()) {
+                                    failure = "TTS synthesis was canceled by a newer request";
+                                    return false;
+                                }
+                                open = emit(chunk);
+                                return open;
+                            });
+                    }
+                    // Like the buffered route's 409: a request superseded after its last audio
+                    // must not complete (no speech.audio.done, no clean end of the audio body).
+                    if (open && failure.empty() && superseded())
+                        failure = "TTS synthesis was canceled by a newer request";
+                    if (open && failure.empty()) {
+                        log_tts_benchmark(result);
+                        if (sse) {
+                            const double input =
+                                static_cast<double>(prepared->metadata.token_count);
+                            const double output = result.stats.generated_frames;
+                            Value usage(Value::Object{});
+                            usage["input_tokens"] = input;
+                            usage["output_tokens"] = output;
+                            usage["total_tokens"] = input + output;
+                            Value done(Value::Object{});
+                            done["type"] = "speech.audio.done";
+                            done["usage"] = std::move(usage);
+                            open = send_event(done);
+                        }
+                    }
+                }
+                catch (const std::exception& e) {
+                    failure =
+                        superseded() ? "TTS synthesis was canceled by a newer request" : e.what();
+                }
+                if (open && !failure.empty() && sse) {
+                    // The status is already 200: report the failure as an event.
+                    Value error(Value::Object{});
+                    error["message"] = failure;
+                    error["type"] = "server_error";
+                    Value event(Value::Object{});
+                    event["type"] = "error";
+                    event["error"] = std::move(error);
+                    open = send_event(event);
+                    failure.clear();
+                }
+                if (!open || !failure.empty())
+                    return false;  // close the connection: the body is incomplete
+                sink.done();
+                return true;
+            });
+    }
+#endif
 
     Impl(EngineRegistry& engines, ServerConfig config)
         : models(engines), config(std::move(config)) {
@@ -428,6 +579,9 @@ struct Server::Impl {
         server->set_payload_max_length(this->config.max_upload_bytes);
         server->set_read_timeout(this->config.read_timeout_seconds);
         server->set_write_timeout(this->config.write_timeout_seconds);
+        // Streamed responses are many small writes (each chunk's size line, data and CRLF);
+        // with Nagle's algorithm on, each waits for the client's delayed ACK (~40 ms on Linux).
+        server->set_tcp_nodelay(true);
         const int threads = std::max(1, this->config.threads);
         server->new_task_queue = [threads] { return new httplib::ThreadPool(threads); };
         httplib::Headers default_headers{
@@ -774,6 +928,12 @@ struct Server::Impl {
                 const std::string format = body.string_or("response_format", "wav");
                 if (format != "wav" && format != "pcm")
                     throw std::invalid_argument("response_format must be wav or pcm");
+                // OpenAI stream_format: "audio" streams the audio body as it is generated
+                // (chunked transfer), "sse" streams speech.audio.delta / speech.audio.done
+                // events. Without it the whole clip is returned at once.
+                const std::string stream_format = body.string_or("stream_format");
+                if (!stream_format.empty() && stream_format != "audio" && stream_format != "sse")
+                    throw std::invalid_argument("stream_format must be audio or sse");
 
                 uint64_t generation = 0;
                 if (this->config.preempt_tts) {
@@ -783,8 +943,22 @@ struct Server::Impl {
                         return;
                     }
                 }
+                // Owns the claim from here on (nothing between claim() and it can throw), so
+                // every exit, an exception included, releases it.
                 TtsPreemptionLease lease(
                     this->config.preempt_tts ? &this->tts_preemption : nullptr);
+                if (!stream_format.empty()) {
+                    // Validate before the 200 goes out: a streamed response cannot change its
+                    // status afterwards.
+                    auto prepared = std::make_shared<const tts::PreparedSynthesis>(
+                        synthesizer->prepare(synthesis));
+                    // The content provider keeps the claim until the stream ends.
+                    auto shared_lease = std::make_shared<TtsPreemptionLease>(std::move(lease));
+                    stream_speech(
+                        response, synthesizer, prepared, format, stream_format == "sse", generation,
+                        std::move(shared_lease));
+                    return;
+                }
                 std::string pcm;
                 tts::SynthesisResult result;
                 try {
@@ -809,23 +983,7 @@ struct Server::Impl {
                     fail(response, 409, "TTS synthesis was canceled by a newer request");
                     return;
                 }
-                if (this->config.tts_benchmark) {
-                    const auto& stats = result.stats;
-                    std::cerr << "[nemo_http][tts_benchmark]"
-                              << " text_chars=" << result.metadata.original_text.size()
-                              << " frames=" << stats.generated_frames
-                              << " audio_s=" << stats.audio_s
-                              << " decoder_ttft_ms=" << stats.decoder_ttft_ms
-                              << " decoder_itl_avg_ms=" << stats.decoder_itl_avg_ms
-                              << " decoder_itl_p95_ms=" << stats.decoder_itl_p95_ms
-                              << " decoder_itl_p99_ms=" << stats.decoder_itl_p99_ms
-                              << " codec_ttfa_ms=" << stats.codec_ttfa_ms
-                              << " codec_icl_avg_ms=" << stats.codec_icl_avg_ms
-                              << " codec_icl_p95_ms=" << stats.codec_icl_p95_ms
-                              << " codec_icl_p99_ms=" << stats.codec_icl_p99_ms
-                              << " e2e_ttfa_ms=" << stats.e2e_ttfa_ms
-                              << " e2e_rtfx=" << stats.e2e_rtfx << '\n';
-                }
+                log_tts_benchmark(result);
                 if (format == "pcm")
                     response.set_content(std::move(pcm), "audio/pcm");
                 else

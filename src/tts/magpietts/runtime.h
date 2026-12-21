@@ -34,6 +34,14 @@ struct MagpieRuntimeConfig {
     int speaker = 0;
     int threads = 8;        // 0 = all detected hardware threads, positive = upper limit
     int codec_threads = 0;  // 0 = threads
+    // Phonon on a GPU: concurrent requests stepped together (in-flight batching), up to 2048;
+    // 1 runs requests one at a time. More requests wait for a free stream (max_queue: 0 = no
+    // limit, otherwise later requests fail).
+    int max_streams = 16;
+    int max_queue = 0;
+    // Phonon text normalization: "phonon" (the model's own normalizer; default) or "nemo"
+    // (Sparrowhawk TN from the TN grammar dir first, then Phonon's normalizer on its output).
+    std::string phonon_normalizer = "phonon";
     int seed = -1;
     int steps = -1;
     int top_k = -1;
