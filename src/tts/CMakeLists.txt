@@ -3,4 +3,5 @@
 add_subdirectory(nanocodec)
 add_subdirectory(tokenizer)
 add_subdirectory(preproc)
+add_subdirectory(phonon)
 add_subdirectory(magpietts)
