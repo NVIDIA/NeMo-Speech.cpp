@@ -1129,6 +1129,8 @@ fused_attention_kernel(
     const float* __restrict__ Vcache, const int32_t* __restrict__ slot_ids,
     const int32_t* __restrict__ ring_heads, const int32_t* __restrict__ active_lengths, int q,
     int kv, int n_head, int cache_len, float scale, bool relative,
+    // K, V and P may be read four values at a time
+    bool vec_aligned,
     // element strides: x_sq = between queries/keys, x_sh = between heads,
     // x_sb = between batch items
     long q_sq, long q_sh, long q_sb, long k_sj, long k_sh, long k_sb, long v_sj, long v_sh,
@@ -1168,8 +1170,9 @@ fused_attention_kernel(
     //    thread-per-key loop left dk-kv threads idle (kv ~= 50 < 128) and
     //    issued dk scalar loads per row, which made the kernel
     //    load-issue-bound (F16 operands alone changed nothing).
-    //  * otherwise: legacy thread-per-key scalar loop.
-    if (dk == 128) {
+    //  * otherwise, and for views that are not aligned for four-value loads:
+    //    legacy thread-per-key scalar loop.
+    if (dk == 128 && vec_aligned) {
         const int warp = d >> 5, lane = d & 31, nw = dk >> 5;
         for (int j = key_begin + warp; j < kv; j += nw) {
             const int row = (q - 1) + j - i;  // rel-shift index
@@ -1191,7 +1194,7 @@ fused_attention_kernel(
                 sc[j] = s * scale + (Mb ? Mb[j] : 0.0f);
             }
         }
-    } else if (dk == 64) {
+    } else if (dk == 64 && vec_aligned) {
         // Preserve one thread per key (important for Magpie's long cache) while reducing each
         // dot product from 64 scalar loads/instructions to 16 aligned float4 operations.
         for (int j = key_begin + d; j < kv; j += dk) {
@@ -1497,13 +1500,48 @@ fused_attention_layout_ok(const struct ggml_tensor* op) {
     return true;
 }
 
+// Shared memory of the generic kernel: Qu, Qv, a reduction row and one score per key. The
+// other kernels need less.
+static size_t
+fused_attention_shmem(int64_t d_k, int64_t kv_len) {
+    return ((size_t)3 * d_k + (size_t)kv_len) * sizeof(float);
+}
+
+// The default per-block shared memory of a device, which is what ctx->smpb holds.
+static size_t
+fused_attention_device_shmem(int device) {
+    constexpr int kDefault = 48 * 1024;
+    static std::atomic<int> cached[GGML_CUDA_MAX_DEVICES] = {};
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return kDefault;
+    }
+    int value = cached[device].load(std::memory_order_relaxed);
+    if (value == 0) {
+        if (cudaDeviceGetAttribute(&value, cudaDevAttrMaxSharedMemoryPerBlock, device) !=
+                cudaSuccess ||
+            value <= 0) {
+            (void)cudaGetLastError();
+            value = kDefault;
+        }
+        cached[device].store(value, std::memory_order_relaxed);
+    }
+    return (size_t)value;
+}
+
 bool
 fused_attention_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch) {
-    (void)device;
     (void)cc;
     (void)highest_compiled_arch;
-    return fused_attention_layout_ok(op);
+    if (!fused_attention_layout_ok(op)) {
+        return false;
+    }
+    // A key window too long for shared memory is left to another backend.
+    FusedAttnParams params{};
+    std::memcpy(&params, ggml_custom_op_ext_params(op), sizeof(params));
+    const int64_t cache_len = op->src[7] != nullptr ? params.cache_len : 0;
+    const int64_t kv_len = cache_len + op->src[1]->ne[1];
+    return fused_attention_shmem(op->src[0]->ne[0], kv_len) <= fused_attention_device_shmem(device);
 }
 
 void
@@ -1565,7 +1603,7 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
                o_sb = (long)(dst->nb[3] / oe);
 
     const int device = ctx->device;
-    const size_t shmem = ((size_t)3 * d_k + kv_len) * sizeof(float);
+    const size_t shmem = fused_attention_shmem(d_k, kv_len);
     const size_t max_shmem = ctx->smpb;
     GGML_ASSERT(shmem <= max_shmem && "fused_attention: kv window too large for shared memory");
 
@@ -1577,8 +1615,8 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
     const int32_t* active_lengths =
         cached && cache_state->ne[1] == 2 ? active_ring_heads + cache_state->ne[0] : nullptr;
 
-    // The specialized kernels read four values per load. Views whose base or strides are not
-    // aligned for that run the generic kernel, which reads single values.
+    // Four-value loads need an aligned base and strides. Other views run the generic kernel's
+    // scalar loop.
     const auto aligned = [](const void* ptr, size_t element_size) {
         return reinterpret_cast<uintptr_t>(ptr) % (4 * element_size) == 0;
     };
@@ -1859,8 +1897,8 @@ fused_attention_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_t
             relative ? (const float*)bias_v->data : nullptr,
             mask ? (const float*)mask->data : nullptr, (float*)dst->data, cache_k, cache_v,
             active_slots, active_ring_heads, active_lengths, q_len, kv_len, n_head, cache_len,
-            scale, relative, q_sq, q_sh, q_sb, k_sj, k_sh, k_sb, v_sj, v_sh, v_sb, cache_sj,
-            cache_ss, p_sr, p_sh, o_si, o_sh, o_sb, m_sq, m_sb);
+            scale, relative, vec_aligned, q_sq, q_sh, q_sb, k_sj, k_sh, k_sb, v_sj, v_sh, v_sb,
+            cache_sj, cache_ss, p_sr, p_sh, o_si, o_sh, o_sb, m_sq, m_sb);
     };
     if (k->type == GGML_TYPE_F16) {
         if (cached) {
