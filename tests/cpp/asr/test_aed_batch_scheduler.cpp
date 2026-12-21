@@ -234,8 +234,9 @@ main() {
         auto make = [&] {
             std::vector<std::shared_ptr<asr::AedRequest>> reqs;
             for (const auto& s : segs)
-                reqs.push_back(std::make_shared<asr::AedRequest>(
-                    audio.data(), s, prompt, limits(64, 6), tok, false));
+                reqs.push_back(
+                    std::make_shared<asr::AedRequest>(
+                        audio.data(), s, prompt, limits(64, 6), tok, false));
             return reqs;
         };
         std::vector<std::vector<int32_t>> ref;

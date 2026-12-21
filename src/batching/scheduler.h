@@ -276,7 +276,7 @@ class Scheduler {
     // Adds the scope's duration to a stats_ field.
     struct AddTime {
         Scheduler* s;
-        double Stats::*field;
+        double Stats::* field;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~AddTime() {
             std::lock_guard<std::mutex> lock(s->mutex_);

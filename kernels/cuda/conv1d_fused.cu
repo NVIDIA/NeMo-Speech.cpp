@@ -205,7 +205,7 @@ conv1d_fused_kernel(const conv1d_fused_params p) {
         }
         cp_async_commit();
     };
-    auto fetch_window = [&](int c, float(&pf)[CF_PF]) {
+    auto fetch_window = [&](int c, float (&pf)[CF_PF]) {
         const int ci0 = c * CF_BK;
 #pragma unroll
         for (int i = 0; i < CF_PF; ++i) {
@@ -230,7 +230,7 @@ conv1d_fused_kernel(const conv1d_fused_params p) {
             s_invb[buf][tid] = ok ? p.inv_b[grp * p.snake_ch + ci] : 0.0f;
         }
     };
-    auto store_window = [&](int c, const float(&pf)[CF_PF], int buf) {
+    auto store_window = [&](int c, const float (&pf)[CF_PF], int buf) {
         const int ci0 = c * CF_BK;
         half* dst = s_win + buf * W_CHUNK;
 #pragma unroll

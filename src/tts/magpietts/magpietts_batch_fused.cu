@@ -1588,8 +1588,9 @@ magpietts_batch_decoder_fused_create(
     if (bf_tier_usable<ltf_chain_tier_large>(
             reinterpret_cast<const void*>(bdf_kernel<ltf_chain_tier_large>), sms, fits)) {
         f->grid = ltf_chain_tier_large::grid;
-    } else if (bf_tier_usable<ltf_chain_tier_small>(
-                   reinterpret_cast<const void*>(bdf_kernel<ltf_chain_tier_small>), sms, fits)) {
+    } else if (
+        bf_tier_usable<ltf_chain_tier_small>(
+            reinterpret_cast<const void*>(bdf_kernel<ltf_chain_tier_small>), sms, fits)) {
         f->grid = ltf_chain_tier_small::grid;
     } else {
         ltf_set_error(error, error_size, "batched fused decoder: no persistent tier fits this GPU");
@@ -1807,8 +1808,9 @@ magpietts_batch_lt_fused_create(
     if (bf_tier_usable<ltf_chain_tier_large>(
             reinterpret_cast<const void*>(blt_kernel<ltf_chain_tier_large>), sms, fits)) {
         f->grid = ltf_chain_tier_large::grid;
-    } else if (bf_tier_usable<ltf_chain_tier_small>(
-                   reinterpret_cast<const void*>(blt_kernel<ltf_chain_tier_small>), sms, fits)) {
+    } else if (
+        bf_tier_usable<ltf_chain_tier_small>(
+            reinterpret_cast<const void*>(blt_kernel<ltf_chain_tier_small>), sms, fits)) {
         f->grid = ltf_chain_tier_small::grid;
     } else {
         ltf_set_error(

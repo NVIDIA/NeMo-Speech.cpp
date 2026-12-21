@@ -515,8 +515,9 @@ main() {
         std::vector<std::unique_ptr<Result>> results;
         const int lengths[5] = {3, 8, 2, 5, 4};
         for (int i = 0; i < 5; ++i) {
-            reqs.push_back(std::make_shared<FakeRequest>(
-                "r" + std::to_string(i), std::vector<int>{lengths[i]}, log));
+            reqs.push_back(
+                std::make_shared<FakeRequest>(
+                    "r" + std::to_string(i), std::vector<int>{lengths[i]}, log));
             results.push_back(std::make_unique<Result>());
             expect(sched.submit(reqs.back(), done_into(*results.back())) > 0, "submit");
         }
@@ -606,8 +607,9 @@ main() {
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         auto add = [&](int frames) {
-            reqs.push_back(std::make_shared<FakeRequest>(
-                "g" + std::to_string(reqs.size()), std::vector<int>{frames}, log));
+            reqs.push_back(
+                std::make_shared<FakeRequest>(
+                    "g" + std::to_string(reqs.size()), std::vector<int>{frames}, log));
             results.push_back(std::make_unique<Result>());
             sched.submit(reqs.back(), done_into(*results.back()));
         };
@@ -946,8 +948,9 @@ main() {
         std::vector<std::shared_ptr<FakeRequest>> more;
         std::vector<std::unique_ptr<Result>> mr;
         for (int i = 0; i < 2; ++i) {
-            more.push_back(std::make_shared<FakeRequest>(
-                "w" + std::to_string(2 + i), std::vector<int>{4}, log));
+            more.push_back(
+                std::make_shared<FakeRequest>(
+                    "w" + std::to_string(2 + i), std::vector<int>{4}, log));
             mr.push_back(std::make_unique<Result>());
             sched.submit(more.back(), done_into(*mr.back()));
         }
@@ -1030,8 +1033,9 @@ main() {
         std::vector<std::shared_ptr<FakeRequest>> reqs;
         std::vector<std::unique_ptr<Result>> results;
         for (int i = 0; i < 40; ++i) {
-            reqs.push_back(std::make_shared<FakeRequest>(
-                "t" + std::to_string(i), std::vector<int>{1 + (i * 7) % 13, 1 + i % 3}, log));
+            reqs.push_back(
+                std::make_shared<FakeRequest>(
+                    "t" + std::to_string(i), std::vector<int>{1 + (i * 7) % 13, 1 + i % 3}, log));
             results.push_back(std::make_unique<Result>());
             sched.submit(reqs.back(), done_into(*results.back()));
         }
