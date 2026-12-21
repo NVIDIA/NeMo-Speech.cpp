@@ -192,13 +192,12 @@ Riva `GetRivaSynthesisConfig` lists them as `<model>.<voice>`.
 
 ### Phonon text normalization
 
-Phonon's own normalizer runs on every request. In English it spells out currency symbols and
-some abbreviations and leaves most numbers as digits, which the model reads well, except
-dates, fractions and decimal percentages. With `tts.phonon-normalizer: nemo`, NeMo's
-Sparrowhawk TN (`tts.tn-model-dir`) runs first, as for MagpieTTS; see
-[Text normalization](configuration.md#text-normalization). This helps English text with dates,
-fractions and abbreviations, but makes German worse: the German grammar misreads number
-separators and dates that the German model reads correctly from digits.
+`tts.phonon-normalizer` selects the text normalization for Phonon models:
+
+| Value | Effect |
+|---|---|
+| `phonon` (default) | Phonon's own normalizer. |
+| `nemo` | NeMo's Sparrowhawk TN from `tts.tn-model-dir` first, as for MagpieTTS, then Phonon's normalizer. Needs a `-DNEMO_SPEECH_WITH_NORM=ON` build; see [Text normalization](configuration.md#text-normalization). |
 
 ### Phonon API differences
 

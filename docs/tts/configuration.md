@@ -126,8 +126,8 @@ If a TN model directory is set in a build without
 unchanged.
 
 Phonon models use their own normalizer by default and ignore the grammar. With
-`tts.phonon-normalizer: nemo`, TN runs on the request text before Phonon's own normalizer, which
-then only tidies the spoken form; see [Phonon text normalization](models.md#phonon-text-normalization).
+`tts.phonon-normalizer: nemo`, TN runs on the request text before Phonon's own normalizer; see
+[Phonon text normalization](models.md#phonon-text-normalization).
 
 ## Phonon
 
