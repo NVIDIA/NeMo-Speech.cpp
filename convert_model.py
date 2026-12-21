@@ -10,7 +10,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from conversion import ARCHITECTURES, ConversionRequest, convert_model
+# The conversion package sits next to this script; keep it importable under `python -I`/`-P`.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from conversion import ARCHITECTURES, ConversionRequest, convert_model  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -42,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         help="Hugging Face download cache",
     )
     parser.add_argument(
-        "--head-type", choices=("ctc", "rnnt", "tdt"), help="override ASR head detection"
+        "--head-type", choices=("ctc", "rnnt", "tdt", "aed"), help="override ASR head detection"
     )
     parser.add_argument(
         "--q8-layout",

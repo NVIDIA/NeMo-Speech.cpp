@@ -31,11 +31,20 @@ class SileroVadModel;
 class Recognizer;
 
 struct BackendConfig {
-    int gpu = 0;      // -1 = CPU
-    int threads = 0;  // CPU backend threads; 0 = min(8, hardware threads)
+    int gpu = 0;                     // -1 = CPU
+    int threads = 0;                 // CPU backend threads; 0 = min(8, hardware threads)
+    std::string fe_backend = "gpu";  // log-mel frontend device (ggml_runtime::Params)
+    std::string gpu_fft = "dft";     // its transform on the GPU
     void Register(common::ParameterParser& p) {
         p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
         p.Register("threads", &threads, "CPU backend threads (0 = min(8, hardware threads))");
+        p.Register(
+            "fe_backend", &fe_backend, "Log-mel frontend: gpu (default when available) or cpu",
+            {"--fe-backend"});
+        p.Register(
+            "gpu_fft", &gpu_fft,
+            "GPU log-mel transform: dft (default), radix2 or bluestein FFT (patched CUDA builds)",
+            {"--gpu-fft"});
     }
 };
 
@@ -257,6 +266,7 @@ class Recognizer {
     bool supports_word_timestamps() const;
     bool supports_speaker_diarization() const;
     bool supports_translation() const;
+    bool supports_native_translation() const;
     // A complete-audio backend that takes client instructions and sampled decoding (a speech-LLM).
     bool supports_instructions() const;
     // A complete-audio backend that diarizes without transcribing (the speech-LLM's encoder);
@@ -266,6 +276,17 @@ class Recognizer {
     std::vector<std::string> translation_languages() const;
     const std::string& model_name() const { return model_name_; }
     std::vector<std::string> supported_languages() const;
+    // Whether the model itself translates speech in `source` into `target` (Canary), so a
+    // request with AsrRequestOptions::target_language needs no separate translation model.
+    bool translates_natively(const std::string& source, const std::string& target) const;
+    // Throws if Canary receives an empty or automatic source language.
+    void validate_source_language(const std::string& language_code) const;
+    void validate_request_languages(
+        const std::string& language_code, const std::string& target_language) const;
+    // Decoder steps and rows of the model's in-flight batching engine (Canary); false when the
+    // model has none (mean batch = rows / steps).
+    bool decoder_batch_stats(uint64_t& steps, uint64_t& rows) const;
+
     double ms_per_enc_frame() const;
     // Receptive-field centre of encoder frame f relative to f *
     // ms_per_enc_frame() (see AsrModel::enc_frame_center_offset_ms).

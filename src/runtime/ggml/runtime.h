@@ -68,13 +68,18 @@ namespace ggml_runtime {
 // (b->ne[2]) > 1, which ggml_conv_1d mixes up (ggml-org/llama.cpp#28738).
 // Use ggml_conv_1d again once that fix is in the pinned llama.cpp.
 inline ggml_tensor*
-conv_1d(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, int s0, int p0, int d0) {
+conv_1d(
+    ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, int s0, int p0, int d0,
+    ggml_prec prec = GGML_PREC_UNDEFINED) {
     ggml_tensor* im2col = ggml_im2col(
         ctx, a, b, s0, 0, p0, 0, d0, 0, false,
         a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16);  // [N, OL, IC * K]
     ggml_tensor* result = ggml_mul_mat(
         ctx, ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]),
         ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1], a->ne[2]));  // [N * OL, OC]
+    if (prec != GGML_PREC_UNDEFINED) {
+        ggml_prec_set_acc(result, prec);
+    }
     if (im2col->ne[2] == 1) {
         return ggml_reshape_3d(ctx, result, im2col->ne[1], a->ne[2], 1);
     }
@@ -265,6 +270,10 @@ struct Params {
     int gpu_device_idx = 0;
     char* pe_bin_path = nullptr;
     int n_threads = 4;  // CPU backend threads
+    // Log-mel frontend: "gpu" (default when a GPU backend is available) or "cpu".
+    std::string fe_backend = "gpu";
+    // GPU transform: "dft" (default), "radix2", or "bluestein" (patched CUDA FFTs).
+    std::string gpu_fft = "dft";
 };
 
 // Owns ggml backend handles shared by one or more Sessions.
@@ -414,6 +423,8 @@ class Session {
     ~Session();
 
     int setup();
+    ggml_backend_t gpu_backend_handle() const { return backend_manager_->gpu_backend_handle(); }
+
 
     // Allows exact dtype copies and F32-to-F16 conversion.
     void load_weight(const std::string& gguf_key);

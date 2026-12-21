@@ -148,7 +148,7 @@ RopeTransformerBlock::build_graph(
                       : ggml_cast(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), GGML_TYPE_F16);
     // mask arrives f16 from the encoder (cast once, not per layer)
     auto attn = ggml_flash_attn_ext(ctx, q_p, k16, v16, mask, scale, 0.0f, 0.0f);
-    ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
+    ggml_prec_set_acc(attn, GGML_PREC_F32);
     ggml_tensor* merged = ggml_reshape_3d(ctx, attn, d_model, T, B);
     auto attn_out = out_proj_->build_graph(session, bag1(merged, x.buft), tc).get_tensor(0);
     ggml_tensor* x1 = ggml_add(ctx, x.tensor, attn_out.tensor);

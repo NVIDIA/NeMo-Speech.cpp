@@ -136,7 +136,8 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
     p.Register("codec-model", &c.codec_model, "NanoCodec decoder GGUF path");
     p.Register("speaker", &c.speaker, "Default baked speaker index");
     p.Register(
-        "threads", &c.threads, "CPU threads for Magpie and codec (0 = min(8, hardware threads))",
+        "threads", &c.threads,
+        "CPU thread limit for Magpie and codec (default 8, 0 = use all detected hardware threads)",
         {"--threads"});
     p.Register("codec-threads", &c.codec_threads, "Codec CPU threads; 0 uses threads");
     p.Register("seed", &c.seed, "Default RNG seed; -1 uses current time");
@@ -147,6 +148,9 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
     p.Register("codec-history-frames", &c.codec_history_frames, "Rolling codec history frames");
     p.Register("codec-future-frames", &c.codec_future_frames, "Rolling codec future frames");
     p.Register("window-ms", &c.window_ms, "Overlap-add window duration in milliseconds");
+    p.Register(
+        "max-batch-size", &c.max_batch_size,
+        "Concurrent requests that share batched decoder steps (in-flight batching); 1 = serial");
     p.Register(
         "temperature",
         [&c](const std::string& value) {
@@ -193,7 +197,9 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
         [&c](const std::string& value) {
             c.sampling_backend = runtime_backend_from_string("tts.sampling-backend", value);
         },
-        "Sampling backend: auto (CUDA when compatible with the Magpie/LT path), cpu, or cuda");
+        "Sampling backend: auto follows the local transformer, cpu uses CPU, and cuda uses CUDA "
+        "when the local transformer runs on CUDA (a CPU local transformer keeps CPU sampling and "
+        "prints a notice)");
     p.Register(
         "uma-mode",
         [&c](const std::string& value) {
@@ -286,7 +292,9 @@ register_stream_params(common::ParameterParser& p, magpie_stream_params& c) {
         [&c](const std::string& value) {
             c.sampling_backend = stream_backend_from_string("tts.sampling-backend", value);
         },
-        "Sampling backend: auto (CUDA when compatible with the Magpie/LT path), cpu, or cuda");
+        "Sampling backend: auto follows the local transformer, cpu uses CPU, and cuda uses CUDA "
+        "when the local transformer runs on CUDA (a CPU local transformer keeps CPU sampling and "
+        "prints a notice)");
     p.Register(
         "uma-mode",
         [&c](const std::string& value) {

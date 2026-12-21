@@ -25,6 +25,8 @@ column lists the short flag where one exists - the dotted form
 |---|---|---|---|
 | `asr.enabled` | - | `auto` | `true` / `false` / `auto` |
 | `asr.backend.gpu` | `--gpu`, `-g` | `0` | GPU index; `-1` = CPU |
+| `asr.backend.fe_backend` | `--fe-backend` | `gpu` | log-mel frontend: `gpu` when a GPU backend is available, or `cpu`. Canary always uses the CPU frontend |
+| `asr.backend.gpu_fft` | `--gpu-fft` | `dft` | transform of the GPU frontend: `dft` (DFT matrix products, any GPU backend; FP32 on CUDA with patched ggml, TF32 otherwise), `radix2` or `bluestein` (FP32 FFTs with patched CUDA; other builds use `dft`) |
 | `asr.model.path` | - | - | model GGUF path (required for ASR) |
 | `asr.model.name` | - | derived | display-name override |
 | `asr.streaming.chunk_size` | `--chunk-sec` | `0.16` | CTC buffered window (s) |
@@ -36,7 +38,7 @@ column lists the short flag where one exists - the dotted form
 | `asr.batching.max_queue_delay_us` | - | `5000` | bounded wait for compatible work (µs) |
 | `asr.batching.max_queue_depth` | - | `2048` | pending-job backpressure per neural stage |
 | `asr.batching.ingress_cohort_delay_us` | - | `20000` | maximum wait for aligning concurrent streaming inputs (µs) |
-| `asr.batching.state_arena_slots` | - | `16` | concurrent RNNT/VAD state rows resident on device |
+| `asr.batching.state_arena_slots` | - | `16` | concurrent RNNT/VAD state rows resident on device; Canary decoding slots (with `max_batch_size`) |
 | `asr.batching.offline_bucket_ms` | - | `0` | silence-pad offline inputs to this duration multiple; `0` disables bucketing |
 | `asr.decoder.kind` | - | `greedy` | `greedy` / `flashlight` |
 | `asr.decoder.lm_path` | `--lm-path` | - | KenLM `.bin`/`.arpa` (implies flashlight) |
@@ -93,6 +95,10 @@ With batching enabled, the default 5 ms neural queue window combines compatible
 CTC, RNNT, TDT, VAD, and PnC work while preserving bounded backpressure.
 `offline_bucket_ms` can silence-pad offline utterances to compatible lengths;
 it is disabled by default because padding adds work.
+
+Canary models use the in-flight batching engine instead of the neural queue:
+up to `min(max_batch_size, state_arena_slots)` requests decode at once, each
+on its own slot, and `max_queue_depth` bounds the requests waiting for one.
 
 HTTP and gRPC streaming also coordinate concurrent input streams before
 batching. Direct library calls and CLI commands do not add that transport

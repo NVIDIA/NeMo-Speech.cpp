@@ -1,0 +1,290 @@
+From: Prabhsimran Singh <prabhsimrans@nvidia.com>
+Subject: ggml: add GGML_GLU_OP_SIGMOID
+
+Adds GGML_GLU_OP_SIGMOID (PyTorch nn.GLU) with CPU and CUDA
+implementations.
+
+Upstream: candidate.
+
+Co-authored-by: anand-nv <105917641+anand-nv@users.noreply.github.com>
+Signed-off-by: Prabhsimran Singh <prabhsimrans@nvidia.com>
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 692edab9968a595ceaae8f9fa44c8ac874c7b736..a226d1895aae9cbe987f84c71f68faa86e247ef1 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -473,6 +473,7 @@ extern "C" {
+         GGML_GLU_OP_GEGLU_ERF,
+         GGML_GLU_OP_GEGLU_QUICK,
+         GGML_GLU_OP_SWIGLU_CLAMP,
++        GGML_GLU_OP_SIGMOID,
+ 
+         GGML_GLU_OP_COUNT,
+     };
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc0c95bf40c4b803d9f8e8b71bd09e7b32b17595..4632df162c4bd894453eabd1dc2ce5ac03300cc9 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2388,6 +2388,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+                 case GGML_GLU_OP_GEGLU_ERF:
+                 case GGML_GLU_OP_GEGLU_QUICK:
+                 case GGML_GLU_OP_SWIGLU_CLAMP:
++                case GGML_GLU_OP_SIGMOID:
+                     {
+                         n_tasks = n_threads;
+                     } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 72dd3e6910a25b3c636d2e26401b0ceb938a6de5..b4a828a9f1af1f094b40c0d0242505564c6972ec 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -3216,6 +3216,149 @@ static void ggml_compute_forward_reglu(
+     }
+ }
+ 
++// ggml_compute_forward_sigmoid_glu
++
++static void ggml_compute_forward_sigmoid_glu_f32(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    char * src0_d = (char *) src0->data;
++    char * src1_d = (char *) (src1 ? src1->data : src0->data);
++    const size_t src0_o = src0->nb[1];
++    const size_t src1_o = src1 ? src1->nb[1] : src0->nb[1];
++
++    GGML_ASSERT(ggml_is_contiguous_1(src0));
++    GGML_ASSERT(ggml_is_contiguous_1(dst));
++
++    if (src1) {
++        GGML_ASSERT(ggml_is_contiguous_1(src1));
++        GGML_ASSERT(src0->type == src1->type);
++    }
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    const int nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
++    const int nr = ggml_nrows(src0);
++
++    GGML_ASSERT(dst->ne[0] == nc);
++    GGML_ASSERT(ggml_nrows(dst) == nr);
++
++    const int32_t swapped = ggml_get_op_params_i32(dst, 1);
++
++    // rows per thread
++    const int dr = (nr + nth - 1)/nth;
++
++    // row range for this thread
++    const int ir0 = dr*ith;
++    const int ir1 = MIN(ir0 + dr, nr);
++
++    for (int i1 = ir0; i1 < ir1; i1++) {
++        float * src0_p = (float *) (src0_d + i1*src0_o);
++        float * src1_p = (float *) (src1_d + i1*src1_o);
++
++        if (!src1) {
++            src0_p += swapped ? nc : 0;
++            src1_p += swapped ? 0 : nc;
++        }
++
++        ggml_vec_sigmoid_glu_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
++
++#ifndef NDEBUG
++        for (int k = 0; k < nc; k++) {
++            const float x = ((float *) ((char *) dst->data + i1*( dst->nb[1])))[k];
++            GGML_UNUSED(x);
++            assert(!isnan(x));
++            assert(!isinf(x));
++        }
++#endif // NDEBUG
++    }
++}
++
++static void ggml_compute_forward_sigmoid_glu_f16(
++    const ggml_compute_params * params,
++    ggml_tensor * dst) {
++
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    char * src0_d = (char *) src0->data;
++    char * src1_d = (char *) (src1 ? src1->data : src0->data);
++    const size_t src0_o = src0->nb[1];
++    const size_t src1_o = src1 ? src1->nb[1] : src0->nb[1];
++
++    GGML_ASSERT(ggml_is_contiguous_1(src0));
++    GGML_ASSERT(ggml_is_contiguous_1(dst));
++
++    if (src1) {
++        GGML_ASSERT(ggml_is_contiguous_1(src1));
++        GGML_ASSERT(src0->type == src1->type);
++    }
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    const int nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
++    const int nr = ggml_nrows(src0);
++
++    GGML_ASSERT(dst->ne[0] == nc);
++    GGML_ASSERT(ggml_nrows(dst) == nr);
++
++    const int32_t swapped = ggml_get_op_params_i32(dst, 1);
++
++    // rows per thread
++    const int dr = (nr + nth - 1)/nth;
++
++    // row range for this thread
++    const int ir0 = dr*ith;
++    const int ir1 = MIN(ir0 + dr, nr);
++
++    for (int i1 = ir0; i1 < ir1; i1++) {
++        ggml_fp16_t * src0_p = (ggml_fp16_t *) (src0_d + i1*src0_o);
++        ggml_fp16_t * src1_p = (ggml_fp16_t *) (src1_d + i1*src1_o);
++
++        if (!src1) {
++            src0_p += swapped ? nc : 0;
++            src1_p += swapped ? 0 : nc;
++        }
++
++        ggml_vec_sigmoid_glu_f16(nc, (ggml_fp16_t *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
++
++#ifndef NDEBUG
++        for (int k = 0; k < nc; k++) {
++            const ggml_fp16_t x = ((ggml_fp16_t *) ((char *) dst->data + i1*( dst->nb[1])))[k];
++            const float v = GGML_FP16_TO_FP32(x);
++            GGML_UNUSED(v);
++            assert(!isnan(v));
++            assert(!isinf(v));
++        }
++#endif // NDEBUG
++    }
++}
++
++static void ggml_compute_forward_sigmoid_glu(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * src0 = dst->src[0];
++
++    switch (src0->type) {
++        case GGML_TYPE_F32:
++            {
++                ggml_compute_forward_sigmoid_glu_f32(params, dst);
++            } break;
++        case GGML_TYPE_F16:
++            {
++                ggml_compute_forward_sigmoid_glu_f16(params, dst);
++            } break;
++        default:
++            {
++                GGML_ABORT("fatal error");
++            }
++    }
++}
++
+ // ggml_compute_forward_geglu
+ 
+ static void ggml_compute_forward_geglu_f32(
+@@ -10648,6 +10791,10 @@ void ggml_compute_forward_glu(
+             {
+                 ggml_compute_forward_swiglu_clamp(params, dst);
+             } break;
++        case GGML_GLU_OP_SIGMOID:
++            {
++                ggml_compute_forward_sigmoid_glu(params, dst);
++            } break;
+         default:
+             {
+                 GGML_ABORT("fatal error");
+diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
+index 0b8ac5d51e721b877bbddfd387dbbe2d6ae90d60..fee13664feecf3fae5614977d71bca9f264d6357 100644
+--- a/ggml/src/ggml-cpu/vec.h
++++ b/ggml/src/ggml-cpu/vec.h
+@@ -1579,6 +1579,19 @@ inline static void ggml_vec_reglu_bf16(const int n, ggml_bf16_t * y, const ggml_
+     }
+ }
+ 
++inline static void ggml_vec_sigmoid_glu_f32(const int n, float * y, const float * x, const float * g) {
++    for (int i = 0; i < n; ++i) {
++        y[i] = g[i] / (1.0f + expf(-x[i]));
++    }
++}
++
++inline static void ggml_vec_sigmoid_glu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
++    for (int i = 0; i < n; ++i) {
++        const float v = GGML_CPU_FP16_TO_FP32(x[i]);
++        y[i] = GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(g[i]) / (1.0f + expf(-v)));
++    }
++}
++
+ #ifdef GGML_GELU_FP16
+ inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {
+     uint16_t t;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 27bc3560af919c82361a8e013dd51e6503192a75..a12c159317a9d1899ecc2dbf6bfe46e192ff04f7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2990,6 +2990,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+                 case GGML_GLU_OP_SWIGLU_CLAMP:
+                     ggml_cuda_op_swiglu_clamp(ctx, dst);
+                     break;
++                case GGML_GLU_OP_SIGMOID:
++                    ggml_cuda_op_sigmoid_glu(ctx, dst);
++                    break;
+                 default:
+                     return false;
+             }
+@@ -6614,6 +6617,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 case GGML_GLU_OP_GEGLU_ERF:
+                 case GGML_GLU_OP_GEGLU_QUICK:
+                 case GGML_GLU_OP_SWIGLU_CLAMP:
++                case GGML_GLU_OP_SIGMOID:
+                     if (op->src[0]->type == GGML_TYPE_BF16 &&
+                             (ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_OAI || ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU_CLAMP)) {
+                         return false;
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index b3b6aa48d3aca345f209a4fb0958fdd67052246f..3e78de66dd4530aa39206e49a82a505e63a7f813 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -402,6 +402,10 @@ void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_op_unary_gated<op_silu>(ctx, dst);
+ }
+ 
++void ggml_cuda_op_sigmoid_glu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_op_unary_gated<op_sigmoid>(ctx, dst);
++}
++
+ void ggml_cuda_op_geglu_erf(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_op_unary_gated<op_gelu_erf>(ctx, dst);
+ }
+diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
+index c6ffdb9d63e774d6421ded74de860a0cc208e551..cc126a70d030a72c7c94ce919b517257cbb0079b 100644
+--- a/ggml/src/ggml-cuda/unary.cuh
++++ b/ggml/src/ggml-cuda/unary.cuh
+@@ -81,6 +81,8 @@ void ggml_cuda_op_geglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
++void ggml_cuda_op_sigmoid_glu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
+ void ggml_cuda_op_swiglu_oai(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_swiglu_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 126167098cfacdde48e82b5c1955b69a68d8ee2a..f6e99e29d36ca17693d66c9adf7cd74156c5164d 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1276,9 +1276,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
+     "GEGLU_ERF",
+     "GEGLU_QUICK",
+     "SWIGLU_CLAMP",
++    "SIGMOID_GLU",
+ };
+ 
+-static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
++static_assert(GGML_GLU_OP_COUNT == 8, "GGML_GLU_OP_COUNT != 8");
+ 
+ static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
+ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");

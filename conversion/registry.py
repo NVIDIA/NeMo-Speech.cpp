@@ -72,7 +72,9 @@ def _architecture_from_config(config: dict) -> str:
         return "tts"
     if "audiocodecmodel" in target or "vector_quantizer" in config:
         return "codec"
-    if "encoder" in config and ("decoder" in config or "joint" in config or "labels" in config):
+    if "encoder" in config and (
+        "decoder" in config or "joint" in config or "labels" in config or "transf_decoder" in config
+    ):
         return "asr"
     raise RuntimeError(
         "cannot determine checkpoint architecture; pass --architecture " + "|".join(ARCHITECTURES)
@@ -174,7 +176,7 @@ def _normalized_outtype(architecture: str, outtype: str) -> str:
 
         value = normalize_profile(value)
     supported = {
-        "asr": {"f16", "bf16", "q8_0", "q4_k", "q5_k", "q6_k", "nvfp4", "mxfp4"},
+        "asr": {"f32", "f16", "bf16", "q8_0", "q4_k", "q5_k", "q6_k", "nvfp4", "mxfp4"},
         "diarization": {
             "f32",
             "f16",

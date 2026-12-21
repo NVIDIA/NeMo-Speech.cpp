@@ -33,8 +33,10 @@ Conv1D::define_tensors(Session* session) {
         this->weight = session->model_tensor_container->create_tensor_2d(
             weight_name, stored, in_channels, out_channels);
     } else if (is_dw) {
+        // F16 unless the model stores F32 kernels (F32 parity models keep them).
         this->weight = session->model_tensor_container->create_tensor_3d(
-            weight_name, GGML_TYPE_F16, kernel_size, 1, in_channels);
+            weight_name, stored == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16, kernel_size, 1,
+            in_channels);
     } else {
         this->weight = session->model_tensor_container->create_tensor_3d(
             weight_name, GGML_TYPE_F16, kernel_size, in_channels, out_channels);
@@ -74,6 +76,9 @@ Conv1D::build_graph(
         // backends require the portable path below.
         direct_dw = session->params.use_gpu;
 #endif
+        // The im2col lowering below needs F16 kernels; F32 kernels take the direct op, which every
+        // backend computes in F32.
+        direct_dw = direct_dw || weight_tensor.tensor->type == GGML_TYPE_F32;
         if (direct_dw) {
             ggml_tensor* x4 = ggml_reshape_4d(
                 bf_ctx.ctx, input_tensor.tensor, input_tensor.tensor->ne[0], 1,
@@ -156,9 +161,27 @@ Conv2D::build_graph(
     ggml_bf_tensor weight_tensor = session->model_tensor_container->get_tensor_by_name(weight_name);
     ggml_bf_tensor bias_tensor = session->model_tensor_container->get_tensor_by_name(bias_name);
     ggml_bf_context bf_ctx = session_tensor_container->get_ctx_of_buffer_type(weight_tensor.buft);
-    ggml_tensor* conv2d_ret = ggml_conv_2d(
-        bf_ctx.ctx, weight_tensor.tensor, input_tensor.tensor, stride, stride, padding, padding,
-        dilation, dilation);
+    ggml_tensor* conv2d_ret = nullptr;
+    ggml_tensor* a = weight_tensor.tensor;
+    if (a->type == GGML_TYPE_F32) {
+        // ggml_conv_2d lowers through an F16 im2col; F32 kernels keep F32 activations.
+        ggml_context* ctx = bf_ctx.ctx;
+        ggml_tensor* im2col = ggml_im2col(
+            ctx, a, input_tensor.tensor, stride, stride, padding, padding, dilation, dilation, true,
+            GGML_TYPE_F32);  // [N, OH, OW, IC * KH * KW]
+        ggml_tensor* result = ggml_mul_mat(
+            ctx,
+            ggml_reshape_2d(
+                ctx, im2col, im2col->ne[0], im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
+            ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));
+        result =
+            ggml_reshape_4d(ctx, result, im2col->ne[1], im2col->ne[2], im2col->ne[3], a->ne[3]);
+        conv2d_ret = ggml_cont(ctx, ggml_permute(ctx, result, 0, 1, 3, 2));  // [N, OC, OH, OW]
+    } else {
+        conv2d_ret = ggml_conv_2d(
+            bf_ctx.ctx, a, input_tensor.tensor, stride, stride, padding, padding, dilation,
+            dilation);
+    }
 
     ggml_tensor* output_tensor =
         ggml_add(bf_ctx.ctx, ggml_cont(bf_ctx.ctx, conv2d_ret), bias_tensor.tensor);
@@ -227,6 +250,9 @@ Conv2DDW::build_graph(
     // F16 kernel as F32 (garbage subsampling output).
     direct_dw = session->params.use_gpu;
 #endif
+    // ggml_conv_2d_dw lowers through an F16 im2col, which an F32 kernel cannot multiply on the
+    // CPU; the direct op computes F32 kernels on every backend.
+    direct_dw = direct_dw || weight_tensor.tensor->type == GGML_TYPE_F32;
     if (direct_dw) {
         conv2d_ret = ggml_conv_2d_dw_direct(
             bf_ctx.ctx, weight_tensor.tensor, input_tensor.tensor, stride, stride, padding, padding,

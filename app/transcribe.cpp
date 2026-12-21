@@ -348,6 +348,8 @@ transcribe_one(asr::Recognizer& recognizer, const Options& options, const fs::pa
         }
         append_result(transcript, stream->finish());
     }
+    if (!request.target_language.empty())
+        transcript.target_language = request.target_language;  // translated by the ASR model
     if (transcript.text.empty() && transcript.words.empty())
         transcript.audio_seconds = audio.samples.size() / static_cast<float>(audio.sample_rate);
     return transcript;
@@ -754,10 +756,9 @@ command_transcribe(int argc, char** argv) {
             options.speech_llm_translates =
                 speech_llm && options.nmt_model.empty() && options.nmt.model.path.empty();
 #else
-            if (!speech_llm)
-                throw std::invalid_argument(
-                    "--translate-to needs a speech-LLM model, or a build with NMT");
-            options.speech_llm_translates = true;
+            // Without NMT only a speech-LLM or a speech-translation ASR model (Canary) can
+            // translate; the latter is known once the model is loaded.
+            options.speech_llm_translates = speech_llm;
 #endif
         }
         if (options.speech_llm_translates && (options.word_times || options.diarize))
@@ -828,9 +829,36 @@ command_transcribe(int argc, char** argv) {
 #endif
         nemo_speech::EngineRegistry engines(registry_config);
         auto recognizer = engines.load_asr(std::move(config));
+        recognizer->validate_source_language(options.language);
+        // Speech translation models (Canary) translate natively: no NMT model needed.
+        bool asr_translates = false;
+        if (!options.translate_to.empty() && !options.speech_llm_translates &&
+            recognizer->translates_natively(options.language, options.translate_to)) {
+#if defined(NEMO_SPEECH_CLI_NMT)
+            asr_translates = options.nmt_model.empty() && options.nmt.model.path.empty();
+#else
+            asr_translates = true;
+#endif
+        }
+        if (asr_translates)
+            options.request.target_language = options.translate_to;
+        // Without an NMT model to fall back to, the ASR model must support the language pair.
+        bool check_native_pair = !asr_translates && recognizer->supports_native_translation();
+#if defined(NEMO_SPEECH_CLI_NMT)
+        check_native_pair =
+            check_native_pair && options.nmt_model.empty() && options.nmt.model.path.empty();
+#endif
+        if (check_native_pair)
+            recognizer->validate_request_languages(options.language, options.translate_to);
+#if !defined(NEMO_SPEECH_CLI_NMT)
+        if (!options.translate_to.empty() && !options.speech_llm_translates && !asr_translates)
+            throw std::invalid_argument(
+                "--translate-to needs a speech-LLM or speech-translation model, or a build with "
+                "NMT");
+#endif
 #if defined(NEMO_SPEECH_CLI_NMT)
         std::shared_ptr<nemo_speech::speech::SpeechTranslator> speech_translator;
-        if (registry_config.nmt) {
+        if (registry_config.nmt && !asr_translates) {
             options.nmt.model.path =
                 require_model_file(
                     options.nmt_model.empty() ? options.nmt.model.path : options.nmt_model,

@@ -11,10 +11,10 @@ speed up F16 convolutions such as the NanoCodec decoder on CPU.
 Upstream: candidate (needs CPU benchmarks).
 
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index b05475768dfe92655a33bf876895b2becbf30488..53555e3cede08cef22792219657ba5bc00731d42 100644
+index b4a828a9f1af1f094b40c0d0242505564c6972ec..6ec2df4d555c41f74d96893901b4f32e6e13f9d4 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6746,38 +6746,42 @@ static void ggml_compute_forward_im2col_f16(
+@@ -7112,38 +7112,42 @@ static void ggml_compute_forward_im2col_f16(
      GGML_ASSERT(nb10 == ggml_type_size(src1->type));
  
      // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
@@ -87,10 +87,10 @@ index b05475768dfe92655a33bf876895b2becbf30488..53555e3cede08cef22792219657ba5bc
                      }
                  }
 diff --git a/ggml/src/ggml-cpu/simd-mappings.h b/ggml/src/ggml-cpu/simd-mappings.h
-index 10ce4bfc593b3bee0fe05515af3b45fd70f3a108..ee3a30ac0f15ac8135feeb06366fae94b27237fc 100644
+index d3d00bf6f71728a80d7c089ce690d0ef680586e6..260e88f2b0e699259ed34a09652030c0338ec3ef 100644
 --- a/ggml/src/ggml-cpu/simd-mappings.h
 +++ b/ggml/src/ggml-cpu/simd-mappings.h
-@@ -63,6 +63,9 @@ extern "C" {
+@@ -66,6 +66,9 @@ extern "C" {
          #define GGML_CPU_COMPUTE_FP16_TO_FP32(x) _cvtsh_ss(x)
          #define GGML_CPU_COMPUTE_FP32_TO_FP16(x) _cvtss_sh(x, 0)
      #endif

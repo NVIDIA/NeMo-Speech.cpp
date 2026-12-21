@@ -27,6 +27,13 @@ nemo-speech serve \
 For Riva-compatible gRPC, use the same engine options with `riva_server` and
 `--bind 0.0.0.0:50051`.
 
+By default the TTS engine synthesizes one request at a time, and concurrent
+requests wait for each other. Add `--tts.max-batch-size N` to decode up to `N`
+concurrent requests together (in-flight batching; see
+[TTS in-flight batching](../development/tts-batching.md)). Batch sizes above
+1 require `NEMO_SPEECH_GGML_PATCHED=ON` and the decoder KV cache. Use 1 on
+unpatched builds.
+
 `--tts.tokenizer-model-dir` is the extracted MagpieTTS `.nemo` directory - see
 [TTS models](models.md) for how to obtain it.
 
@@ -161,7 +168,7 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 | `tts.cfg-scale` | - | model default | classifier-free guidance scale |
 | `tts.use-cfg` / `tts.no-cfg` | - | on | enable / disable CFG |
 | `tts.use-local-transformer` / `tts.no-local-transformer` | - | on | local transformer |
-| `tts.use-kv-cache` / `tts.no-kv-cache` | - | on | decoder KV cache |
+| `tts.use-kv-cache` / `tts.no-kv-cache` | - | on | decoder KV cache. Required when in-flight batching is enabled. |
 
 ### Codec streaming
 
@@ -180,11 +187,12 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 
 | key | CLI alias | default | meaning |
 |---|---|---|---|
-| `tts.threads` | `--threads` | `4` | CPU threads for Magpie + codec; use the dotted key with HTTP, where `--threads` controls request workers |
+| `tts.threads` | `--threads` | `8` | CPU threads for Magpie + codec, capped at the detected hardware thread count. `0` uses all detected hardware threads, with a minimum of one thread. Use the dotted key with HTTP, where `--threads` controls request workers. |
+| `tts.max-batch-size` | - | `1` | concurrent requests that share batched decoder steps. Values above 1 require patched ggml and the decoder KV cache. Use 1 on unpatched builds (see [TTS in-flight batching](../development/tts-batching.md)) |
 | `tts.codec-threads` | - | `0` | codec CPU threads; `0` = use `threads` |
 | `tts.lt-backend` | - | `auto` | local-transformer backend: `auto`/`cpu`/`cuda` |
 | `tts.lt-fp32` | `--tts.local-transformer-fp32` | `false` | run the local transformer in FP32 |
-| `tts.sampling-backend` | - | `auto` | sampling backend; `auto` uses CUDA when the Magpie/local-transformer path is CUDA, otherwise CPU |
+| `tts.sampling-backend` | - | `auto` | `auto` follows the local transformer's backend in serial and batching modes. `cpu` forces CPU sampling. A CPU local transformer always uses CPU sampling, even with `cuda`; a `cuda` request then prints a notice. |
 | `tts.uma-mode` | - | `auto` | CUDA managed memory: `auto`/`off`/`on` |
 | `tts.longform` | - | `auto` | sentence-chunk longform mode: `auto`/`off`/`on` |
 

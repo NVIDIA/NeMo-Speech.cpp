@@ -70,7 +70,7 @@ target_link_libraries(test_diar_state PRIVATE nemo_speech_asr)
 add_test(NAME diar_state COMMAND test_diar_state)
 
 add_executable(test_mel_features test_mel_features.cpp)
-target_link_libraries(test_mel_features PRIVATE nemo_speech_asr)
+target_link_libraries(test_mel_features PRIVATE nemo_speech_asr Threads::Threads)
 add_test(NAME mel_features COMMAND test_mel_features)
 
 add_executable(test_diar_recognizer test_diar_recognizer.cpp)
@@ -98,6 +98,24 @@ if(GGML_CUDA)
     target_link_libraries(asr_c_smoke PRIVATE CUDA::cuda_driver)
 endif()
 
+# Canary (AED) through the C ABI: transcription, streaming and native speech translation.
+# Registered when the build is configured with a Canary GGUF and a 16 kHz WAV.
+set(NEMO_SPEECH_TEST_AED_MODEL "" CACHE FILEPATH
+    "Canary GGUF for the asr_c_smoke_aed test (empty: not registered)")
+set(NEMO_SPEECH_TEST_AED_AUDIO "${CMAKE_SOURCE_DIR}/test_files/asr/wav/test/jfk.wav" CACHE FILEPATH
+    "16 kHz mono WAV for the asr_c_smoke_aed test")
+if(NEMO_SPEECH_TEST_AED_MODEL)
+    if(GGML_CUDA)
+        set(_aed_smoke_gpu 0)
+    else()
+        set(_aed_smoke_gpu -1)
+    endif()
+    add_test(NAME asr_c_smoke_aed
+             COMMAND asr_c_smoke ${NEMO_SPEECH_TEST_AED_MODEL} ${NEMO_SPEECH_TEST_AED_AUDIO}
+                     ${_aed_smoke_gpu} de)
+    set_tests_properties(asr_c_smoke_aed PROPERTIES TIMEOUT 600)
+endif()
+
 add_executable(asr_c_dlopen ${CMAKE_SOURCE_DIR}/tests/c/asr_c_dlopen.c)
 target_link_libraries(asr_c_dlopen PRIVATE ${CMAKE_DL_LIBS})
 
@@ -110,4 +128,24 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     target_link_libraries(test_skinny_q8_dispatch PRIVATE ggml CUDA::cuda_driver)
     add_test(NAME skinny_q8_dispatch COMMAND test_skinny_q8_dispatch)
     set_tests_properties(skinny_q8_dispatch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+    add_executable(test_cuda_fusion_passes test_cuda_fusion_passes.cpp)
+    target_link_libraries(
+        test_cuda_fusion_passes PRIVATE ggml nemo_speech_cuda_kernels CUDA::cuda_driver)
+    add_test(NAME cuda_fusion_passes COMMAND test_cuda_fusion_passes)
+    # The registry test counts calls into fusion passes, which this switch turns off.
+    set_tests_properties(
+        cuda_fusion_passes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+        ENVIRONMENT "GGML_CUDA_DISABLE_FUSION=0")
+
+    add_executable(test_cuda_top_k test_cuda_top_k.cpp)
+    target_link_libraries(test_cuda_top_k PRIVATE ggml CUDA::cuda_driver)
+    add_test(NAME cuda_top_k COMMAND test_cuda_top_k)
+    set_tests_properties(cuda_top_k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+# Canary (AED) requests on the shared batching library, with a scripted backend (no model).
+add_executable(test_aed_batch_scheduler test_aed_batch_scheduler.cpp)
+target_link_libraries(test_aed_batch_scheduler PRIVATE nemo_speech_asr Threads::Threads)
+add_test(NAME asr_aed_batch_scheduler COMMAND test_aed_batch_scheduler)
+set_tests_properties(asr_aed_batch_scheduler PROPERTIES TIMEOUT 120)

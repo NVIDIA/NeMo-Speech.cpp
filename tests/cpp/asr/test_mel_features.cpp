@@ -9,14 +9,19 @@
 // produce.
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <future>
+#include <memory>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "fe.h"
 #include "numeric_parity.h"
+#include "runtime.h"
 
 namespace {
 
@@ -168,6 +173,107 @@ check_config(const MelSpecConfig& cfg, const char* name) {
     }
 }
 
+void
+check_gpu_batch_parity(const MelSpecConfig& cfg) {
+    ggml_runtime::Params params;
+    params.use_gpu = true;
+    params.gpu_device_idx = 0;
+    params.pe_bin_path = const_cast<char*>("");
+    std::unique_ptr<ggml_runtime::BackendManager> bm_holder;
+    try {
+        bm_holder = std::make_unique<ggml_runtime::BackendManager>(params);
+    }
+    catch (const std::runtime_error&) {
+        std::printf("[SKIP] GPU frontend batch parity (no GPU backend)\n");
+        return;
+    }
+    auto& bm = *bm_holder;
+    if (bm.gpu_backend_handle() == nullptr) {
+        std::printf("[SKIP] GPU frontend batch parity (no GPU backend)\n");
+        return;
+    }
+
+    nemo_speech::asr::BatchingConfig batching;
+    batching.enabled = true;
+    batching.max_batch_size = 4;
+    batching.max_queue_delay_us = 20000;
+    MelSpectrogramExtractor fe(cfg, &bm, batching);
+    if (!fe.uses_gpu()) {
+        throw std::runtime_error("mel features: expected GPU frontend");
+    }
+
+    // 320 ms chunk at 16 kHz (33 frames for n_fft=512, hop=160): exercises the
+    // exact cuBLAS N=33 (B=1) vs N=132 (B=4) dispatch seam on CUDA.
+    const std::vector<float> audio = noise(5120, 42);
+    std::vector<float> ref_b1;
+    int ref_frames = 0;
+    fe.compute(
+        audio.data(), audio.size(), ref_b1, ref_frames, /*reflect_left=*/true,
+        /*normalize=*/false);
+
+    struct BatchOut {
+        std::vector<float> features;
+        int frames = 0;
+    };
+    constexpr int B = 4;
+    constexpr int kMaxAttempts = 5;
+    float max_batch_diff = 0.0f;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::future<BatchOut>> calls;
+        calls.reserve(B);
+        for (int i = 0; i < B; ++i) {
+            calls.push_back(std::async(std::launch::async, [&] {
+                ready.fetch_add(1);
+                while (!go.load()) std::this_thread::yield();
+                BatchOut out;
+                fe.compute(
+                    audio.data(), audio.size(), out.features, out.frames,
+                    /*reflect_left=*/true, /*normalize=*/false);
+                return out;
+            }));
+        }
+        while (ready.load() != B) std::this_thread::yield();
+        go.store(true);
+
+        for (auto& call : calls) {
+            const auto got = call.get();
+            if (got.frames != ref_frames || got.features.size() != ref_b1.size()) {
+                throw std::runtime_error("mel features: GPU batch shape mismatch");
+            }
+            max_batch_diff = std::max(max_batch_diff, finite_max_abs_diff(got.features, ref_b1));
+        }
+        if (fe.batch_metrics().max_observed_batch >= B) {
+            break;
+        }
+    }
+    const auto metrics = fe.batch_metrics();
+    const float ref_diff =
+        finite_max_abs_diff(ref_b1, reference_log_mel(cfg, generated_basis(cfg), audio));
+    std::printf(
+        "[GPU frontend batch] max B=%llu B=1/B=4 max abs diff=%.8g vs-CPU max abs diff=%.8g\n",
+        (unsigned long long)metrics.max_observed_batch, max_batch_diff, ref_diff);
+    if (metrics.max_observed_batch < B) {
+        throw std::runtime_error("mel features: GPU frontend did not form B=4 batch");
+    }
+    if (!(max_batch_diff <= kTolerance)) {
+        std::fprintf(
+            stderr, "[FAIL] GPU frontend B=1/B=4 max abs diff %.8g exceeds %.8g\n", max_batch_diff,
+            kTolerance);
+        throw std::runtime_error("mel features: GPU frontend B=1/B=4 mismatch");
+    }
+    // GPU computes a dense DFT matrix product while CPU runs radix-2 FFT with
+    // twiddle recurrence; allow 1e-3 between the two algorithms.
+    constexpr float kGpuCpuTolerance = 1e-3f;
+    if (!(ref_diff <= kGpuCpuTolerance)) {
+        std::fprintf(
+            stderr, "[FAIL] GPU frontend vs CPU reference max abs diff %.8g exceeds %.8g\n",
+            ref_diff, kGpuCpuTolerance);
+        throw std::runtime_error("mel features: GPU vs CPU mismatch");
+    }
+}
+
 }  // namespace
 
 int
@@ -188,6 +294,8 @@ main() {
     wide.fmax = 7600.0f;
     check_config(wide, "n_fft 1024");
 
-    std::printf("[PASS] CPU log-mel matches the reference\n");
+    check_gpu_batch_parity(nemo);
+
+    std::printf("[PASS] CPU and GPU log-mel match the reference\n");
     return 0;
 }

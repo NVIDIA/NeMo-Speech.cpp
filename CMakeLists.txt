@@ -349,20 +349,12 @@ endif()
 # above (its CMake builds its own ggml only when the target is absent), so one
 # ggml backend is shared across asr/tts/nmt/s2s/speechlm. Build only libllama.
 if(NEMO_SPEECH_BUILD_NMT OR NEMO_SPEECH_BUILD_S2S OR NEMO_SPEECH_BUILD_SPEECHLM)
-    # The speech-LLM engine uses llama.cpp's common speculative-decoding driver (MTP).
-    if(NEMO_SPEECH_BUILD_SPEECHLM)
-        set(LLAMA_BUILD_COMMON ON  CACHE BOOL "" FORCE)
-    else()
-        set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
-    endif()
+    set(LLAMA_BUILD_COMMON   OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_TOOLS    OFF CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
     set(LLAMA_CURL           OFF CACHE BOOL "" FORCE)
-    # llama-common's vendored cpp-httplib would otherwise link a host OpenSSL (Homebrew's on the
-    # macOS runners), which the release archives cannot carry. MTP never downloads anything.
-    set(LLAMA_OPENSSL        OFF CACHE BOOL "" FORCE)
     add_subdirectory("${NEMO_SPEECH_LLAMA_CPP_DIR}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
     set_property(TARGET llama PROPERTY PUBLIC_HEADER "")
     install(TARGETS llama
@@ -370,8 +362,10 @@ if(NEMO_SPEECH_BUILD_NMT OR NEMO_SPEECH_BUILD_S2S OR NEMO_SPEECH_BUILD_SPEECHLM)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 
+add_subdirectory(kernels/cuda)
 add_subdirectory(src/runtime/ggml)
 add_subdirectory(src/common)
+add_subdirectory(src/batching)
 if(NEMO_SPEECH_BUILD_HTTP)
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib/httplib.h")
         message(FATAL_ERROR

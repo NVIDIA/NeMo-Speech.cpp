@@ -33,6 +33,7 @@ namespace nemo_speech::asr {
 class RnntPredictorModule;
 class RnntJointModule;
 class PromptFusionModule;
+class AsrRunner;
 
 struct ModelConfig {
     std::string path;
@@ -43,7 +44,7 @@ struct ModelConfig {
     }
 };
 
-enum class HeadKind { Ctc, Rnnt, Tdt };
+enum class HeadKind { Ctc, Rnnt, Tdt, Aed };
 
 class AsrModel {
    public:
@@ -94,6 +95,24 @@ class AsrModel {
     virtual bool has_prompt() const { return false; }
     virtual int prompt_index_for_lang(const std::string& /*lang*/) const { return -1; }
     virtual std::vector<std::string> prompt_languages() const { return {}; }
+
+    // Whole-request decoders (attention encoder-decoders): the model decodes a request's audio at
+    // once (segmenting long audio itself, through its own batching engine), its runner buffers the
+    // audio and emits one final result, and its text keeps the model's own formatting.
+    virtual bool decodes_whole_requests() const { return false; }
+    // The runner of a whole-request decoder (nullptr for the streaming heads, whose runners the
+    // Recognizer builds).
+    virtual std::unique_ptr<AsrRunner> make_request_runner();
+    // Whether the model itself translates `source` speech into `target` text.
+    virtual bool translates(const std::string& /*source*/, const std::string& /*target*/) const {
+        return false;
+    }
+    // Decoder batching statistics of the model's batching engine; false when none runs.
+    virtual bool decode_batch_stats(
+        uint64_t& /*steps*/, uint64_t& /*rows*/, int& /*max_batch*/,
+        uint64_t* /*singletons*/ = nullptr, bool /*reset_decode_peak*/ = false) const {
+        return false;
+    }
 
     // Embedded SentencePiece tokenizer, shared by both word-boosting paths
     // (flashlight OOV phrases, RNNT context biasing). Null if not embedded.

@@ -58,18 +58,20 @@ def extracted_checkpoint(source: Path, prefix: str = "nemo-speech-convert-") -> 
         yield root
 
 
-def find_checkpoint_files(root: Path) -> dict[str, Path | None]:
-    found: dict[str, Path | None] = {"config": None, "weights": None, "tokenizer": None}
+def find_checkpoint_files(root: Path) -> dict[str, Any]:
+    """config, weights and the first tokenizer model; "tokenizers" lists every tokenizer model
+    (aggregate tokenizers such as Canary's ship one per language)."""
+    found: dict[str, Any] = {"config": None, "weights": None, "tokenizer": None, "tokenizers": []}
     for path in root.rglob("*"):
         name = path.name
         if name in CHECKPOINT_CONFIG_NAMES and found["config"] is None:
             found["config"] = path
         elif name == "model_weights.ckpt" and found["weights"] is None:
             found["weights"] = path
-        elif (
-            name == "tokenizer.model" or (name.endswith(".model") and "tokenizer" in name.lower())
-        ) and found["tokenizer"] is None:
-            found["tokenizer"] = path
+        elif name == "tokenizer.model" or (name.endswith(".model") and "tokenizer" in name.lower()):
+            found["tokenizers"].append(path)
+            if found["tokenizer"] is None:
+                found["tokenizer"] = path
     return found
 
 

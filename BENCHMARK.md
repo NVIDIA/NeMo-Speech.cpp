@@ -34,6 +34,43 @@ Intel Core i7-11700K, 8 threads for both engines, on a 100-utterance subset of t
 | NeMo-Speech.cpp (Q8_0) | 160 ms | **27.0** · 28.9 | **5.6×** | 3.00% |
 | NeMo (FP32) | 160 ms | 103.5 · 112.5 | 1.5× | 3.14% |
 
+## Speech recognition and translation (Canary)
+
+RTX A4500, F32 GGUFs with full FP32 math (token-identical to NeMo). Offline
+requests on a 14.2 s English clip through the recognizer
+(`tools/bench_asr_batching offline ... --concurrency 1,8 --batching`).
+
+| Model | Concurrency | Throughput (RTFX) | Latency (ms)<br>p50 · p95 |
+|---|:---:|:---:|:---:|
+| canary-1b-flash | 1 | 67.2× | 207 · 211 |
+| canary-1b-flash | 8 | **206.5×** | 546 · 559 |
+| canary-1b | 1 | 20.2× | 702 · 706 |
+| canary-1b | 8 | **110.5×** | 1023 · 1034 |
+
+Static batching (`aed_dump run --mode static --batch 8`, 63 mixed ASR/AST
+tasks of 3-15 s on canary-1b-flash) is 2.57× faster than serial decoding; every
+mode returns the same tokens.
+
+LibriSpeech test-clean / test-other (5.4 h each, sorted by duration),
+canary-1b-flash, 32 decode rows, `aed_dump run`. RTFx excludes model load and
+includes the CPU mel. "Exact" keeps every batch token-identical to serial
+decoding (full FP32 for f32, one encoder pass per segment for f16 and q8_0);
+"fast" is `exact_batching` off (TF32, batched encoding for every weight type;
+see `docs/development/batching.md`). The encoder runs on its own GPU stream
+(`encoder_stream`, the default), overlapping the decoder steps. Outside full FP32
+it runs attention on tensor cores, fuses its F16 projections with their bias,
+activation, residual add and the following LayerNorm, and runs the convolution
+module and the subsampling stages as single kernels.
+
+| Model, math | In-flight | Static | WER (%) | Peak GPU |
+|---|---:|---:|---|---:|
+| f32, exact | 316× / 320× | 309× / 314× | 1.50 / 2.89 | 13.5 GB |
+| f32, fast | 823× / 814× | 787× / 782× | 1.50 / 2.89 | 11.6 GB |
+| f16, exact | 599× / 567× | 599× / 568× | 1.49 / 2.88 | 6.4 GB |
+| f16, fast | **1308× / 1306×** | 1258× / 1255× | 1.49 / 2.89 | 9.9 GB |
+| q8_0, exact | 426× / 411× | 426× / 411× | 1.49 / 2.90 | 6.0 GB |
+| q8_0, fast | 701× / 700× | 677× / 677× | 1.49 / 2.88 | 9.1 GB |
+
 ## Speech synthesis (MagpieTTS)
 
 MagpieTTS Multilingual 357M v2607, streaming.
@@ -52,6 +89,23 @@ By input length:
 | Short (8 words) | **8.4** · 9.8 | **56.5×** | 126.0 · 127.9 | 1.5× |
 | Medium (55 words) | **9.0** · 10.3 | **54.3×** | 127.1 · 131.1 | 1.5× |
 | Long (258 words) | **10.1** · 11.0 | **56.0×** | 127.1 · 128.2 | 1.5× |
+
+### Concurrent requests (in-flight batching), RTX A4500
+
+With `--tts.max-batch-size N` (or `bench tts --max-batch-size N`), up to N
+concurrent requests share batched decoder steps; see
+[TTS in-flight batching](docs/development/tts-batching.md). The inputs are the
+same LJSpeech sentences, with 30 requests per concurrency level. Throughput is
+total audio over wall time; latency is client-side and includes queueing.
+
+| `max-batch-size` | Concurrency | Throughput (RTFX) | Time to first audio (ms)<br>avg · p99 | Inter-chunk latency (ms)<br>avg · p99 |
+|:---:|:---:|:---:|:---:|:---:|
+| 1 | 1 | 34.3× | 15.7 · 25.1 | 5.0 · 9.4 |
+| 1 | 4 | 34.2× | 493.8 · 2367.7 | 5.1 · 9.5 |
+| 1 | 8 | 34.0× | 1078.6 · 3055.0 | 5.1 · 9.5 |
+| 8 | 1 | 34.9× | 20.4 · 27.3 | 4.8 · 5.8 |
+| 8 | 4 | **62.2×** | **45.3** · 79.8 | 10.6 · 40.7 |
+| 8 | 8 | **73.4×** | **70.2** · 188.4 | 17.7 · 80.9 |
 
 ### DGX Spark (GB10)
 

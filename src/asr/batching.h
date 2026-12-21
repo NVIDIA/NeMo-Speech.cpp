@@ -28,6 +28,44 @@
 
 namespace nemo_speech::asr {
 
+// Encoder-decoder (Canary) in-flight and static batching (src/batching): how segments are
+// encoded ahead of a decode row and how exact the batched arithmetic is. The decode rows and slots
+// come from BatchingConfig::max_batch_size / state_arena_slots.
+struct AedBatchingConfig {
+    // Requests whose audio is encoded ahead, in large batches, while they wait for a decode row.
+    // -1 = as many as the decode rows; 0 = off.
+    int encode_ahead_slots = -1;
+    // Segments per encoder pass: a larger prefill runs as several passes. Bounds the encoder's
+    // activation memory, which grows with the batch times the longest segment.
+    int max_encode_batch = 64;
+    // Keep batched results token-identical to unbatched ones: FP32 math for F32 weights and one
+    // encoder pass per segment for quantized and F16 weights, whose kernels depend on the batch
+    // shape. Off = TF32 tensor cores and batched encoding for every weight type, faster, with
+    // results that may differ by rounding with the batch composition.
+    bool exact_batching = true;
+    // On a GPU: run the encoder on its own stream and thread, so encoder passes overlap the decoder
+    // steps (in-flight batching, and the next static batch).
+    bool encoder_stream = true;
+
+    void Register(common::ParameterParser& p) {
+        p.Register(
+            "encode_ahead_slots", &encode_ahead_slots,
+            "Canary: requests encoded ahead while they wait for a decode row (-1 = as many as the "
+            "decode rows, 0 = off)");
+        p.Register(
+            "max_encode_batch", &max_encode_batch,
+            "Canary: segments per encoder pass; larger prefills run as several passes (0 = no "
+            "limit)");
+        p.Register(
+            "exact_batching", &exact_batching,
+            "Canary: keep batched results token-identical to unbatched ones (off = TF32 and "
+            "batched encoding for every weight type, faster)");
+        p.Register(
+            "encoder_stream", &encoder_stream,
+            "Canary: encode on a separate GPU stream and thread, overlapping the decoder steps");
+    }
+};
+
 struct BatchingConfig {
     // Disabled by default to avoid queueing single-stream inference.
     bool enabled = false;
@@ -44,6 +82,8 @@ struct BatchingConfig {
     // Silence-pad offline utterances to this duration multiple so mixed
     // lengths share batch keys and graph shapes. 0 = off.
     int offline_bucket_ms = 0;
+    // Encoder-decoder (Canary) decode batching; registered under the same keys.
+    AedBatchingConfig aed;
 
     void Register(common::ParameterParser& p) {
         p.Register("enabled", &enabled, "Enable transparent dynamic batching");
@@ -62,6 +102,7 @@ struct BatchingConfig {
             "offline_bucket_ms", &offline_bucket_ms,
             "Pad offline utterances with silence to this duration multiple so "
             "mixed lengths batch together (0 = off)");
+        aed.Register(p);
     }
 };
 

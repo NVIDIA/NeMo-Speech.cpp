@@ -1,0 +1,41 @@
+From: Sahin Chowdhury <sahinc@nvidia.com>
+Subject: ggml-cuda: honor GGML_PREC_F32 with CUBLAS_COMPUTE_32F_PEDANTIC
+
+When a caller explicitly sets ggml_prec_set_acc(dst, GGML_PREC_F32) on an F32
+cuBLAS matmul, use CUBLAS_COMPUTE_32F_PEDANTIC and route B=1 through
+cublasGemmEx instead of cublasSgemm. Otherwise cuBLAS handle-wide
+CUBLAS_TF32_TENSOR_OP_MATH mode silently truncates F32 inputs to 10-bit TF32
+and diverges between B=1 and B=4 GEMM heuristics.
+
+Upstream: candidate (needs ggml-cuda maintainers' review for honoring GGML_PREC_F32 via CUBLAS_COMPUTE_32F_PEDANTIC on cuBLAS GEMMs)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index c79150259ec8397aebff05ceeeffa8bf5cd366e1..e327e28b293bb0ea6cfcfd9559eb7d94ab97d6b2 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2049,10 +2049,24 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     const bool flatten_shared_weight =
+         ne02 == 1 && ne03 == 1 && ne12*ne13 > 1 && s12 == ne11*s11 && s13 == ne12*s12;
+ 
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 11020
++    // When the caller explicitly requests GGML_PREC_F32 on an F32 GEMM,
++    // bypass cuBLAS's handle-wide CUBLAS_TF32_TENSOR_OP_MATH mode via
++    // CUBLAS_COMPUTE_32F_PEDANTIC (and route B=1 through cublasGemmEx instead
++    // of cublasSgemm, which always obeys the handle math mode).
++    const bool strict_f32 =
++        compute_type == GGML_TYPE_F32 && dst->op_params[0] == GGML_PREC_F32;
++    if (strict_f32) {
++        cu_compute_type = CUBLAS_COMPUTE_32F_PEDANTIC;
++    }
++#else
++    const bool strict_f32 = false;
++#endif
++
+     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
+     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
+     //     probably because the internal kernel selection logic is suboptimal.
+-    if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
++    if (compute_type == GGML_TYPE_F32 && !strict_f32 && ne12 == 1 && ne13 == 1) {
+         CUBLAS_CHECK(
+             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ne01, ne11, ne10,

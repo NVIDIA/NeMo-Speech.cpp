@@ -7,7 +7,7 @@
     {
       "path": "patches/README.md",
       "description": "How patches/ applies to the pinned llama.cpp submodule and interacts with NEMO_SPEECH_GGML_PATCHED",
-      "scope": ["patches/**", "src/**", "server/**", "cmake/**", "scripts/llama-patches.sh"]
+      "scope": ["patches/**", "kernels/**", "src/**", "server/**", "cmake/**", "scripts/llama-patches.sh"]
     },
     {
       "path": "docs/development/diagnostics.md",

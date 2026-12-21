@@ -1,0 +1,167 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cuda: pool allocation that reports out-of-memory
+
+A pool allocation aborts the process when the device is out of memory. A
+kernel that has a cheaper fallback (tensor-core relative attention, whose
+temporaries grow with the square of the sequence length) has to try the
+allocation and take the fallback instead. alloc() takes fatal = false for
+that: it returns nullptr and leaves the pool as it was.
+
+Upstream: candidate (needs a caller inside ggml-cuda).
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index ee71569b4bb9e4e8958adc0a1f1b88138ddbd31b..0a2a4892135350853020ad08264b1f323cc1352a 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1338,7 +1338,8 @@ bool ggml_cuda_pool_debug_enabled();
+ struct ggml_cuda_pool {
+     virtual ~ggml_cuda_pool() = default;
+ 
+-    virtual void * alloc(size_t size, size_t * actual_size) = 0;
++    // With fatal = false, returns nullptr when the device is out of memory.
++    virtual void * alloc(size_t size, size_t * actual_size, bool fatal = true) = 0;
+     virtual void free(void * ptr, size_t size) = 0;
+ };
+ 
+@@ -1364,10 +1365,10 @@ struct ggml_cuda_pool_alloc {
+     }
+ 
+     // size is in number of elements
+-    T * alloc(size_t size) {
++    T * alloc(size_t size, bool fatal = true) {
+         GGML_ASSERT(pool != nullptr);
+         GGML_ASSERT(ptr == nullptr);
+-        ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
++        ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size, fatal);
+         return ptr;
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 0e0ae3e53243a3cf262e2ccfaf4f8b4f7991c58d..7ed295bfdbe048b88f601d2bf732e4d024d73299 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -576,7 +576,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+ #endif // USE_CUDA_GRAPH
+     }
+ 
+-    void * alloc(size_t size, size_t * actual_size) override {
++    void * alloc(size_t size, size_t * actual_size, bool fatal) override {
+ #ifdef DEBUG_CUDA_MALLOC
+         int nnz = 0;
+         size_t max_size = 0;
+@@ -619,6 +619,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
+         ggml_cuda_set_device(device);
+         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
++        if (!fatal && err == cudaErrorMemoryAllocation) {
++            (void) cudaGetLastError();
++            return nullptr;
++        }
+         if (err == cudaErrorMemoryAllocation) {
+             (void)cudaGetLastError();
+             const size_t cached_bytes = pool_size;
+@@ -695,7 +699,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+         }
+     }
+ 
+-    void * alloc(size_t size, size_t * actual_size) override {
++    void * alloc(size_t size, size_t * actual_size, bool fatal) override {
+         // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
+         const size_t alignment = 128;
+         size = alignment * ((size + alignment - 1) / alignment);
+@@ -714,6 +718,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+                     max_size >>= 1;
+                     err = cuMemAddressReserve(&pool_addr, max_size, 0, 0, 0);
+                 }
++                if (!fatal && err == CUDA_ERROR_OUT_OF_MEMORY) {
++                    max_size = CUDA_POOL_VMM_MAX_SIZE; // the next allocation tries the whole range again
++                    return nullptr;
++                }
+                 CU_CHECK(err);
+                 if (max_size < CUDA_POOL_VMM_MAX_SIZE) {
+                     GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: reserved %.2f GiB of virtual memory instead of %.2f GiB\n",
+@@ -721,6 +729,18 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+                 }
+             }
+ 
++            // a failed first allocation leaves no address range behind: the destructor unmaps pool_size bytes
++            const auto out_of_memory = [&]() -> void * {
++                if (pool_size == 0) {
++                    CU_CHECK(cuMemAddressFree(pool_addr, max_size));
++                    pool_addr = 0;
++                    max_size  = CUDA_POOL_VMM_MAX_SIZE;
++                }
++                return nullptr;
++            };
++            if (!fatal && reserve_size > max_size - pool_size) {
++                return out_of_memory();
++            }
+             GGML_ASSERT(pool_size + reserve_size <= max_size);
+ 
+             // allocate more physical memory
+@@ -729,11 +749,20 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+             prop.location.id = physical_device;
+             CUmemGenericAllocationHandle handle;
+-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
++            CUresult status = cuMemCreate(&handle, reserve_size, &prop, 0);
++            if (!fatal && status == CUDA_ERROR_OUT_OF_MEMORY) {
++                return out_of_memory();
++            }
++            CU_CHECK(status);
+ 
+             // map at the end of the pool
+             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
+-            CU_CHECK(cuMemMap(start_ptr, reserve_size, 0, handle, 0));
++            status = cuMemMap(start_ptr, reserve_size, 0, handle, 0);
++            if (!fatal && status == CUDA_ERROR_OUT_OF_MEMORY) {
++                CU_CHECK(cuMemRelease(handle));
++                return out_of_memory();
++            }
++            CU_CHECK(status);
+ #if defined(GGML_USE_HIP)
+             mappings.push_back({start_ptr, reserve_size});
+ #endif
+@@ -776,15 +805,23 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                     access_descs.push_back(access);
+                 }
+-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
++                status = cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size());
+             } else {
+                 // set access for non P2P
+                 CUmemAccessDesc access = {};
+                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                 access.location.id = physical_device;
+                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
++                status = cuMemSetAccess(start_ptr, reserve_size, &access, 1);
++            }
++            if (!fatal && status == CUDA_ERROR_OUT_OF_MEMORY) {
++                CU_CHECK(cuMemUnmap(start_ptr, reserve_size));
++#if defined(GGML_USE_HIP)
++                mappings.pop_back();
++#endif
++                return out_of_memory();
+             }
++            CU_CHECK(status);
+ 
+             // add to the pool
+             pool_size += reserve_size;
+@@ -836,9 +873,14 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
+         GGML_ASSERT(pool_size == 0);
+     }
+ 
+-    void * alloc(size_t size, size_t * actual_size) override {
++    void * alloc(size_t size, size_t * actual_size, bool fatal) override {
+         void * ptr;
+-        CUDA_CHECK(ggml_cuda_device_malloc(&ptr, size, device));
++        const cudaError_t err = ggml_cuda_device_malloc(&ptr, size, device);
++        if (!fatal && err == cudaErrorMemoryAllocation) {
++            (void) cudaGetLastError();
++            return nullptr;
++        }
++        CUDA_CHECK(err);
+         *actual_size = size;
+         pool_size += size;
+         return ptr;
