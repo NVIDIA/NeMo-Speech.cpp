@@ -1,0 +1,113 @@
+From: Anand Joseph <anajoseph@nvidia.com>
+Subject: ggml-cpu: vectorize ELU
+
+ELU ran expm1f per element. Audio decoders such as Mimi's SEANet apply
+ELU before every convolution, at the sample rate, and on CPU it took
+more time than all of the decoder's matrix multiplications. Compute
+x > 0 ? x : exp(x) - 1 with the vectorized expf already used by SiLU
+(AVX-512, AVX2, SSE2, NEON), keeping expm1f for the scalar tail.
+
+Upstream: candidate (add a test-backend-ops ELU accuracy case).
+
+diff --git a/ggml/src/ggml-cpu/unary-ops.cpp b/ggml/src/ggml-cpu/unary-ops.cpp
+index f5d57d6f941a62439f8690f254aa764eead3f130..3ab3b52290aaf370c7adbd90b892938952456380 100644
+--- a/ggml/src/ggml-cpu/unary-ops.cpp
++++ b/ggml/src/ggml-cpu/unary-ops.cpp
+@@ -1,4 +1,5 @@
+ #include "unary-ops.h"
++#include "vec.h"
+ 
+ static inline float op_abs(float x) {
+     return fabsf(x);
+@@ -255,7 +256,23 @@ void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor *
+ }
+ 
+ void ggml_compute_forward_elu(const ggml_compute_params * params, ggml_tensor * dst) {
+-    unary_op<op_elu>(params, dst);
++    const ggml_tensor * src0 = dst->src[0];
++    if (src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src0->nb[0] != sizeof(float) ||
++        dst->nb[0] != sizeof(float) || !ggml_are_same_shape(src0, dst)) {
++        unary_op<op_elu>(params, dst);
++        return;
++    }
++    // f32 rows: the vectorized ggml_vec_elu_f32.
++    GGML_TENSOR_UNARY_OP_LOCALS
++    const auto [ir0, ir1] = get_thread_range(params, src0);
++    for (int64_t ir = ir0; ir < ir1; ++ir) {
++        const int64_t i03 = ir/(ne02*ne01);
++        const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
++        const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
++        ggml_vec_elu_f32((int) ne0,
++                (float *) ((char *) dst->data + i03*nb3 + i02*nb2 + i01*nb1),
++                (const float *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01));
++    }
+ }
+ 
+ void ggml_compute_forward_relu(const ggml_compute_params * params, ggml_tensor * dst) {
+diff --git a/ggml/src/ggml-cpu/vec.cpp b/ggml/src/ggml-cpu/vec.cpp
+index 9ff7335b8f7ba6cacd11dfe2cfbcbba384541ca2..6e57c2812c51bbe8184e5084c606a8fdbeac2d69 100644
+--- a/ggml/src/ggml-cpu/vec.cpp
++++ b/ggml/src/ggml-cpu/vec.cpp
+@@ -497,6 +497,49 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
+     }
+ }
+ 
++// ELU (alpha 1) as x > 0 ? x : exp(x) - 1 with the vectorized expf; the scalar path called
++// expm1f per element and dominated audio decoders that apply ELU to every sample.
++void ggml_vec_elu_f32(const int n, float * y, const float * x) {
++    int i = 0;
++#if defined(__AVX512F__) && defined(__AVX512DQ__)
++    const __m512 one16 = _mm512_set1_ps(1.0f);
++    const __m512 zero16 = _mm512_setzero_ps();
++    for (; i + 15 < n; i += 16) {
++        const __m512 v = _mm512_loadu_ps(x + i);
++        const __m512 e = _mm512_sub_ps(ggml_v_expf(_mm512_min_ps(v, zero16)), one16);
++        _mm512_storeu_ps(y + i, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(v, zero16, _CMP_GT_OQ), e, v));
++    }
++#elif defined(__AVX2__) && defined(__FMA__)
++    const __m256 one8 = _mm256_set1_ps(1.0f);
++    const __m256 zero8 = _mm256_setzero_ps();
++    for (; i + 7 < n; i += 8) {
++        const __m256 v = _mm256_loadu_ps(x + i);
++        const __m256 e = _mm256_sub_ps(ggml_v_expf(_mm256_min_ps(v, zero8)), one8);
++        _mm256_storeu_ps(y + i, _mm256_blendv_ps(e, v, _mm256_cmp_ps(v, zero8, _CMP_GT_OQ)));
++    }
++#elif defined(__SSE2__)
++    const __m128 one4 = _mm_set1_ps(1.0f);
++    const __m128 zero4 = _mm_setzero_ps();
++    for (; i + 3 < n; i += 4) {
++        const __m128 v = _mm_loadu_ps(x + i);
++        const __m128 e = _mm_sub_ps(ggml_v_expf(_mm_min_ps(v, zero4)), one4);
++        const __m128 m = _mm_cmpgt_ps(v, zero4);
++        _mm_storeu_ps(y + i, _mm_or_ps(_mm_and_ps(m, v), _mm_andnot_ps(m, e)));
++    }
++#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__ARM_FEATURE_SVE)
++    const float32x4_t one4 = vdupq_n_f32(1.0f);
++    const float32x4_t zero4 = vdupq_n_f32(0.0f);
++    for (; i + 3 < n; i += 4) {
++        const float32x4_t v = vld1q_f32(x + i);
++        const float32x4_t e = vsubq_f32(ggml_v_expf(vminq_f32(v, zero4)), one4);
++        vst1q_f32(y + i, vbslq_f32(vcgtq_f32(v, zero4), v, e));
++    }
++#endif
++    for (; i < n; ++i) {
++        y[i] = x[i] > 0.0f ? x[i] : expm1f(x[i]);
++    }
++}
++
+ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g) {
+     int i = 0;
+ #if defined(__AVX512F__) && defined(__AVX512DQ__)
+diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
+index fee13664feecf3fae5614977d71bca9f264d6357..eeb20b81971287739817db9104cbea732a8aa4a5 100644
+--- a/ggml/src/ggml-cpu/vec.h
++++ b/ggml/src/ggml-cpu/vec.h
+@@ -947,7 +947,7 @@ inline static void ggml_vec_tanh_f16 (const int n, ggml_fp16_t * y, const ggml_f
+         y[i] = GGML_CPU_FP32_TO_FP16(tanhf(GGML_CPU_FP16_TO_FP32(x[i])));
+     }
+ }
+-inline static void ggml_vec_elu_f32  (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = (x[i] > 0.f) ? x[i] : expm1f(x[i]); }
++void ggml_vec_elu_f32(const int n, float * y, const float * x);
+ inline static void ggml_vec_elu_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
+     for (int i = 0; i < n; ++i) {
+         const float v = GGML_CPU_FP16_TO_FP32(x[i]);
