@@ -62,6 +62,19 @@ def parse_args() -> argparse.Namespace:
         choices=("f16", "f32"),
         help="override MagpieTTS local-transformer and audio-embedding storage type",
     )
+    parser.add_argument(
+        "--voices-dir",
+        type=Path,
+        help="Phonon: phonon-voices directory (voices.jsonl) whose voices to embed",
+    )
+    parser.add_argument(
+        "--mimi-outtype", choices=("f16", "f32", "q8_0"), help="Phonon: Mimi decoder weight type"
+    )
+    parser.add_argument(
+        "--head-outtype",
+        choices=("f16", "f32", "q8_0"),
+        help="Phonon: flow-matching head weight type (default: --outtype)",
+    )
     parser.add_argument("--silero-version", default="6.2.0", help="Silero VAD package version")
     parser.add_argument(
         "--from-whisper-ggml", type=Path, help="convert a whisper.cpp Silero VAD file"
@@ -118,6 +131,9 @@ def main() -> int:
         max_seq_length=args.max_seq_length,
         metadata_json=args.metadata_json,
         local_transformer_outtype=args.local_transformer_outtype,
+        voices_dir=args.voices_dir,
+        mimi_outtype=args.mimi_outtype,
+        head_outtype=args.head_outtype,
         silero_version=args.silero_version,
         from_whisper_ggml=args.from_whisper_ggml,
         llama_cpp=args.llama_cpp,
