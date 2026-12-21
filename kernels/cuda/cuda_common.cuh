@@ -138,6 +138,23 @@ bool conv_pointwise_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void conv_pointwise_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
 
+bool fused_attn_window_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void fused_attn_window_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool fused_attn_slot_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void fused_attn_slot_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool conv_transpose1d_stream_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void conv_transpose1d_stream_compute(
+    const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
+bool matmul_bi_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
+void matmul_bi_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);
+
 bool stft_power_supports(
     const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch);
 void stft_power_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst);

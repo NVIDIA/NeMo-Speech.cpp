@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <new>
 
@@ -396,6 +397,128 @@ stft_power(
     return ggml_custom_op_ext(
         ctx, GGML_TYPE_F32, n_fft / 2 + 1, n_frames, x->ne[2], 1, args, 2, kOpStftPower, &params,
         sizeof(params));
+}
+
+struct ggml_tensor*
+fused_attn_window(
+    struct ggml_context* ctx, struct ggml_tensor* q, struct ggml_tensor* k, struct ggml_tensor* v,
+    struct ggml_tensor* kv, struct ggml_tensor* slot_ids, struct ggml_tensor* done, int ctx_len,
+    float scale, float rope_base) {
+    register_cuda_ops();
+
+    const int64_t d_k = q->ne[0], n_head = q->ne[1], T = q->ne[2], B = q->ne[3];
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(d_k == 64 && ggml_are_same_shape(q, k) && ggml_are_same_shape(q, v));
+    GGML_ASSERT(
+        q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float));
+    GGML_ASSERT(T % 16 == 0);
+    GGML_ASSERT(kv->type == GGML_TYPE_F16 && ggml_is_contiguous(kv));
+    GGML_ASSERT(kv->ne[0] == d_k && kv->ne[2] == n_head && kv->ne[3] % 2 == 0);
+    GGML_ASSERT(ctx_len >= 0 && kv->ne[1] >= ctx_len + T);
+    GGML_ASSERT(rope_base >= 0.0f);
+    GGML_ASSERT(
+        slot_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_ids) && slot_ids->ne[0] == B);
+    GGML_ASSERT(done->type == GGML_TYPE_I32 && ggml_is_contiguous(done) && done->ne[0] == B);
+
+    // The kernels read the sources at these indices.
+    struct ggml_tensor* args[10] = {q,       k,       v,  nullptr,  nullptr,
+                                    nullptr, nullptr, kv, slot_ids, done};
+    const WindowAttnParams params{scale, ctx_len, rope_base};
+    return ggml_custom_op_ext(
+        ctx, GGML_TYPE_F32, d_k * n_head, T, B, 1, args, 10, kOpFusedAttnWindow, &params,
+        sizeof(params));
+}
+
+struct ggml_tensor*
+fused_attn_slot(
+    struct ggml_context* ctx, struct ggml_tensor* q, struct ggml_tensor* k, struct ggml_tensor* v,
+    struct ggml_tensor* k_cache, struct ggml_tensor* v_cache, struct ggml_tensor* slot_ids,
+    struct ggml_tensor* pos, struct ggml_tensor* inv_freq, float scale) {
+    register_cuda_ops();
+
+    const int64_t d_k = q->ne[0], n_head = q->ne[1], R = q->ne[2];
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(d_k <= 64 && d_k % 8 == 0 && q->ne[3] == 1);
+    GGML_ASSERT(ggml_are_same_shape(q, k) && ggml_are_same_shape(q, v));
+    GGML_ASSERT(
+        q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float));
+    GGML_ASSERT(k_cache->type == GGML_TYPE_F16 && ggml_is_contiguous(k_cache));
+    GGML_ASSERT(v_cache->type == GGML_TYPE_F16 && ggml_is_contiguous(v_cache));
+    GGML_ASSERT(ggml_are_same_shape(k_cache, v_cache));
+    GGML_ASSERT(k_cache->ne[0] == d_k && k_cache->ne[2] == n_head);
+    GGML_ASSERT(
+        slot_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(slot_ids) && slot_ids->ne[0] == R);
+    GGML_ASSERT(pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos) && pos->ne[0] == R);
+    GGML_ASSERT(
+        inv_freq == nullptr || (inv_freq->type == GGML_TYPE_F32 && ggml_is_contiguous(inv_freq) &&
+                                inv_freq->ne[0] == d_k / 2));
+
+    // The kernels read the sources at these indices.
+    struct ggml_tensor* args[10] = {q,       k,       v,       v_cache,  inv_freq,
+                                    nullptr, nullptr, k_cache, slot_ids, pos};
+    const SlotAttnParams params{scale};
+    return ggml_custom_op_ext(
+        ctx, GGML_TYPE_F32, d_k * n_head, R, 1, 1, args, 10, kOpFusedAttnSlot, &params,
+        sizeof(params));
+}
+
+struct ggml_tensor*
+conv_transpose1d_stream(
+    struct ggml_context* ctx, struct ggml_tensor* z, struct ggml_tensor* dw,
+    struct ggml_tensor* carry, struct ggml_tensor* slots, struct ggml_tensor* bias, int stride,
+    int cout, ConvStreamAct act_copy, enum ggml_type out_type) {
+    register_cuda_ops();
+
+    const int64_t h = (int64_t)stride * cout, T = z->ne[1], n = z->ne[2];
+    GGML_ASSERT(z->type == GGML_TYPE_F32 || z->type == GGML_TYPE_F16);
+    GGML_ASSERT(z->ne[0] == (dw ? cout : 2 * h) && z->ne[3] == 1);
+    GGML_ASSERT(dw == nullptr || (dw->type == GGML_TYPE_F32 && ggml_nelements(dw) == 2 * h));
+    GGML_ASSERT(
+        (carry->type == GGML_TYPE_F32 || carry->type == GGML_TYPE_F16) && carry->ne[0] == h);
+    GGML_ASSERT(slots->type == GGML_TYPE_I32 && ggml_nelements(slots) == n);
+    GGML_ASSERT(bias == nullptr || (bias->type == GGML_TYPE_F32 && ggml_nelements(bias) == cout));
+    GGML_ASSERT(out_type == GGML_TYPE_F32 || out_type == GGML_TYPE_F16);
+
+    struct ggml_tensor* args[5] = {z, dw, carry, slots, bias};
+    const ConvTransposeStreamParams params{stride, act_copy};
+    return ggml_custom_op_ext(
+        ctx, out_type, cout, stride * T, n, act_copy != kConvStreamActNone ? 2 : 1, args, 5,
+        kOpConvTranspose1dStream, &params, sizeof(params));
+}
+
+struct ggml_tensor*
+matmul_bi(
+    struct ggml_context* ctx, struct ggml_tensor* w, struct ggml_tensor* x,
+    const MatMulBiFusion& f) {
+    register_cuda_ops();
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->ne[0] == x->ne[0]);
+    GGML_ASSERT(f.layer_norm || (!f.ln_w && !f.ln_b && !f.mod_scale));
+    GGML_ASSERT((f.mod_scale == nullptr) == (f.mod_shift == nullptr));
+    GGML_ASSERT(!f.gate || (f.bias && f.res && f.act < 0));
+    GGML_ASSERT(f.act < 0 || !f.res);
+    const int64_t m = w->ne[1];
+    for (const ggml_tensor* t : {f.ln_w, f.ln_b}) {
+        GGML_ASSERT(!t || (t->type == GGML_TYPE_F32 && ggml_nelements(t) == x->ne[0]));
+    }
+    for (const ggml_tensor* t : {f.mod_scale, f.mod_shift}) {
+        GGML_ASSERT(!t || (t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, x)));
+    }
+    GGML_ASSERT(!f.bias || (f.bias->type == GGML_TYPE_F32 && ggml_nelements(f.bias) == m));
+
+    struct ggml_tensor* args[9] = {w,           x,      f.ln_w, f.ln_b, f.mod_scale,
+                                   f.mod_shift, f.bias, f.gate, f.res};
+    MatMulBiParams params{};
+    params.eps = f.eps;
+    params.flags = (f.layer_norm ? kMatMulBiLayerNorm : 0) | (f.gemm ? kMatMulBiGemm : 0);
+    params.act = f.act;
+    struct ggml_tensor* result = ggml_custom_op_ext(
+        ctx, GGML_TYPE_F32, m, x->ne[1], x->ne[2], x->ne[3], args, 9, kOpMatMulBi, &params,
+        sizeof(params));
+    for (const ggml_tensor* t : {f.gate, f.res}) {
+        GGML_ASSERT(!t || (t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, result)));
+    }
+    return result;
 }
 
 #endif  // defined(NEMO_SPEECH_GGML_PATCHED)
