@@ -17,7 +17,9 @@
 #include "magpietts_lt_fused.h"
 
 // Most lanes a batched step handles (16 requests with CFG, 32 without).
-constexpr int MAGPIETTS_BATCH_FUSED_MAX_LANES = 32;
+// 64 lanes = 32 CFG requests per launch: the GEMV phases process lanes in groups of 32 against
+// weights kept in registers, so a step of up to 32 requests reads every weight tile once.
+constexpr int MAGPIETTS_BATCH_FUSED_MAX_LANES = 64;
 // Largest top-k of the in-kernel sampler.
 constexpr int MAGPIETTS_BATCH_FUSED_MAX_TOPK = 256;
 
@@ -40,6 +42,9 @@ struct magpietts_batch_decoder_fused_cache {
     int arena_slots = 0;
     const float* cross_k = nullptr;  // [arena_slots][n_layers][text_capacity][cross_dim]
     const float* cross_v = nullptr;
+    // 1: the self-attention arenas hold F16 (kv_arena points at __half data; the kernel writes
+    // the new K/V rows as F16 and reads them back in F32 arithmetic)
+    int kv_half = 0;
 };
 
 // Device arrays of one batched step (B rows, L lanes).

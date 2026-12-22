@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "audio_file.h"
 #include "bench.h"
 #include "cli_util.h"
 #include "commands.h"
@@ -85,6 +89,8 @@ class TtsWorkload : public Workload {
         } else if (arg == "--temperature") {
             options_.temperature = static_cast<float>(parse_double(value(), arg));
             options_.override_temperature = true;
+        } else if (arg == "--save-audio") {
+            save_audio_dir_ = value();
         } else if (arg == "--max-batch-size") {
             parsed_.runtime.max_batch_size = parse_int(value(), arg, 1, 64);
         } else if (arg == "--cfg-scale") {
@@ -160,10 +166,13 @@ class TtsWorkload : public Workload {
         Clock::time_point last{};
         double first_audio_ms = 0.0;
         std::vector<double> chunk_gaps_ms;
+        std::string pcm_all;
         const auto result =
             synthesizer_->synthesize(request, [&](const auto&, const std::string& chunk) {
                 if (chunk.empty())
                     return true;
+                if (!save_audio_dir_.empty())
+                    pcm_all += chunk;
                 const auto now = Clock::now();
                 if (last == Clock::time_point{})
                     first_audio_ms =
@@ -176,6 +185,18 @@ class TtsWorkload : public Workload {
             });
         if (result.output_samples == 0)
             throw std::runtime_error("synthesizer returned no audio for " + inputs_[index].name);
+        if (!save_audio_dir_.empty()) {
+            fs::create_directories(save_audio_dir_);
+            const fs::path final_path = fs::path(save_audio_dir_) / (inputs_[index].name + ".wav");
+            const fs::path tmp_path =
+                final_path.string() + "." +
+                std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".tmp";
+            {
+                std::ofstream out(tmp_path, std::ios::binary);
+                out << nemo_speech::audio::pcm16_wav(pcm_all, result.metadata.sample_rate);
+            }
+            fs::rename(tmp_path, final_path);
+        }
         const auto& stats = result.stats;
         return {
             std::to_string(result.output_samples),
@@ -281,6 +302,7 @@ class TtsWorkload : public Workload {
     std::vector<std::string> text_files_;
     std::string language_;
     std::string voice_;
+    std::string save_audio_dir_;
     int sample_rate_ = 0;
     bool seed_set_ = false;
     int seed_ = kDefaultSeed;

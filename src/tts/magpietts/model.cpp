@@ -23,6 +23,7 @@
 #include "lt.h"
 #include "model_logging.h"
 #include "nvtx_utils.h"
+#include "tts/nanocodec/model.h"
 #if defined(GGML_USE_METAL)
 #include "ggml-metal.h"
 #endif
@@ -649,6 +650,7 @@ MagpieModel::operator=(MagpieModel&& other) noexcept {
         backend = other.backend;
         buffer = other.buffer;
         cuda_unified_memory = other.cuda_unified_memory;
+        owns_resources = other.owns_resources;
         text_embedding = other.text_embedding;
         audio_embeddings = std::move(other.audio_embeddings);
         baked_context = other.baked_context;
@@ -687,8 +689,52 @@ MagpieModel::load(
     return true;
 }
 
+std::unique_ptr<MagpieModel>
+MagpieModel::view(const MagpieModel& base, ggml_backend_t backend) {
+    auto v = std::make_unique<MagpieModel>();
+    v->owns_resources = false;
+    v->hparams = base.hparams;
+    v->tokenizer_profile = base.tokenizer_profile;
+    v->nemo_version = base.nemo_version;
+    v->gguf = base.gguf;
+    v->ctx = base.ctx;
+    v->backend = backend;
+    v->buffer = base.buffer;
+    v->cuda_unified_memory = base.cuda_unified_memory;
+    v->text_embedding = base.text_embedding;
+    v->audio_embeddings = base.audio_embeddings;
+    v->baked_context = base.baked_context;
+    v->final_proj_w = base.final_proj_w;
+    v->final_proj_b = base.final_proj_b;
+    v->lt_in_w = base.lt_in_w;
+    v->lt_in_b = base.lt_in_b;
+    v->lt_out_w = base.lt_out_w;
+    v->lt_out_b = base.lt_out_b;
+    v->encoder = base.encoder;
+    v->decoder = base.decoder;
+    v->local = base.local;
+    return v;
+}
+
 void
 MagpieModel::reset() {
+    if (!owns_resources) {
+        // a view: the base model owns these
+        buffer = nullptr;
+        backend = nullptr;
+        gguf = nullptr;
+        ctx = nullptr;
+        aux_buffer = nullptr;
+        aux_ctx = nullptr;
+    }
+    if (aux_buffer) {
+        ggml_backend_buffer_free(aux_buffer);
+        aux_buffer = nullptr;
+    }
+    if (aux_ctx) {
+        ggml_free(aux_ctx);
+        aux_ctx = nullptr;
+    }
     if (buffer) {
         ggml_backend_buffer_free(buffer);
         buffer = nullptr;
@@ -1005,6 +1051,65 @@ magpietts_model_load_impl(
             model, "local_transformer_out_projections." + std::to_string(i) + ".bias");
     }
 
+    // Join the text encoder's convolution taps (before any graph runs: some backends repack
+    // weights on first use). Rows of a block-quantized weight concatenate block by block, so the
+    // joined weight holds the exact same values.
+    {
+        std::vector<std::pair<std::vector<ggml_tensor*>*, ggml_tensor**>> convs;
+        for (magpietts_layer& layer : model.encoder.layers) {
+            if (layer.ff_proj.size() > 1) {
+                convs.push_back({&layer.ff_proj, &layer.ff_proj_cat});
+                convs.push_back({&layer.ff_out, &layer.ff_out_cat});
+            }
+        }
+        bool joinable = !convs.empty();
+        for (auto& c : convs) {
+            for (ggml_tensor* t : *c.first) {
+                joinable = joinable && t && t->type == c.first->front()->type &&
+                           ggml_are_same_shape(t, c.first->front()) && ggml_is_contiguous(t) &&
+                           t->ne[2] == 1 && t->ne[0] % ggml_blck_size(t->type) == 0;
+            }
+        }
+        if (joinable) {
+            ggml_init_params params = {ggml_tensor_overhead() * convs.size(), nullptr, true};
+            model.aux_ctx = ggml_init(params);
+            int idx = 0;
+            for (auto& c : convs) {
+                ggml_tensor* t0 = c.first->front();
+                const int K = (int)c.first->size();
+                ggml_tensor* cat =
+                    ggml_new_tensor_2d(model.aux_ctx, t0->type, t0->ne[0] * K, t0->ne[1]);
+                // "encoder." keeps the backend's encoder-weight handling (skinny Q8 kernels)
+                const std::string name = "encoder.ff_cat." + std::to_string(idx++);
+                ggml_set_name(cat, name.c_str());
+                *c.second = cat;
+            }
+            model.aux_buffer = ggml_backend_alloc_ctx_tensors(model.aux_ctx, model.backend);
+            if (!model.aux_buffer) {
+                for (auto& c : convs) *c.second = nullptr;
+            } else {
+                std::vector<uint8_t> src, dst;
+                for (auto& c : convs) {
+                    ggml_tensor* t0 = c.first->front();
+                    const int K = (int)c.first->size();
+                    const size_t row = ggml_row_size(t0->type, t0->ne[0]);
+                    const int64_t rows = t0->ne[1];
+                    dst.resize(row * K * (size_t)rows);
+                    for (int k = 0; k < K; ++k) {
+                        src.resize(ggml_nbytes((*c.first)[k]));
+                        ggml_backend_tensor_get((*c.first)[k], src.data(), 0, src.size());
+                        for (int64_t r = 0; r < rows; ++r) {
+                            std::memcpy(
+                                dst.data() + ((size_t)r * K + k) * row,
+                                src.data() + (size_t)r * row, row);
+                        }
+                    }
+                    ggml_backend_tensor_set(*c.second, dst.data(), 0, dst.size());
+                }
+            }
+        }
+    }
+
     fprintf(
         stderr,
         "loaded MagpieTTS GGUF: text_vocab=%d audio_codebooks=%d stacked_slots=%d audio_vocab=%d "
@@ -1070,10 +1175,33 @@ causal_shift(ggml_context* ctx, ggml_tensor* x, int shift) {
     return ggml_view_2d(ctx, shifted, x->ne[0], x->ne[1], shifted->nb[1], 0);
 }
 
+bool
+magpietts_joined_convs_enabled() {
+    static const bool on = [] {
+        // off by default: on GB10 the stacking concat cost what the single GEMM saved (prefill
+        // GPU time 7.58 -> 7.53 ms per pass); NEMO_SPEECH_TTS_JOINED_CONV=1 enables
+        const char* v = std::getenv("NEMO_SPEECH_TTS_JOINED_CONV");
+        return v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return on;
+}
+
 ggml_tensor*
-causal_conv1d(ggml_context* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& kernels) {
-    ggml_tensor* y = nullptr;
+causal_conv1d(
+    ggml_context* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& kernels,
+    ggml_tensor* joined) {
     const int kernel = (int)kernels.size();
+    if (kernel > 1 && joined && magpietts_joined_convs_enabled()) {
+        ggml_tensor* padded = ggml_pad_ext(ctx, x, 0, 0, kernel - 1, 0, 0, 0, 0, 0);
+        ggml_tensor* stacked = nullptr;
+        for (int k = 0; k < kernel; ++k) {
+            ggml_tensor* v = ggml_view_2d(
+                ctx, padded, x->ne[0], x->ne[1], padded->nb[1], (size_t)k * padded->nb[1]);
+            stacked = stacked ? ggml_concat(ctx, stacked, v, 0) : ggml_cont(ctx, v);
+        }
+        return ggml_mul_mat(ctx, joined, stacked);
+    }
+    ggml_tensor* y = nullptr;
     for (int k = 0; k < kernel; ++k) {
         ggml_tensor* xs = causal_shift(ctx, x, kernel - 1 - k);
         ggml_tensor* part = ggml_mul_mat(ctx, kernels[k], xs);
@@ -1335,9 +1463,9 @@ transformer_forward(
 
         residual = x;
         cur = layer_norm(ctx, x, layer.norm_ff);
-        cur = causal_conv1d(ctx, cur, layer.ff_proj);
+        cur = causal_conv1d(ctx, cur, layer.ff_proj, layer.ff_proj_cat);
         cur = ggml_gelu(ctx, cur);
-        cur = causal_conv1d(ctx, cur, layer.ff_out);
+        cur = causal_conv1d(ctx, cur, layer.ff_out, layer.ff_out_cat);
         x = ggml_add(ctx, residual, cur);
     }
 
@@ -1348,7 +1476,8 @@ ggml_tensor*
 transformer_forward_cached(
     ggml_context* ctx, ggml_cgraph* gf, const magpietts_transformer& tr, ggml_tensor* x,
     ggml_tensor* pos, ggml_tensor* cond, DecoderKvCache& kv, DecoderCrossKvCache* cross_kv,
-    int n_past, ggml_tensor* attn_prior, std::vector<ggml_tensor*>* alignment_outputs) {
+    int n_past, ggml_tensor* attn_prior, std::vector<ggml_tensor*>* alignment_outputs,
+    ggml_tensor* cross_bias, ggml_tensor* cross_bias_prior, int64_t cross_n_kv) {
     x = ggml_add(ctx, x, ggml_get_rows(ctx, tr.pos_emb, pos));
 
     for (int il = 0; il < (int)tr.layers.size(); ++il) {
@@ -1368,7 +1497,14 @@ transformer_forward_cached(
                                      layer_selected(tr.apply_prior_to_layers, il);
             const bool collect_alignment =
                 alignment_outputs && layer_selected(tr.estimate_alignment_from_layers, il);
-            if (has_cached_cross) {
+            if (has_cached_cross && cross_bias) {
+                const bool prior_layer = cross_bias_prior && tr.apply_attention_prior &&
+                                         layer_selected(tr.apply_prior_to_layers, il);
+                cur = cross_attention_cached(
+                    ctx, tr, layer, *cross_kv, il, cur, nullptr,
+                    collect_alignment ? &last_attn : nullptr, false,
+                    prior_layer ? cross_bias_prior : cross_bias, cross_n_kv);
+            } else if (has_cached_cross) {
                 cur = cross_attention_cached(
                     ctx, tr, layer, *cross_kv, il, cur, apply_prior ? attn_prior : nullptr,
                     collect_alignment ? &last_attn : nullptr);
@@ -1396,6 +1532,27 @@ transformer_forward_cached(
     }
 
     return tr.norm_out ? layer_norm(ctx, x, tr.norm_out) : x;
+}
+
+bool
+magpietts_text_buckets_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NEMO_SPEECH_TTS_PREFILL_BUCKETS");
+        return !(v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0));
+    }();
+    return enabled;
+}
+
+int
+magpietts_text_bucket(int n, int max_len) {
+    int b = n;
+    if (n <= 128)
+        b = (n + 15) / 16 * 16;
+    else if (n <= 256)
+        b = (n + 31) / 32 * 32;
+    else
+        b = (n + 63) / 64 * 64;
+    return b < max_len ? b : max_len;
 }
 
 ggml_context*
@@ -1510,15 +1667,29 @@ compute_graph(
             one_shot && backend == model.backend && ggml_backend_is_cuda(backend);
         if (skip_cuda_graph)
             ggml_backend_cuda_set_graphs_enabled(backend, false);
-        status = ggml_backend_graph_compute(backend, gf);
+#else
+        (void)one_shot;
+#endif
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+        if (nanocodec::codec_fence_enabled() && ggml_backend_is_cuda(backend)) {
+            // Enqueue, publish the graph to the GPU fence (a decoder on another stream lets it
+            // run before its next step), then wait as the synchronous compute would.
+            status = ggml_backend_graph_compute_async(backend, gf);
+            if (status == GGML_STATUS_SUCCESS) {
+                nanocodec::codec_fence_record(ggml_backend_cuda_get_stream(backend));
+                ggml_backend_synchronize(backend);
+            }
+        } else
+#endif
+        {
+            status = ggml_backend_graph_compute(backend, gf);
+        }
+#if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED)
         // Re-enabled unconditionally: the patched ggml has no getter, and nothing else turns
         // graphs off on model.backend (the only other caller does so on the prefetch backend).
         // GGML_CUDA_DISABLE_GRAPHS still applies; ggml ANDs this flag with its own switch.
         if (skip_cuda_graph)
             ggml_backend_cuda_set_graphs_enabled(backend, true);
-#else
-        (void)one_shot;
-        status = ggml_backend_graph_compute(backend, gf);
 #endif
     }
     if (status != GGML_STATUS_SUCCESS) {

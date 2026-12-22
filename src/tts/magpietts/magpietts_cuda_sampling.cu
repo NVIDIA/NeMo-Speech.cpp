@@ -104,11 +104,25 @@ __launch_bounds__(MAGPIETTS_CUDA_BLOCK_SIZE) magpietts_sample_codebooks_kernel(
     const float* logits_cond, const float* logits_uncond, int codebooks, int vocab_size,
     int audio_codebook_size, int audio_eos_id, const magpietts_cuda_sampling_config* config_ptr,
     int codebook_offset, int output_offset, int32_t* top_ids_scratch, float* top_vals_scratch,
-    int32_t* codes_out, int32_t* argmax_out) {
+    int32_t* codes_out, int32_t* argmax_out, int64_t logits_row_stride, int64_t out_row_stride,
+    int32_t* next_codes) {
     const int c = blockIdx.x;
     if (c >= codebooks) {
         return;
     }
+    // Batched rows (blockIdx.y): each row has its own logits, config, scratch and outputs, and
+    // runs exactly the single-row arithmetic. next_codes, when set, also receives each row's
+    // sampled code (one codebook per launch): the next local-transformer round's input.
+    const int row = (int)blockIdx.y;
+    logits_cond += (size_t)row * logits_row_stride;
+    if (logits_uncond) {
+        logits_uncond += (size_t)row * logits_row_stride;
+    }
+    config_ptr += row;
+    top_ids_scratch += (size_t)row * codebooks * vocab_size;
+    top_vals_scratch += (size_t)row * codebooks * vocab_size;
+    codes_out += (size_t)row * out_row_stride;
+    argmax_out += (size_t)row * out_row_stride;
 
     const magpietts_cuda_sampling_config config = *config_ptr;
 
@@ -203,6 +217,9 @@ __launch_bounds__(MAGPIETTS_CUDA_BLOCK_SIZE) magpietts_sample_codebooks_kernel(
         if (tid == 0) {
             codes_out[output_offset + c] = sampled;
             argmax_out[output_offset + c] = top_ids[0];
+            if (next_codes) {
+                next_codes[row] = sampled;
+            }
         }
         return;
     }
@@ -321,6 +338,9 @@ __launch_bounds__(MAGPIETTS_CUDA_BLOCK_SIZE) magpietts_sample_codebooks_kernel(
     if (tid == 0) {
         codes_out[output_offset + c] = sampled;
         argmax_out[output_offset + c] = s_top_ids[0];
+        if (next_codes) {
+            next_codes[row] = sampled;
+        }
     }
 }
 
@@ -791,10 +811,13 @@ magpietts_cuda_sample_codebooks_device_configured(
         float* top_vals = sampler->d_top_vals;
         int32_t* codes = sampler->d_codes;
         int32_t* argmax = sampler->d_argmax;
+        int64_t no_stride = 0;
+        int32_t* no_next = nullptr;
         void* kernel_args[] = {
             &logits_cond,  &logits_uncond, &codebooks,       &vocab_size,    &audio_codebook_size,
             &audio_eos_id, &config,        &codebook_offset, &output_offset, &top_ids,
-            &top_vals,     &codes,         &argmax};
+            &top_vals,     &codes,         &argmax,          &no_stride,     &no_stride,
+            &no_next};
         cudaKernelNodeParams params{};
         params.func =
             vocab_size <= MAGPIETTS_CUDA_SMALL_VOCAB
@@ -827,13 +850,13 @@ magpietts_cuda_sample_codebooks_device_configured(
             <<<codebooks, MAGPIETTS_CUDA_BLOCK_SIZE, 0, sampler->stream>>>(
                 logits_cond, logits_uncond, codebooks, vocab_size, audio_codebook_size,
                 audio_eos_id, sampler->d_config, codebook_offset, output_offset, sampler->d_top_ids,
-                sampler->d_top_vals, sampler->d_codes, sampler->d_argmax);
+                sampler->d_top_vals, sampler->d_codes, sampler->d_argmax, 0, 0, nullptr);
     } else {
         magpietts_sample_codebooks_kernel<MAGPIETTS_CUDA_MAX_ITEMS_PER_THREAD>
             <<<codebooks, MAGPIETTS_CUDA_BLOCK_SIZE, 0, sampler->stream>>>(
                 logits_cond, logits_uncond, codebooks, vocab_size, audio_codebook_size,
                 audio_eos_id, sampler->d_config, codebook_offset, output_offset, sampler->d_top_ids,
-                sampler->d_top_vals, sampler->d_codes, sampler->d_argmax);
+                sampler->d_top_vals, sampler->d_codes, sampler->d_argmax, 0, 0, nullptr);
     }
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -928,5 +951,176 @@ magpietts_cuda_copy_sampled_codebooks(
     if (error && error_size > 0) {
         error[0] = '\0';
     }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------
+// Batched rows: one launch samples one codebook round for every row of a batched local
+// transformer step, with per-row configs, and writes each row's code straight into the next
+// round's input on the device. Each row runs the single-row arithmetic above.
+// ---------------------------------------------------------------------------------------
+struct magpietts_cuda_batch_sampler {
+    int max_rows = 0;
+    int rounds = 0;
+    magpietts_cuda_sampling_config* h_configs = nullptr;  // pinned [max_rows]
+    magpietts_cuda_sampling_config* d_configs = nullptr;  // [max_rows]
+    int32_t* d_codes = nullptr;                           // [max_rows][rounds]
+    int32_t* d_argmax = nullptr;                          // [max_rows][rounds]
+    int32_t* h_codes = nullptr;                           // pinned [max_rows][rounds]
+    int32_t* h_argmax = nullptr;                          // pinned [max_rows][rounds]
+    int32_t* d_top_ids = nullptr;                         // [max_rows][MAX_VOCAB] scratch
+    float* d_top_vals = nullptr;                          // [max_rows][MAX_VOCAB] scratch
+};
+
+void
+magpietts_cuda_batch_sampler_free(magpietts_cuda_batch_sampler* s) {
+    if (!s) {
+        return;
+    }
+    cudaFreeHost(s->h_configs);
+    cudaFreeHost(s->h_codes);
+    cudaFreeHost(s->h_argmax);
+    cudaFree(s->d_configs);
+    cudaFree(s->d_codes);
+    cudaFree(s->d_argmax);
+    cudaFree(s->d_top_ids);
+    cudaFree(s->d_top_vals);
+    delete s;
+}
+
+magpietts_cuda_batch_sampler*
+magpietts_cuda_batch_sampler_create(int max_rows, int rounds) {
+    if (max_rows <= 0 || rounds <= 0) {
+        return nullptr;
+    }
+    auto* s = new magpietts_cuda_batch_sampler;
+    s->max_rows = max_rows;
+    s->rounds = rounds;
+    const size_t codes = (size_t)max_rows * rounds * sizeof(int32_t);
+    const size_t scratch = (size_t)max_rows * MAGPIETTS_CUDA_MAX_VOCAB;
+    bool ok =
+        cudaHostAlloc(
+            reinterpret_cast<void**>(&s->h_configs),
+            (size_t)max_rows * sizeof(magpietts_cuda_sampling_config),
+            cudaHostAllocDefault) == cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&s->h_codes), codes, cudaHostAllocDefault) ==
+            cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&s->h_argmax), codes, cudaHostAllocDefault) ==
+            cudaSuccess &&
+        cudaMalloc(&s->d_configs, (size_t)max_rows * sizeof(magpietts_cuda_sampling_config)) ==
+            cudaSuccess &&
+        cudaMalloc(&s->d_codes, codes) == cudaSuccess &&
+        cudaMalloc(&s->d_argmax, codes) == cudaSuccess &&
+        cudaMalloc(&s->d_top_ids, scratch * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&s->d_top_vals, scratch * sizeof(float)) == cudaSuccess;
+    if (!ok) {
+        (void)cudaGetLastError();
+        magpietts_cuda_batch_sampler_free(s);
+        return nullptr;
+    }
+    for (int r = 0; r < max_rows; ++r) {
+        s->h_configs[r] = magpietts_cuda_sampling_config{};
+    }
+    return s;
+}
+
+bool
+magpietts_cuda_batch_sampler_set_row(
+    magpietts_cuda_batch_sampler* s, int row, bool use_cfg, float cfg_scale, float temperature,
+    int top_k, bool forbid_audio_eos, uint64_t seed, int frame_index) {
+    if (!s || row < 0 || row >= s->max_rows) {
+        return false;
+    }
+    magpietts_cuda_sampling_config& c = s->h_configs[row];
+    c.cfg_scale = cfg_scale;
+    c.temperature = temperature;
+    c.top_k = top_k;
+    c.frame_index = frame_index;
+    c.seed = seed;
+    c.use_cfg = use_cfg ? 1 : 0;
+    c.forbid_audio_eos = forbid_audio_eos ? 1 : 0;
+    return true;
+}
+
+bool
+magpietts_cuda_batch_sampler_upload(
+    magpietts_cuda_batch_sampler* s, int rows, void* stream, char* error, size_t error_size) {
+    if (!s || rows <= 0 || rows > s->max_rows) {
+        set_error(error, error_size, "invalid batched CUDA sampler rows");
+        return false;
+    }
+    const cudaError_t err = cudaMemcpyAsync(
+        s->d_configs, s->h_configs, (size_t)rows * sizeof(magpietts_cuda_sampling_config),
+        cudaMemcpyHostToDevice, (cudaStream_t)stream);
+    if (err != cudaSuccess) {
+        set_error(error, error_size, "failed to upload batched CUDA sampler configs", err);
+        return false;
+    }
+    return true;
+}
+
+bool
+magpietts_cuda_batch_sample_round(
+    magpietts_cuda_batch_sampler* s, void* stream, const float* logits_cond,
+    const float* logits_uncond, int rows, int64_t logits_row_stride, int vocab_size,
+    int audio_codebook_size, int audio_eos_id, int round, int32_t* next_codes, char* error,
+    size_t error_size) {
+    if (!s || !logits_cond || rows <= 0 || rows > s->max_rows || round < 0 || round >= s->rounds) {
+        set_error(error, error_size, "invalid batched CUDA sampler round");
+        return false;
+    }
+    if (vocab_size <= 0 || vocab_size > MAGPIETTS_CUDA_MAX_VOCAB) {
+        set_error(error, error_size, "CUDA sampler vocab size exceeds supported limit");
+        return false;
+    }
+    const dim3 grid(1, (unsigned int)rows, 1);
+    const int64_t out_stride = s->rounds;
+    // codebook_offset = round (the RNG stream index of the single-row sampler), output column =
+    // round of the [rows][rounds] code matrix
+    if (vocab_size <= MAGPIETTS_CUDA_SMALL_VOCAB) {
+        magpietts_sample_codebooks_kernel<MAGPIETTS_CUDA_SMALL_ITEMS_PER_THREAD>
+            <<<grid, MAGPIETTS_CUDA_BLOCK_SIZE, 0, (cudaStream_t)stream>>>(
+                logits_cond, logits_uncond, 1, vocab_size, audio_codebook_size, audio_eos_id,
+                s->d_configs, round, round, s->d_top_ids, s->d_top_vals, s->d_codes, s->d_argmax,
+                logits_row_stride, out_stride, next_codes);
+    } else {
+        magpietts_sample_codebooks_kernel<MAGPIETTS_CUDA_MAX_ITEMS_PER_THREAD>
+            <<<grid, MAGPIETTS_CUDA_BLOCK_SIZE, 0, (cudaStream_t)stream>>>(
+                logits_cond, logits_uncond, 1, vocab_size, audio_codebook_size, audio_eos_id,
+                s->d_configs, round, round, s->d_top_ids, s->d_top_vals, s->d_codes, s->d_argmax,
+                logits_row_stride, out_stride, next_codes);
+    }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        set_error(error, error_size, "batched CUDA sampler launch failed", err);
+        return false;
+    }
+    return true;
+}
+
+bool
+magpietts_cuda_batch_sampler_read(
+    magpietts_cuda_batch_sampler* s, int rows, void* stream, const int32_t** codes,
+    const int32_t** argmax, char* error, size_t error_size) {
+    if (!s || rows <= 0 || rows > s->max_rows) {
+        set_error(error, error_size, "invalid batched CUDA sampler read");
+        return false;
+    }
+    const size_t bytes = (size_t)rows * s->rounds * sizeof(int32_t);
+    cudaError_t err = cudaMemcpyAsync(
+        s->h_codes, s->d_codes, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)stream);
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(
+            s->h_argmax, s->d_argmax, bytes, cudaMemcpyDeviceToHost, (cudaStream_t)stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize((cudaStream_t)stream);
+    }
+    if (err != cudaSuccess) {
+        set_error(error, error_size, "failed to read batched CUDA sampler codes", err);
+        return false;
+    }
+    *codes = s->h_codes;
+    *argmax = s->h_argmax;
     return true;
 }

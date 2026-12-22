@@ -38,6 +38,9 @@
 #include "token_utils.h"
 #include "tts/nanocodec/model.h"
 #if defined(MAGPIETTS_CUDA_SAMPLING)
+#include <cuda_runtime.h>
+
+#include "ggml-cuda.h"
 #include "magpietts_decoder_fused.h"
 #include "magpietts_lt_fused.h"
 #endif
@@ -671,7 +674,8 @@ decode_and_stream_chunk(
     const std::vector<std::vector<int32_t>>& chunk, int threads, stream_audio_outputs& outputs,
     AudioPostProcessor& audio_pp, stream_run_metrics* metrics, const char* run_label,
     int chunk_index, int history_frames, bool final_chunk, bool verbose,
-    std::mutex* decode_mutex = nullptr, ggml_backend_t decode_backend = nullptr) {
+    std::mutex* decode_mutex = nullptr, ggml_backend_t decode_backend = nullptr,
+    nc::NanoCodecBatchDecoder* batch_decoder = nullptr, int batch_slot = -1) {
     const ggml_nvtx::range nvtx_range("magpietts_stream_decode_and_write_chunk");
     if (chunk.empty()) {
         return true;
@@ -690,10 +694,16 @@ decode_and_stream_chunk(
     bool decoded = false;
     // Requests assigned to the same codec backend decode one at a time.
     std::unique_lock<std::mutex> decode_lock;
-    if (decode_mutex) {
+    if (batch_decoder) {
+        // batched codec: this chunk joins the other requests' chunks in one call
+        decoded = batch_decoder->decode(batch_slot, codec_frames, audio);
+    } else if (decode_mutex) {
         decode_lock = std::unique_lock<std::mutex>(*decode_mutex);
     }
-    if (stream_state) {
+    const int64_t t_locked = ggml_time_us();
+    if (batch_decoder) {
+        // decoded above
+    } else if (stream_state) {
         if (!stream_graph) {
             fprintf(stderr, "stateful codec stream requested without a persistent graph\n");
             return false;
@@ -716,6 +726,13 @@ decode_and_stream_chunk(
         return false;
     }
     const int64_t decoded_us = ggml_time_us();
+    static const bool trace = std::getenv("NEMO_SPEECH_BATCH_TRACE") != nullptr;
+    if (trace) {
+        fprintf(
+            stderr, "BTRACE codec start=%lld locked=%lld end=%lld lane=%p frames=%d chunk=%d\n",
+            (long long)t_start, (long long)t_locked, (long long)decoded_us, (void*)decode_backend,
+            (int)codec_frames.size(), chunk_index);
+    }
     bool first_chunk = false;
     double inter_ms = 0.0;
     if (metrics) {
@@ -782,6 +799,7 @@ struct codec_stream_worker {
     stream_run_metrics* metrics = nullptr;
     const char* run_label = "stream";
     int chunk_size = 3;
+    int first_chunk_size = 0;  // frames of the first chunk (stateful codec); 0 = chunk_size
     int history_size = 1;
     int future_size = 1;
     bool true_stateful = true;
@@ -791,6 +809,16 @@ struct codec_stream_worker {
     // sharing it.
     std::mutex* decode_mutex = nullptr;
     ggml_backend_t decode_backend = nullptr;
+    // Batched codec (NanoCodecBatchDecoder) and this request's slot in it; replaces the above.
+    nc::NanoCodecBatchDecoder* batch_decoder = nullptr;
+    int batch_slot = -1;
+    // The first chunk's codec backend (a highest-priority stream) and its lock, if set.
+    std::mutex* first_mutex = nullptr;
+    ggml_backend_t first_backend = nullptr;
+
+    int chunkSizeAt(int idx) const {
+        return idx == 0 && first_chunk_size > 0 ? first_chunk_size : chunk_size;
+    }
 
     std::vector<std::vector<int32_t>> audio_codes;
     std::mutex mutex;
@@ -973,7 +1001,7 @@ struct codec_stream_worker {
             if (is_last_token_in || input_closed) {
                 return true;
             }
-            return diff >= chunk_size;
+            return diff >= chunkSizeAt(read_idx);
         }
         if (diff <= future_size) {
             return false;
@@ -997,7 +1025,7 @@ struct codec_stream_worker {
             if (end <= read_idx) {
                 return out;
             }
-            const int chunk_end = std::min(end, read_idx + chunk_size);
+            const int chunk_end = std::min(end, read_idx + chunkSizeAt(read_idx));
             out.history_frames = 0;
             out.chunk_index = chunks_done;
             out.final_read = is_last_token_in && last_token_id <= chunk_end;
@@ -1077,7 +1105,9 @@ struct codec_stream_worker {
                         codec, decoder, true_stateful ? &stream_state : nullptr, stream_graph,
                         item.frames, threads, outputs, audio_pp, metrics, run_label,
                         item.chunk_index, item.history_frames, item.final_read, verbose,
-                        decode_mutex, decode_backend)) {
+                        chunks_done == 0 && first_backend ? first_mutex : decode_mutex,
+                        chunks_done == 0 && first_backend ? first_backend : decode_backend,
+                        batch_decoder, batch_slot)) {
                     set_failed("decode or audio output failed");
                     return;
                 }
@@ -1157,6 +1187,7 @@ class MagpieRequestRunner {
         if (codec_worker_ && codec_worker_->worker.joinable()) {
             codec_worker_->cancel();
         }
+        releaseBatchSlot();
     }
 
     MagpieRequestRunner(const MagpieRequestRunner&) = delete;
@@ -1271,6 +1302,18 @@ class MagpieRequestRunner {
             params.verbose);
         codec_worker_->decode_mutex = codec_mutex_;
         codec_worker_->decode_backend = codec_backend_;
+        if (params.use_stateful_codec) {
+            codec_worker_->first_chunk_size = params.first_chunk_frames;
+            codec_worker_->first_mutex = first_codec_mutex_;
+            codec_worker_->first_backend = first_codec_backend_;
+        }
+        if (batch_codec_ && params.use_stateful_codec) {
+            batch_slot_ = batch_codec_->acquire();  // -1: no free slot, decode on the lane
+            if (batch_slot_ >= 0) {
+                codec_worker_->batch_decoder = batch_codec_;
+                codec_worker_->batch_slot = batch_slot_;
+            }
+        }
         codec_worker_->start();
         t_start_ = ggml_time_us();
         metrics_.decoder.begin(t_start_);
@@ -1333,8 +1376,10 @@ class MagpieRequestRunner {
         row.rng = &state_.rng;
         if (step == 0) {
             row.text_cond = &buffers_.text_cond;
-            row.text_cond_device =
-                buffers_.text_cond_device.tensor ? &buffers_.text_cond_device : nullptr;
+            row.text_cond_device = !chunk.encoder_deferred && buffers_.text_cond_device.tensor
+                                       ? &buffers_.text_cond_device
+                                       : nullptr;
+            row.text_tokens = chunk.encoder_deferred ? &chunk.text_window : nullptr;
             row.speaker = params_.speaker;
         }
         return StepStatus::Continue;
@@ -1359,10 +1404,27 @@ class MagpieRequestRunner {
     }
 
     bool engineEndChunk() { return endTextChunk(); }
-    bool engineFinish() { return finish(); }
+    bool engineFinish() {
+        const bool ok = finish();
+        releaseBatchSlot();  // finish() joined or cancelled the codec worker
+        return ok;
+    }
     void engineAbort() {
         if (codec_worker_) {
             codec_worker_->cancel();
+        }
+        releaseBatchSlot();
+    }
+    void setBatchCodec(nc::NanoCodecBatchDecoder* decoder) { batch_codec_ = decoder; }
+    void setDeferEncoder(bool defer) { defer_encoder_ = defer; }
+    void setFirstChunkCodec(std::mutex* lock, ggml_backend_t backend) {
+        first_codec_mutex_ = lock;
+        first_codec_backend_ = backend;
+    }
+    void releaseBatchSlot() {
+        if (batch_codec_ && batch_slot_ >= 0) {
+            batch_codec_->release(batch_slot_);
+            batch_slot_ = -1;
         }
     }
     const MagpieRequestState& state() const { return state_; }
@@ -1519,6 +1581,9 @@ class MagpieRequestRunner {
             params.codec_history_frames, params.codec_future_frames, state_.window_samples,
             (size_t)params.codec_queue_depth, params.use_stateful_codec, &metrics_, label_,
             params.verbose);
+        if (params.use_stateful_codec) {
+            codec_worker_->first_chunk_size = params.first_chunk_frames;
+        }
         codec_worker_->start();
         if (params.verbose) {
             fprintf(
@@ -1768,7 +1833,14 @@ class MagpieRequestRunner {
         }
         chunk.adopted_prefetch = adopted_prefetch;
         magpietts_backend_tensor& text_cond_device = buffers_.text_cond_device;
-        if (adopted_prefetch) {
+        // Batched prefill: the encoder runs inside the requests' batched prefill pass.
+        chunk.encoder_deferred = engine_mode_ && defer_encoder_ && state_.use_cuda_sampling &&
+                                 !state_.longform_active && !adopted_prefetch;
+        if (chunk.encoder_deferred) {
+            if (params.use_local_transformer && !allocHiddenDevice()) {
+                return cancelWorker();
+            }
+        } else if (adopted_prefetch) {
             text_cond = chunk_prefetch.text_cond;
             if (!text_cond_device.alloc2d(
                     magpie_, GGML_TYPE_F32, h.n_embd, text_len, "text_cond_device")) {
@@ -2357,6 +2429,11 @@ class MagpieRequestRunner {
     MagpieCodecContext& codec_ctx_;
     std::mutex* codec_mutex_ = nullptr;
     ggml_backend_t codec_backend_ = nullptr;
+    nc::NanoCodecBatchDecoder* batch_codec_ = nullptr;
+    bool defer_encoder_ = false;  // batched prefill runs the text encoder
+    int batch_slot_ = -1;
+    std::mutex* first_codec_mutex_ = nullptr;
+    ggml_backend_t first_codec_backend_ = nullptr;
     magpie_stream_params& params_;
     stream_audio_outputs& outputs_;
     stream_run_metrics& metrics_;
@@ -2386,6 +2463,60 @@ stream_magpie_to_audio(
 }
 
 
+// A request's device buffers and codec stream context, kept for the next request on the same
+// codec lane when it finishes: allocating them per request costs several cudaMalloc/cudaFree
+// pairs, and cudaFree waits for the whole device.
+static bool
+request_pooling_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NEMO_SPEECH_TTS_REQUEST_POOL");
+        return !(v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0));
+    }();
+    return enabled;
+}
+
+struct MagpiePooledRequestState {
+    MagpieRequestBuffers buffers;
+    MagpieCodecContext codec_ctx;
+};
+
+class MagpieRequestStatePool : public std::enable_shared_from_this<MagpieRequestStatePool> {
+   public:
+    std::shared_ptr<MagpiePooledRequestState> acquire() {
+        std::unique_ptr<MagpiePooledRequestState> state;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!free_.empty()) {
+                state = std::move(free_.back());
+                free_.pop_back();
+            }
+        }
+        if (!state) {
+            state = std::make_unique<MagpiePooledRequestState>();
+        }
+        state->buffers.beginRequest();
+        state->codec_ctx.state.clear();
+        std::weak_ptr<MagpieRequestStatePool> pool = shared_from_this();
+        return std::shared_ptr<MagpiePooledRequestState>(
+            state.release(), [pool](MagpiePooledRequestState* p) {
+                if (auto owner = pool.lock()) {
+                    owner->release(std::unique_ptr<MagpiePooledRequestState>(p));
+                } else {
+                    delete p;
+                }
+            });
+    }
+
+   private:
+    void release(std::unique_ptr<MagpiePooledRequestState> state) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        free_.push_back(std::move(state));
+    }
+
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<MagpiePooledRequestState>> free_;
+};
+
 // IMagpieBatchRequest over MagpieRequestRunner: the per-request logic of the serial runtime,
 // with its decoder steps batched by MagpieBatchScheduler.
 class MagpieBatchRequestAdapter final : public IMagpieBatchRequest {
@@ -2394,13 +2525,29 @@ class MagpieBatchRequestAdapter final : public IMagpieBatchRequest {
         magpietts_model& magpie, const nc::NanoCodecModel& codec,
         MagpieStreamingWorkspace& workspace, std::mutex* codec_mutex, ggml_backend_t codec_backend,
         const magpie_stream_params& params, const magpie_pcm_callback& pcm_callback,
-        stream_run_metrics* metrics, const std::string& run_label, bool write_codes)
-        : params_(params), label_(run_label), metrics_(metrics ? metrics : &own_metrics_) {
+        stream_run_metrics* metrics, const std::string& run_label, bool write_codes,
+        std::shared_ptr<MagpiePooledRequestState> pooled)
+        : params_(params), label_(run_label), metrics_(metrics ? metrics : &own_metrics_),
+          pooled_(pooled ? std::move(pooled) : std::make_shared<MagpiePooledRequestState>()) {
         outputs_.sample_rate = codec.sampleRate();
         outputs_.pcm_callback = pcm_callback;
+        if (std::getenv("NEMO_SPEECH_BATCH_TRACE") && pcm_callback) {
+            // per-request timeline: the first audio (pairs with the scheduler's BTRACE prefill)
+            auto first = std::make_shared<std::atomic<bool>>(false);
+            const void* id = static_cast<const IMagpieBatchRequest*>(this);
+            outputs_.pcm_callback = [pcm_callback, first, id](auto&&... args) {
+                if (!first->exchange(true)) {
+                    const long long t = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count();
+                    fprintf(stderr, "BTRACE audio req=%p t=%lld\n", id, t);
+                }
+                return pcm_callback(std::forward<decltype(args)>(args)...);
+            };
+        }
         runner_ = std::make_unique<MagpieRequestRunner>(
-            magpie, codec, workspace, buffers_, codec_ctx_, codec_mutex, codec_backend, params_,
-            outputs_, *metrics_, label_.c_str(), write_codes);
+            magpie, codec, workspace, pooled_->buffers, pooled_->codec_ctx, codec_mutex,
+            codec_backend, params_, outputs_, *metrics_, label_.c_str(), write_codes);
     }
 
     bool resolve(
@@ -2410,6 +2557,11 @@ class MagpieBatchRequestAdapter final : public IMagpieBatchRequest {
     }
 
     bool start(int) override { return runner_->engineStart(); }
+    void setBatchCodec(nc::NanoCodecBatchDecoder* decoder) { runner_->setBatchCodec(decoder); }
+    void setDeferEncoder(bool defer) { runner_->setDeferEncoder(defer); }
+    void setFirstChunkCodec(std::mutex* lock, ggml_backend_t backend) {
+        runner_->setFirstChunkCodec(lock, backend);
+    }
     bool readyToStep() override { return runner_->engineReady(); }
 
     bool beginSegment() override {
@@ -2447,8 +2599,8 @@ class MagpieBatchRequestAdapter final : public IMagpieBatchRequest {
     stream_run_metrics own_metrics_;
     stream_run_metrics* metrics_;
     stream_audio_outputs outputs_;
-    MagpieRequestBuffers buffers_;
-    MagpieCodecContext codec_ctx_;
+    // returned to its pool after runner_ (declared later, destroyed first) is gone
+    std::shared_ptr<MagpiePooledRequestState> pooled_;
     std::unique_ptr<MagpieRequestRunner> runner_;
     size_t next_chunk_ = 0;
 };
@@ -2458,11 +2610,37 @@ struct MagpieBatchRequestFactory::Impl {
     // backends overlap on the GPU; requests sharing one take turns.
     static constexpr int kCodecLanes = 4;
 
-    Impl(magpietts_model& magpie_, const nc::NanoCodecModel& codec_)
-        : magpie(magpie_), codec(codec_), workspace(magpie_, codec_) {
+    Impl(
+        magpietts_model& magpie_, const nc::NanoCodecModel& codec_, int lanes, int batch_streams,
+        bool priority_first_chunk, bool defer_encoder_)
+        : magpie(magpie_), codec(codec_), workspace(magpie_, codec_),
+          defer_encoder(defer_encoder_) {
+        if (priority_first_chunk) {
+            first_backend = codec.createComputeBackend();
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+            if (first_backend && ggml_backend_is_cuda(first_backend)) {
+                int least = 0, greatest = 0;
+                if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) {
+                    ggml_backend_cuda_set_stream_priority(first_backend, greatest);
+                }
+            }
+#endif
+        }
+        if (batch_streams > 0) {
+            batch_codec =
+                std::make_unique<nc::NanoCodecBatchDecoder>(codec, batch_streams, batch_streams);
+            if (!batch_codec->ok()) {
+                fprintf(stderr, "MagpieTTS batch: batched codec unavailable, using codec lanes\n");
+                batch_codec.reset();
+            } else {
+                fprintf(stderr, "MagpieTTS batch: batched codec (%d streams)\n", batch_streams);
+            }
+        }
         // lane 0 is the model's own backend; the others get their own streams
         codec_backends.push_back(nullptr);
-        for (int i = 1; i < kCodecLanes; ++i) {
+        if (lanes < 1)
+            lanes = kCodecLanes;
+        for (int i = 1; i < lanes; ++i) {
             ggml_backend_t backend = codec.createComputeBackend();
             if (!backend)
                 break;
@@ -2474,6 +2652,8 @@ struct MagpieBatchRequestFactory::Impl {
         for (ggml_backend_t backend : codec_backends)
             if (backend)
                 ggml_backend_free(backend);
+        if (first_backend)
+            ggml_backend_free(first_backend);
     }
     magpietts_model& magpie;
     const nc::NanoCodecModel& codec;
@@ -2481,11 +2661,28 @@ struct MagpieBatchRequestFactory::Impl {
     std::vector<ggml_backend_t> codec_backends;
     std::vector<std::mutex> codec_mutexes;
     std::atomic<size_t> next_codec{0};
+    bool defer_encoder = false;  // requests leave their text encoder to the batched prefill
+    std::vector<std::shared_ptr<MagpieRequestStatePool>> state_pools;  // one per codec lane
+    std::mutex state_pools_mutex;
+    MagpieRequestStatePool* statePool(size_t lane) {
+        std::lock_guard<std::mutex> lock(state_pools_mutex);
+        if (state_pools.size() < codec_backends.size())
+            state_pools.resize(codec_backends.size());
+        if (!state_pools[lane])
+            state_pools[lane] = std::make_shared<MagpieRequestStatePool>();
+        return state_pools[lane].get();
+    }
+    std::unique_ptr<nc::NanoCodecBatchDecoder> batch_codec;  // streams decoded in batched calls
+    // first chunks: a highest-priority codec stream shared by all requests, one at a time
+    ggml_backend_t first_backend = nullptr;
+    std::mutex first_mutex;
 };
 
 MagpieBatchRequestFactory::MagpieBatchRequestFactory(
-    magpietts_model& magpie, const nc::NanoCodecModel& codec)
-    : impl_(std::make_unique<Impl>(magpie, codec)) {}
+    magpietts_model& magpie, const nc::NanoCodecModel& codec, int codec_lanes,
+    int batch_codec_streams, bool priority_first_chunk, bool defer_encoder)
+    : impl_(std::make_unique<Impl>(
+          magpie, codec, codec_lanes, batch_codec_streams, priority_first_chunk, defer_encoder)) {}
 
 MagpieBatchRequestFactory::~MagpieBatchRequestFactory() = default;
 
@@ -2498,7 +2695,13 @@ MagpieBatchRequestFactory::create(
     const size_t lane = impl_->next_codec++ % impl_->codec_backends.size();
     auto request = std::make_shared<MagpieBatchRequestAdapter>(
         impl_->magpie, impl_->codec, impl_->workspace, &impl_->codec_mutexes[lane],
-        impl_->codec_backends[lane], params, pcm_callback, metrics, run_label, write_codes);
+        impl_->codec_backends[lane], params, pcm_callback, metrics, run_label, write_codes,
+        request_pooling_enabled() ? impl_->statePool(lane)->acquire() : nullptr);
+    request->setBatchCodec(impl_->batch_codec.get());
+    request->setDeferEncoder(impl_->defer_encoder);
+    if (impl_->first_backend) {
+        request->setFirstChunkCodec(&impl_->first_mutex, impl_->first_backend);
+    }
     if (!request->resolve(token_chunks, limits, error)) {
         return nullptr;
     }

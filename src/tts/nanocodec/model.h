@@ -64,7 +64,32 @@ class NanoCodecModel {
 
    private:
     friend class NanoCodecDecoder;
+    friend class NanoCodecBatchDecoder;
 
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Streaming decode of many streams in batched calls (CUDA). Each stream owns a slot of the
+// decoder's state (acquire / release). decode() blocks until the decoder's thread has decoded
+// that chunk: it takes every chunk waiting at that moment, groups them by frame count and runs
+// each group as one batched graph (the batch padded to a power of two with spare slots). A
+// stream's audio is the same as NanoCodecDecoder::decodeStream's on its own state.
+class NanoCodecBatchDecoder {
+   public:
+    // streams: slots for concurrent streams; max_batch: streams per batched call.
+    NanoCodecBatchDecoder(const NanoCodecModel& model, int streams, int max_batch);
+    ~NanoCodecBatchDecoder();
+    NanoCodecBatchDecoder(const NanoCodecBatchDecoder&) = delete;
+    NanoCodecBatchDecoder& operator=(const NanoCodecBatchDecoder&) = delete;
+
+    bool ok() const;
+    // A free slot with cleared state, or -1 when all are taken.
+    int acquire();
+    void release(int slot);
+    bool decode(int slot, const NanoCodecFrames& frames, std::vector<float>& audio);
+
+   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -136,5 +161,35 @@ class NanoCodecDecoder {
 
 // True when every sample is finite (no NaN or infinity).
 bool is_finite_audio(const std::vector<float>& audio);
+
+// Codec/decoder GPU fence. MagpieTTS's batched decoder competes with the codec for the GPU: its
+// fused kernels are persistent (one block per SM with almost all of its shared memory, so a
+// codec kernel cannot share an SM with them and runs only in the gaps between their launches,
+// once per kernel of the chunk), and its ggml graphs keep the GPU busy back to back. With the
+// fence on, every streamed CUDA decode records an event once its graph is enqueued, and the
+// decoder makes its stream wait for those events before each step's GPU work, so queued codec
+// chunks run as one burst first. Set by the runtime (tts.codec-fence);
+// until then NEMO_SPEECH_TTS_CODEC_FENCE=1 turns it on. Audio is unchanged either way.
+void set_codec_fence(bool on);
+bool codec_fence_enabled();
+// Make `cuda_stream` (a cudaStream_t) wait for every codec decode enqueued so far.
+void codec_fence_wait(void* cuda_stream);
+// Publish the work enqueued on `cuda_stream` so far to the fence (other side streams, such as
+// MagpieTTS's asynchronous prefill, use this too). No effect while the fence is off.
+void codec_fence_record(void* cuda_stream);
+
+// Codec hold: while held (MagpieTTS holds it for a prefill pass), streamed codec decodes wait
+// before enqueuing new GPU work, so the prefill's long chain of small kernels gets the SMs
+// instead of queueing behind dozens of concurrent codec graphs. Work already enqueued runs on.
+// Holds nest (a counter). Off unless NEMO_SPEECH_TTS_PREFILL_HOLD_CODEC=1 (no net gain measured).
+void codec_hold_begin();
+void codec_hold_end();
+void codec_hold_wait();  // codec side: returns once no hold is active
+struct codec_hold_scope {
+    codec_hold_scope() { codec_hold_begin(); }
+    ~codec_hold_scope() { codec_hold_end(); }
+    codec_hold_scope(const codec_hold_scope&) = delete;
+    codec_hold_scope& operator=(const codec_hold_scope&) = delete;
+};
 
 }  // namespace nemo_speech::tts::nanocodec

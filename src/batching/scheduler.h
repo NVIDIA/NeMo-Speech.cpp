@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -48,6 +49,10 @@ struct SchedulerConfig {
     // back to back while requests wait for prefill.
     int max_prefills_per_iter = 2;
     int max_decode_steps_before_prefill = 1;
+    // Burst admission: when at least this many requests wait for prefill, up to this many prefill
+    // in one iteration (0 = off). Batched prefill amortizes a burst (e.g. many requests arriving
+    // together) while a steady trickle keeps the small per-iteration prefill and its latency.
+    int burst_prefills_per_iter = 0;
     // When > 0, prefill also runs (after at least one decode step) as soon as this many requests
     // wait for it, so max_decode_steps_before_prefill can be large without leaving a full batch
     // of free slots idle. Models whose prefill batches (an encoder pass) use it to gather freed
@@ -155,6 +160,7 @@ class Scheduler {
             return -1;
         }
         auto e = std::make_shared<Entry>();
+        e->t_submit = traceNow();
         e->id = next_id_++;
         e->request = std::move(request);
         e->done = std::move(done);
@@ -270,7 +276,20 @@ class Scheduler {
         int in_flight = 0;
         bool stopped = false;
         Next after_steps = Next::Decode;
+        // NEMO_SPEECH_BATCH_TRACE: per-request timeline (microseconds, steady clock)
+        int64_t t_submit = 0, t_admit = 0, t_prefill_start = 0;
+        int prefill_rows = 0, prefill_pending = 0, decoding_at_prefill = 0;
     };
+
+    static int64_t traceNow() {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    static bool traceEnabled() {
+        static const bool on = std::getenv("NEMO_SPEECH_BATCH_TRACE") != nullptr;
+        return on;
+    }
     using EntryPtr = std::shared_ptr<Entry>;
 
     // Adds the scope's duration to a stats_ field.
@@ -494,6 +513,7 @@ class Scheduler {
                 waiting_.pop_front();
                 e->slot = pool_.acquire();
                 e->phase = Phase::Prefill;
+                e->t_admit = traceNow();
                 // Move from queued to active under the same lock.
                 --stats_.queued;
                 stats_.active = static_cast<int>(active_.size());
@@ -623,6 +643,15 @@ class Scheduler {
 
     // Applies a prefill's output: the request decodes next, ends its segment or failed.
     void applyPrefill(const EntryPtr& e, const RowOutput& out) {
+        if (traceEnabled()) {
+            fprintf(
+                stderr,
+                "BTRACE prefill req=%p submit=%lld admit=%lld pstart=%lld pend=%lld rows=%d "
+                "pending=%d decoding=%d\n",
+                static_cast<void*>(e->request.get()), (long long)e->t_submit, (long long)e->t_admit,
+                (long long)e->t_prefill_start, (long long)traceNow(), e->prefill_rows,
+                e->prefill_pending, e->decoding_at_prefill);
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             ++stats_.prefills;
@@ -706,8 +735,18 @@ class Scheduler {
         decode_steps_since_prefill_ = 0;
         AddTime add_time{this, &Stats::prefill_ms};
         const ggml_nvtx::range nvtx_range(prefill_range_.c_str());
-        const int budget =
-            std::min<int>(config_.max_prefills_per_iter, static_cast<int>(pending.size()));
+        const int64_t t_prefill = traceNow();
+        for (const EntryPtr& e : pending) {
+            e->t_prefill_start = t_prefill;
+            e->prefill_pending = static_cast<int>(pending.size());
+            e->decoding_at_prefill = n_decoding;
+        }
+        const int budget = std::min<int>(
+            config_.burst_prefills_per_iter > config_.max_prefills_per_iter &&
+                    static_cast<int>(pending.size()) >= config_.burst_prefills_per_iter
+                ? config_.burst_prefills_per_iter
+                : config_.max_prefills_per_iter,
+            static_cast<int>(pending.size()));
         const bool batched = backend_.prefillsInBatches();
         std::vector<EntryPtr> batch;
         for (int i = 0; !failed_ && i < budget; ++i) {
@@ -737,6 +776,7 @@ class Scheduler {
             slots.push_back(e->slot);
             rows.push_back(&e->row);
         }
+        for (const EntryPtr& e : batch) e->prefill_rows = static_cast<int>(batch.size());
         std::vector<RowOutput> outs;
         std::vector<char> ok;
         const bool started =
@@ -847,8 +887,18 @@ class Scheduler {
             rows.push_back(&e->row);
         }
         std::vector<RowOutput> outs;
-        if (!call("decode", [&] { return backend_.decode(slots, rows, outs); }) ||
-            outs.size() != batch.size()) {
+        const int64_t t_step = traceEnabled() ? traceNow() : 0;
+        const bool decoded = call("decode", [&] { return backend_.decode(slots, rows, outs); });
+        if (traceEnabled()) {
+            int prefilling = 0;
+            for (const EntryPtr& e : active_)
+                prefilling += e->phase == Phase::Prefill || e->phase == Phase::Prefilling;
+            fprintf(
+                stderr, "BTRACE step t=%lld dur=%lld rows=%zu candidates=%zu prefill_wait=%d\n",
+                (long long)t_step, (long long)(traceNow() - t_step), batch.size(),
+                candidates.size(), prefilling);
+        }
+        if (!decoded || outs.size() != batch.size()) {
             fprintf(
                 stderr, "%s batch: decode step failed for %zu requests\n", Traits::name(),
                 batch.size());

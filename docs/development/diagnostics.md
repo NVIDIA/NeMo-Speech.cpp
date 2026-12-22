@@ -25,6 +25,10 @@ are deprecated spellings of `NEMO_SPEECH_BUILD_NMT` and `NEMO_SPEECH_BUILD_GRPC`
 | `GGML_CUDA_GRAPH_REINSTANTIATE_AFTER_MS` | `250` on integrated GPUs, `0` on discrete GPUs | After this long without ggml work on the GPU, instantiate cached CUDA graphs again before they run. Prevents Jetson Thor faults (Xid 13) and wrong results after idle power gating. `0` turns it off. |
 | `GGML_SKINNY_Q8=0` | enabled | Disable the skinny Q8_0 GEMM for block Q8_0 weights. Planar Q8 weights always use it. |
 | `GGML_SKINNY_Q8_INPLACE=0` | in place; `0` when ASR and NMT share a process | Keep repacked skinny-Q8 weights in a separate buffer. |
+| `NEMO_SPEECH_CONV1D_IMPL` | unset: by shape | Fused 1-D convolution kernel for grouped problems (the NanoCodec residual layers). Unset picks by shape: the window kernel for streams of 128 or more outputs, the pack kernel for batched short streams, the original kernel otherwise. `1` forces the original kernel, `2` the new kernels wherever they apply. |
+| `NEMO_SPEECH_CONV1D_FUSED_MULTI=0` | enabled | Original fused-conv kernel: one stream per tile in batched calls instead of packing several short streams into a tile. |
+| `NEMO_SPEECH_CONV1D_FUSED_PACK=0` | enabled | Original fused-conv kernel: activate the input inside every tile instead of one pack pass (slower; for comparisons). |
+| `NEMO_SPEECH_CONV1D_FUSED_LOG=1` | off | Print one line per distinct fused-conv launch shape, with a running count. |
 
 The SALM engine reads no environment variables; its settings are `asr.salm.*` keys (see
 [SALM configuration](../salm/configuration.md)).
@@ -32,6 +36,25 @@ The SALM engine reads no environment variables; its settings are `asr.salm.*` ke
 Upstream switches that are useful for bisecting a CUDA problem:
 `GGML_CUDA_DISABLE_GRAPHS=1`, `GGML_CUDA_DISABLE_FUSION=1`, and
 `GGML_SCHED_DEBUG=2`.
+
+## MagpieTTS in-flight batching
+
+Settings that matter in production are `tts.*` keys (see
+[TTS configuration](../tts/configuration.md)). These variables exist for
+comparisons and diagnosis:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `NEMO_SPEECH_BATCH_TRACE=1` | off | Per-request timeline on stderr (`BTRACE` lines: submit, slot, prefill start and end, first audio, decode steps, codec calls). |
+| `NEMO_SPEECH_TTS_PREFILL_BUCKETS=0` | on | Build the text encoder and prefill graphs per text length instead of per length bucket (no CUDA-graph replay). |
+| `NEMO_SPEECH_TTS_REQUEST_POOL=0` | on | Allocate each request's buffers and codec context instead of reusing pooled ones. |
+| `NEMO_SPEECH_TTS_PREFILL_FA=0` | on | Unfused self-attention in the batched prefill. |
+| `NEMO_SPEECH_TTS_FUSED_ROWS_PER_LAUNCH` | `32` | Cap on requests per fused decoder launch. |
+| `NEMO_SPEECH_TTS_CODEC_BATCH_MAX` | `8` | Chunks per batched codec call. |
+| `NEMO_SPEECH_TTS_CODEC_BATCH_WORKERS` | `1` | Batched codec calls that run concurrently, each on its own stream. |
+| `NEMO_SPEECH_TTS_CODEC_FENCE=1` | off | Codec fence before the runtime sets `tts.codec-fence`. |
+| `NEMO_SPEECH_TTS_LT_ROW_SAMPLING=1` | off | Sample each row separately on the ggml local-transformer path. |
+| `NEMO_SPEECH_TTS_PREFILL_PRIORITY=1`, `NEMO_SPEECH_TTS_PREFILL_HOLD_CODEC=1`, `NEMO_SPEECH_TTS_JOINED_CONV=1` | off | Experiments measured without a gain on GB10: prefill on a top-priority stream, holding new codec work during a prefill pass, the encoder convolution taps as one GEMM. |
 
 ## Other variables
 

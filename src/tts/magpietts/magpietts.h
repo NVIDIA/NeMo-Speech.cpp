@@ -54,6 +54,8 @@ struct magpie_stream_params {
     int steps = -1;
     int top_k = -1;
     int chunk_frames = 4;
+    // Frames of a request's first audio chunk (time to first audio); 0 = chunk_frames.
+    int first_chunk_frames = 0;
     int codec_queue_depth = 4;
     int codec_history_frames = -1;
     int codec_future_frames = 1;

@@ -1894,6 +1894,786 @@ MagpieDecoder::prefillPair(
         staging, attention, backend, keep_allocr, &uncond_prefill_cache_, cross_allocr);
 }
 
+struct MagpieDecoder::BucketedGraph {
+    ggml_context* ctx = nullptr;
+    ggml_cgraph* gf = nullptr;
+    ggml_gallocr_t allocr = nullptr;
+    ggml_tensor* hidden_last = nullptr;
+    std::vector<ggml_tensor*> alignment;  // [bucket, heads] last-row cross-attention per layer
+    // the buffers the graph was built on; a change (reallocation) rebuilds it
+    const void* text_data = nullptr;
+    const void* cross_data = nullptr;
+    const void* kv_data = nullptr;
+    ~BucketedGraph() {
+        if (allocr)
+            ggml_gallocr_free(allocr);
+        if (ctx)
+            ggml_free(ctx);
+    }
+};
+
+int
+MagpieDecoder::prefillPairBucketed(
+    int text_len, const std::vector<std::vector<int32_t>>& audio_codes, int speaker, int threads,
+    DecoderKvCache& cond_kv, DecoderKvCache& uncond_kv,
+    const magpietts_backend_tensor* text_cond_device, magpietts_backend_tensor* cond_hidden_out,
+    magpietts_backend_tensor* uncond_hidden_out, DecoderCrossKvCache* cond_cross_kv,
+    const magpietts_decoder_attention* attention, ggml_backend_t backend) const {
+    const magpietts_hparams& h = model_.hparams;
+    const magpietts_transformer& tr = model_.decoder;
+    if (!magpietts_text_buckets_enabled() || h.dec_kernel != 1 || !tr.has_cross ||
+        !cond_hidden_out || !uncond_hidden_out || !cond_cross_kv || !text_cond_device ||
+        !text_cond_device->tensor || text_cond_device->tensor->ne[1] != text_len || text_len <= 0) {
+        return -1;
+    }
+    std::vector<std::vector<int32_t>> stacked_audio;
+    if (!stack_audio_codes(audio_codes, h, stacked_audio)) {
+        return -1;
+    }
+    const int audio_len = (int)stacked_audio[0].size();
+    const int total_len = h.baked_context_length + audio_len;
+    if (total_len > h.n_ctx) {
+        return -1;
+    }
+    std::vector<int32_t> flat_codes;
+    for (const auto& codes : stacked_audio) {
+        flat_codes.insert(flat_codes.end(), codes.begin(), codes.end());
+    }
+    magpietts_uncond_prefill_cache& uc = uncond_prefill_cache_;
+    if (!uc.ready.load(std::memory_order_acquire) || uc.n_tokens != total_len ||
+        uc.codes != flat_codes) {
+        return -1;  // the first prefill fills the unconditional cache on the regular path
+    }
+    const std::vector<float>* prior = attention ? attention->prior : nullptr;
+    if (prior && (int)prior->size() != text_len) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(bucketed_mutex_);
+    if (!cond_kv.init(model_) || !uncond_kv.init(model_)) {
+        return 0;
+    }
+    if (uc.n_layers != uncond_kv.n_layers || uc.n_embd != uncond_kv.n_embd) {
+        return -1;
+    }
+    const int nb = magpietts_text_bucket(text_len, h.n_ctx);
+    if (!cond_cross_kv->ctx || cond_cross_kv->capacity < nb ||
+        cond_cross_kv->n_layers != h.n_dec_layer) {
+        if (!cond_cross_kv->init(model_, nb)) {
+            return 0;
+        }
+    }
+    if (cond_cross_kv->capacity < nb) {
+        return -1;
+    }
+    const int text_rows = cond_cross_kv->capacity;
+    if (!bucketed_text_.tensor || bucketed_text_.tensor->ne[1] < text_rows) {
+        if (!bucketed_text_.alloc2d(model_, GGML_TYPE_F32, h.n_embd, text_rows, "bucketed_text")) {
+            return 0;
+        }
+        // padded rows only need to be finite (they are masked out)
+        ggml_backend_tensor_memset(bucketed_text_.tensor, 0, 0, ggml_nbytes(bucketed_text_.tensor));
+    }
+    if (!backend) {
+        backend = model_.backend;
+    }
+
+    // the text's rows into the padded text buffer
+    {
+        ggml_init_params params = {ggml_tensor_overhead(), nullptr, true};
+        ggml_context* vctx = ggml_init(params);
+        ggml_tensor* dst = ggml_view_2d(
+            vctx, bucketed_text_.tensor, h.n_embd, text_len, bucketed_text_.tensor->nb[1], 0);
+        ggml_backend_view_init(dst);
+        ggml_backend_tensor_copy_async(backend, backend, text_cond_device->tensor, dst);
+        ggml_free(vctx);
+    }
+
+    const int64_t cross_dim = (int64_t)tr.n_cross_head * tr.n_cross_dhead;
+    auto graph_for = [&](int kind) -> BucketedGraph* {
+        auto& slot = bucketed_graphs_[{backend, kind, nb}];
+        if (slot && slot->text_data == bucketed_text_.tensor->data &&
+            slot->cross_data == cond_cross_kv->memory_k->data &&
+            slot->kv_data == cond_kv.memory_k->data) {
+            return slot.get();
+        }
+        auto g = std::make_shared<BucketedGraph>();
+        g->text_data = bucketed_text_.tensor->data;
+        g->cross_data = cond_cross_kv->memory_k->data;
+        g->kv_data = cond_kv.memory_k->data;
+        g->ctx = new_graph_context();
+        g->gf = ggml_new_graph_custom(g->ctx, MAGPIETTS_MAX_NODES, false);
+        ggml_context* ctx = g->ctx;
+        if (kind == 0) {
+            // cross K/V over the padded text
+            ggml_tensor* memory = ggml_view_2d(
+                ctx, bucketed_text_.tensor, h.n_embd, nb, bucketed_text_.tensor->nb[1], 0);
+            for (int il = 0; il < (int)tr.layers.size(); ++il) {
+                const magpietts_layer& layer = tr.layers[il];
+                if (!layer.has_cross) {
+                    continue;
+                }
+                ggml_tensor* mem_norm = layer_norm(ctx, memory, layer.norm_xattn_memory);
+                ggml_tensor* kv = linear(ctx, layer.cross_kv, mem_norm);
+                ggml_tensor* kcur = ggml_view_2d(ctx, kv, cross_dim, nb, kv->nb[1], 0);
+                ggml_tensor* vcur = ggml_view_2d(
+                    ctx, kv, cross_dim, nb, kv->nb[1], (size_t)ggml_element_size(kv) * cross_dim);
+                const size_t layer_offset = (size_t)il * cond_cross_kv->capacity * cross_dim *
+                                            ggml_element_size(cond_cross_kv->memory_k);
+                ggml_tensor* k_dst =
+                    ggml_view_1d(ctx, cond_cross_kv->memory_k, nb * cross_dim, layer_offset);
+                ggml_tensor* v_dst =
+                    ggml_view_1d(ctx, cond_cross_kv->memory_v, nb * cross_dim, layer_offset);
+                ggml_build_forward_expand(g->gf, ggml_cpy(ctx, kcur, k_dst));
+                ggml_build_forward_expand(g->gf, ggml_cpy(ctx, vcur, v_dst));
+            }
+        } else {
+            ggml_tensor* speaker_in = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(speaker_in, "magpietts_decoder_speaker");
+            ggml_set_input(speaker_in);
+            std::vector<ggml_tensor*> audio_in(h.stacked_audio_codebooks());
+            for (int c = 0; c < h.stacked_audio_codebooks(); ++c) {
+                const std::string name = "magpietts_decoder_audio_tokens_" + std::to_string(c);
+                audio_in[c] = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, audio_len);
+                ggml_set_name(audio_in[c], name.c_str());
+                ggml_set_input(audio_in[c]);
+            }
+            ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total_len);
+            ggml_set_name(pos, "magpietts_decoder_positions");
+            ggml_set_input(pos);
+            ggml_tensor* bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nb, total_len);
+            ggml_set_name(bias, "magpietts_decoder_cross_bias");
+            ggml_set_input(bias);
+            ggml_tensor* bias_prior = nullptr;
+            if (kind & 2) {
+                bias_prior = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nb, total_len);
+                ggml_set_name(bias_prior, "magpietts_decoder_cross_bias_prior");
+                ggml_set_input(bias_prior);
+            }
+            ggml_tensor* ctx_flat = ggml_get_rows(ctx, model_.baked_context, speaker_in);
+            ggml_tensor* ctx_emb = ggml_reshape_2d(ctx, ctx_flat, h.n_embd, h.baked_context_length);
+            ggml_tensor* dec_in =
+                ggml_concat(ctx, ctx_emb, build_audio_embedding(ctx, model_, audio_in), 1);
+            ggml_tensor* out = transformer_forward_cached(
+                ctx, g->gf, tr, dec_in, pos, nullptr, cond_kv, cond_cross_kv, 0, nullptr,
+                (kind & 4) ? &g->alignment : nullptr, bias, bias_prior, nb);
+            out = ggml_cont(ctx, ggml_cast(ctx, out, GGML_TYPE_F32));
+            ggml_set_name(out, "magpietts_decoder_out_cond_bucketed");
+            g->hidden_last = ggml_view_2d(
+                ctx, out, h.n_embd, 1, out->nb[1],
+                (size_t)h.n_embd * (total_len - 1) * sizeof(float));
+            ggml_set_name(g->hidden_last, "magpietts_decoder_hidden_last_cond_bucketed");
+            ggml_set_output(g->hidden_last);
+            ggml_build_forward_expand(g->gf, g->hidden_last);
+            for (ggml_tensor* t : g->alignment) {
+                ggml_build_forward_expand(g->gf, t);
+            }
+        }
+        g->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (!g->allocr) {
+            return nullptr;
+        }
+        slot = std::move(g);
+        return slot.get();
+    };
+
+    // the cached cross-attention reads the cache as valid
+    cond_cross_kv->text_len = text_len;
+    cond_cross_kv->valid = true;
+
+    BucketedGraph* cross_graph = graph_for(0);
+    if (!cross_graph) {
+        cond_cross_kv->clear();
+        return 0;
+    }
+    ggml_gallocr_t allocr = cross_graph->allocr;
+    if (!compute_graph(
+            model_, cross_graph->ctx, cross_graph->gf, {}, {}, threads, &allocr, backend)) {
+        cond_cross_kv->clear();
+        return 0;
+    }
+
+    const bool collect_alignment = attention && attention->alignment_scores;
+    BucketedGraph* prefill_graph = graph_for(1 | (prior ? 2 : 0) | (collect_alignment ? 4 : 0));
+    if (!prefill_graph) {
+        cond_cross_kv->clear();
+        return 0;
+    }
+    std::vector<std::pair<std::string, std::vector<int32_t>>> i32_inputs;
+    i32_inputs.push_back({"magpietts_decoder_speaker", {speaker}});
+    for (int c = 0; c < h.stacked_audio_codebooks(); ++c) {
+        i32_inputs.push_back(
+            {"magpietts_decoder_audio_tokens_" + std::to_string(c), stacked_audio[c]});
+    }
+    i32_inputs.push_back({"magpietts_decoder_positions", positions_range(0, total_len)});
+    std::vector<std::pair<std::string, std::vector<float>>> f32_inputs;
+    {
+        std::vector<float> row((size_t)nb, -INFINITY);
+        std::fill(row.begin(), row.begin() + text_len, 0.0f);
+        std::vector<float> bias((size_t)nb * total_len);
+        for (int q = 0; q < total_len; ++q) {
+            std::copy(row.begin(), row.end(), bias.begin() + (size_t)q * nb);
+        }
+        f32_inputs.push_back({"magpietts_decoder_cross_bias", std::move(bias)});
+        if (prior) {
+            // softmax(s) * prior, renormalized == softmax(s + log prior)
+            for (int i = 0; i < text_len; ++i) {
+                row[(size_t)i] = std::log((*prior)[(size_t)i]);
+            }
+            std::vector<float> bias_prior((size_t)nb * total_len);
+            for (int q = 0; q < total_len; ++q) {
+                std::copy(row.begin(), row.end(), bias_prior.begin() + (size_t)q * nb);
+            }
+            f32_inputs.push_back({"magpietts_decoder_cross_bias_prior", std::move(bias_prior)});
+        }
+    }
+    allocr = prefill_graph->allocr;
+    if (!compute_graph(
+            model_, prefill_graph->ctx, prefill_graph->gf, i32_inputs, f32_inputs, threads, &allocr,
+            backend)) {
+        cond_cross_kv->clear();
+        return 0;
+    }
+    ggml_backend_tensor_copy(prefill_graph->hidden_last, cond_hidden_out->tensor);
+    if (collect_alignment) {
+        // mean over the alignment layers' heads of the last row; padded columns are masked (0)
+        std::vector<float>& scores = *attention->alignment_scores;
+        scores.assign((size_t)text_len, 0.0f);
+        int count = 0;
+        std::vector<float> tmp;
+        for (ggml_tensor* t : prefill_graph->alignment) {
+            const int heads = (int)t->ne[1];
+            tmp.resize((size_t)nb * heads);
+            ggml_backend_tensor_get(t, tmp.data(), 0, tmp.size() * sizeof(float));
+            for (int hd = 0; hd < heads; ++hd) {
+                for (int i = 0; i < text_len; ++i) {
+                    scores[(size_t)i] += tmp[(size_t)hd * nb + i];
+                }
+            }
+            count += heads;
+        }
+        if (count > 0) {
+            for (float& v : scores) {
+                v /= (float)count;
+            }
+        } else {
+            scores.clear();
+        }
+    }
+
+    // unconditional lane: from the cache
+    {
+        ggml_init_params params = {
+            ggml_tensor_overhead() * 4 * (size_t)uncond_kv.n_layers, nullptr, true};
+        ggml_context* vctx = ggml_init(params);
+        const size_t rows = (size_t)total_len * uncond_kv.n_embd;
+        const size_t kv_layer_bytes = (size_t)uncond_kv.n_ctx * uncond_kv.n_embd * sizeof(float);
+        for (int il = 0; il < uncond_kv.n_layers; ++il) {
+            for (int plane = 0; plane < 2; ++plane) {
+                ggml_tensor* src = ggml_view_1d(
+                    vctx, plane == 0 ? uc.k : uc.v, rows, (size_t)il * rows * sizeof(float));
+                ggml_tensor* dst = ggml_view_1d(
+                    vctx, plane == 0 ? uncond_kv.memory_k : uncond_kv.memory_v, rows,
+                    (size_t)il * kv_layer_bytes);
+                ggml_backend_view_init(src);
+                ggml_backend_view_init(dst);
+                ggml_backend_tensor_copy_async(backend, backend, src, dst);
+            }
+        }
+        ggml_backend_tensor_copy(uc.hidden, uncond_hidden_out->tensor);
+        ggml_backend_synchronize(backend);
+        ggml_free(vctx);
+    }
+    cond_kv.n_tokens = total_len;
+    uncond_kv.n_tokens = total_len;
+    return 1;
+}
+
+namespace {
+
+// x: [C, T * R] (R sequences of T tokens). Causal convolution per sequence: the shift pads each
+// sequence's own start with zeros.
+ggml_tensor*
+batched_causal_conv1d(
+    ggml_context* ctx, ggml_tensor* x, int64_t T, int64_t R,
+    const std::vector<ggml_tensor*>& kernels, ggml_tensor* joined = nullptr) {
+    const int K = (int)kernels.size();
+    ggml_tensor* x3 = ggml_reshape_3d(ctx, x, x->ne[0], T, R);
+    if (K > 1 && joined) {
+        // one GEMM: inputs shifted by K-1 .. 0 stacked along the channels, against the joined taps
+        ggml_tensor* padded = ggml_pad_ext(ctx, x3, 0, 0, K - 1, 0, 0, 0, 0, 0);
+        ggml_tensor* stacked = nullptr;
+        for (int k = 0; k < K; ++k) {
+            ggml_tensor* v = ggml_view_3d(
+                ctx, padded, x->ne[0], T, R, padded->nb[1], padded->nb[2],
+                (size_t)k * padded->nb[1]);
+            stacked = stacked ? ggml_concat(ctx, stacked, v, 0) : ggml_cont(ctx, v);
+        }
+        return ggml_mul_mat(ctx, joined, ggml_reshape_2d(ctx, stacked, x->ne[0] * K, T * R));
+    }
+    ggml_tensor* y = nullptr;
+    for (int k = 0; k < K; ++k) {
+        const int shift = K - 1 - k;
+        ggml_tensor* xs = x;
+        if (shift > 0) {
+            ggml_tensor* padded = ggml_pad_ext(ctx, x3, 0, 0, shift, 0, 0, 0, 0, 0);
+            xs = ggml_cont_2d(
+                ctx, ggml_view_3d(ctx, padded, x->ne[0], T, R, padded->nb[1], padded->nb[2], 0),
+                x->ne[0], T * R);
+        }
+        ggml_tensor* part = ggml_mul_mat(ctx, kernels[k], xs);
+        y = y ? ggml_add(ctx, y, part) : part;
+    }
+    return y;
+}
+
+// Causal self-attention of R sequences of T tokens each ([E, T * R]); k_out / v_out (optional)
+// receive [E, T, R] views of the keys and values.
+bool
+prefill_flash_attention_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NEMO_SPEECH_TTS_PREFILL_FA");
+        return !(v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0));
+    }();
+    return on;
+}
+
+ggml_tensor*
+batched_self_attention(
+    ggml_context* ctx, const magpietts_transformer& tr, const magpietts_layer& layer,
+    ggml_tensor* x, int64_t T, int64_t R, ggml_tensor** k_out, ggml_tensor** v_out,
+    ggml_tensor* causal_mask_f16 = nullptr) {
+    const int64_t E = tr.n_embd;
+    const int64_t H = tr.n_head;
+    const int64_t D = E / H;
+    ggml_tensor* qkv = linear(ctx, layer.self_qkv, x);
+    const size_t es = ggml_element_size(qkv);
+    ggml_tensor* qcur = ggml_view_3d(ctx, qkv, E, T, R, qkv->nb[1], qkv->nb[1] * T, 0);
+    ggml_tensor* kcur = ggml_view_3d(ctx, qkv, E, T, R, qkv->nb[1], qkv->nb[1] * T, es * E);
+    ggml_tensor* vcur = ggml_view_3d(ctx, qkv, E, T, R, qkv->nb[1], qkv->nb[1] * T, es * E * 2);
+    if (k_out)
+        *k_out = kcur;
+    if (v_out)
+        *v_out = vcur;
+    if (causal_mask_f16) {
+        // one fused attention kernel (F16 K/V, F32 accumulation); mask [T, T] broadcast over
+        // heads and requests
+        ggml_tensor* q = ggml_permute(ctx, ggml_cont_4d(ctx, qcur, D, H, T, R), 0, 2, 1, 3);
+        ggml_tensor* k = ggml_permute(
+            ctx, ggml_cast(ctx, ggml_cont_4d(ctx, kcur, D, H, T, R), GGML_TYPE_F16), 0, 2, 1, 3);
+        ggml_tensor* v = ggml_permute(
+            ctx, ggml_cast(ctx, ggml_cont_4d(ctx, vcur, D, H, T, R), GGML_TYPE_F16), 0, 2, 1, 3);
+        ggml_tensor* o = ggml_flash_attn_ext(
+            ctx, q, k, v, causal_mask_f16, 1.0f / std::sqrt((float)D), 0.0f, 0.0f);
+        ggml_prec_set_acc(o, GGML_PREC_F32);
+        return linear(ctx, layer.self_o, ggml_reshape_2d(ctx, o, E, T * R));  // o: [D, H, T, R]
+    }
+    ggml_tensor* q = ggml_permute(ctx, ggml_cont_4d(ctx, qcur, D, H, T, R), 0, 2, 1, 3);
+    ggml_tensor* k = ggml_permute(ctx, ggml_cont_4d(ctx, kcur, D, H, T, R), 0, 2, 1, 3);
+    ggml_tensor* kq = ggml_mul_mat(ctx, k, q);  // [T, T, H, R]
+    kq = ggml_scale(ctx, kq, 1.0f / std::sqrt((float)D));
+    ggml_tensor* kq_soft = nullptr;
+    if (tr.causal && T > 1) {
+        // additive causal mask [T, T] broadcast over heads and requests, as causal_soft_max
+        // builds it (ggml has no GGML_OP_DIAG_MASK_INF)
+        ggml_tensor* storage = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T, T);
+        ggml_tensor* mask = ggml_tri(ctx, ggml_fill(ctx, storage, -1.0e9f), GGML_TRI_TYPE_UPPER);
+        kq_soft = ggml_soft_max_ext(ctx, kq, mask, 1.0f, 0.0f);
+    } else {
+        kq_soft = ggml_soft_max(ctx, kq);
+    }
+    ggml_tensor* v_t = ggml_cont_4d(
+        ctx, ggml_permute(ctx, ggml_cont_4d(ctx, vcur, D, H, T, R), 1, 2, 0, 3), T, D, H, R);
+    ggml_tensor* kqv = ggml_mul_mat(ctx, v_t, kq_soft);  // [D, T, H, R]
+    ggml_tensor* out = ggml_cont_2d(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3), E, T * R);
+    return linear(ctx, layer.self_o, out);
+}
+
+}  // namespace
+
+struct MagpieDecoder::BatchedGraph {
+    ggml_context* ctx = nullptr;
+    ggml_cgraph* gf = nullptr;
+    ggml_gallocr_t allocr = nullptr;
+    ggml_tensor* hidden = nullptr;        // [E, R]
+    std::vector<ggml_tensor*> alignment;  // per alignment layer: [nb, heads, R]
+    const void* arena_data[4] = {};
+    ~BatchedGraph() {
+        if (allocr)
+            ggml_gallocr_free(allocr);
+        if (ctx)
+            ggml_free(ctx);
+    }
+};
+
+int
+MagpieDecoder::prefillBatched(
+    const std::vector<MagpieBatchedPrefillRow>& rows,
+    const std::vector<std::vector<int32_t>>& audio_codes, int threads, DecoderKvCache& uncond_kv,
+    magpietts_backend_tensor* uncond_hidden_out, MagpieBatchedPrefillOutput& out) const {
+    const ggml_nvtx::range nvtx_range("magpietts_decoder_prefill_batched");
+    const magpietts_hparams& h = model_.hparams;
+    const magpietts_transformer& enc = model_.encoder;
+    const magpietts_transformer& dec = model_.decoder;
+    const int R = (int)rows.size();
+    if (R <= 0 || h.dec_kernel != 1 || !dec.has_cross || !uncond_hidden_out) {
+        return -1;
+    }
+    std::vector<std::vector<int32_t>> stacked_audio;
+    if (!stack_audio_codes(audio_codes, h, stacked_audio)) {
+        return -1;
+    }
+    const int A = (int)stacked_audio[0].size();
+    const int L = h.baked_context_length + A;
+    if (L > h.n_ctx) {
+        return -1;
+    }
+    std::vector<int32_t> flat_codes;
+    for (const auto& codes : stacked_audio) {
+        flat_codes.insert(flat_codes.end(), codes.begin(), codes.end());
+    }
+    magpietts_uncond_prefill_cache& uc = uncond_prefill_cache_;
+    if (!uc.ready.load(std::memory_order_acquire) || uc.n_tokens != L || uc.codes != flat_codes) {
+        return -1;
+    }
+    int max_len = 0;
+    for (const auto& r : rows) {
+        if (!r.tokens || r.tokens->empty() || (r.prior && r.prior->size() != r.tokens->size())) {
+            return -1;
+        }
+        max_len = std::max(max_len, (int)r.tokens->size());
+    }
+    if (max_len > h.n_ctx) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(bucketed_mutex_);
+    if (!uncond_kv.init(model_) || uc.n_layers != uncond_kv.n_layers ||
+        uc.n_embd != uncond_kv.n_embd) {
+        return 0;
+    }
+    int R_pad = 1;
+    while (R_pad < R) R_pad *= 2;
+    const int nb = magpietts_text_bucket(max_len, h.n_ctx);
+    const int64_t E = h.n_embd;
+    const int n_layers = h.n_dec_layer;
+    const int64_t cd = (int64_t)dec.n_cross_head * dec.n_cross_dhead;
+    const int64_t dc = dec.n_cross_dhead;
+    const int64_t hc = dec.n_cross_head;
+    ggml_backend_t backend = model_.backend;
+
+    // arenas: per request [layers][L][E] self K/V and [layers][nb][cd] cross K/V
+    auto ensure = [&](magpietts_backend_tensor& t, int64_t n, const char* name) {
+        if (t.tensor && ggml_nelements(t.tensor) >= n)
+            return true;
+        return t.alloc2d(model_, GGML_TYPE_F32, n, 1, name);
+    };
+    const int64_t self_per_req = (int64_t)n_layers * L * E;
+    const int64_t cross_per_req = (int64_t)n_layers * nb * cd;
+    if (!ensure(batched_k_, self_per_req * R_pad, "batched_prefill_k") ||
+        !ensure(batched_v_, self_per_req * R_pad, "batched_prefill_v") ||
+        !ensure(batched_cross_k_, cross_per_req * R_pad, "batched_prefill_cross_k") ||
+        !ensure(batched_cross_v_, cross_per_req * R_pad, "batched_prefill_cross_v")) {
+        return 0;
+    }
+    const void* arena_data[4] = {
+        batched_k_.tensor->data, batched_v_.tensor->data, batched_cross_k_.tensor->data,
+        batched_cross_v_.tensor->data};
+
+    auto& slot = batched_graphs_[{R_pad, nb}];
+    if (!slot || !std::equal(arena_data, arena_data + 4, slot->arena_data)) {
+        auto g = std::make_shared<BatchedGraph>();
+        std::copy(arena_data, arena_data + 4, g->arena_data);
+        g->ctx = new_graph_context();
+        g->gf = ggml_new_graph_custom(g->ctx, MAGPIETTS_MAX_NODES, false);
+        ggml_context* ctx = g->ctx;
+        ggml_cgraph* gf = g->gf;
+        auto input = [&](ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3,
+                         const char* name) {
+            ggml_tensor* t = ggml_new_tensor_4d(ctx, type, n0, n1, n2, n3);
+            ggml_set_name(t, name);
+            ggml_set_input(t);
+            return t;
+        };
+        // text encoder over R_pad texts of nb tokens
+        const bool use_fa = prefill_flash_attention_enabled();
+        ggml_tensor* enc_mask = nullptr;
+        ggml_tensor* dec_mask = nullptr;
+        if (use_fa) {
+            enc_mask =
+                ggml_cast(ctx, input(GGML_TYPE_F32, nb, nb, 1, 1, "bp_enc_mask"), GGML_TYPE_F16);
+            dec_mask =
+                ggml_cast(ctx, input(GGML_TYPE_F32, L, L, 1, 1, "bp_dec_mask"), GGML_TYPE_F16);
+        }
+        ggml_tensor* tok = input(GGML_TYPE_I32, (int64_t)nb * R_pad, 1, 1, 1, "bp_tokens");
+        ggml_tensor* epos = input(GGML_TYPE_I32, (int64_t)nb * R_pad, 1, 1, 1, "bp_enc_pos");
+        ggml_tensor* x = ggml_get_rows(ctx, model_.text_embedding, tok);
+        x = ggml_add(ctx, x, ggml_get_rows(ctx, enc.pos_emb, epos));
+        const bool joined_convs = magpietts_joined_convs_enabled();
+        for (const magpietts_layer& layer : enc.layers) {
+            ggml_tensor* cur = layer_norm(ctx, x, layer.norm_self);
+            cur = batched_self_attention(
+                ctx, enc, layer, cur, nb, R_pad, nullptr, nullptr, enc.causal ? enc_mask : nullptr);
+            x = ggml_add(ctx, x, cur);
+            cur = layer_norm(ctx, x, layer.norm_ff);
+            cur = batched_causal_conv1d(
+                ctx, cur, nb, R_pad, layer.ff_proj, joined_convs ? layer.ff_proj_cat : nullptr);
+            cur = ggml_gelu(ctx, cur);
+            cur = batched_causal_conv1d(
+                ctx, cur, nb, R_pad, layer.ff_out, joined_convs ? layer.ff_out_cat : nullptr);
+            x = ggml_add(ctx, x, cur);
+        }
+        ggml_tensor* text = enc.norm_out ? layer_norm(ctx, x, enc.norm_out) : x;
+        text = ggml_cast(ctx, text, GGML_TYPE_F32);  // [E, nb * R_pad]
+
+        // decoder prefill: baked context + BOS frame per request
+        ggml_tensor* spk = input(GGML_TYPE_I32, R_pad, 1, 1, 1, "bp_speaker");
+        std::vector<ggml_tensor*> audio_in(h.stacked_audio_codebooks());
+        for (int c = 0; c < h.stacked_audio_codebooks(); ++c) {
+            const std::string name = "bp_audio_" + std::to_string(c);
+            audio_in[c] = input(GGML_TYPE_I32, (int64_t)A * R_pad, 1, 1, 1, name.c_str());
+        }
+        ggml_tensor* dpos = input(GGML_TYPE_I32, (int64_t)L * R_pad, 1, 1, 1, "bp_dec_pos");
+        // per request one bias row (the same for every query row), expanded on the device
+        ggml_tensor* bias_shape = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nb, L, 1, R_pad);
+        ggml_tensor* bias =
+            ggml_repeat(ctx, input(GGML_TYPE_F32, nb, 1, 1, R_pad, "bp_bias"), bias_shape);
+        ggml_tensor* bias_prior =
+            ggml_repeat(ctx, input(GGML_TYPE_F32, nb, 1, 1, R_pad, "bp_bias_prior"), bias_shape);
+        ggml_tensor* ctx_emb = ggml_reshape_3d(
+            ctx, ggml_get_rows(ctx, model_.baked_context, spk), E, h.baked_context_length, R_pad);
+        ggml_tensor* audio_emb =
+            ggml_reshape_3d(ctx, build_audio_embedding(ctx, model_, audio_in), E, A, R_pad);
+        ggml_tensor* y =
+            ggml_reshape_2d(ctx, ggml_concat(ctx, ctx_emb, audio_emb, 1), E, L * R_pad);
+        y = ggml_add(ctx, y, ggml_get_rows(ctx, dec.pos_emb, dpos));
+        const size_t f4 = sizeof(float);
+        for (int il = 0; il < (int)dec.layers.size(); ++il) {
+            const magpietts_layer& layer = dec.layers[il];
+            ggml_tensor* kc = nullptr;
+            ggml_tensor* vc = nullptr;
+            ggml_tensor* cur = layer_norm(ctx, y, layer.norm_self);
+            cur = batched_self_attention(
+                ctx, dec, layer, cur, L, R_pad, &kc, &vc, dec.causal ? dec_mask : nullptr);
+            // K/V of request r, layer il -> arena rows [r][il][0, L)
+            const size_t self_off = (size_t)il * L * E * f4;
+            ggml_tensor* k_dst = ggml_view_3d(
+                ctx, batched_k_.tensor, E, L, R_pad, E * f4, self_per_req * f4, self_off);
+            ggml_tensor* v_dst = ggml_view_3d(
+                ctx, batched_v_.tensor, E, L, R_pad, E * f4, self_per_req * f4, self_off);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, kc, k_dst));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, vc, v_dst));
+            y = ggml_add(ctx, y, cur);
+
+            if (layer.has_cross) {
+                cur = layer_norm(ctx, y, layer.norm_xattn_query);
+                ggml_tensor* mem = layer_norm(ctx, text, layer.norm_xattn_memory);
+                ggml_tensor* kv = linear(ctx, layer.cross_kv, mem);  // [2 cd, nb * R_pad]
+                const size_t kes = ggml_element_size(kv);
+                ggml_tensor* kx =
+                    ggml_view_3d(ctx, kv, cd, nb, R_pad, kv->nb[1], kv->nb[1] * nb, 0);
+                ggml_tensor* vx =
+                    ggml_view_3d(ctx, kv, cd, nb, R_pad, kv->nb[1], kv->nb[1] * nb, kes * cd);
+                const size_t cross_off = (size_t)il * nb * cd * f4;
+                ggml_build_forward_expand(
+                    gf, ggml_cpy(
+                            ctx, kx,
+                            ggml_view_3d(
+                                ctx, batched_cross_k_.tensor, cd, nb, R_pad, cd * f4,
+                                cross_per_req * f4, cross_off)));
+                ggml_build_forward_expand(
+                    gf, ggml_cpy(
+                            ctx, vx,
+                            ggml_view_3d(
+                                ctx, batched_cross_v_.tensor, cd, nb, R_pad, cd * f4,
+                                cross_per_req * f4, cross_off)));
+                ggml_tensor* q = linear(ctx, layer.cross_q, cur);  // [cd, L * R_pad]
+                ggml_tensor* qh =
+                    ggml_permute(ctx, ggml_cont_4d(ctx, q, dc, hc, L, R_pad), 0, 2, 1, 3);
+                ggml_tensor* kh =
+                    ggml_permute(ctx, ggml_cont_4d(ctx, kx, dc, hc, nb, R_pad), 0, 2, 1, 3);
+                ggml_tensor* kq = ggml_mul_mat(ctx, kh, qh);  // [nb, L, hc, R_pad]
+                const bool prior_layer = dec.apply_attention_prior &&
+                                         runtime_layer_selected(dec.apply_prior_to_layers, il);
+                ggml_tensor* kq_soft = ggml_soft_max_ext(
+                    ctx, kq, prior_layer ? bias_prior : bias, 1.0f / std::sqrt((float)dc), 0.0f);
+                if (runtime_layer_selected(dec.estimate_alignment_from_layers, il)) {
+                    ggml_tensor* last = ggml_view_3d(
+                        ctx, kq_soft, nb, hc, R_pad, kq_soft->nb[2], kq_soft->nb[3],
+                        (size_t)(L - 1) * kq_soft->nb[1]);
+                    last = ggml_cont(ctx, last);
+                    ggml_set_output(last);
+                    g->alignment.push_back(last);
+                }
+                ggml_tensor* v_t = ggml_cont_4d(
+                    ctx, ggml_permute(ctx, ggml_cont_4d(ctx, vx, dc, hc, nb, R_pad), 1, 2, 0, 3),
+                    nb, dc, hc, R_pad);
+                ggml_tensor* kqv = ggml_mul_mat(ctx, v_t, kq_soft);  // [dc, L, hc, R_pad]
+                ggml_tensor* att =
+                    ggml_cont_2d(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3), cd, L * R_pad);
+                y = ggml_add(ctx, y, linear(ctx, layer.cross_o, att));
+            }
+
+            cur = layer_norm(ctx, y, layer.norm_ff);
+            cur = batched_causal_conv1d(ctx, cur, L, R_pad, layer.ff_proj);
+            cur = ggml_gelu(ctx, cur);
+            cur = batched_causal_conv1d(ctx, cur, L, R_pad, layer.ff_out);
+            y = ggml_add(ctx, y, cur);
+        }
+        if (dec.norm_out)
+            y = layer_norm(ctx, y, dec.norm_out);
+        y = ggml_cast(ctx, y, GGML_TYPE_F32);
+        g->hidden =
+            ggml_cont(ctx, ggml_view_2d(ctx, y, E, R_pad, y->nb[1] * L, y->nb[1] * (L - 1)));
+        ggml_set_name(g->hidden, "bp_hidden");
+        ggml_set_output(g->hidden);
+        ggml_build_forward_expand(gf, g->hidden);
+        for (ggml_tensor* t : g->alignment) ggml_build_forward_expand(gf, t);
+        g->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (!g->allocr)
+            return 0;
+        slot = std::move(g);
+    }
+    BatchedGraph& g = *slot;
+
+    // inputs (padding rows repeat row 0)
+    std::vector<int32_t> tokens((size_t)nb * R_pad), epos((size_t)nb * R_pad);
+    std::vector<int32_t> spk((size_t)R_pad), dpos((size_t)L * R_pad);
+    std::vector<float> bias((size_t)nb * R_pad), bias_prior((size_t)nb * R_pad);
+    std::vector<float> row_mask((size_t)nb), row_prior((size_t)nb);
+    for (int r = 0; r < R_pad; ++r) {
+        const MagpieBatchedPrefillRow& row = rows[(size_t)(r < R ? r : 0)];
+        const std::vector<int32_t>& t = *row.tokens;
+        const int n = (int)t.size();
+        for (int i = 0; i < nb; ++i) {
+            tokens[(size_t)r * nb + i] = i < n ? t[(size_t)i] : t.back();
+            epos[(size_t)r * nb + i] = i;
+            row_mask[(size_t)i] = i < n ? 0.0f : -INFINITY;
+            row_prior[(size_t)i] =
+                i < n ? (row.prior ? std::log((*row.prior)[(size_t)i]) : 0.0f) : -INFINITY;
+        }
+        spk[(size_t)r] = row.speaker;
+        for (int q = 0; q < L; ++q) {
+            dpos[(size_t)r * L + q] = q;
+        }
+        std::copy(row_mask.begin(), row_mask.end(), bias.begin() + (size_t)r * nb);
+        std::copy(row_prior.begin(), row_prior.end(), bias_prior.begin() + (size_t)r * nb);
+    }
+    std::vector<std::pair<std::string, std::vector<int32_t>>> i32_inputs = {
+        {"bp_tokens", tokens}, {"bp_enc_pos", epos}, {"bp_speaker", spk}, {"bp_dec_pos", dpos}};
+    for (int c = 0; c < h.stacked_audio_codebooks(); ++c) {
+        std::vector<int32_t> codes;
+        for (int r = 0; r < R_pad; ++r)
+            codes.insert(codes.end(), stacked_audio[c].begin(), stacked_audio[c].end());
+        i32_inputs.push_back({"bp_audio_" + std::to_string(c), std::move(codes)});
+    }
+    std::vector<std::pair<std::string, std::vector<float>>> f32_inputs = {
+        {"bp_bias", std::move(bias)}, {"bp_bias_prior", std::move(bias_prior)}};
+    if (prefill_flash_attention_enabled()) {
+        auto causal = [](int n) {
+            std::vector<float> m((size_t)n * n);
+            for (int q = 0; q < n; ++q)
+                for (int k = 0; k < n; ++k) m[(size_t)q * n + k] = k <= q ? 0.0f : -INFINITY;
+            return m;
+        };
+        f32_inputs.push_back({"bp_enc_mask", causal(nb)});
+        f32_inputs.push_back({"bp_dec_mask", causal(L)});
+    }
+    ggml_gallocr_t allocr = g.allocr;
+    if (!compute_graph(model_, g.ctx, g.gf, i32_inputs, f32_inputs, threads, &allocr, backend)) {
+        return 0;
+    }
+
+    // alignment: mean over the alignment layers' heads of the last row
+    std::vector<float> tmp;
+    for (int r = 0; r < R; ++r) {
+        if (!rows[(size_t)r].alignment)
+            continue;
+        const int n = (int)rows[(size_t)r].tokens->size();
+        std::vector<float>& scores = *rows[(size_t)r].alignment;
+        scores.assign((size_t)n, 0.0f);
+        int count = 0;
+        for (ggml_tensor* t : g.alignment) {
+            const int heads = (int)t->ne[1];
+            tmp.resize((size_t)nb * heads);
+            ggml_backend_tensor_get(
+                t, tmp.data(), (size_t)r * t->nb[2], tmp.size() * sizeof(float));
+            for (int hd = 0; hd < heads; ++hd)
+                for (int i = 0; i < n; ++i) scores[(size_t)i] += tmp[(size_t)hd * nb + i];
+            count += heads;
+        }
+        if (count > 0) {
+            for (float& v : scores) v /= (float)count;
+        } else {
+            scores.clear();
+        }
+    }
+
+    // per-request views of the arenas
+    out.cond_kv.clear();
+    out.cross.clear();
+    out.cond_kv.resize((size_t)R);
+    out.cross.resize((size_t)R);
+    for (int r = 0; r < R; ++r) {
+        ggml_init_params params = {ggml_tensor_overhead() * 2, nullptr, true};
+        DecoderKvCache& kv = out.cond_kv[(size_t)r];
+        kv.ctx = ggml_init(params);
+        kv.memory_k = ggml_view_1d(
+            kv.ctx, batched_k_.tensor, self_per_req, (size_t)r * self_per_req * sizeof(float));
+        kv.memory_v = ggml_view_1d(
+            kv.ctx, batched_v_.tensor, self_per_req, (size_t)r * self_per_req * sizeof(float));
+        ggml_backend_view_init(kv.memory_k);
+        ggml_backend_view_init(kv.memory_v);
+        kv.n_ctx = L;
+        kv.n_layers = n_layers;
+        kv.n_embd = (int)E;
+        kv.n_tokens = L;
+        DecoderCrossKvCache& cross = out.cross[(size_t)r];
+        cross.ctx = ggml_init(params);
+        cross.memory_k = ggml_view_1d(
+            cross.ctx, batched_cross_k_.tensor, cross_per_req,
+            (size_t)r * cross_per_req * sizeof(float));
+        cross.memory_v = ggml_view_1d(
+            cross.ctx, batched_cross_v_.tensor, cross_per_req,
+            (size_t)r * cross_per_req * sizeof(float));
+        ggml_backend_view_init(cross.memory_k);
+        ggml_backend_view_init(cross.memory_v);
+        cross.text_len = (int)rows[(size_t)r].tokens->size();
+        cross.capacity = nb;
+        cross.n_layers = n_layers;
+        cross.n_cross_dim = (int)cd;
+        cross.valid = true;
+    }
+    out.hidden = g.hidden;
+
+    // unconditional lane: identical for every request, from the cache
+    if (uncond_kv.n_tokens != L) {
+        ggml_init_params params = {ggml_tensor_overhead() * 4 * (size_t)n_layers, nullptr, true};
+        ggml_context* vctx = ggml_init(params);
+        const size_t rows_n = (size_t)L * uncond_kv.n_embd;
+        const size_t kv_layer_bytes = (size_t)uncond_kv.n_ctx * uncond_kv.n_embd * sizeof(float);
+        for (int il = 0; il < uncond_kv.n_layers; ++il) {
+            for (int plane = 0; plane < 2; ++plane) {
+                ggml_tensor* src = ggml_view_1d(
+                    vctx, plane == 0 ? uc.k : uc.v, rows_n, (size_t)il * rows_n * sizeof(float));
+                ggml_tensor* dst = ggml_view_1d(
+                    vctx, plane == 0 ? uncond_kv.memory_k : uncond_kv.memory_v, rows_n,
+                    (size_t)il * kv_layer_bytes);
+                ggml_backend_view_init(src);
+                ggml_backend_view_init(dst);
+                ggml_backend_tensor_copy_async(backend, backend, src, dst);
+            }
+        }
+        ggml_backend_synchronize(backend);
+        ggml_free(vctx);
+        uncond_kv.n_tokens = L;
+    }
+    if (!uncond_hidden_out->tensor &&
+        !uncond_hidden_out->alloc2d(model_, GGML_TYPE_F32, E, 1, "batched_prefill_uncond_hidden")) {
+        return 0;
+    }
+    ggml_backend_tensor_copy(uc.hidden, uncond_hidden_out->tensor);
+    return 1;
+}
+
 bool
 MagpieDecoder::completeAlignment(const magpietts_decoder_attention* attention) const {
 #if defined(MAGPIETTS_CUDA_SAMPLING)

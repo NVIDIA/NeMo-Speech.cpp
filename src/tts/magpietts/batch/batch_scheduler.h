@@ -38,6 +38,8 @@ struct MagpieBatchRowInput {
     // Prefill (the first step of a text chunk): the encoded text and the speaker.
     const std::vector<float>* text_cond = nullptr;
     const magpietts_backend_tensor* text_cond_device = nullptr;
+    // When the request deferred its text encoder to the prefill: the encoder's input tokens.
+    const std::vector<int32_t>* text_tokens = nullptr;
     int speaker = 0;
 };
 

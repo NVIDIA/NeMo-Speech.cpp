@@ -10,14 +10,41 @@ namespace nemo_speech::batching {
 void
 copy_tensor_floats(
     ggml_tensor* src_base, size_t src_offset, ggml_tensor* dst_base, size_t dst_offset,
-    int64_t floats) {
+    int64_t floats, ggml_backend_t backend) {
+    if (src_base->type != dst_base->type) {
+        // convert: one CPY node over the two views, queued on backend's stream
+        if (!backend) {
+            throw std::runtime_error("copy_tensor_floats: converting copy needs a backend");
+        }
+        ggml_init_params params = {
+            ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(8, false), nullptr, true};
+        ggml_context* ctx = ggml_init(params);
+        ggml_tensor* src = ggml_view_1d(ctx, src_base, floats, src_offset);
+        ggml_tensor* dst = ggml_view_1d(ctx, dst_base, floats, dst_offset);
+        ggml_backend_view_init(src);
+        ggml_backend_view_init(dst);
+        ggml_tensor* cpy = ggml_cpy(ctx, src, dst);
+        ggml_backend_view_init(cpy);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 8, false);
+        ggml_build_forward_expand(gf, cpy);
+        const ggml_status status = ggml_backend_graph_compute_async(backend, gf);
+        ggml_free(ctx);
+        if (status != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("copy_tensor_floats: converting copy failed");
+        }
+        return;
+    }
     ggml_init_params params = {ggml_tensor_overhead() * 4, nullptr, true};
     ggml_context* ctx = ggml_init(params);
     ggml_tensor* src = ggml_view_1d(ctx, src_base, floats, src_offset);
     ggml_tensor* dst = ggml_view_1d(ctx, dst_base, floats, dst_offset);
     ggml_backend_view_init(src);
     ggml_backend_view_init(dst);
-    ggml_backend_tensor_copy(src, dst);
+    if (backend) {
+        ggml_backend_tensor_copy_async(backend, backend, src, dst);
+    } else {
+        ggml_backend_tensor_copy(src, dst);
+    }
     ggml_free(ctx);
 }
 
@@ -34,7 +61,7 @@ void
 SlotRingCache::defineTensors(ggml_runtime::TensorContainer* tc) const {
     for (int layer = 0; layer < config_.n_layers; ++layer) {
         tc->create_tensor_3d(
-            name(layer), GGML_TYPE_F32, config_.row_dim * config_.cache_len,
+            name(layer), config_.type, config_.row_dim * config_.cache_len,
             config_.layout.arenaLanes(), 2);
     }
 }
@@ -68,12 +95,13 @@ SlotRingCache::seedLane(
     ggml_tensor* t = arena(layer);
     const int64_t floats = static_cast<int64_t>(n) * config_.row_dim;
     const size_t dst_row0 =
-        static_cast<size_t>(config_.cache_len - n) * config_.row_dim * sizeof(float);
+        static_cast<size_t>(config_.cache_len - n) * config_.row_dim * ggml_type_size(config_.type);
     ggml_tensor* sources[2] = {k_src, v_src};
     for (int plane = 0; plane < 2; ++plane) {
         copy_tensor_floats(
             sources[plane], src_offset, t,
-            plane * t->nb[2] + static_cast<size_t>(lane) * t->nb[1] + dst_row0, floats);
+            plane * t->nb[2] + static_cast<size_t>(lane) * t->nb[1] + dst_row0, floats,
+            config_.copy_backend);
     }
 }
 

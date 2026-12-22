@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "batch_engine.h"
 
+#include <algorithm>
+
 #include "batch_backend.h"
 #include "batch_request.h"
 #include "batching/blocking.h"
@@ -34,9 +36,26 @@ MagpieBatchEngine::init(std::string* error) {
     }
     auto backend = std::make_unique<MagpieBatchModelBackend>(magpie_, config_);
     if (!backend->init(error)) {
-        return false;
+        if (!config_.kv_f16) {
+            return false;
+        }
+        // F16 K/V arenas run on the fused kernels only: without them, F32 arenas
+        config_.kv_f16 = false;
+        backend = std::make_unique<MagpieBatchModelBackend>(magpie_, config_);
+        if (!backend->init(error)) {
+            return false;
+        }
     }
-    auto factory = std::make_unique<MagpieBatchRequestFactory>(magpie_, codec_);
+    // Requests sharing a codec lane decode one at a time. With fewer lanes than slots the decoder
+    // outruns the codec, chunks queue and audio arrives in bursts (measured on GB10: the p99
+    // inter-chunk gap grows with slots per lane), so auto gives one lane per slot, 4 to 64.
+    const int lanes =
+        config_.codec_lanes > 0 ? config_.codec_lanes : std::clamp(config_.max_slots, 4, 64);
+    // batched codec: a slot per live request (the scheduler admits up to 2 x max_slots)
+    const int batch_streams = config_.codec_batch ? 2 * config_.max_slots : 0;
+    auto factory = std::make_unique<MagpieBatchRequestFactory>(
+        magpie_, codec_, lanes, batch_streams, config_.codec_priority_first_chunk,
+        backend->defersEncoder());
     auto scheduler = std::make_unique<MagpieBatchScheduler>(*backend, config_);
     scheduler->start();
     backend_ = std::move(backend);
@@ -49,6 +68,9 @@ void
 MagpieBatchEngine::stop() {
     if (scheduler_) {
         scheduler_->stop();
+    }
+    if (backend_) {
+        backend_->kernelTimingReport();  // -DBF_TIMING builds only; no-op otherwise
     }
 }
 

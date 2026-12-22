@@ -27,6 +27,12 @@ struct SlotRingCacheConfig {
     int64_t row_dim = 0;  // K/V row width (heads * head_dim)
     int cache_len = 0;    // rows per lane
     LaneLayout layout;    // arena_slots includes the dummy slot
+    // When set, seeding copies are queued on this backend's stream instead of blocking: the
+    // caller's later work on that stream (decode steps, the next prefill) is ordered after them.
+    ggml_backend_t copy_backend = nullptr;
+    // Storage type of the arenas (F32, or F16 to halve the attention reads). Seeding converts
+    // from the source caches' type on copy_backend.
+    ggml_type type = GGML_TYPE_F32;
 };
 
 class SlotRingCache {
@@ -40,6 +46,7 @@ class SlotRingCache {
     explicit SlotRingCache(SlotRingCacheConfig config);
 
     const SlotRingCacheConfig& config() const { return config_; }
+    void setCopyBackend(ggml_backend_t backend) { config_.copy_backend = backend; }
     const LaneLayout& layout() const { return config_.layout; }
     int cacheLen() const { return config_.cache_len; }
     int dummySlot() const { return config_.layout.arena_slots - 1; }
@@ -87,9 +94,11 @@ class SlotRingCache {
     std::vector<ggml_tensor*> arenas_;
 };
 
-// Copy `floats` floats between two backend tensors at byte offsets (through views).
+// Copy `floats` elements between two backend tensors at byte offsets (through views). With a
+// backend, the copy is queued on its stream (asynchronous); without one it completes before
+// returning. Tensors of different types convert (a ggml_cpy on `backend`, which is then required).
 void copy_tensor_floats(
     ggml_tensor* src_base, size_t src_offset, ggml_tensor* dst_base, size_t dst_offset,
-    int64_t floats);
+    int64_t floats, ggml_backend_t backend = nullptr);
 
 }  // namespace nemo_speech::batching

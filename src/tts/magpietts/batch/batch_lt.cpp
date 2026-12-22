@@ -4,11 +4,17 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 #if defined(MAGPIETTS_CUDA_SAMPLING)
 #include <cuda_runtime.h>
+
+#include "ggml-cuda.h"
+#include "magpietts_cuda_sampling.h"
+// Rows the batched device sampler handles in one launch; larger batches sample row by row.
+static constexpr int MAGPIETTS_BATCH_LT_MAX_ROWS = 256;
 #endif
 
 #include "custom_ops.h"
@@ -60,7 +66,32 @@ struct MagpieBatchLocalTransformer::Bucket {
 struct MagpieBatchLocalTransformer::CudaSampler {
 #if defined(MAGPIETTS_CUDA_SAMPLING)
     magpietts_cuda_sampler* sampler = nullptr;
-    ~CudaSampler() { magpietts_cuda_sampler_free(sampler); }
+    // All rows of a round in one launch, codes kept on the device between rounds (sized to the
+    // largest bucket seen). NEMO_SPEECH_TTS_LT_ROW_SAMPLING=1 keeps the per-row sampler.
+    magpietts_cuda_batch_sampler* batch = nullptr;
+    ~CudaSampler() {
+        magpietts_cuda_batch_sampler_free(batch);
+        magpietts_cuda_sampler_free(sampler);
+    }
+    static bool rowSampling() {
+        static const bool on = [] {
+            const char* v = std::getenv("NEMO_SPEECH_TTS_LT_ROW_SAMPLING");
+            return v != nullptr && v[0] == '1';
+        }();
+        return on;
+    }
+    bool ensureBatch(int rows, int rounds) {
+        if (batch) {
+            return true;
+        }
+        (void)rows;
+        batch = magpietts_cuda_batch_sampler_create(MAGPIETTS_BATCH_LT_MAX_ROWS, rounds);
+        if (!batch) {
+            (void)cudaGetLastError();
+            fprintf(stderr, "batched local transformer: failed to allocate the batched sampler\n");
+        }
+        return batch != nullptr;
+    }
 
     bool init(ggml_backend_t backend) {
         sampler = magpietts_cuda_sampler_create(1);
@@ -270,8 +301,60 @@ MagpieBatchLocalTransformer::sample(
     if (!cuda_sampler_) {
         combined.resize(static_cast<size_t>(V));
     }
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    // Batched device sampling: configs once per step, one launch per round for every row, the
+    // next round's codes written on the device, one read at the end.
+    void* lt_stream = nullptr;
+    bool batched = false;
+    if (cuda_sampler_ && !CudaSampler::rowSampling() && rows <= MAGPIETTS_BATCH_LT_MAX_ROWS) {
+        if (!cuda_sampler_->sampler && !cuda_sampler_->init(model_.backend)) {
+            return false;
+        }
+        lt_stream = ggml_backend_cuda_get_stream(model_.backend);
+        if (!cuda_sampler_->ensureBatch(rows, rounds)) {
+            return false;
+        }
+        for (int r = 0; r < rows; ++r) {
+            const MagpieBatchSampling& s = sampling[static_cast<size_t>(r)];
+            magpietts_cuda_batch_sampler_set_row(
+                cuda_sampler_->batch, r, use_cfg_, s.cfg_scale, s.temperature, s.top_k,
+                s.forbid_eos, s.seed, s.frame_index);
+        }
+        char error[256] = {};
+        if (!magpietts_cuda_batch_sampler_upload(
+                cuda_sampler_->batch, rows, lt_stream, error, sizeof(error)) ||
+            cudaMemsetAsync(
+                b.prev_codes->data, 0, static_cast<size_t>(bucket) * sizeof(int32_t),
+                static_cast<cudaStream_t>(lt_stream)) != cudaSuccess) {
+            fprintf(stderr, "batched local transformer: %s\n", error);
+            return false;
+        }
+        batched = true;
+    }
+#endif
     for (int c = 0; c < rounds; ++c) {
         Graph& g = *b.rounds[static_cast<size_t>(c)];
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+        if (batched) {
+            // previous codes are already on the device (written by the last round's sampler)
+            if (ggml_backend_graph_compute_async(model_.backend, g.gf) != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "batched local transformer: round %d failed\n", c);
+                return false;
+            }
+            const auto* logits = static_cast<const float*>(g.logits->data);
+            char error[256] = {};
+            if (!magpietts_cuda_batch_sample_round(
+                    cuda_sampler_->batch, lt_stream, logits,
+                    use_cfg_ ? logits + static_cast<size_t>(bucket) * V : nullptr, rows, V, V,
+                    h.audio_codebook_size, h.audio_eos_id, c,
+                    c + 1 < rounds ? static_cast<int32_t*>(b.prev_codes->data) : nullptr, error,
+                    sizeof(error))) {
+                fprintf(stderr, "batched local transformer: %s\n", error);
+                return false;
+            }
+            continue;
+        }
+#endif
         if (c > 0) {
             for (int r = 0; r < rows; ++r)
                 prev[static_cast<size_t>(r)] =
@@ -311,6 +394,7 @@ MagpieBatchLocalTransformer::sample(
         }
 #endif
         // rows' cond lanes are the first `rows` columns, their uncond lanes start at `bucket`
+        // (host sampling)
         const size_t row_bytes = static_cast<size_t>(V) * sizeof(float);
         logits_.resize(static_cast<size_t>(V) * lanes(bucket));
         ggml_backend_tensor_get(g.logits, logits_.data(), 0, row_bytes * rows);
@@ -338,6 +422,27 @@ MagpieBatchLocalTransformer::sample(
             argmax[static_cast<size_t>(r)][static_cast<size_t>(c)] = greedy;
         }
     }
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    if (batched) {
+        const int32_t* all_codes = nullptr;
+        const int32_t* all_argmax = nullptr;
+        char error[256] = {};
+        if (!magpietts_cuda_batch_sampler_read(
+                cuda_sampler_->batch, rows, lt_stream, &all_codes, &all_argmax, error,
+                sizeof(error))) {
+            fprintf(stderr, "batched local transformer: %s\n", error);
+            return false;
+        }
+        for (int r = 0; r < rows; ++r) {
+            codes[static_cast<size_t>(r)].assign(
+                all_codes + static_cast<size_t>(r) * rounds,
+                all_codes + static_cast<size_t>(r + 1) * rounds);
+            argmax[static_cast<size_t>(r)].assign(
+                all_argmax + static_cast<size_t>(r) * rounds,
+                all_argmax + static_cast<size_t>(r + 1) * rounds);
+        }
+    }
+#endif
     return true;
 }
 

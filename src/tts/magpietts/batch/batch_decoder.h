@@ -67,6 +67,10 @@ class MagpieBatchDecoder {
     // Copy the text's cross-attention K/V rows [0, text_len) into the slot.
     bool setSlotCross(int slot, const DecoderCrossKvCache& cross, int text_len);
     void releaseSlot(int slot);
+    // Stream that seedSlot / setSlotCross queue their copies on (default: the model's). With
+    // prefill on another stream, the caller makes sure the copies finished before the slot's
+    // first decode step.
+    void setCopyBackend(ggml_backend_t backend);
     // Decoder rows in the slot's cache: the position of its next step (0 when unseeded).
     int slotTokens(int slot) const;
     // The slot's cache state before its next step.

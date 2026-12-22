@@ -5,13 +5,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,6 +32,70 @@
 #include "gguf.h"
 #include "model_logging.h"
 #include "nvtx_utils.h"
+
+#if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED) && defined(__has_include)
+#if __has_include(<cuda.h>)
+#include <cuda.h>
+
+#include <mutex>
+#define NANOCODEC_CODEC_FENCE 1
+#endif
+#endif
+
+namespace {
+
+// See codec_fence_enabled() in model.h.
+// -1: not set by the runtime, follow NEMO_SPEECH_TTS_CODEC_FENCE; 0 / 1: set_codec_fence().
+std::atomic<int> g_codec_fence_setting{-1};
+
+bool
+codec_fence_on() {
+    const int setting = g_codec_fence_setting.load(std::memory_order_relaxed);
+    if (setting >= 0) {
+        return setting == 1;
+    }
+    static const bool from_env = [] {
+        const char* v = std::getenv("NEMO_SPEECH_TTS_CODEC_FENCE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return from_env;
+}
+
+#if defined(NANOCODEC_CODEC_FENCE)
+// One event per codec stream, re-recorded after every enqueued chunk; never destroyed (the
+// streams live as long as the synthesizer, and there are only a handful).
+struct CodecFence {
+    std::mutex mutex;
+    std::vector<std::pair<CUstream, CUevent>> events;
+};
+
+CodecFence&
+codec_fence() {
+    static CodecFence fence;
+    return fence;
+}
+
+void
+codec_fence_record_impl(void* stream) {
+    CodecFence& f = codec_fence();
+    const std::lock_guard<std::mutex> lock(f.mutex);
+    const auto s = static_cast<CUstream>(stream);
+    for (auto& [st, ev] : f.events) {
+        if (st == s) {
+            (void)cuEventRecord(ev, s);
+            return;
+        }
+    }
+    CUevent ev = nullptr;
+    if (cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
+        return;
+    }
+    f.events.emplace_back(s, ev);
+    (void)cuEventRecord(ev, s);
+}
+#endif
+
+}  // namespace
 
 static constexpr int NANO_CODEC_MAX_NODES = 32768;
 
@@ -896,7 +965,25 @@ nc_conv_transpose_full(ggml_context* ctx, const nc_conv& conv, ggml_tensor* x) {
     if (!conv.wt_cpu) {
         ggml_tensor* weight =
             conv.w_f32 ? conv.w_f32 : ggml_cont(ctx, ggml_cast(ctx, conv.w, GGML_TYPE_F32));
-        return ggml_conv_transpose_1d(ctx, weight, x, conv.stride, 0, 1);
+        if (x->ne[2] == 1) {
+            return ggml_conv_transpose_1d(ctx, weight, x, conv.stride, 0, 1);
+        }
+        // A batch of streams (batched decoding, CUDA): ggml_conv_transpose_1d takes one stream.
+#if defined(NEMO_SPEECH_GGML_PATCHED)
+        // The upsampling layers are grouped, two input channels per output channel: the kernel
+        // the CUDA fusion runs for one stream, over the whole batch.
+        if (weight->ne[0] == 2 * conv.stride && weight->ne[2] == 2 * weight->ne[1]) {
+            return nemo_speech::kernels::conv_transpose_1d_grouped2(
+                ctx, weight, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), conv.stride);
+        }
+#endif
+        ggml_tensor* out = nullptr;
+        for (int64_t b = 0; b < x->ne[2]; ++b) {
+            ggml_tensor* xb = ggml_view_2d(ctx, x, x->ne[0], x->ne[1], x->nb[1], b * x->nb[2]);
+            ggml_tensor* yb = ggml_conv_transpose_1d(ctx, weight, ggml_cont(ctx, xb), conv.stride, 0, 1);
+            out = out ? ggml_concat(ctx, out, yb, 2) : yb;
+        }
+        return out;
     }
     const int64_t T = x->ne[0], cin = x->ne[1], cin_pad = conv.wt_cpu->ne[0];
     const int64_t K = conv.w->ne[0], cout = conv.w->ne[1], s = conv.stride, r = K / s;
@@ -923,7 +1010,7 @@ causal_conv_transpose1d(ggml_context* ctx, ggml_tensor* x, const nc_conv& conv) 
     const int64_t out_len = x->ne[0] * conv.stride;
     ggml_tensor* full = nc_conv_transpose_full(ctx, conv, x);
     ggml_tensor* cropped =
-        ggml_view_3d(ctx, full, out_len, full->ne[1], 1, full->nb[1], full->nb[2], 0);
+        ggml_view_3d(ctx, full, out_len, full->ne[1], full->ne[2], full->nb[1], full->nb[2], 0);
     return ggml_add(ctx, cropped, conv.b);
 }
 
@@ -939,9 +1026,11 @@ half_snake(ggml_context* ctx, ggml_tensor* x, const nc_activation& act) {
         std::exit(1);
     }
 
-    ggml_tensor* x_snake = ggml_view_3d(ctx, x, len, snake_channels, 1, x->nb[1], x->nb[2], 0);
+    ggml_tensor* x_snake =
+        ggml_view_3d(ctx, x, len, snake_channels, x->ne[2], x->nb[1], x->nb[2], 0);
     ggml_tensor* x_lrelu = ggml_view_3d(
-        ctx, x, len, channels - snake_channels, 1, x->nb[1], x->nb[2], snake_channels * x->nb[1]);
+        ctx, x, len, channels - snake_channels, x->ne[2], x->nb[1], x->nb[2],
+        snake_channels * x->nb[1]);
 
     ggml_tensor* ax = ggml_mul(ctx, x_snake, act.alpha);
     ggml_tensor* periodic = ggml_sqr(ctx, ggml_sin(ctx, ax));
@@ -1040,6 +1129,16 @@ enum nc_stream_cache_kind {
 // host round trips for state (only the latent H2D and the audio D2H).
 struct nc_stream_graph_io {
     std::vector<ggml_tensor*> writebacks;
+    // Batched graphs (state.slots > 0): a stream's caches are rows of per-cache slot arenas
+    // [len * channels, slots]. The graph gathers its streams' rows (slot_rows, I32 [batch]) into
+    // `gathered` tensors and writes them back by index (slot_rows64, I64 [batch]).
+    ggml_tensor* slot_rows = nullptr;
+    ggml_tensor* slot_rows64 = nullptr;
+    int64_t batch = 1;
+    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> gathered;  // (graph view, arena)
+    // Write-back row indices per channel count C: I64 [C * batch], row slot * C + c of the arena
+    // seen as [len, C * slots] (the same memory as [len * C, slots]).
+    std::map<int64_t, ggml_tensor*> scatter_rows;
 };
 
 static constexpr size_t NC_STREAM_MAX_STATE_TENSORS = 256;
@@ -1063,6 +1162,8 @@ struct nc_stream_decode_graph {
 };
 
 struct nc_stream_state {
+    // > 0: the state of `slots` streams, one row per stream in each cache (batched graphs)
+    int slots = 0;
     ggml_backend_t backend = nullptr;
     ggml_context* ctx = nullptr;             // no_alloc context owning the state tensors
     ggml_backend_buffer_t buffer = nullptr;  // device buffer backing all state tensors
@@ -1181,10 +1282,40 @@ nc_stream_decode_graph_free(nc_stream_decode_graph& graph) {
 // stream graph built for this state (one per chunk size) shares the same tensors.
 static ggml_tensor*
 nc_stream_cache_tensor(
-    ggml_context* /*graph_ctx*/, nc_stream_state& state, nc_stream_graph_io& /*io*/,
+    ggml_context* graph_ctx, nc_stream_state& state, nc_stream_graph_io& io,
     nc_stream_cache_kind kind, size_t index, int64_t len, int64_t channels) {
     std::vector<ggml_tensor*>& caches =
         kind == NC_STREAM_CACHE_CONV ? state.conv_caches : state.deconv_tails;
+    if (state.slots > 0) {
+        // batched: gather this graph's streams' rows of the slot arena
+        ggml_tensor* arena = nullptr;
+        if (index < caches.size() && caches[index]) {
+            arena = caches[index];
+            if (arena->ne[0] != len * channels) {
+                throw std::runtime_error("NanoCodec stream state shape mismatch between graphs");
+            }
+        } else {
+            if (state.allocated()) {
+                throw std::runtime_error("NanoCodec stream state cannot grow after allocation");
+            }
+            if (index >= caches.size()) {
+                caches.resize(index + 1, nullptr);
+            }
+            arena =
+                ggml_new_tensor_2d(state.tensor_ctx(), GGML_TYPE_F32, len * channels, state.slots);
+            const std::string name =
+                std::string(
+                    kind == NC_STREAM_CACHE_CONV ? "nanocodec_batch_conv_cache_"
+                                                 : "nanocodec_batch_deconv_tail_") +
+                std::to_string(index);
+            ggml_set_name(arena, name.c_str());
+            caches[index] = arena;
+        }
+        ggml_tensor* rows = ggml_get_rows(graph_ctx, arena, io.slot_rows);  // [len * C, batch]
+        ggml_tensor* view = ggml_reshape_3d(graph_ctx, rows, len, channels, io.batch);
+        io.gathered.emplace_back(view, arena);
+        return view;
+    }
     if (index < caches.size() && caches[index]) {
         ggml_tensor* existing = caches[index];
         if (existing->ne[0] != len || existing->ne[1] != channels) {
@@ -1213,6 +1344,29 @@ nc_stream_cache_tensor(
 static void
 nc_stream_add_cache_writeback(
     ggml_context* ctx, nc_stream_graph_io& io, ggml_tensor* next, ggml_tensor* cache) {
+    for (const auto& [view, arena] : io.gathered) {
+        if (view == cache) {
+            // batched: scatter the streams' next rows back to their slots
+            const int64_t len = next->ne[0], C = next->ne[1], B = next->ne[2];
+            if (next->nb[0] == sizeof(float) && next->nb[2] == C * next->nb[1]) {
+                // one channel row of len floats per (stream, channel), read in place: the arena's
+                // rows for slot s are s * C .. s * C + C - 1 of [len, C * slots]
+                ggml_tensor*& idx = io.scatter_rows[C];
+                if (!idx) {
+                    idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, C * B);
+                    ggml_set_name(idx, ("nanocodec_batch_scatter_" + std::to_string(C)).c_str());
+                    ggml_set_input(idx);
+                }
+                ggml_tensor* src = ggml_view_2d(ctx, next, len, C * B, next->nb[1], 0);
+                ggml_tensor* dst = ggml_reshape_2d(ctx, arena, len, C * arena->ne[1]);
+                io.writebacks.push_back(ggml_set_rows(ctx, dst, src, idx));
+                return;
+            }
+            ggml_tensor* rows = ggml_reshape_2d(ctx, ggml_cont(ctx, next), len * C, B);
+            io.writebacks.push_back(ggml_set_rows(ctx, arena, rows, io.slot_rows64));
+            return;
+        }
+    }
     ggml_tensor* writeback = ggml_cpy(ctx, next, cache);
     io.writebacks.push_back(writeback);
 }
@@ -1233,7 +1387,7 @@ nc_stream_causal_conv1d(
 
         const int64_t tail_start = conv_in->ne[0] - left_pad;
         ggml_tensor* tail = ggml_view_3d(
-            ctx, conv_in, left_pad, x->ne[1], 1, conv_in->nb[1], conv_in->nb[2],
+            ctx, conv_in, left_pad, x->ne[1], conv_in->ne[2], conv_in->nb[1], conv_in->nb[2],
             (size_t)tail_start * conv_in->nb[0]);
         nc_stream_add_cache_writeback(ctx, io, tail, cache);
     }
@@ -1281,10 +1435,11 @@ nc_stream_conv1d_act(
         ggml_tensor* next = nullptr;
         if (T >= left_pad) {
             next = ggml_view_3d(
-                ctx, x, left_pad, C, 1, x->nb[1], x->nb[2], (size_t)(T - left_pad) * x->nb[0]);
+                ctx, x, left_pad, C, x->ne[2], x->nb[1], x->nb[2],
+                (size_t)(T - left_pad) * x->nb[0]);
         } else {
             ggml_tensor* kept = ggml_view_3d(
-                ctx, cache, left_pad - T, C, 1, cache->nb[1], cache->nb[2],
+                ctx, cache, left_pad - T, C, cache->ne[2], cache->nb[1], cache->nb[2],
                 (size_t)T * cache->nb[0]);
             next = ggml_concat(ctx, kept, x, 0);
         }
@@ -1310,18 +1465,18 @@ nc_stream_causal_conv_transpose1d(
 
         const int64_t add_len = std::min<int64_t>(tail_len, out_len);
         ggml_tensor* prefix =
-            ggml_view_3d(ctx, full, add_len, full->ne[1], 1, full->nb[1], full->nb[2], 0);
+            ggml_view_3d(ctx, full, add_len, full->ne[1], full->ne[2], full->nb[1], full->nb[2], 0);
         ggml_tensor* prev_prefix = prev_tail;
         if (add_len != tail_len) {
             prev_prefix = ggml_view_3d(
-                ctx, prev_tail, add_len, prev_tail->ne[1], 1, prev_tail->nb[1], prev_tail->nb[2],
-                0);
+                ctx, prev_tail, add_len, prev_tail->ne[1], prev_tail->ne[2], prev_tail->nb[1],
+                prev_tail->nb[2], 0);
         }
         prefix = ggml_add(ctx, prefix, prev_prefix);
 
         if (out_len > add_len) {
             ggml_tensor* suffix = ggml_view_3d(
-                ctx, full, out_len - add_len, full->ne[1], 1, full->nb[1], full->nb[2],
+                ctx, full, out_len - add_len, full->ne[1], full->ne[2], full->nb[1], full->nb[2],
                 (size_t)add_len * full->nb[0]);
             current = ggml_concat(ctx, prefix, suffix, 0);
         } else {
@@ -1329,11 +1484,12 @@ nc_stream_causal_conv_transpose1d(
         }
 
         ggml_tensor* next_tail = ggml_view_3d(
-            ctx, full, tail_len, full->ne[1], 1, full->nb[1], full->nb[2],
+            ctx, full, tail_len, full->ne[1], full->ne[2], full->nb[1], full->nb[2],
             (size_t)out_len * full->nb[0]);
         nc_stream_add_cache_writeback(ctx, io, next_tail, prev_tail);
     } else {
-        current = ggml_view_3d(ctx, full, out_len, conv.w->ne[1], 1, full->nb[1], full->nb[2], 0);
+        current = ggml_view_3d(
+            ctx, full, out_len, conv.w->ne[1], full->ne[2], full->nb[1], full->nb[2], 0);
     }
 
     return ggml_add(ctx, current, conv.b);
@@ -1367,10 +1523,10 @@ nc_stream_grouped_conv(
         ggml_tensor* next = nullptr;
         if (T >= max_pad) {
             next = ggml_view_3d(
-                ctx, x, max_pad, C, 1, x->nb[1], x->nb[2], (size_t)(T - max_pad) * x->nb[0]);
+                ctx, x, max_pad, C, x->ne[2], x->nb[1], x->nb[2], (size_t)(T - max_pad) * x->nb[0]);
         } else {
             ggml_tensor* kept = ggml_view_3d(
-                ctx, cache, max_pad - T, C, 1, cache->nb[1], cache->nb[2],
+                ctx, cache, max_pad - T, C, cache->ne[2], cache->nb[1], cache->nb[2],
                 (size_t)T * cache->nb[0]);
             next = ggml_concat(ctx, kept, x, 0);
         }
@@ -1420,8 +1576,8 @@ nc_stream_hifigan_reslayer(
         const int G = layer.grouped_in[0].groups;
         ggml_tensor* sum = nullptr;
         for (int g = 0; g < G; ++g) {
-            ggml_tensor* part =
-                ggml_view_3d(ctx, y3, T, C, 1, y3->nb[1], y3->nb[2], (size_t)g * C * y3->nb[1]);
+            ggml_tensor* part = ggml_view_3d(
+                ctx, y3, T, C, y3->ne[2], y3->nb[1], y3->nb[2], (size_t)g * C * y3->nb[1]);
             sum = sum ? ggml_add(ctx, sum, part) : part;
         }
         return ggml_scale(ctx, sum, 1.0f / (float)G);
@@ -1666,6 +1822,88 @@ nc_stream_decode_graph_init(
     return true;
 }
 
+// Batched stream graph: `batch` streams of `chunk_frames` frames each, their caches gathered from
+// and written back to the rows of state's slot arenas (state.slots > 0) selected by the graph's
+// slot_rows inputs. Ops run on [T, C, batch] tensors; each stream's arithmetic is the one-stream
+// graph's. Allocated on `backend`'s buffer type.
+static bool
+nc_stream_batch_graph_init(
+    const nc_model& model, nc_stream_state& state, int batch, int chunk_frames,
+    ggml_backend_t backend, nc_stream_decode_graph& graph) {
+    const ggml_nvtx::range nvtx_range("nanocodec_batch_init_graph");
+    nc_stream_decode_graph_free(graph);
+    if (chunk_frames <= 0 || batch <= 0 || state.slots < batch) {
+        fprintf(stderr, "invalid NanoCodec batch graph shape\n");
+        return false;
+    }
+    const nc_hparams& h = model.hparams;
+    graph.chunk_frames = chunk_frames;
+    graph.ctx = new_graph_context();
+    if (!graph.ctx) {
+        return false;
+    }
+    state.begin_graph();
+    graph.io.batch = batch;
+    graph.io.slot_rows = ggml_new_tensor_1d(graph.ctx, GGML_TYPE_I32, batch);
+    ggml_set_name(graph.io.slot_rows, "nanocodec_batch_slot_rows");
+    ggml_set_input(graph.io.slot_rows);
+    graph.io.slot_rows64 = ggml_new_tensor_1d(graph.ctx, GGML_TYPE_I64, batch);
+    ggml_set_name(graph.io.slot_rows64, "nanocodec_batch_slot_rows64");
+    ggml_set_input(graph.io.slot_rows64);
+    try {
+        graph.latent =
+            ggml_new_tensor_3d(graph.ctx, GGML_TYPE_F32, chunk_frames, h.latent_dim, batch);
+        ggml_set_name(graph.latent, "nanocodec_batch_latent");
+        ggml_set_input(graph.latent);
+        ggml_tensor* x =
+            nc_stream_conv1d_act(graph.ctx, graph.latent, nullptr, model.pre_conv, state, graph.io);
+        for (size_t i = 0; i < h.up_rates.size(); ++i) {
+            x = half_snake(graph.ctx, x, model.activations[i]);
+            x = nc_stream_causal_conv_transpose1d(graph.ctx, x, model.up_convs[i], state, graph.io);
+            x = nc_stream_hifigan_reslayer(graph.ctx, x, model.res_layers[i], state, graph.io);
+        }
+        x = nc_stream_conv1d_act(
+            graph.ctx, x, &model.post_activation, model.post_conv, state, graph.io);
+        ggml_set_name(x, "nanocodec_batch_audio");
+        ggml_set_output(x);
+        graph.audio = x;
+    }
+    catch (const std::exception& e) {
+        fprintf(stderr, "NanoCodec batch graph: %s\n", e.what());
+        nc_stream_decode_graph_free(graph);
+        return false;
+    }
+    graph.gf = ggml_new_graph_custom(graph.ctx, NANO_CODEC_MAX_NODES, false);
+    // the audio path (every gather of a cache) before the write-backs that overwrite the arenas
+    ggml_build_forward_expand(graph.gf, graph.audio);
+    for (ggml_tensor* writeback : graph.io.writebacks) {
+        ggml_build_forward_expand(graph.gf, writeback);
+    }
+    tag_graph_first_node(graph.gf);
+    if (!state.allocate(backend)) {
+        nc_stream_decode_graph_free(graph);
+        return false;
+    }
+    graph.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!graph.allocr || !ggml_gallocr_alloc_graph(graph.allocr, graph.gf)) {
+        fprintf(stderr, "failed to allocate a NanoCodec batch graph\n");
+        nc_stream_decode_graph_free(graph);
+        return false;
+    }
+    const size_t total = (size_t)ggml_nelements(graph.audio);
+    if (total == 0 || total % ((size_t)batch * chunk_frames) != 0) {
+        nc_stream_decode_graph_free(graph);
+        return false;
+    }
+    graph.output_samples = total / (size_t)batch;
+    graph.samples_per_frame = graph.output_samples / (size_t)chunk_frames;
+    graph.latent_data.assign((size_t)batch * chunk_frames * h.latent_dim, 0.0f);
+    graph.audio_data.resize(total);
+    graph.state = &state;
+    graph.state_generation = state.generation;
+    return true;
+}
+
 static bool
 decode_eval_stream(
     const nc_model& model, nc_stream_state& state, nc_stream_decode_graph& graph,
@@ -1712,7 +1950,21 @@ decode_eval_stream(
     ggml_status status = GGML_STATUS_FAILED;
     {
         const ggml_nvtx::range nvtx_compute("nanocodec_stream_graph_compute");
-        status = ggml_backend_graph_compute(backend, graph.gf);
+        ::nemo_speech::tts::nanocodec::codec_hold_wait();
+#if defined(NANOCODEC_CODEC_FENCE)
+        if (codec_fence_on() && ggml_backend_is_cuda(backend)) {
+            // Enqueue, publish the chunk to the decoder's fence, then wait as the synchronous
+            // compute would.
+            status = ggml_backend_graph_compute_async(backend, graph.gf);
+            if (status == GGML_STATUS_SUCCESS) {
+                codec_fence_record_impl(ggml_backend_cuda_get_stream(backend));
+                ggml_backend_synchronize(backend);
+            }
+        } else
+#endif
+        {
+            status = ggml_backend_graph_compute(backend, graph.gf);
+        }
     }
     if (status != GGML_STATUS_SUCCESS) {
         fprintf(stderr, "ggml stream graph compute failed: %s\n", ggml_status_to_string(status));
@@ -1805,6 +2057,92 @@ require_loaded(const NanoCodecModel* model) {
 }
 
 }  // namespace
+
+void
+set_codec_fence(bool on) {
+    g_codec_fence_setting.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool
+codec_fence_enabled() {
+#if defined(NANOCODEC_CODEC_FENCE)
+    return codec_fence_on();
+#else
+    return false;
+#endif
+}
+
+namespace {
+std::mutex g_hold_mutex;
+std::condition_variable g_hold_cv;
+int g_hold_count = 0;
+bool
+codec_hold_on() {
+    static const bool on = [] {
+        // off by default: measured on GB10 it shortened prefill but moved the held codec work
+        // onto the next decode steps (no net gain); NEMO_SPEECH_TTS_PREFILL_HOLD_CODEC=1 enables
+        const char* v = std::getenv("NEMO_SPEECH_TTS_PREFILL_HOLD_CODEC");
+        return v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    return on;
+}
+}  // namespace
+
+void
+codec_hold_begin() {
+    if (!codec_hold_on())
+        return;
+    std::lock_guard<std::mutex> lock(g_hold_mutex);
+    ++g_hold_count;
+}
+
+void
+codec_hold_end() {
+    if (!codec_hold_on())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(g_hold_mutex);
+        g_hold_count = std::max(0, g_hold_count - 1);
+    }
+    g_hold_cv.notify_all();
+}
+
+void
+codec_hold_wait() {
+    if (!codec_hold_on())
+        return;
+    std::unique_lock<std::mutex> lock(g_hold_mutex);
+    // bounded: a hold never delays a chunk by more than 50 ms
+    g_hold_cv.wait_for(lock, std::chrono::milliseconds(50), [] { return g_hold_count == 0; });
+}
+
+void
+codec_fence_record(void* cuda_stream) {
+#if defined(NANOCODEC_CODEC_FENCE)
+    if (codec_fence_on() && cuda_stream != nullptr) {
+        codec_fence_record_impl(cuda_stream);
+    }
+#else
+    (void)cuda_stream;
+#endif
+}
+
+void
+codec_fence_wait(void* cuda_stream) {
+#if defined(NANOCODEC_CODEC_FENCE)
+    if (!codec_fence_on() || cuda_stream == nullptr) {
+        return;
+    }
+    CodecFence& f = codec_fence();
+    const std::lock_guard<std::mutex> lock(f.mutex);
+    for (auto& [st, ev] : f.events) {
+        (void)st;
+        (void)cuStreamWaitEvent(static_cast<CUstream>(cuda_stream), ev, 0);
+    }
+#else
+    (void)cuda_stream;
+#endif
+}
 
 bool
 is_finite_audio(const std::vector<float>& audio) {
@@ -2032,6 +2370,373 @@ NanoCodecDecoder::decodeStreamAll(
         return false;
     }
     return decode_eval_stream_all(model_->impl_->model, frames, chunk_frames, threads, audio);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// NanoCodecBatchDecoder
+// ---------------------------------------------------------------------------------------------
+struct NanoCodecBatchDecoder::Impl {
+    struct Job {
+        int slot = -1;
+        const NanoCodecFrames* frames = nullptr;
+        std::vector<float>* audio = nullptr;
+        bool done = false;
+        bool ok = false;
+    };
+    // A worker: its own CUDA stream and graphs, and one allocator its graphs share (they run one
+    // at a time on that worker). Workers decode different streams' chunks concurrently.
+    struct Worker {
+        int index = 0;
+        ggml_backend_t backend = nullptr;
+        ggml_gallocr_t allocr = nullptr;
+        std::map<std::pair<int, int>, std::unique_ptr<nc_stream_decode_graph>>
+            graphs;  // (batch, frames)
+        std::thread thread;
+    };
+
+    const nc_model& model;
+    int streams = 0;
+    int max_batch = 0;
+    nc_stream_state state;  // slots: streams, then max_batch spare (padding) slots per worker
+    std::vector<std::unique_ptr<Worker>> workers;
+    std::mutex mutex;        // pending, in_use, needs_reset, job flags
+    std::mutex build_mutex;  // graph construction (it walks the shared state's layout)
+    std::condition_variable work_cv;
+    std::condition_variable done_cv;
+    std::vector<Job*> pending;
+    std::vector<char> in_use;
+    std::vector<char> needs_reset;
+    bool stopping = false;
+
+    Impl(const nc_model& m, std::vector<ggml_backend_t> backends, int n_streams, int n_batch)
+        : model(m), streams(n_streams), max_batch(n_batch) {
+        state.slots = streams + max_batch * (int)backends.size();
+        in_use.assign((size_t)streams, 0);
+        needs_reset.assign((size_t)state.slots, 0);
+        for (size_t i = 0; i < backends.size(); ++i) {
+            auto w = std::make_unique<Worker>();
+            w->index = (int)i;
+            w->backend = backends[i];
+            w->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(w->backend));
+            workers.push_back(std::move(w));
+        }
+        for (auto& w : workers) {
+            Worker* raw = w.get();
+            w->thread = std::thread([this, raw] { loop(*raw); });
+        }
+    }
+    ~Impl() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        work_cv.notify_all();
+        for (auto& w : workers)
+            if (w->thread.joinable())
+                w->thread.join();
+        for (auto& w : workers) {
+            for (auto& [key, g] : w->graphs) nc_stream_decode_graph_free(*g);
+            w->graphs.clear();
+        }
+        state.release();
+        for (auto& w : workers) {
+            if (w->allocr)
+                ggml_gallocr_free(w->allocr);
+            if (w->backend)
+                ggml_backend_free(w->backend);
+        }
+    }
+
+    nc_stream_decode_graph* graphFor(Worker& w, int batch, int frames) {
+        auto& g = w.graphs[{batch, frames}];
+        if (!g) {
+            g = std::make_unique<nc_stream_decode_graph>();
+            std::lock_guard<std::mutex> lock(build_mutex);
+            if (!nc_stream_batch_graph_init(model, state, batch, frames, w.backend, *g)) {
+                w.graphs.erase({batch, frames});
+                return nullptr;
+            }
+            static const bool trace = std::getenv("NEMO_SPEECH_BATCH_TRACE") != nullptr;
+            if (trace)
+                fprintf(
+                    stderr, "BTRACE cgraph w=%d batch=%d frames=%d bytes=%zu\n", w.index, batch,
+                    frames, ggml_gallocr_get_buffer_size(g->allocr, 0));
+        }
+        return g.get();
+    }
+
+    // Zero a slot's rows of every cache arena (no batch reads the slot: it was just acquired).
+    void resetSlot(Worker& w, int slot) {
+        if (!state.allocated())
+            return;  // allocation zeroes everything
+        for (auto* caches : {&state.conv_caches, &state.deconv_tails}) {
+            for (ggml_tensor* t : *caches) {
+                if (t)
+                    ggml_backend_tensor_memset(t, 0, (size_t)slot * t->nb[1], t->nb[1]);
+            }
+        }
+        (void)w;
+    }
+
+    static int bucketFor(int n) {
+        // powers of two up to 4, then multiples of 4: little padding, few graphs
+        if (n <= 4) {
+            int b = 1;
+            while (b < n) b *= 2;
+            return b;
+        }
+        return (n + 3) / 4 * 4;
+    }
+
+    // Decode jobs [first, first + n) of one frame count as one batched call on worker w.
+    void run(Worker& w, std::vector<Job*>& jobs, size_t first, int n, int frames) {
+        static const bool trace = std::getenv("NEMO_SPEECH_BATCH_TRACE") != nullptr;
+        const int64_t t_begin = trace ? ggml_time_us() : 0;
+        int64_t t_launch = 0, t_gpu = 0;
+        const int bucket = bucketFor(n);
+        nc_stream_decode_graph* g = graphFor(w, bucket, frames);
+        if (!g) {
+            return;  // every job stays not ok
+        }
+        {
+            std::vector<int> resets;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (int b = 0; b < n; ++b) {
+                    const int slot = jobs[first + (size_t)b]->slot;
+                    if (needs_reset[(size_t)slot]) {
+                        needs_reset[(size_t)slot] = 0;
+                        resets.push_back(slot);
+                    }
+                }
+            }
+            for (int slot : resets) resetSlot(w, slot);
+        }
+        const nc_hparams& h = model.hparams;
+        const size_t per_stream = (size_t)frames * h.latent_dim;
+        std::vector<int32_t> rows((size_t)bucket);
+        std::vector<int64_t> rows64((size_t)bucket);
+        std::vector<float> one;
+        std::fill(g->latent_data.begin(), g->latent_data.end(), 0.0f);
+        for (int b = 0; b < bucket; ++b) {
+            // padding rows use this worker's own spare slots
+            const int slot =
+                b < n ? jobs[first + (size_t)b]->slot : streams + w.index * max_batch + b;
+            rows[(size_t)b] = slot;
+            rows64[(size_t)b] = slot;
+            if (b < n) {
+                try {
+                    dequantize_tokens_padded(h, *jobs[first + (size_t)b]->frames, frames, one);
+                }
+                catch (const std::exception& e) {
+                    fprintf(stderr, "failed to dequantize tokens: %s\n", e.what());
+                    return;
+                }
+                std::copy(
+                    one.begin(), one.begin() + (ptrdiff_t)per_stream,
+                    g->latent_data.begin() + (ptrdiff_t)(b * per_stream));
+            }
+        }
+        // an index input the graph no longer reads (every write-back scattered by channel rows)
+        // has no buffer
+        if (g->io.slot_rows->buffer)
+            ggml_backend_tensor_set(g->io.slot_rows, rows.data(), 0, rows.size() * sizeof(int32_t));
+        if (g->io.slot_rows64->buffer)
+            ggml_backend_tensor_set(
+                g->io.slot_rows64, rows64.data(), 0, rows64.size() * sizeof(int64_t));
+        for (const auto& [C, idx] : g->io.scatter_rows) {
+            std::vector<int64_t> v((size_t)(C * bucket));
+            for (int b = 0; b < bucket; ++b)
+                for (int64_t c = 0; c < C; ++c)
+                    v[(size_t)(b * C + c)] = (int64_t)rows[(size_t)b] * C + c;
+            ggml_backend_tensor_set(idx, v.data(), 0, v.size() * sizeof(int64_t));
+        }
+        ggml_backend_tensor_set(
+            g->latent, g->latent_data.data(), 0, g->latent_data.size() * sizeof(float));
+        ggml_status status = GGML_STATUS_FAILED;
+        {
+            const ggml_nvtx::range nvtx_compute("nanocodec_batch_graph_compute");
+            ::nemo_speech::tts::nanocodec::codec_hold_wait();
+            t_launch = trace ? ggml_time_us() : 0;
+            status = ggml_backend_graph_compute_async(w.backend, g->gf);
+            if (status == GGML_STATUS_SUCCESS) {
+#if defined(NANOCODEC_CODEC_FENCE)
+                if (codec_fence_on() && ggml_backend_is_cuda(w.backend))
+                    codec_fence_record_impl(ggml_backend_cuda_get_stream(w.backend));
+#endif
+                ggml_backend_synchronize(w.backend);
+            }
+            t_gpu = trace ? ggml_time_us() : 0;
+        }
+        if (status != GGML_STATUS_SUCCESS) {
+            fprintf(
+                stderr, "NanoCodec batch graph compute failed: %s\n",
+                ggml_status_to_string(status));
+            return;
+        }
+        ggml_backend_tensor_get(
+            g->audio, g->audio_data.data(), 0, g->audio_data.size() * sizeof(float));
+        for (int b = 0; b < n; ++b) {
+            Job& job = *jobs[first + (size_t)b];
+            std::vector<float> stream(
+                g->audio_data.begin() + (ptrdiff_t)(b * g->output_samples),
+                g->audio_data.begin() + (ptrdiff_t)((b + 1) * g->output_samples));
+            if (!require_finite_audio(stream)) {
+                std::lock_guard<std::mutex> lock(mutex);
+                needs_reset[(size_t)job.slot] = 1;  // the graph already wrote this chunk's history
+                continue;
+            }
+            const size_t keep = std::min(stream.size(), job.frames->size() * g->samples_per_frame);
+            job.audio->assign(stream.begin(), stream.begin() + (ptrdiff_t)keep);
+            job.ok = true;
+        }
+        if (trace) {
+            fprintf(
+                stderr,
+                "BTRACE cbatch t=%lld n=%d bucket=%d frames=%d prep=%lld gpu=%lld post=%lld w=%d\n",
+                (long long)t_begin, n, bucket, frames, (long long)(t_launch - t_begin),
+                (long long)(t_gpu - t_launch), (long long)(ggml_time_us() - t_gpu), w.index);
+        }
+    }
+
+    void finish(std::vector<Job*>& jobs, size_t i, size_t j) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (size_t k = i; k < j; ++k) jobs[k]->done = true;
+        }
+        done_cv.notify_all();
+    }
+
+    void loop(Worker& w) {
+        for (;;) {
+            std::vector<Job*> jobs;
+            {
+                // one call's worth: up to max_batch jobs of the oldest job's frame count, so the
+                // other workers take the rest concurrently
+                std::unique_lock<std::mutex> lock(mutex);
+                work_cv.wait(lock, [&] { return stopping || !pending.empty(); });
+                if (stopping && pending.empty())
+                    return;
+                const size_t frames = pending.front()->frames->size();
+                std::vector<Job*> rest;
+                for (Job* job : pending) {
+                    if (job->frames->size() == frames && (int)jobs.size() < max_batch)
+                        jobs.push_back(job);
+                    else
+                        rest.push_back(job);
+                }
+                pending.swap(rest);
+                if (!pending.empty())
+                    work_cv.notify_one();
+            }
+            // group by frame count (first chunks are shorter), keeping arrival order in a group
+            std::stable_sort(jobs.begin(), jobs.end(), [](const Job* a, const Job* b) {
+                return a->frames->size() < b->frames->size();
+            });
+            for (size_t i = 0; i < jobs.size();) {
+                const int frames = (int)jobs[i]->frames->size();
+                size_t j = i;
+                while (j < jobs.size() && (int)jobs[j]->frames->size() == frames &&
+                       (int)(j - i) < max_batch)
+                    ++j;
+                if (frames > 0) {
+                    run(w, jobs, i, (int)(j - i), frames);
+                } else {
+                    for (size_t k = i; k < j; ++k) {
+                        jobs[k]->audio->clear();
+                        jobs[k]->ok = true;
+                    }
+                }
+                finish(jobs, i, j);  // released as soon as its own group is done
+                i = j;
+            }
+        }
+    }
+};
+
+NanoCodecBatchDecoder::NanoCodecBatchDecoder(
+    const NanoCodecModel& model, int streams, int max_batch) {
+    if (!model.loaded() || streams <= 0 || max_batch <= 0) {
+        return;
+    }
+    // NEMO_SPEECH_TTS_CODEC_BATCH_WORKERS: concurrent batched calls (own CUDA streams). Default 1:
+    // with calls capped at 16 streams one worker keeps up; on GB10 2-4 workers measured slightly
+    // slower (the GPU, not the worker, is then the limit).
+    int n_workers = 1;
+    if (const char* v = std::getenv("NEMO_SPEECH_TTS_CODEC_BATCH_WORKERS"))
+        n_workers = std::max(1, std::min(8, std::atoi(v)));
+    std::vector<ggml_backend_t> backends;
+#if defined(GGML_USE_CUDA) && defined(NEMO_SPEECH_GGML_PATCHED)
+    for (int i = 0; i < n_workers; ++i) {
+        ggml_backend_t backend = model.createComputeBackend();
+        if (!backend || !ggml_backend_is_cuda(backend)) {
+            if (backend)
+                ggml_backend_free(backend);
+            for (ggml_backend_t b : backends) ggml_backend_free(b);
+            return;  // batched graphs run on CUDA only
+        }
+        backends.push_back(backend);
+    }
+#else
+    return;  // batched graphs need CUDA and the patched ggml ops; callers decode per stream
+#endif
+    // Jobs per batched call (NEMO_SPEECH_TTS_CODEC_BATCH_MAX, default 8). Measured on GB10 (Q8_0,
+    // 16-64 concurrent streams) 8 beat 4 and 16: smaller calls return chunks sooner, larger ones
+    // only add memory (every (calls, frames) graph keeps its own activation buffer, ~30 MB per
+    // stream for 4 frames).
+    int call_max = 8;
+    if (const char* v = std::getenv("NEMO_SPEECH_TTS_CODEC_BATCH_MAX"))
+        call_max = std::max(1, std::atoi(v));
+    call_max = std::min(call_max, max_batch);
+    // padded batches (bucketFor) stay within each worker's spare slots
+    impl_ = std::make_unique<Impl>(
+        model.impl_->model, backends, streams, std::max(4, (call_max + 3) / 4 * 4));
+}
+
+NanoCodecBatchDecoder::~NanoCodecBatchDecoder() = default;
+
+bool
+NanoCodecBatchDecoder::ok() const {
+    return impl_ != nullptr;
+}
+
+int
+NanoCodecBatchDecoder::acquire() {
+    if (!impl_)
+        return -1;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    for (int i = 0; i < impl_->streams; ++i) {
+        if (!impl_->in_use[(size_t)i]) {
+            impl_->in_use[(size_t)i] = 1;
+            impl_->needs_reset[(size_t)i] = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+void
+NanoCodecBatchDecoder::release(int slot) {
+    if (!impl_ || slot < 0 || slot >= impl_->streams)
+        return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->in_use[(size_t)slot] = 0;
+}
+
+bool
+NanoCodecBatchDecoder::decode(int slot, const NanoCodecFrames& frames, std::vector<float>& audio) {
+    if (!impl_ || slot < 0 || slot >= impl_->streams)
+        return false;
+    Impl::Job job;
+    job.slot = slot;
+    job.frames = &frames;
+    job.audio = &audio;
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    impl_->pending.push_back(&job);
+    impl_->work_cv.notify_one();
+    impl_->done_cv.wait(lock, [&] { return job.done; });
+    return job.ok;
 }
 
 }  // namespace nemo_speech::tts::nanocodec

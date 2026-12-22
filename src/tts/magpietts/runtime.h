@@ -38,6 +38,13 @@ struct MagpieRuntimeConfig {
     int steps = -1;
     int top_k = -1;
     int chunk_frames = 4;
+    // Frames of a request's first audio chunk (stateful codec); 0 = chunk_frames. Two frames (one
+    // decoder step of a stacked model) reach the first codec decode sooner: on GB10 median time to
+    // first audio fell 12-35%, with the audio differing only by codec rounding (~59 dB SNR).
+    int first_chunk_frames = 2;
+    // In-flight batching: decode each request's first chunk on a dedicated highest-priority codec
+    // stream instead of its lane.
+    bool codec_priority_first_chunk = false;
     int codec_queue_depth = 4;
     int codec_history_frames = -1;
     int codec_future_frames = 1;
@@ -46,6 +53,34 @@ struct MagpieRuntimeConfig {
     // steps (each still streams its own audio). 1 = one request at a time. Needs the local
     // transformer; every request uses this config's use_cfg.
     int max_batch_size = 1;
+    // In-flight batching scheduler: prefills run between two decode steps, and decode steps that
+    // may run back to back while requests wait for prefill.
+    int batch_prefills_per_iter = 2;
+    int batch_decode_steps_per_prefill = 1;
+    // In-flight batching on CUDA: let queued codec chunks run before each decode step's GPU work
+    // (audio unchanged).
+    bool codec_fence = true;
+    // In-flight batching: NanoCodec lanes (CUDA streams) for the requests' audio; 0 = auto (one
+    // per slot, 4 to 64).
+    int codec_lanes = 0;
+    // In-flight batching on CUDA: prefill new requests on a worker thread and stream while the
+    // others decode.
+    bool async_prefill = false;
+    // In-flight batching on CUDA: decode the requests' audio chunks together in batched codec
+    // calls.
+    bool codec_batch = false;
+    // codec_batch is also used when max_batch_size is at least this (0: only when codec_batch is
+    // set). On GB10 batched codec calls were 3-11% faster from 16 concurrent requests up and 8%
+    // slower at 4.
+    int codec_batch_min_slots = 16;
+    // In-flight batching on the fused CUDA kernels: F16 self-attention K/V arenas (on by default:
+    // 4-9% faster on GB10, WER/UTMOS/DNSMOS/NISQA unchanged; batched audio then differs slightly
+    // from the serial runtime's). Ignored where the fused kernels do not run.
+    bool batch_kv_f16 = true;
+    // In-flight batching on CUDA: prefill the requests admitted together in one batched pass
+    // (text encoder, cross K/V and baked-context prefill in one graph, then one first-frame
+    // sampling launch) instead of one request at a time.
+    bool batched_prefill = true;
     float temperature = 0.0f;
     float cfg_scale = 0.0f;
     bool override_temperature = false;
