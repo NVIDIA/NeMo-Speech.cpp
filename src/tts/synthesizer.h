@@ -47,6 +47,7 @@ struct PreparedSynthesis {
     SynthesisMetadata metadata;
     std::vector<int32_t> tokens;
     std::vector<std::vector<int32_t>> token_chunks;
+    std::vector<std::string> text_chunks;  // Phonon: the text of each token chunk
     MagpieSynthesisOptions options;
     double normalizer_ms = 0.0;
     double tokenizer_ms = 0.0;
@@ -58,6 +59,9 @@ struct SynthesisResult {
     uint64_t output_samples = 0;
     bool cancelled = false;
 };
+
+// True when `path` is a Phonon GGUF; Synthesizer then needs no codec or tokenizer companions.
+bool is_phonon_model(const std::string& path);
 
 class Synthesizer {
    public:
@@ -88,9 +92,14 @@ class Synthesizer {
     const std::string& default_language_code() const;
     int default_speaker() const;
     bool text_normalization_enabled() const;
+    // False once a Phonon batch engine has failed: it refuses every later request, so the
+    // server must stop reporting itself ready.
+    bool healthy() const;
 
    private:
     int resolve_speaker(const std::string& voice_name) const;
+    MagpieSynthesisStats synthesize_phonon(
+        const PreparedSynthesis& request, const std::function<bool(const std::string&)>& process);
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

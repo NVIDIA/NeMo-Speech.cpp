@@ -380,6 +380,10 @@ if(NEMO_SPEECH_BUILD_HTTP)
     set(HTTPLIB_INSTALL OFF CACHE BOOL "" FORCE)
     set(HTTPLIB_TEST OFF CACHE BOOL "" FORCE)
     add_subdirectory(third_party/cpp-httplib EXCLUDE_FROM_ALL)
+    # cpp-httplib listens with a backlog of 5: a burst of concurrent clients (many TTS streams
+    # starting at once) overflows it, and the kernel drops connections (retried after ~1 s) or
+    # resets them. The macro changes header code, so it is set on the target every user links.
+    target_compile_definitions(httplib INTERFACE CPPHTTPLIB_LISTEN_BACKLOG=1024)
 endif()
 if(NEMO_SPEECH_BUILD_ASR OR NEMO_SPEECH_BUILD_DIAR)
     add_subdirectory(src/asr)

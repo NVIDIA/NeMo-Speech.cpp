@@ -4,7 +4,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -286,6 +290,53 @@ GrpcTtsService::Synthesize(
     }
 }
 
+namespace {
+// RIVA_TTS_TIMING=FILE (evaluation): one CSV row per SynthesizeOnline request with steady-clock
+// microseconds (CLOCK_MONOTONIC on Linux, comparable with a client's monotonic clock on the same
+// host): request read, first audio chunk handed to the handler, first Write returned, last Write
+// returned.
+double
+mono_us() {
+    return std::chrono::duration<double, std::micro>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// The request id is the caller's: quote it as an RFC 4180 field when it holds a delimiter, quote
+// or line break (and drop NUL bytes), so every request stays one CSV record.
+std::string
+csv_field(const std::string& v) {
+    std::string clean;
+    clean.reserve(v.size());
+    for (char c : v)
+        if (c != '\0')
+            clean += c;
+    if (clean.find_first_of(",\"\r\n") == std::string::npos)
+        return clean;
+    std::string q = "\"";
+    for (char c : clean) {
+        if (c == '"')
+            q += '"';
+        q += c;
+    }
+    return q + '"';
+}
+void
+log_timing(const std::string& id, double read, double cb, double w1, double wl) {
+    static const char* path = std::getenv("RIVA_TTS_TIMING");
+    if (!path)
+        return;
+    static std::mutex mu;
+    static FILE* f = nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!f && (f = std::fopen(path, "w")))
+        std::fprintf(f, "id,read_us,first_chunk_us,first_write_done_us,last_write_done_us\n");
+    if (f) {
+        std::fprintf(f, "%s,%.1f,%.1f,%.1f,%.1f\n", csv_field(id).c_str(), read, cb, w1, wl);
+        std::fflush(f);
+    }
+}
+}  // namespace
+
 grpc::Status
 GrpcTtsService::SynthesizeOnline(
     grpc::ServerContext* ctx,
@@ -295,11 +346,15 @@ GrpcTtsService::SynthesizeOnline(
     while (stream->Read(&req)) {
         try {
             bool write_failed = false;
+            const double t_read = mono_us();
+            double t_cb = 0.0, t_w1 = 0.0, t_wl = 0.0;
             auto result = synthesizer_->synthesize(
                 map_request(req),
                 [&](const tts::SynthesisMetadata& metadata, const std::string& pcm) {
                     if (ctx->IsCancelled())
                         return false;
+                    if (t_cb == 0.0)
+                        t_cb = mono_us();
                     nr_tts::SynthesizeSpeechResponse resp;
                     resp.set_audio(pcm);
                     fill_response_metadata(resp, req.id(), metadata);
@@ -307,8 +362,12 @@ GrpcTtsService::SynthesizeOnline(
                         write_failed = true;
                         return false;
                     }
+                    t_wl = mono_us();
+                    if (t_w1 == 0.0)
+                        t_w1 = t_wl;
                     return true;
                 });
+            log_timing(req.id().value(), t_read, t_cb, t_w1, t_wl);
             if (write_failed || ctx->IsCancelled())
                 return grpc::Status(grpc::StatusCode::CANCELLED, "client stopped reading");
             log_benchmark(benchmark_, "streaming", req, result);

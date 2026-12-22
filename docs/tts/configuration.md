@@ -1,7 +1,8 @@
 # TTS configuration
 
-Configuration for MagpieTTS + NanoCodec. `nemo-speech serve` hosts HTTP; the
-separate `riva_server` hosts Riva-compatible gRPC.
+Configuration for MagpieTTS + NanoCodec and for Phonon. `nemo-speech serve` hosts HTTP; the
+separate `riva_server` hosts Riva-compatible gRPC. Phonon models need only the GGUF; see
+[Phonon](#phonon).
 Either process can load ASR, TTS, and NMT together. For how keys are set (YAML,
 environment, and CLI precedence), see
 [Server configuration](../server.md#engine-and-listener-configuration). To
@@ -38,7 +39,7 @@ unpatched builds.
 [TTS models](models.md) for how to obtain it.
 
 `--tts.tn-model-dir` optionally enables Sparrowhawk text normalization before
-tokenization (written form to spoken form, for example `I have 2 apples` to
+tokenization (for Phonon models only with `--tts.phonon-normalizer nemo`) (written form to spoken form, for example `I have 2 apples` to
 `I have two apples`). It requires a `-DNEMO_SPEECH_WITH_NORM=ON` build and a TN
 grammar directory containing `tokenize_and_classify.far` and `verbalize.far`.
 For multiple languages, pass a parent containing language-named children such
@@ -67,8 +68,9 @@ voice names in `voices_by_language`. The legacy `voice_name`, `subvoices`, and
 `voices` parameters remain available for clients that assemble voice names
 themselves.
 
-TTS auto-enables when `tts.magpie-model`, `tts.codec-model`, and
-`tts.tokenizer-model-dir` are all set; force with `tts.enabled`.
+TTS auto-enables when `tts.model` (or `tts.magpie-model`), `tts.codec-model`, and
+`tts.tokenizer-model-dir` are all set, or when `tts.model` is a Phonon GGUF; force with
+`tts.enabled`.
 
 ## Voices
 
@@ -123,6 +125,53 @@ If a TN model directory is set in a build without
 `NEMO_SPEECH_WITH_NORM=ON`, startup logs a warning and text passes through
 unchanged.
 
+Phonon models use their own normalizer by default and ignore the grammar. With
+`tts.phonon-normalizer: nemo`, TN runs on the request text before Phonon's own normalizer; see
+[Phonon text normalization](models.md#phonon-text-normalization).
+
+## Phonon
+
+A Phonon GGUF is all a Phonon server needs; the server recognizes it by its contents. Set it
+with `tts.model` (`--tts-model` for `nemo-speech serve`, `--model` for `synthesize`):
+
+```bash
+nemo-speech synthesize --model phonon-31m-en.q8_0.gguf --voice Easton \
+    "Hello from Phonon." -o hello.wav
+nemo-speech serve --tts-model phonon-31m-en.q8_0.gguf --tts.voice-name Easton \
+    --tts.max-streams 256 --port 8080
+riva_server --tts.model phonon-31m-en.q8_0.gguf --tts.max-streams 256 --asr.enabled false \
+    --bind 0.0.0.0:50051
+```
+
+```yaml
+tts:
+  model: /models/phonon-31m-en.q8_0.gguf
+  voice-name: Easton
+  max-streams: 256
+```
+
+The servers are optional parts of the build; see [Building](../build.md). A `riva_server`
+build needs ASR enabled too, but can serve TTS only (`--asr.enabled false`).
+
+On a CUDA GPU, up to `tts.max-streams` requests are generated together (in-flight batching);
+the CPU runs one at a time. For Phonon on CUDA, `nemo-speech serve` raises its HTTP worker
+count to at least `max-streams + 2`; an explicit `--threads` below `max-streams` is kept, with
+a warning, and then limits how many streams run.
+
+**Streaming.** `SynthesizeOnline`, and HTTP with `stream_format`, send one message per audio
+decode: the first holds 1 frame (80 ms), the second 2, later ones 4 on GPU (2 on CPU). A client
+should start playback at the first message. If audio gaps appear at high stream counts, lower
+`tts.max-streams` or raise `PHONON_CODEC_FIRST`, which trades time to first audio for headroom.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `PHONON_CODEC_FIRST=N` | 1 | Frames in a stream's first audio message (1–4). |
+| `PHONON_CODEC_RAMP=N` | 2 | Frames in the second message; `0` waits for a full batch. |
+| `PHONON_CODEC_RESIDUE=off` | `pad` | Decode a text chunk's last frames in a separate later decode instead of with the current batch. |
+
+**Errors.** `sequence exceeds the KV capacity`: one text chunk is too long for a stream; shorten
+or split the text. Requests rejected under load: `tts.max-queue` is full.
+
 ## Local synthesis
 
 Use the unified CLI for synthesis without a server:
@@ -148,11 +197,13 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 | key | CLI alias | default | meaning |
 |---|---|---|---|
 | `tts.enabled` | - | `auto` | `true` / `false` / `auto` |
-| `tts.magpie-model` | - | - | MagpieTTS GGUF token generator (required) |
-| `tts.codec-model` | - | - | NanoCodec decoder GGUF (required) |
-| `tts.tokenizer-model-dir` | - | - | extracted Magpie `.nemo` dir (required) |
+| `tts.model` | - | - | TTS model GGUF: a MagpieTTS token generator, or a self-contained [Phonon](models.md#phonon) model (required) |
+| `tts.magpie-model` | - | - | Same as `tts.model` (the original MagpieTTS name; still accepted) |
+| `tts.codec-model` | - | - | NanoCodec decoder GGUF (required for MagpieTTS; not used by Phonon) |
+| `tts.tokenizer-model-dir` | - | - | extracted Magpie `.nemo` dir (required for MagpieTTS; not used by Phonon) |
 | `tts.tokenizer.sentence-limit.<lang>` | - | per language (`en` 45 ... `ja` 40) | sentence-chunking threshold in words (characters for `zh`/`ja`); subkeys `en`, `es`, `fr`, `vi`, `it`, `de`, `zh`, `hi`, `ja`, `ar`, `ko`, `pt` |
-| `tts.tn-model-dir` | - | - | enables Sparrowhawk TN with this grammar dir; requires `NEMO_SPEECH_WITH_NORM=ON` |
+| `tts.tn-model-dir` | - | - | enables Sparrowhawk TN with this grammar dir; requires `NEMO_SPEECH_WITH_NORM=ON` (for Phonon, also `tts.phonon-normalizer=nemo`) |
+| `tts.phonon-normalizer` | - | `phonon` | Phonon text normalization: `phonon` (its own) or `nemo` (Sparrowhawk TN from `tts.tn-model-dir` first); see [Phonon text normalization](models.md#phonon-text-normalization) |
 | `tts.language-code` | - | `en-US` | default text language code |
 | `tts.voice-name` | - | - | default voice name or speaker index |
 | `tts.speaker` | - | `0` | default baked speaker index |
@@ -189,6 +240,8 @@ All keys nest under `tts.`. Defaults shown; CLI alias listed where one exists.
 |---|---|---|---|
 | `tts.threads` | `--threads` | `8` | CPU threads for Magpie + codec, capped at the detected hardware thread count. `0` uses all detected hardware threads, with a minimum of one thread. Use the dotted key with HTTP, where `--threads` controls request workers. |
 | `tts.max-batch-size` | - | `1` | concurrent requests that share batched decoder steps. Values above 1 require patched ggml and the decoder KV cache. Use 1 on unpatched builds (see [TTS in-flight batching](../development/tts-batching.md)) |
+| `tts.max-streams` | - | `16` | Phonon on CUDA: concurrent requests batched together (up to 2048); `1` runs one at a time |
+| `tts.max-queue` | - | `0` | Phonon on CUDA: requests that may wait for a free stream; later ones fail. `0` = no limit |
 | `tts.codec-threads` | - | `0` | codec CPU threads; `0` = use `threads` |
 | `tts.lt-backend` | - | `auto` | local-transformer backend: `auto`/`cpu`/`cuda` |
 | `tts.lt-fp32` | `--tts.local-transformer-fp32` | `false` | run the local transformer in FP32 |

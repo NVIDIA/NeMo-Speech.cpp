@@ -27,6 +27,10 @@ constexpr CustomOp kCustomOps[] = {
     {kOpConvStem, conv_stem_supports, conv_stem_compute},
     {kOpConvPointwise, conv_pointwise_supports, conv_pointwise_compute},
     {kOpStftPower, stft_power_supports, stft_power_compute},
+    {kOpFusedAttnWindow, fused_attn_window_supports, fused_attn_window_compute},
+    {kOpFusedAttnSlot, fused_attn_slot_supports, fused_attn_slot_compute},
+    {kOpConvTranspose1dStream, conv_transpose1d_stream_supports, conv_transpose1d_stream_compute},
+    {kOpMatMulBi, matmul_bi_supports, matmul_bi_compute},
     // built by the patched ggml, ids in ggml.h
     {GGML_NEMO_OP_BUILD_KQ_MASK, kq_mask_supports, kq_mask_compute},
     {GGML_NEMO_OP_KQ_MASK_HOLD, kq_mask_hold_supports, kq_mask_hold_compute},

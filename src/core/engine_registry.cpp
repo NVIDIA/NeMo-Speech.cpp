@@ -270,7 +270,19 @@ EngineRegistry::capabilities() const {
 
 bool
 EngineRegistry::ready() const {
-    return !capabilities().empty();
+    if (capabilities().empty())
+        return false;
+#if defined(NEMO_SPEECH_REGISTRY_TTS)
+    // A TTS engine that failed refuses every request; take the server out of rotation.
+    std::shared_ptr<tts::Synthesizer> synthesizer;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        synthesizer = tts_;
+    }
+    if (synthesizer && !synthesizer->healthy())
+        return false;
+#endif
+    return true;
 }
 
 }  // namespace nemo_speech

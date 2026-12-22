@@ -21,12 +21,15 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     if(CUDAToolkit_FOUND)
         enable_language(CUDA)
         list(APPEND NEMO_SPEECH_CUDA_KERNEL_SOURCES
+            batch_invariant_matmul.cu
             conformer_conv.cu
             conv1d_fused.cu
+            conv_transpose1d_stream.cu
             fastconformer_fusions.cu
             fused_attention.cu
             gemm_epilogue.cu
             nanocodec_ops.cu
+            phonon_attention.cu
             registry.cu
             serving_ops.cu
             ssm_scan_packed.cu

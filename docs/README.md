@@ -39,8 +39,8 @@ Start with:
 ## TTS
 
 - [Models](tts/models.md) - ready-to-run MagpieTTS and NanoCodec GGUF downloads,
-  tokenizer setup, and custom conversion.
-- [Configuration](tts/configuration.md) - `tts.*` key reference and serving.
+  tokenizer setup, custom conversion, and Gradium Phonon models.
+- [Configuration](tts/configuration.md) - `tts.*` key reference and serving, including Phonon.
 
 ## NMT
 

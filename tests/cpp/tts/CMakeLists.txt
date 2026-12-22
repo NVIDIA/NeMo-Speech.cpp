@@ -105,6 +105,13 @@ if(GGML_CUDA AND NEMO_SPEECH_GGML_PATCHED)
     add_executable(test_magpietts_cached_attention test_magpietts_cached_attention.cpp)
     target_link_libraries(test_magpietts_cached_attention PRIVATE nemo_speech_tts_magpietts)
     add_test(NAME magpietts_cached_attention COMMAND test_magpietts_cached_attention)
+
+    # Phonon's patched CUDA ops (window attention, slot attention, batch-invariant MUL_MAT)
+    # against host references; skipped (exit 77) without a CUDA device.
+    add_executable(test_phonon_cuda_ops test_phonon_cuda_ops.cpp)
+    target_link_libraries(test_phonon_cuda_ops PRIVATE nemo_speech_tts nemo_speech_cuda_kernels)
+    add_test(NAME phonon_cuda_ops COMMAND test_phonon_cuda_ops)
+    set_tests_properties(phonon_cuda_ops PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # Synthesizes with MagpieTTS and transcribes the result, so it needs both
@@ -186,3 +193,18 @@ if(TARGET nemo_speech_grpc_tts)
     target_compile_definitions(test_grpc_tts_config PRIVATE
         NEMO_SPEECH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 endif()
+
+# Phonon TTS end to end. Both need NEMO_SPEECH_TEST_PHONON_GGUF (a Phonon GGUF) and skip
+# (exit 77) without it.
+# Loads a real checkpoint on the CPU backend; skips (exit 77) unless
+# NEMO_SPEECH_TEST_PHONON_GGUF names a Phonon GGUF at test time.
+add_executable(test_phonon_runtime test_phonon_runtime.cpp)
+target_link_libraries(test_phonon_runtime PRIVATE nemo_speech_tts)
+add_test(NAME phonon_runtime COMMAND test_phonon_runtime)
+set_tests_properties(phonon_runtime PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+# In-flight batching blocks on the GPU (same GGUF variable; skipped without a model or a GPU).
+add_executable(test_phonon_batch test_phonon_batch.cpp)
+target_link_libraries(test_phonon_batch PRIVATE nemo_speech_tts)
+add_test(NAME phonon_batch COMMAND test_phonon_batch)
+set_tests_properties(phonon_batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)

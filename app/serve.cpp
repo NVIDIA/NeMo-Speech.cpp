@@ -526,16 +526,19 @@ run_server(int argc, char** argv) {
             "MagpieTTS model", tts_requested);
     });
     if (tts_enabled != 0 && (tts_requested || !magpie_path.empty())) {
-        tts_config.runtime.codec_model = resolve("TTS codec model", [&] {
-            return optional_model(
-                codec_model.empty() ? tts_config.runtime.codec_model : codec_model, "codec",
-                "NanoCodec model", true);
-        });
-        tts_config.tokenizer_model_dir = resolve("TTS tokenizer", [&] {
-            return optional_model(
-                tokenizer_model.empty() ? tts_config.tokenizer_model_dir : tokenizer_model,
-                "tokenizer", "tokenizer model", true, true);
-        });
+        // Phonon GGUFs carry their own decoder and tokenizer: no MagpieTTS companions.
+        if (!nemo_speech::tts::is_phonon_model(magpie_path)) {
+            tts_config.runtime.codec_model = resolve("TTS codec model", [&] {
+                return optional_model(
+                    codec_model.empty() ? tts_config.runtime.codec_model : codec_model, "codec",
+                    "NanoCodec model", true);
+            });
+            tts_config.tokenizer_model_dir = resolve("TTS tokenizer", [&] {
+                return optional_model(
+                    tokenizer_model.empty() ? tts_config.tokenizer_model_dir : tokenizer_model,
+                    "tokenizer", "tokenizer model", true, true);
+            });
+        }
         tts_config.tn_model_dir = resolve("TTS normalization grammar", [&] {
             return optional_model(
                 tn_model.empty() ? tts_config.tn_model_dir : tn_model, "",
@@ -655,6 +658,20 @@ run_server(int argc, char** argv) {
         }
         tts_config.runtime.magpie_model = magpie_path;
         tts_config.runtime.verbose = cli_verbose();
+        // Phonon batches concurrent requests on the GPU: give it enough HTTP workers to feed
+        // its streams (an explicit --threads is kept, with a warning when it is too low).
+        if (tts_cuda && nemo_speech::tts::is_phonon_model(magpie_path)) {
+            if (!http_threads_set) {
+                server_config.threads =
+                    std::max(server_config.threads, tts_config.runtime.max_streams + 2);
+            } else if (server_config.threads < tts_config.runtime.max_streams) {
+                std::fprintf(
+                    stderr,
+                    "warning: HTTP worker count (%d) is below tts.max_streams (%d); "
+                    "concurrent Phonon streams will be limited by HTTP workers\n",
+                    server_config.threads, tts_config.runtime.max_streams);
+            }
+        }
         nemo_speech::tts::SynthesizerConfig config;
         config.runtime = tts_config.runtime;
         config.tokenizer_model_dir = tts_config.tokenizer_model_dir;
@@ -794,7 +811,7 @@ print_serve_help(const char* program) {
         "  --diar-model MODEL      Optional Sortformer path or indexed model\n"
 #endif
 #if defined(NEMO_SPEECH_CLI_TTS)
-        "  --tts-model MODEL       Optional MagpieTTS path or indexed model\n"
+        "  --tts-model MODEL       Optional TTS model: MagpieTTS or Phonon GGUF, or indexed model\n"
         "  --codec-model MODEL     NanoCodec path or indexed model\n"
         "  --tokenizer-dir MODEL   TTS tokenizer directory or indexed model\n"
         "  --tn-model-dir MODEL    Optional TTS text-normalization assets\n"

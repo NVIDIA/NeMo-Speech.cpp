@@ -29,6 +29,7 @@ ARCHITECTURES = (
     "codec",
     "nmt",
     "s2s",
+    "phonon",
 )
 
 
@@ -45,6 +46,9 @@ class ConversionRequest:
     max_seq_length: int = 128
     metadata_json: Path | None = None
     local_transformer_outtype: str | None = None
+    voices_dir: Path | None = None
+    mimi_outtype: str | None = None
+    head_outtype: str | None = None
     silero_version: str = "6.2.0"
     from_whisper_ggml: Path | None = None
     llama_cpp: Path | None = None
@@ -105,12 +109,30 @@ def _resolve_nemo_for_detection(
     raise RuntimeError(f"no supported checkpoint found in {request.source}")
 
 
+def _resolve_phonon_source(request: ConversionRequest) -> Path:
+    local = Path(request.source).expanduser()
+    if local.is_dir():
+        return local.resolve()
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            repo_id=request.source,
+            revision=request.revision,
+            cache_dir=str(request.cache_dir),
+            allow_patterns=["config.json", "*.safetensors", "tokenizer.json"],
+        )
+    )
+
+
 def detect_architecture(request: ConversionRequest) -> tuple[str, Path | None]:
     if request.architecture != "auto":
         if request.architecture not in ARCHITECTURES:
             raise ValueError(f"unknown architecture: {request.architecture}")
         if request.architecture in ("vad", "nmt"):
             return request.architecture, None
+        if request.architecture == "phonon":
+            return request.architecture, _resolve_phonon_source(request)
         if request.architecture in ("s2s", "salm", "dflash2"):
             local = Path(request.source).expanduser()
             return request.architecture, local.resolve() if local.exists() else None
@@ -130,6 +152,10 @@ def detect_architecture(request: ConversionRequest) -> tuple[str, Path | None]:
             return "s2s", local.resolve()
         if is_dflash2_checkpoint(local):
             return "dflash2", local.resolve()
+        from .phonon import is_phonon_dir
+
+        if is_phonon_dir(local):
+            return "phonon", local.resolve()
     files = None
     if not local.exists():
         files = list_hugging_face_files(request.source, request.revision)
@@ -148,6 +174,10 @@ def detect_architecture(request: ConversionRequest) -> tuple[str, Path | None]:
             )
             if is_dflash2_config(json.loads(config.read_text(encoding="utf-8"))):
                 return "dflash2", None
+            from .phonon import is_phonon_dir
+
+            if is_phonon_dir(config.parent):
+                return "phonon", _resolve_phonon_source(request)
     checkpoint = _resolve_nemo_for_detection(request, files)
     if checkpoint is None:
         return "nmt", None
@@ -167,6 +197,7 @@ def _normalized_outtype(architecture: str, outtype: str) -> str:
         "s2s": "q4_k_m",
         "salm": "nvfp4",
         "dflash2": "bf16",
+        "phonon": "q8_0",
     }
     value = defaults[architecture] if outtype == "auto" else outtype.lower()
     if value == "fp16":
@@ -197,6 +228,7 @@ def _normalized_outtype(architecture: str, outtype: str) -> str:
         "s2s": {"bf16", "q4_k_m", "nvfp4"},
         "salm": {"nvfp4", "iq4_nl", "q2_0"},
         "dflash2": {"bf16", "f16", "f32"},
+        "phonon": {"f32", "f16", "q8_0"},
     }
     if value not in supported[architecture]:
         choices = ", ".join(sorted(supported[architecture]))
@@ -356,6 +388,19 @@ def convert_model(request: ConversionRequest) -> str:
             dry_run=request.dry_run,
             encoder=request.salm_encoder,
             checkpoint_name=Path(request.source).name,
+        )
+    elif architecture == "phonon":
+        from . import phonon
+
+        assert checkpoint is not None
+        phonon.convert(
+            checkpoint,
+            request.outfile,
+            outtype,
+            voices_dir=request.voices_dir,
+            mimi_outtype=request.mimi_outtype,
+            head_outtype=request.head_outtype,
+            metadata_json=request.metadata_json,
         )
     else:
         from . import s2s

@@ -199,6 +199,19 @@ if(TARGET nemo_speech_cli)
                 set_tests_properties(http_tts_preemption PROPERTIES TIMEOUT 600)
             endif()
         endif()
+        # Streaming TTS over HTTP (stream_format audio / sse) with a Phonon model: needs no ASR,
+        # codec or tokenizer, and Phonon's default seed makes the streamed audio byte-comparable.
+        if(NEMO_SPEECH_BUILD_HTTP AND NEMO_SPEECH_BUILD_TTS AND
+           DEFINED ENV{NEMO_SPEECH_TEST_PHONON_GGUF} AND
+           NOT "$ENV{NEMO_SPEECH_TEST_PHONON_GGUF}" STREQUAL "")
+            add_test(
+                NAME http_tts_streaming
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_SOURCE_DIR}/tests/integration/http_tts_streaming_test.py
+                        --binary $<TARGET_FILE:nemo_speech_cli>
+                        --tts-model $ENV{NEMO_SPEECH_TEST_PHONON_GGUF} --deterministic)
+            set_tests_properties(http_tts_streaming PROPERTIES TIMEOUT 600)
+        endif()
     endif()
 endif()
 
