@@ -75,7 +75,6 @@ struct S2SPipelineConfig {
     int rnnt_display_max_symbols = 10;
     int rnnt_max_symbols = 10;
     bool rnnt_punct_bias_enabled = true;
-    float rnnt_punct_bias_increment = 1.5f;
     int rnnt_punct_bias_min_silence_frames = 5;
     int rnnt_bou_min_frames = 3;
     int rnnt_bou_min_frames_first_turn = 2;
@@ -137,8 +136,6 @@ struct S2SPipelineConfig {
         p.Register("rnnt_max_symbols", &rnnt_max_symbols, "RNN-T symbols per frame");
         p.Register(
             "rnnt_punct_bias_enabled", &rnnt_punct_bias_enabled, "Bias RNN-T toward punctuation");
-        p.Register(
-            "rnnt_punct_bias_increment", &rnnt_punct_bias_increment, "Punctuation bias step");
         p.Register(
             "rnnt_punct_bias_min_silence_frames", &rnnt_punct_bias_min_silence_frames,
             "Silence before the punctuation bias applies");

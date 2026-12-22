@@ -210,7 +210,7 @@ check_output_text() {
 // GPUs in registry order) and accepts exactly the CUDA ones.
 void
 check_devices() {
-    ggml_backend_load_all();
+    ggml_runtime::load_dynamic_backends();
     check(!rejection([] { s2s::require_cuda_device(-1); }).empty(), "the CPU is refused");
     int gpus = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
