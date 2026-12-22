@@ -1,0 +1,68 @@
+From: Prabhsimran Singh <prabhsimrans@nvidia.com>
+Subject: ggml-cpu: yield in long barrier waits
+
+A graph passes a barrier after nearly every node, and a waiting thread spun
+until the last thread of the pool arrived. With more runnable compute threads
+than cores, a thread that still had work could be descheduled while the
+waiting ones spun through whole time slices.
+
+Batched MagpieTTS on the CPU gets there with default settings: the decoder
+and the codec compute graphs at the same time, each with its own threads. In
+the release smoke test that step runs close to or over its 30-minute limit on
+the macOS x86_64 and Windows arm64 runners, whose builds use this barrier; the
+Linux builds, which use OpenMP's, need under a minute.
+
+Spin for tens of microseconds, then call sched_yield on every round. Four
+batched requests with 8 threads on an M3 Pro: 14.0 s before, 4.4 s after,
+with identical audio. When every thread has a core, test-barrier and the same
+requests with 3 threads take as long as before.
+
+Upstream: candidate (needs llama-bench numbers on more CPUs).
+
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 62cf6601694d9387d2c71b3bd4001f850aef9412..2838571c56aae91627c8fd17a74d71a571b74c5e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -582,6 +582,31 @@ struct ggml_state {
+ 
+ static struct ggml_state g_state = {0};
+ 
++// One round of a barrier wait: spin for the first GGML_BARRIER_SPIN_ROUNDS rounds, then yield.
++//
++// A barrier completes only when every thread of the pool has reached it. When more compute
++// threads are runnable than there are cores (two graphs computed at once from different threads,
++// or other load on the machine), a thread that still has work can be descheduled while the
++// waiting ones spin through their whole time slices. Yielding hands the core to that thread.
++//
++// The limit is tens of microseconds: longer than threads that all have a core wait at most
++// barriers, so those make no system call, and far shorter than a time slice. A round is one
++// ggml_thread_cpu_relax: about 1 ns for Arm's yield, up to about 50 ns for x86's pause.
++#if defined(__x86_64__)
++#define GGML_BARRIER_SPIN_ROUNDS 1024
++#else
++#define GGML_BARRIER_SPIN_ROUNDS 32768
++#endif
++
++static inline void ggml_barrier_relax(int * n_rounds) {
++    if (*n_rounds < GGML_BARRIER_SPIN_ROUNDS) {
++        (*n_rounds)++;
++        ggml_thread_cpu_relax();
++    } else {
++        sched_yield();
++    }
++}
++
+ void ggml_barrier(struct ggml_threadpool * tp) {
+     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+     if (n_threads == 1) {
+@@ -606,8 +631,9 @@ void ggml_barrier(struct ggml_threadpool * tp) {
+     }
+ 
+     // wait for other threads
++    int n_rounds = 0;
+     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+-        ggml_thread_cpu_relax();
++        ggml_barrier_relax(&n_rounds);
+     }
+ 
+     // exit barrier (full seq-cst fence)
