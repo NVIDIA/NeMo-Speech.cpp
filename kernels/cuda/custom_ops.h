@@ -15,6 +15,7 @@ constexpr uint32_t kOpConformerConvDw = 0x4E4D0003u;
 constexpr uint32_t kOpConvStem = 0x4E4D0004u;
 constexpr uint32_t kOpConvPointwise = 0x4E4D0005u;
 constexpr uint32_t kOpStftPower = 0x4E4D0006u;
+constexpr uint32_t kOpConvTranspose1dGrouped2 = 0x4E4D0007u;
 
 // Stable fusion pass IDs for ggml_cuda_register_fusion_pass.
 constexpr uint32_t kFusionConvTranspose1dGrouped2 = 0x4E4D1001u;
@@ -49,6 +50,10 @@ struct StftPowerParams {
     int32_t algo;  // StftAlgo, never kStftAlgoAuto
 };
 
+struct ConvTranspose1dGrouped2Params {
+    int32_t stride;
+};
+
 struct Conv1dFusedParams {
     float slope;
     int32_t snake_channels;
@@ -65,6 +70,9 @@ struct Conv1dFusedParams {
 static_assert(sizeof(FusedAttnParams) <= 52, "FusedAttnParams exceeds inline op_params limit");
 static_assert(sizeof(Conv1dFusedParams) <= 52, "Conv1dFusedParams exceeds inline op_params limit");
 static_assert(sizeof(StftPowerParams) <= 52, "StftPowerParams exceeds inline op_params limit");
+static_assert(
+    sizeof(ConvTranspose1dGrouped2Params) <= 52,
+    "ConvTranspose1dGrouped2Params exceeds inline op_params limit");
 
 // Idempotent registration of all NeMo-Speech custom ops and CUDA graph-fusion passes: the CUDA
 // kernels when they are compiled in, and the CPU functions of the ops that have one.
@@ -116,6 +124,16 @@ struct ggml_tensor* conv1d_fused_grouped(
     struct ggml_tensor* alpha_inv, struct ggml_tensor* residual, int groups, const int* kernels,
     const int* dilations, int cout, int snake_channels, float slope, bool shared_input,
     bool residual_shared);
+
+// Transposed 1-D convolution of a batch of streams (CUDA only), for the NanoCodec upsampling
+// layers: grouped convolutions with two input channels per output channel, stored dense.
+//   out[t][co][b] = sum_{i, k: i * stride + k = t} sum_{c in {2co, 2co+1}} w[k][co][c] * x[i][c][b]
+// w [2 * stride, Cout, 2 * Cout] F32 contiguous (ne[0] = K, as ggml_conv_transpose_1d); only its
+// two non-zero input channels per output channel are read. x [T, 2 * Cout, B] F32 contiguous.
+// Output [(T - 1) * stride + K, Cout, B] F32: the same values as ggml_conv_transpose_1d (padding
+// 0, dilation 1) of each stream, which does not accept a batch.
+struct ggml_tensor* conv_transpose_1d_grouped2(
+    struct ggml_context* ctx, struct ggml_tensor* w, struct ggml_tensor* x, int stride);
 
 // FastConformer convolution-module core over channel-inner activations (CUDA only):
 //   g   = x[0:C] * sigmoid(x[C:2C]) * valid          (GLU, then zeroed padding frames)

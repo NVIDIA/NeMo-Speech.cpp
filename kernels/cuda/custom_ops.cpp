@@ -211,9 +211,12 @@ conv1d_fused(
     GGML_ASSERT(w_packed->ne[1] >= cout && (w_packed->ne[1] % 16) == 0);
     GGML_ASSERT(bias == nullptr || ggml_nelements(bias) == cout);
     const int64_t pad = static_cast<int64_t>(kernel - 1) * dilation;
+    // ne[2] of x, cache and the result is a batch of independent streams sharing the weights
+    GGML_ASSERT(x->ne[3] == 1);
     GGML_ASSERT(
         cache == nullptr ||
-        (cache->type == GGML_TYPE_F32 && cache->ne[0] == pad && cache->ne[1] == x->ne[1]));
+        (cache->type == GGML_TYPE_F32 && cache->ne[0] == pad && cache->ne[1] == x->ne[1] &&
+         cache->ne[2] == x->ne[2] && cache->ne[3] == 1));
     GGML_ASSERT(cache != nullptr || pad == 0);
     GGML_ASSERT((alpha == nullptr) == (alpha_inv == nullptr));
     const int64_t cache_len = cache ? cache->ne[0] : 0;
@@ -234,7 +237,7 @@ conv1d_fused(
     params.residual_shared = 0;
 
     return ggml_custom_op_ext(
-        ctx, GGML_TYPE_F32, t_out, cout, 1, 1, args, 6, kOpConv1dFused, &params, sizeof(params));
+        ctx, GGML_TYPE_F32, t_out, cout, x->ne[2], 1, args, 6, kOpConv1dFused, &params, sizeof(params));
 }
 
 struct ggml_tensor*
@@ -257,16 +260,20 @@ conv1d_fused_grouped(
         const int pad = (kernels[g] - 1) * dilations[g];
         max_pad = pad > max_pad ? pad : max_pad;
     }
+    // ne[2] of x, cache, residual and the result is a batch of streams sharing the weights
+    GGML_ASSERT(x->ne[3] == 1);
     GGML_ASSERT(
         cache == nullptr ||
-        (cache->type == GGML_TYPE_F32 && cache->ne[0] == max_pad && cache->ne[1] == x->ne[1]));
+        (cache->type == GGML_TYPE_F32 && cache->ne[0] == max_pad && cache->ne[1] == x->ne[1] &&
+         cache->ne[2] == x->ne[2] && cache->ne[3] == 1));
     GGML_ASSERT(cache != nullptr || max_pad == 0);
     GGML_ASSERT(bias == nullptr || ggml_nelements(bias) == static_cast<int64_t>(cout) * groups);
     GGML_ASSERT((alpha == nullptr) == (alpha_inv == nullptr));
     GGML_ASSERT(
         residual == nullptr ||
         (residual->type == GGML_TYPE_F32 && residual->ne[0] == x->ne[0] &&
-         residual->ne[1] == (residual_shared ? cout : static_cast<int64_t>(cout) * groups)));
+         residual->ne[1] == (residual_shared ? cout : static_cast<int64_t>(cout) * groups) &&
+         residual->ne[2] == x->ne[2]));
     const int64_t t_out = x->ne[0];
 
     struct ggml_tensor* args[7] = {x, w_packed, bias, cache, alpha, alpha_inv, residual};
@@ -287,8 +294,28 @@ conv1d_fused_grouped(
     params.residual_shared = residual_shared ? 1 : 0;
 
     return ggml_custom_op_ext(
-        ctx, GGML_TYPE_F32, t_out, static_cast<int64_t>(cout) * groups, 1, 1, args, 7,
+        ctx, GGML_TYPE_F32, t_out, static_cast<int64_t>(cout) * groups, x->ne[2], 1, args, 7,
         kOpConv1dFused, &params, sizeof(params));
+}
+
+struct ggml_tensor*
+conv_transpose_1d_grouped2(
+    struct ggml_context* ctx, struct ggml_tensor* w, struct ggml_tensor* x, int stride) {
+    register_cuda_ops();
+
+    GGML_ASSERT(stride >= 1);
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(w) && ggml_is_contiguous(x));
+    GGML_ASSERT(w->ne[0] == 2 * stride && w->ne[2] == 2 * w->ne[1] && w->ne[3] == 1);
+    GGML_ASSERT(x->ne[1] == w->ne[2] && x->ne[3] == 1);
+    const int64_t t_out = (x->ne[0] - 1) * stride + w->ne[0];
+
+    struct ggml_tensor* args[2] = {w, x};
+    ConvTranspose1dGrouped2Params params{};
+    params.stride = stride;
+    return ggml_custom_op_ext(
+        ctx, GGML_TYPE_F32, t_out, w->ne[1], x->ne[2], 1, args, 2, kOpConvTranspose1dGrouped2,
+        &params, sizeof(params));
 }
 
 struct ggml_tensor*

@@ -27,6 +27,8 @@ constexpr CustomOp kCustomOps[] = {
     {kOpConvStem, conv_stem_supports, conv_stem_compute},
     {kOpConvPointwise, conv_pointwise_supports, conv_pointwise_compute},
     {kOpStftPower, stft_power_supports, stft_power_compute},
+    {kOpConvTranspose1dGrouped2, conv_transpose_1d_grouped2_supports,
+     conv_transpose_1d_grouped2_compute},
     // built by the patched ggml, ids in ggml.h
     {GGML_NEMO_OP_BUILD_KQ_MASK, kq_mask_supports, kq_mask_compute},
     {GGML_NEMO_OP_KQ_MASK_HOLD, kq_mask_hold_supports, kq_mask_hold_compute},
