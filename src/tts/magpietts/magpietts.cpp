@@ -1198,6 +1198,14 @@ class MagpieRequestRunner {
         return finish();
     }
 
+    // The frame count and timings of a request the PCM callback stopped: the caller gets a result
+    // for it, so its stats cover what was produced. The codec worker has stopped.
+    void finishCancelled() {
+        if (outputs_.cancelled.load(std::memory_order_relaxed)) {
+            finishMetrics();
+        }
+    }
+
     // ---- In-flight batching (see batch_scheduler.h): the scheduler drives the same phases as
     // run(), with each decoder step (and a chunk's prefill) batched across requests. ----
 
@@ -1366,6 +1374,7 @@ class MagpieRequestRunner {
         if (codec_worker_) {
             codec_worker_->cancel();
         }
+        finishCancelled();
     }
     const MagpieRequestState& state() const { return state_; }
 
@@ -1374,6 +1383,16 @@ class MagpieRequestRunner {
         if (!engine_mode_)
             codec_worker_->cancel();
         return false;
+    }
+
+    // Once per request, after the codec worker has stopped.
+    void finishMetrics() {
+        if (metrics_finished_) {
+            return;
+        }
+        metrics_finished_ = true;
+        metrics_.generated_frames = state_.frames_generated;
+        metrics_.finish(outputs_.samples_written, codec_.sampleRate(), state_.codec_fps);
     }
 
     // Validate the request and apply its overrides; nothing is started yet.
@@ -2307,12 +2326,12 @@ class MagpieRequestRunner {
         } else {
             codec_worker_->close_input();
         }
-        if (!codec_worker_->join()) {
+        const bool joined = codec_worker_->join();
+        finishMetrics();
+        if (!joined) {
             return false;
         }
 
-        metrics.generated_frames = state_.frames_generated;
-        metrics.finish(outputs_.samples_written, codec_.sampleRate(), state_.codec_fps);
 #if defined(MAGPIETTS_CUDA_SAMPLING)
         // -DLTF_CHAIN_TIMING builds only
         magpietts_decoder_fused_timing_report();
@@ -2366,6 +2385,7 @@ class MagpieRequestRunner {
     const char* label_;
     bool write_codes_;
     bool engine_mode_ = false;
+    bool metrics_finished_ = false;
     MagpieBatchRequestLimits limits_;
     MagpieStepOutput pending_;  // engine mode: the step being decoded by the batch
     const char* logit_dump_path_ = nullptr;
@@ -2385,7 +2405,11 @@ stream_magpie_to_audio(
     bool write_codes) {
     MagpieRequestRunner runner(
         magpie, codec, workspace, params, outputs, metrics, run_label, write_codes);
-    return runner.run(input_token_chunks);
+    const bool completed = runner.run(input_token_chunks);
+    if (!completed) {
+        runner.finishCancelled();
+    }
+    return completed;
 }
 
 

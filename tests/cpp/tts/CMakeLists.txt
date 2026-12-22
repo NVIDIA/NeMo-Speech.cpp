@@ -86,6 +86,12 @@ if(NEMO_SPEECH_GGML_PATCHED)
     add_test(NAME magpietts_batch_engine_stress
              COMMAND test_magpietts_batch_engine --slots 6 --stress 150 --max-steps 120)
     set_tests_properties(magpietts_batch_engine_stress PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
+    # A PCM callback that stops synthesis, one request at a time and with in-flight batching
+    # (needs the model, codec and tokenizer, as above).
+    add_executable(test_magpietts_callback_stop test_magpietts_callback_stop.cpp)
+    target_link_libraries(test_magpietts_callback_stop PRIVATE nemo_speech_tts_magpietts)
+    add_test(NAME magpietts_callback_stop COMMAND test_magpietts_callback_stop)
+    set_tests_properties(magpietts_callback_stop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 
 # The fused attention op over a multi-slot K/V arena (in-flight batching layout): CPU forward vs a
