@@ -1,0 +1,39 @@
+From: Prabhsimran Singh <prabhsimrans@nvidia.com>
+Subject: ggml-cpu: tinyBLAS F16 x F32 on Arm with FP16 vector arithmetic
+
+ggml now multiplies F16 weights with F32 activations (the vec_dot_type of
+F16 is F32). llamafile_sgemm has F16 x F32 kernels for AVX, AVX512 and plain
+NEON, but on Arm with FP16 vector arithmetic, which every Apple Silicon
+build has, it takes only F16 activations. Those products fell back to
+ggml_vec_dot_f16_f32, which converts the weights one value at a time.
+
+Widen the weights in-register and accumulate in F32 with the plain NEON
+kernel, for any number of columns, as the x86 F16 x F32 kernels do.
+
+MagpieTTS on an M3 Pro, CPU backend, one thread: four batched requests took
+46 s of CPU time against 35 s on the previous llama.cpp pin, and 34 s with
+this change; one request took 6.2 s against 4.6 s, and 4.5 s with this
+change. test-backend-ops -o MUL_MAT -b CPU passes.
+
+Upstream: candidate (needs llama-bench numbers on Apple Silicon).
+
+diff --git a/ggml/src/ggml-cpu/llamafile/sgemm.cpp b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+index 36b80051b65e3de7983c9c37a0b3f3e5f1b8e130..602908d65e8e353dd810a0ef569adda5d79ae53d 100644
+--- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -4533,6 +4533,15 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+             return tb.matmul(m, n);
+         }
+ #elif defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
++        // F32 activations (the F16 vec_dot_type is F32): widen A in-register and accumulate in
++        // F32, as the plain NEON, AVX and AVX512 paths do. Any n, like those paths.
++        if (Btype == GGML_TYPE_F32) {
++            tinyBLAS<4, float32x4_t, float32x4_t, ggml_fp16_t, float, float> tb{ params,
++                k, (const ggml_fp16_t *)A, lda,
++                (const float *)B, ldb,
++                (float *)C, ldc};
++            return tb.matmul(m, n);
++        }
+         if (n < 8)
+             return false;
+         if (Btype == GGML_TYPE_F16) {
