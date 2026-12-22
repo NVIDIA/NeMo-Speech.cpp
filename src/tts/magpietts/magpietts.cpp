@@ -527,6 +527,8 @@ struct stream_audio_outputs {
     uint64_t samples_written = 0;
     stream_run_metrics* metrics = nullptr;
     std::function<bool(const std::vector<uint8_t>&)> pcm_callback;
+    // The callback returned false: the caller cancelled. Synthesis stops without an error.
+    std::atomic<bool> cancelled{false};
 
     bool write_audio(const std::vector<float>& audio) {
         const ggml_nvtx::range nvtx_range("magpietts_stream_audio_write");
@@ -541,7 +543,7 @@ struct stream_audio_outputs {
         }
 
         if (pcm_callback && !pcm_callback(bytes)) {
-            fprintf(stderr, "failed to write PCM callback output\n");
+            cancelled.store(true, std::memory_order_relaxed);
             return false;
         }
 
@@ -930,7 +932,7 @@ struct codec_stream_worker {
         }
 
         std::lock_guard<std::mutex> lock(mutex);
-        if (failed && !error.empty()) {
+        if (failed && !error.empty() && !outputs.cancelled.load(std::memory_order_relaxed)) {
             fprintf(stderr, "codec worker failed: %s\n", error.c_str());
         }
         return !failed;
@@ -1196,6 +1198,14 @@ class MagpieRequestRunner {
         return finish();
     }
 
+    // The frame count and timings of a request the PCM callback stopped: the caller gets a result
+    // for it, so its stats cover what was produced. The codec worker has stopped.
+    void finishCancelled() {
+        if (outputs_.cancelled.load(std::memory_order_relaxed)) {
+            finishMetrics();
+        }
+    }
+
     // ---- In-flight batching (see batch_scheduler.h): the scheduler drives the same phases as
     // run(), with each decoder step (and a chunk's prefill) batched across requests. ----
 
@@ -1364,6 +1374,7 @@ class MagpieRequestRunner {
         if (codec_worker_) {
             codec_worker_->cancel();
         }
+        finishCancelled();
     }
     const MagpieRequestState& state() const { return state_; }
 
@@ -1372,6 +1383,16 @@ class MagpieRequestRunner {
         if (!engine_mode_)
             codec_worker_->cancel();
         return false;
+    }
+
+    // Once per request, after the codec worker has stopped.
+    void finishMetrics() {
+        if (metrics_finished_) {
+            return;
+        }
+        metrics_finished_ = true;
+        metrics_.generated_frames = state_.frames_generated;
+        metrics_.finish(outputs_.samples_written, codec_.sampleRate(), state_.codec_fps);
     }
 
     // Validate the request and apply its overrides; nothing is started yet.
@@ -2207,7 +2228,8 @@ class MagpieRequestRunner {
                 const auto& frame = codec_frames[(size_t)lane];
                 if (!code_writer_.write_frame(frame) ||
                     !codec_worker_->write_frame(frame, !engine_mode_)) {
-                    fprintf(stderr, "failed to write streamed codec frame\n");
+                    if (!outputs_.cancelled.load(std::memory_order_relaxed))
+                        fprintf(stderr, "failed to write streamed codec frame\n");
                     if (!engine_mode_)
                         codec_worker_->join();
                     return StepStatus::Failed;
@@ -2304,12 +2326,12 @@ class MagpieRequestRunner {
         } else {
             codec_worker_->close_input();
         }
-        if (!codec_worker_->join()) {
+        const bool joined = codec_worker_->join();
+        finishMetrics();
+        if (!joined) {
             return false;
         }
 
-        metrics.generated_frames = state_.frames_generated;
-        metrics.finish(outputs_.samples_written, codec_.sampleRate(), state_.codec_fps);
 #if defined(MAGPIETTS_CUDA_SAMPLING)
         // -DLTF_CHAIN_TIMING builds only
         magpietts_decoder_fused_timing_report();
@@ -2363,6 +2385,7 @@ class MagpieRequestRunner {
     const char* label_;
     bool write_codes_;
     bool engine_mode_ = false;
+    bool metrics_finished_ = false;
     MagpieBatchRequestLimits limits_;
     MagpieStepOutput pending_;  // engine mode: the step being decoded by the batch
     const char* logit_dump_path_ = nullptr;
@@ -2382,7 +2405,11 @@ stream_magpie_to_audio(
     bool write_codes) {
     MagpieRequestRunner runner(
         magpie, codec, workspace, params, outputs, metrics, run_label, write_codes);
-    return runner.run(input_token_chunks);
+    const bool completed = runner.run(input_token_chunks);
+    if (!completed) {
+        runner.finishCancelled();
+    }
+    return completed;
 }
 
 
@@ -2536,9 +2563,11 @@ MagpieStreamingRuntime::synthesize(
     if (!impl_->workspace) {
         impl_->workspace = std::make_unique<MagpieStreamingWorkspace>(impl_->magpie, impl_->codec);
     }
-    return stream_magpie_to_audio(
+    const bool completed = stream_magpie_to_audio(
         impl_->magpie, impl_->codec, *impl_->workspace, params, token_chunks, outputs, metrics,
         run_label, write_codes);
+    // The codec worker has been joined; a stop requested by the callback is not a failure.
+    return completed || outputs.cancelled.load(std::memory_order_relaxed);
 }
 
 std::unique_ptr<MagpieBatchEngine>

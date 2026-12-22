@@ -16,8 +16,11 @@
 
 namespace nemo_speech::nmt {
 
+// The first GPU when the build has a GPU backend, else the CPU (-1).
+int default_gpu();
+
 struct BackendConfig {
-    int gpu = 0;  // -1 = CPU
+    int gpu = default_gpu();  // -1 = CPU
     void Register(common::ParameterParser& p) {
         p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
     }
@@ -73,6 +76,8 @@ struct TranslatorConfig {
 
 class Translator {
    public:
+    // Loads the model. Throws std::invalid_argument for a configuration out of range (checked
+    // before anything is loaded) and std::runtime_error when loading fails.
     explicit Translator(TranslatorConfig cfg);
     ~Translator();
 

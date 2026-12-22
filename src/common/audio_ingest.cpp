@@ -161,6 +161,17 @@ check_duration(double seconds, const IngestOptions& options) {
     }
 }
 
+// Rejects `frames` source frames at `rate` before anything is allocated for them when they are over
+// detail::frame_cap (the limits plus one frame; the decoded samples are checked exactly), naming
+// the duration when that is the limit.
+void
+check_frame_cap(uint64_t frames, uint32_t rate, const IngestOptions& options) {
+    if (frames > detail::frame_cap(options, rate)) {
+        check_duration(static_cast<double>(frames) / rate, options);
+        over_limit();
+    }
+}
+
 void
 check_rate(uint32_t rate) {
     if (rate != kTargetRate && (rate > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
@@ -198,9 +209,8 @@ finish(
 DecodedAudio
 decode_integer_wav(const StrictWav& w, size_t frame_bytes, const IngestOptions& options) {
     const size_t frames = w.data_len / frame_bytes;
-    // Bound the upload before decoding: max_samples * rate / 16000 + 1 source frames (saturating).
-    if (static_cast<uint64_t>(frames) > max_sample_frames(options, w.sample_rate))
-        over_limit();
+    // Bound the upload by both limits before decoding.
+    check_frame_cap(frames, w.sample_rate, options);
     const bool passthrough = w.canonical_header && w.format == kPcm && w.channels == 1 &&
                              w.sample_rate == kTargetRate && w.bits == 16;
     if (passthrough && frames < options.min_samples)
@@ -396,6 +406,8 @@ decode_raw(
     const size_t block_align = static_cast<size_t>(channels) * bits / 8;
     if (size % block_align != 0)
         fail(400, "invalid audio: the byte count is not a whole number of sample frames");
+    // Bound the input before it is copied into a WAV.
+    check_frame_cap(size / block_align, static_cast<uint32_t>(sample_rate), options);
     if (size > 0xFFFFFFFFull - 36)
         over_limit();
     std::string wav;

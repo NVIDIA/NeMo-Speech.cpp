@@ -16,6 +16,10 @@ add_executable(test_magpietts_frame_stacking test_magpietts_frame_stacking.cpp)
 target_link_libraries(test_magpietts_frame_stacking PRIVATE nemo_speech_tts_magpietts)
 add_test(NAME magpietts_frame_stacking COMMAND test_magpietts_frame_stacking)
 
+add_executable(test_magpietts_load_refused test_magpietts_load_refused.cpp)
+target_link_libraries(test_magpietts_load_refused PRIVATE nemo_speech_tts_magpietts)
+add_test(NAME magpietts_load_refused COMMAND test_magpietts_load_refused)
+
 add_executable(test_nanocodec_decode_guard test_nanocodec_decode_guard.cpp)
 target_link_libraries(test_nanocodec_decode_guard PRIVATE nemo_speech_tts_nanocodec)
 add_test(NAME nanocodec_decode_guard COMMAND test_nanocodec_decode_guard)
@@ -86,6 +90,12 @@ if(NEMO_SPEECH_GGML_PATCHED)
     add_test(NAME magpietts_batch_engine_stress
              COMMAND test_magpietts_batch_engine --slots 6 --stress 150 --max-steps 120)
     set_tests_properties(magpietts_batch_engine_stress PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
+    # A PCM callback that stops synthesis, one request at a time and with in-flight batching
+    # (needs the model, codec and tokenizer, as above).
+    add_executable(test_magpietts_callback_stop test_magpietts_callback_stop.cpp)
+    target_link_libraries(test_magpietts_callback_stop PRIVATE nemo_speech_tts_magpietts)
+    add_test(NAME magpietts_callback_stop COMMAND test_magpietts_callback_stop)
+    set_tests_properties(magpietts_callback_stop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 
 # The fused attention op over a multi-slot K/V arena (in-flight batching layout): CPU forward vs a

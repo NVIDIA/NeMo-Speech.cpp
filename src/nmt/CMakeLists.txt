@@ -17,10 +17,16 @@ if(WIN32)
 endif()
 
 target_include_directories(nemo_speech_nmt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# The runtime archive (ggml_runtime::gpu_device: GPUs numbered as the other engines number them)
+# comes before llama on the link line; see src/s2s/CMakeLists.txt.
 target_link_libraries(nemo_speech_nmt
     PUBLIC nemo_speech_common
-    PRIVATE llama
+    PRIVATE nemo_speech_runtime_ggml llama
 )
+# nmt::default_gpu(): the first GPU only when the build has a GPU backend.
+if(GGML_CUDA OR GGML_METAL OR GGML_VULKAN)
+    target_compile_definitions(nemo_speech_nmt PRIVATE NEMO_SPEECH_NMT_GPU_BACKEND=1)
+endif()
 
 # llama is PRIVATE and ggml-cuda links CUDA::cuda_driver PRIVATE, so the stub
 # libcuda.so never reaches consumers of this lib. Re-link it PUBLIC (as

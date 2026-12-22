@@ -12,6 +12,7 @@
 #include "langpairs.h"
 #include "llama.h"
 #include "model_logging.h"
+#include "runtime.h"  // ggml_runtime::gpu_device
 
 namespace nemo_speech::nmt {
 
@@ -62,7 +63,49 @@ using model_ptr = std::unique_ptr<llama_model, model_deleter>;
 using context_ptr = std::unique_ptr<llama_context, context_deleter>;
 using sampler_ptr = std::unique_ptr<llama_sampler, sampler_deleter>;
 
+// The configuration as the translator will use it, whatever set it (defaults, YAML, flags,
+// overrides, the C structs), checked before anything is loaded. An n_ctx of 0 would make the
+// prefill batch (at most n_ctx) empty, and llama.cpp aborts the process on a context that has no
+// room for an output.
+void
+validate(const TranslatorConfig& cfg) {
+    const auto require_positive = [](int value, const char* key) {
+        if (value < 1)
+            throw std::invalid_argument(
+                std::string("nmt.") + key + " must be at least 1, got " + std::to_string(value));
+    };
+    require_positive(cfg.model.n_ctx, "model.n_ctx");
+    require_positive(cfg.generation.max_new_tokens, "generation.max_new_tokens");
+    require_positive(cfg.pool.contexts, "pool.contexts");
+}
+
+// The device backend.gpu selects, numbered as the other engines and nemo_speech_device_info
+// number GPUs; nullptr for the CPU (-1).
+ggml_backend_dev_t
+resolve_device(int gpu) {
+    if (gpu < -1)
+        throw std::invalid_argument(
+            "nmt.backend.gpu must be -1 (CPU) or a GPU index, got " + std::to_string(gpu));
+    ggml_runtime::load_dynamic_backends();
+    if (gpu == -1)
+        return nullptr;
+    ggml_backend_dev_t dev = ggml_runtime::gpu_device(gpu);
+    if (!dev)
+        throw std::invalid_argument(
+            "nmt.backend.gpu: this process has no GPU " + std::to_string(gpu));
+    return dev;
+}
+
 }  // namespace
+
+int
+default_gpu() {
+#if defined(NEMO_SPEECH_NMT_GPU_BACKEND)
+    return 0;
+#else
+    return -1;
+#endif
+}
 
 struct Translator::Impl {
     struct Slot {
@@ -151,22 +194,28 @@ struct Translator::Impl {
 };
 
 Translator::Translator(TranslatorConfig cfg) : impl_(std::make_unique<Impl>()) {
+    validate(cfg);
     configure_llama_logging(cfg.verbose);
+    // The selected device alone, an empty list for the CPU: by default llama.cpp spreads the layers
+    // over every GPU whatever main_gpu says, and gives a model kept on the CPU a backend on each
+    // GPU. Null-terminated; llama.cpp copies it.
+    ggml_backend_dev_t devices[2] = {resolve_device(cfg.backend.gpu), nullptr};
     ensure_backend();
     impl_->cfg = std::move(cfg);
     impl_->model_name = path_stem(impl_->cfg.model.path);
 
     llama_model_params mp = llama_model_default_params();
-    const bool gpu = impl_->cfg.backend.gpu >= 0;
-    mp.n_gpu_layers = gpu ? 999 : 0;
-    mp.main_gpu = gpu ? impl_->cfg.backend.gpu : 0;
+    mp.devices = devices;
+    mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+    mp.main_gpu = 0;
+    mp.n_gpu_layers = devices[0] ? 999 : 0;
 
     impl_->model.reset(llama_model_load_from_file(impl_->cfg.model.path.c_str(), mp));
     if (!impl_->model)
         throw std::runtime_error("nmt: failed to load model: " + impl_->cfg.model.path);
     impl_->vocab = llama_model_get_vocab(impl_->model.get());
 
-    const int n = std::max(impl_->cfg.pool.contexts, 1);
+    const int n = impl_->cfg.pool.contexts;
     impl_->slots.resize(n);
     impl_->free_slots.reserve(n);
     for (int i = 0; i < n; ++i) {

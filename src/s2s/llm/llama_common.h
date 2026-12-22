@@ -9,6 +9,7 @@
 
 #include <cstdlib>
 #include <mutex>
+#include <string>
 
 #include "llama.h"
 #include "model_logging.h"
@@ -28,6 +29,21 @@ ensure_llama_backend() {
         llama_backend_init();
         std::atexit(llama_backend_free);
     });
+}
+
+// Load a backbone GGUF onto `gpu` alone, the device the rest of the pipeline uses (nullptr = the
+// CPU). By default llama.cpp splits the layers over every GPU of the host. nullptr on failure.
+inline llama_model*
+load_backbone_model(const std::string& gguf_path, ggml_backend_dev_t gpu) {
+    llama_model_params mp = llama_model_default_params();
+    ggml_backend_dev_t devices[2] = {gpu, nullptr};  // null-terminated; llama.cpp copies it
+    mp.n_gpu_layers = gpu ? 999 : 0;
+    if (gpu) {
+        mp.devices = devices;
+        mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+        mp.main_gpu = 0;
+    }
+    return llama_model_load_from_file(gguf_path.c_str(), mp);
 }
 
 }  // namespace nemo_speech::s2s

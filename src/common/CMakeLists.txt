@@ -16,6 +16,7 @@ add_library(nemo_speech_common STATIC
     json.cpp
     parameter_parser.cpp
     subtitles.cpp
+    utf8_text.cpp
 )
 
 # Public so config headers' `#include "parameter_parser.h"` reaches every
