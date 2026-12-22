@@ -878,18 +878,62 @@ magpietts_model_load_impl(
             h.audio_codebooks, h.frame_stacking_factor, stored_stacked_codebooks);
         return false;
     }
+    // Every tensor is looked up before the unified-memory setting and the backend are touched: ggml
+    // reads GGML_CUDA_ENABLE_UNIFIED_MEMORY once, at its first CUDA allocation, so a GGUF refused
+    // after that would decide the memory type of every later load in the process.
+    model.text_embedding = require_tensor(model, "text_embedding.weight");
     // Text token IDs index the embedding rows. The runtime range-checks request tokens against
     // text_vocab_size, so a table of another size would let an ID past it reach ggml_get_rows.
-    const ggml_tensor* text_embedding = ggml_get_tensor(model.ctx, "text_embedding.weight");
-    if (!text_embedding) {
-        fprintf(stderr, "missing tensor: text_embedding.weight\n");
-        return false;
-    }
-    if (text_embedding->ne[1] != h.text_vocab_size) {
+    if (model.text_embedding->ne[1] != h.text_vocab_size) {
         fprintf(
             stderr, "text_embedding.weight has %lld rows but magpietts.text_vocab_size is %d\n",
-            static_cast<long long>(text_embedding->ne[1]), h.text_vocab_size);
+            static_cast<long long>(model.text_embedding->ne[1]), h.text_vocab_size);
         return false;
+    }
+    model.baked_context = require_tensor(model, "baked_context_embedding.weight");
+    model.final_proj_w = require_tensor(model, "final_proj.weight");
+    model.final_proj_b = require_tensor(model, "final_proj.bias");
+    // v2602 projects decoder/audio embeddings into the local-transformer
+    // dimension.  In v2607 those dimensions are both 768 and the checkpoint
+    // intentionally omits the projection (identity input).
+    model.lt_in_w = ggml_get_tensor(model.ctx, "local_transformer_in_projection.weight");
+    model.lt_in_b = ggml_get_tensor(model.ctx, "local_transformer_in_projection.bias");
+    if ((model.lt_in_w == nullptr) != (model.lt_in_b == nullptr)) {
+        fprintf(stderr, "local-transformer input projection must include both weight and bias\n");
+        return false;
+    }
+    if (model.lt_in_w == nullptr && h.n_embd != h.lt_hidden) {
+        fprintf(
+            stderr, "local-transformer input projection is missing for incompatible dimensions\n");
+        return false;
+    }
+
+    model.audio_embeddings.resize(h.stacked_audio_codebooks());
+    for (int i = 0; i < h.stacked_audio_codebooks(); ++i) {
+        model.audio_embeddings[i] =
+            require_tensor(model, "audio_embeddings." + std::to_string(i) + ".weight");
+    }
+
+    load_transformer(
+        model, model.encoder, "encoder", h.n_enc_layer, h.n_embd, h.n_enc_head, h.enc_kernel, true,
+        false, 0, 0);
+    load_transformer(
+        model, model.decoder, "decoder", h.n_dec_layer, h.n_embd, h.n_dec_head, h.dec_kernel, true,
+        true, h.n_cross_head, h.n_cross_dhead);
+    model.decoder.apply_attention_prior = h.apply_attention_prior;
+    model.decoder.estimate_alignment_from_layers = h.estimate_alignment_from_layers;
+    model.decoder.apply_prior_to_layers = h.apply_prior_to_layers;
+    load_transformer(
+        model, model.local, "local_transformer", h.lt_layers, h.lt_hidden, h.lt_heads, 1, true,
+        false, 0, 0);
+
+    model.lt_out_w.resize(h.stacked_audio_codebooks());
+    model.lt_out_b.resize(h.stacked_audio_codebooks());
+    for (int i = 0; i < h.stacked_audio_codebooks(); ++i) {
+        model.lt_out_w[i] = require_tensor(
+            model, "local_transformer_out_projections." + std::to_string(i) + ".weight");
+        model.lt_out_b[i] = require_tensor(
+            model, "local_transformer_out_projections." + std::to_string(i) + ".bias");
     }
 
     model.cuda_unified_memory = force_cpu ? false : magpietts_configure_unified_memory(uma_mode);
@@ -978,53 +1022,6 @@ magpietts_model_load_impl(
         }
     }
     fclose(f);
-
-    model.text_embedding = require_tensor(model, "text_embedding.weight");
-    model.baked_context = require_tensor(model, "baked_context_embedding.weight");
-    model.final_proj_w = require_tensor(model, "final_proj.weight");
-    model.final_proj_b = require_tensor(model, "final_proj.bias");
-    // v2602 projects decoder/audio embeddings into the local-transformer
-    // dimension.  In v2607 those dimensions are both 768 and the checkpoint
-    // intentionally omits the projection (identity input).
-    model.lt_in_w = ggml_get_tensor(model.ctx, "local_transformer_in_projection.weight");
-    model.lt_in_b = ggml_get_tensor(model.ctx, "local_transformer_in_projection.bias");
-    if ((model.lt_in_w == nullptr) != (model.lt_in_b == nullptr)) {
-        fprintf(stderr, "local-transformer input projection must include both weight and bias\n");
-        return false;
-    }
-    if (model.lt_in_w == nullptr && h.n_embd != h.lt_hidden) {
-        fprintf(
-            stderr, "local-transformer input projection is missing for incompatible dimensions\n");
-        return false;
-    }
-
-    model.audio_embeddings.resize(h.stacked_audio_codebooks());
-    for (int i = 0; i < h.stacked_audio_codebooks(); ++i) {
-        model.audio_embeddings[i] =
-            require_tensor(model, "audio_embeddings." + std::to_string(i) + ".weight");
-    }
-
-    load_transformer(
-        model, model.encoder, "encoder", h.n_enc_layer, h.n_embd, h.n_enc_head, h.enc_kernel, true,
-        false, 0, 0);
-    load_transformer(
-        model, model.decoder, "decoder", h.n_dec_layer, h.n_embd, h.n_dec_head, h.dec_kernel, true,
-        true, h.n_cross_head, h.n_cross_dhead);
-    model.decoder.apply_attention_prior = h.apply_attention_prior;
-    model.decoder.estimate_alignment_from_layers = h.estimate_alignment_from_layers;
-    model.decoder.apply_prior_to_layers = h.apply_prior_to_layers;
-    load_transformer(
-        model, model.local, "local_transformer", h.lt_layers, h.lt_hidden, h.lt_heads, 1, true,
-        false, 0, 0);
-
-    model.lt_out_w.resize(h.stacked_audio_codebooks());
-    model.lt_out_b.resize(h.stacked_audio_codebooks());
-    for (int i = 0; i < h.stacked_audio_codebooks(); ++i) {
-        model.lt_out_w[i] = require_tensor(
-            model, "local_transformer_out_projections." + std::to_string(i) + ".weight");
-        model.lt_out_b[i] = require_tensor(
-            model, "local_transformer_out_projections." + std::to_string(i) + ".bias");
-    }
 
     fprintf(
         stderr,
