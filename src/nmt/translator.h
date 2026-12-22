@@ -16,8 +16,11 @@
 
 namespace nemo_speech::nmt {
 
+// The first GPU when the build has a GPU backend, else the CPU (-1).
+int default_gpu();
+
 struct BackendConfig {
-    int gpu = 0;  // -1 = CPU
+    int gpu = default_gpu();  // -1 = CPU
     void Register(common::ParameterParser& p) {
         p.Register("gpu", &gpu, "GPU device index (-1 = CPU)", {"--gpu", "-g"});
     }

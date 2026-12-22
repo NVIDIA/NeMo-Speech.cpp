@@ -98,6 +98,15 @@ resolve_device(int gpu) {
 
 }  // namespace
 
+int
+default_gpu() {
+#if defined(NEMO_SPEECH_NMT_GPU_BACKEND)
+    return 0;
+#else
+    return -1;
+#endif
+}
+
 struct Translator::Impl {
     struct Slot {
         context_ptr ctx;

@@ -17,10 +17,5 @@ if(NEMO_SPEECH_BUILD_NMT)
     target_compile_definitions(riva_server PRIVATE NEMO_SPEECH_BUILD_NMT=1)
 endif()
 
-# NMT defaults to the first GPU only when the build has a GPU backend.
-if(GGML_CUDA OR GGML_METAL OR GGML_VULKAN)
-    target_compile_definitions(riva_server PRIVATE NEMO_SPEECH_SERVER_GPU_BACKEND=1)
-endif()
-
 install(TARGETS riva_server
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
