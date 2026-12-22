@@ -34,6 +34,7 @@ TTS_TEXT = "The quick brown fox jumps over the lazy dog."
 NORM_TEXT = "I paid 25 dollars for 3 tickets."
 NORM_SPOKEN = "i paid twenty five dollars for three tickets"
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "test_files" / "diar"
+COMMAND_TIMEOUT_S = 1800
 
 
 def normalize(text: str) -> str:
@@ -47,7 +48,17 @@ def similarity(actual: str, expected: str) -> float:
 def run(binary: str, *args: str, allowed_codes: tuple = (0,)) -> str:
     command = [binary, *args]
     print("+", " ".join(command), flush=True)
-    result = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_S)
+    except subprocess.TimeoutExpired as expired:
+        # The exception carries what the command printed before it was killed. Without it a
+        # timeout cannot be told apart from a hang, and the log shows only a traceback.
+        for name, captured in (("stdout", expired.stdout), ("stderr", expired.stderr)):
+            if isinstance(captured, bytes):
+                captured = captured.decode(errors="replace")
+            if captured:
+                sys.stderr.write(f"--- {name} before the timeout ---\n{captured}\n")
+        raise SystemExit(f"command timed out after {COMMAND_TIMEOUT_S} s") from None
     sys.stderr.write(result.stderr)
     if result.returncode not in allowed_codes:
         raise SystemExit(f"command failed with exit code {result.returncode}")
