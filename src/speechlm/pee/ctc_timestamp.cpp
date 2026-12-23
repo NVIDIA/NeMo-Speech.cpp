@@ -893,8 +893,21 @@ CtcTimestampModel::word_timestamps(
             inputs.label_speakers = ev.speakers;
             inputs.label_seconds = kLabelSeconds;
             inputs.duration = ev.duration_seconds;
-            const auto result = ts::align_record(p.targets, inputs, config);
-            d.alignment_status = "aligned";
+            const auto result = ts::align_transcript(p.targets, inputs, config);
+            const std::string status = ts::alignment_status(result);
+            if (status != "aligned") {
+                // The tags and the audio disagree about who speaks when: the per-speaker words are
+                // each legal but the transcript as a whole reads backwards (#112). Keep the
+                // transcript and the diarization, report no times.
+                unavailable(
+                    i, "ctc_alignment_inconsistent",
+                    "the speaker tags and the audio's speaker turns disagree about the order of "
+                    "speech, so the word times are not usable",
+                    true);
+                d.unaligned_words = static_cast<int>(p.targets.words.size());
+                continue;
+            }
+            d.alignment_status = status;
             d.alignment_model = model_name();
             d.failure_reason.clear();
             d.frame_stride_seconds = result.ctc_step;
@@ -921,6 +934,17 @@ CtcTimestampModel::word_timestamps(
                 d.warnings.push_back(
                     "word timestamps: " + std::to_string(failure.words.size()) + " words of " +
                     ts::speaker_label(failure.tag) + " not aligned (" + failure.reason + ")");
+            }
+            if (result.used_global_fallback) {
+                d.warnings.push_back(
+                    result.fallback_failed_streams > 0
+                        ? "word timestamps: per-speaker alignment dropped " +
+                              std::to_string(result.fallback_failed_streams) +
+                              " stream(s); recovered all " + std::to_string(d.words.size()) +
+                              " words via global CTC alignment"
+                        : "word timestamps: per-speaker alignment violated transcript order; "
+                          "recovered all " +
+                              std::to_string(d.words.size()) + " words via global CTC alignment");
             }
             set_diarization(i, &result.diarization);
         }

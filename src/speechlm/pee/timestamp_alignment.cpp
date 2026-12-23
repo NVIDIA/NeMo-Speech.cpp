@@ -476,6 +476,14 @@ alignment_targets(
     const sentencepiece::SentencePieceProcessor& tokenizer, const std::string& transcript,
     int blank, int ctc_frames) {
     AlignmentTargets out;
+    for (size_t i = 0; i < transcript.size(); ++i) {
+        size_t end = 0;
+        int tag = 0;
+        if (speaker_tag_at(transcript, i, end, tag)) {
+            out.has_speaker_tags = true;
+            break;
+        }
+    }
     out.words = timestamp_units(parse_sot_words(transcript));
     for (int w = 0; w < static_cast<int>(out.words.size()); ++w) {
         const int tag = out.words[w].tag;
@@ -1041,23 +1049,125 @@ diarization_segments(
     return segments;
 }
 
-RefinementStats
-refine_word_timestamps(
-    std::vector<WordRow>& words, const std::vector<std::pair<int, int>>& mapping,
-    const std::vector<Segment>& diarization, double ctc_step, int max_frames) {
+namespace {
+
+using SegmentMap = std::map<int, std::vector<std::pair<double, double>>>;
+
+SegmentMap
+prepare_refinement_segments(
+    const std::vector<Segment>& diarization, double ctc_step, int max_frames,
+    RefinementStats& stats) {
     if (max_frames < 1)
         throw std::invalid_argument("max_frames must be a positive integer");
     if (!std::isfinite(ctc_step) || ctc_step <= 0)
         throw std::invalid_argument("ctc_frame_seconds must be positive and finite");
-    RefinementStats stats;
-    const double limit = max_frames * std::min(ctc_step, 0.08);
-    stats.max_seconds = limit;
-    std::map<int, std::vector<std::pair<double, double>>> segments;
+    stats.max_seconds = max_frames * std::min(ctc_step, 0.08);
+    SegmentMap segments;
     for (const auto& segment : diarization)
         if (segment.end > segment.start)
             segments[segment.speaker].emplace_back(segment.start, segment.end);
     for (auto& [speaker, intervals] : segments) std::sort(intervals.begin(), intervals.end());
-    const std::vector<std::pair<double, double>> none;
+    return segments;
+}
+
+int
+find_segment_member(const std::vector<std::pair<double, double>>& intervals, double start) {
+    const int index = static_cast<int>(
+                          std::upper_bound(
+                              intervals.begin(), intervals.end(), start,
+                              [](double v, const auto& iv) { return v < iv.first; }) -
+                          intervals.begin()) -
+                      1;
+    return index >= 0 && start < intervals[index].second ? index : -1;
+}
+
+template <typename ColumnFn>
+void
+refine_word_span(
+    std::vector<WordRow>& words, size_t first, size_t last, const SegmentMap& segments,
+    double limit, bool preserve_monotonic_starts, ColumnFn&& column_of, RefinementStats& stats) {
+    const size_t n = last - first;
+    std::vector<int> columns(n, -1);
+    std::vector<int> member(n, -1);
+    for (size_t k = 0; k < n; ++k) {
+        const int column = column_of(k);
+        columns[k] = column;
+        const auto found = segments.find(column);
+        if (column >= 0 && found != segments.end())
+            member[k] = find_segment_member(found->second, words[first + k].start);
+    }
+
+    std::map<std::pair<int, int>, bool> seen;
+    for (size_t k = 0; k < n; ++k) {
+        auto& word = words[first + k];
+        if (member[k] < 0) {
+            ++stats.unmatched_words;
+            continue;
+        }
+        const auto key = std::make_pair(columns[k], member[k]);
+        if (!seen[key]) {
+            const double onset = segments.at(columns[k])[member[k]].first;
+            bool skip_pullback = false;
+            if (preserve_monotonic_starts && k > 0) {
+                const double prev_start = words[first + k - 1].start;
+                // Do not pull a later word's start onto or before the preceding word's start
+                // (including ties after public_words()'s 3-decimal millisecond rounding),
+                // otherwise public_words() can reverse them when breaking ties by end time.
+                if (onset <= prev_start ||
+                    round_decimals(onset, 3) <= round_decimals(prev_start, 3)) {
+                    skip_pullback = true;
+                }
+            }
+            if (!skip_pullback && 0 < word.start - onset && word.start - onset <= limit) {
+                word.start = onset;
+                ++stats.onsets_moved;
+            }
+            seen[key] = true;
+        }
+    }
+
+    for (size_t k = 0; k < n; ++k) {
+        auto& word = words[first + k];
+        double stop;
+        if (member[k] < 0) {
+            if (k + 1 < n) {
+                stop = preserve_monotonic_starts ? std::max(word.end, words[first + k + 1].start)
+                                                 : words[first + k + 1].start;
+            } else {
+                stop = word.end;
+            }
+        } else if (k + 1 < n && columns[k + 1] == columns[k] && member[k + 1] == member[k]) {
+            stop = words[first + k + 1].start;
+        } else {
+            stop = segments.at(columns[k])[member[k]].second;
+        }
+        word.end = std::max(word.start, std::min(stop, word.start + limit));
+    }
+    stats.words += static_cast<int>(n);
+}
+
+RefinementStats
+refine_word_timestamps_per_word(
+    std::vector<WordRow>& words, const std::vector<Segment>& diarization, double ctc_step,
+    int max_frames) {
+    RefinementStats stats;
+    const SegmentMap segments =
+        prepare_refinement_segments(diarization, ctc_step, max_frames, stats);
+    refine_word_span(
+        words, 0, words.size(), segments, stats.max_seconds, /*preserve_monotonic_starts=*/true,
+        [&](size_t k) { return words[k].column; }, stats);
+    return stats;
+}
+
+}  // namespace
+
+RefinementStats
+refine_word_timestamps(
+    std::vector<WordRow>& words, const std::vector<std::pair<int, int>>& mapping,
+    const std::vector<Segment>& diarization, double ctc_step, int max_frames) {
+    RefinementStats stats;
+    const SegmentMap segments =
+        prepare_refinement_segments(diarization, ctc_step, max_frames, stats);
     for (size_t first = 0; first < words.size();) {
         size_t last = first;
         while (last < words.size() && words[last].tag == words[first].tag) ++last;
@@ -1068,53 +1178,18 @@ refine_word_timestamps(
         for (const auto& [tag, mapped] : mapping)
             if (tag == words[first].tag)
                 column = mapped;
-        const auto found = segments.find(column);
-        const auto& intervals = column >= 0 && found != segments.end() ? found->second : none;
-        const size_t n = last - first;
-        std::vector<int> member(n, -1);
-        for (size_t k = 0; k < n; ++k) {
-            const double start = words[first + k].start;
-            const int index = static_cast<int>(
-                                  std::upper_bound(
-                                      intervals.begin(), intervals.end(), start,
-                                      [](double v, const auto& iv) { return v < iv.first; }) -
-                                  intervals.begin()) -
-                              1;
-            member[k] = index >= 0 && start < intervals[index].second ? index : -1;
-        }
-        std::vector<char> seen(intervals.size(), 0);
-        for (size_t k = 0; k < n; ++k) {
-            auto& word = words[first + k];
-            if (member[k] < 0) {
-                ++stats.unmatched_words;
-            } else if (!seen[member[k]]) {
-                const double onset = intervals[member[k]].first;
-                if (0 < word.start - onset && word.start - onset <= limit) {
-                    word.start = onset;
-                    ++stats.onsets_moved;
-                }
-                seen[member[k]] = 1;
-            }
-        }
-        for (size_t k = 0; k < n; ++k) {
-            auto& word = words[first + k];
-            double stop;
-            if (member[k] < 0)
-                stop = k + 1 < n ? words[first + k + 1].start : word.end;
-            else if (k + 1 < n && member[k + 1] == member[k])
-                stop = words[first + k + 1].start;
-            else
-                stop = intervals[member[k]].second;
-            word.end = std::max(word.start, std::min(stop, word.start + limit));
-        }
-        stats.words += static_cast<int>(n);
+        refine_word_span(
+            words, first, last, segments, stats.max_seconds, /*preserve_monotonic_starts=*/false,
+            [column](size_t) { return column; }, stats);
         first = last;
     }
     return stats;
 }
 
+namespace {
+
 AlignmentResult
-align_record(
+align_record_unrefined(
     const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
     const int frames = inputs.frames, C = static_cast<int>(targets.columns.size());
     if (frames < 1 || C < 1 || !inputs.log_probs || !(inputs.duration > 0.0))
@@ -1203,9 +1278,155 @@ align_record(
     result.diarization = diarization_segments(
         inputs.activity10, inputs.label_frames, inputs.label_speakers, inputs.label_seconds,
         inputs.duration, inputs.time_offset);
+    return result;
+}
+
+}  // namespace
+
+AlignmentResult
+align_record(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
+    auto result = align_record_unrefined(targets, inputs, config);
     result.refinement = refine_word_timestamps(
         result.words, result.mapping, result.diarization, result.ctc_step, config.max_word_frames);
     return result;
+}
+
+AlignmentResult
+align_record_global(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
+    AlignmentInputs no_spk = inputs;
+    no_spk.speaker_probs = nullptr;
+    no_spk.speaker_frames = 0;
+    no_spk.speakers = 0;
+
+    if (targets.words.empty() || targets.streams.empty())
+        return align_record(targets, no_spk, config);
+
+    const size_t nw = targets.words.size();
+    std::vector<std::vector<int>> word_labels(nw);
+    for (const auto& stream : targets.streams) {
+        for (size_t k = 1; k < stream.labels.size(); k += 2) {
+            const int local_word = stream.state_to_word[k];
+            if (local_word >= 0 && local_word < static_cast<int>(stream.words.size())) {
+                const int wi = stream.words[local_word];
+                if (wi >= 0 && wi < static_cast<int>(nw))
+                    word_labels[wi].push_back(stream.labels[k]);
+            }
+        }
+    }
+
+    AlignmentTargets merged;
+    merged.words = targets.words;
+    merged.columns = targets.columns;
+    merged.has_speaker_tags = false;
+
+    SpeakerStream all;
+    all.tag = 0;
+    all.labels.push_back(0);
+    all.state_to_word.push_back(-1);
+    for (size_t wi = 0; wi < nw; ++wi) {
+        all.words.push_back(static_cast<int>(wi));
+        for (int tok : word_labels[wi]) {
+            all.labels.push_back(tok);
+            all.labels.push_back(0);
+            all.state_to_word.push_back(static_cast<int>(wi));
+            all.state_to_word.push_back(-1);
+        }
+    }
+    merged.streams.push_back(std::move(all));
+
+    auto result = align_record_unrefined(merged, no_spk, config);
+    result.mapping.clear();
+    for (const auto& stream : targets.streams) result.mapping.emplace_back(stream.tag, -1);
+
+    std::vector<float> speaker;
+    const int S = (targets.has_speaker_tags && inputs.speaker_probs && inputs.speaker_frames > 0 &&
+                   inputs.speakers > 0)
+                      ? inputs.speakers
+                      : 0;
+    if (S > 0)
+        speaker =
+            resample_speaker_probs(inputs.speaker_probs, inputs.speaker_frames, S, inputs.frames);
+
+    for (auto& row : result.words) {
+        if (row.word >= 0 && row.word < static_cast<int>(nw))
+            row.tag = targets.words[row.word].tag;
+        row.column = -1;
+        row.speaker_confidence = -1.0f;
+        if (S > 0 && row.start_frame >= 0 && row.end_frame >= row.start_frame &&
+            row.end_frame < inputs.frames) {
+            const int count = row.end_frame - row.start_frame + 1;
+            int best_c = -1;
+            double best_mean = 0.0;
+            for (int c = 0; c < S; ++c) {
+                double sum = 0.0;
+                for (int t = row.start_frame; t <= row.end_frame; ++t)
+                    sum += speaker[static_cast<size_t>(t) * S + c];
+                const double mean = sum / static_cast<double>(count);
+                if (best_c < 0 || mean > best_mean) {
+                    best_c = c;
+                    best_mean = mean;
+                }
+            }
+            if (best_c >= 0 && best_mean >= 0.01) {
+                row.column = best_c;
+                row.speaker_confidence = static_cast<float>(best_mean);
+            }
+        }
+    }
+    result.refinement = refine_word_timestamps_per_word(
+        result.words, result.diarization, result.ctc_step, config.max_word_frames);
+    return result;
+}
+
+AlignmentResult
+align_transcript(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs, const AlignmentConfig& config) {
+    if (targets.words.empty() || targets.streams.empty())
+        return align_record(targets, inputs, config);
+    // Without explicit <spk:N> tags (or with a single stream), restricting alignment to one
+    // Sortformer column drops speech from other speakers (#112).
+    if (!targets.has_speaker_tags || targets.streams.size() <= 1)
+        return align_record_global(targets, inputs, config);
+    auto result = align_record(targets, inputs, config);
+    if (result.failed_streams.empty() && !result.words.empty() &&
+        transcript_order_holds(result.words))
+        return result;
+    // Per-speaker column restriction failed a stream or violated transcript order (e.g. >4
+    // speakers reusing tags). Recover monotonic, globally accurate word boundaries via
+    // transcript-ordered CTC alignment.
+    auto global = align_record_global(targets, inputs, config);
+    if (global.failed_streams.empty() && transcript_order_holds(global.words) &&
+        global.words.size() == targets.words.size()) {
+        global.used_global_fallback = true;
+        global.fallback_failed_streams = static_cast<int>(result.failed_streams.size());
+        return global;
+    }
+    return result;
+}
+
+// Issue #112: the status a transcript's word times are published under.
+bool
+transcript_order_holds(const std::vector<WordRow>& words) {
+    std::vector<const WordRow*> by_index;
+    by_index.reserve(words.size());
+    for (const auto& word : words) by_index.push_back(&word);
+    std::stable_sort(by_index.begin(), by_index.end(), [](const WordRow* a, const WordRow* b) {
+        return a->word < b->word;
+    });
+    double latest_start = -std::numeric_limits<double>::infinity();
+    for (const auto* word : by_index) {
+        if (word->end <= latest_start)
+            return false;
+        latest_start = std::max(latest_start, word->start);
+    }
+    return true;
+}
+
+const char*
+alignment_status(const AlignmentResult& result) {
+    return transcript_order_holds(result.words) ? "aligned" : "unavailable";
 }
 
 std::vector<WordRow>

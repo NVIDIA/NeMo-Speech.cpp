@@ -103,6 +103,8 @@ struct AlignmentTargets {
     // The CTC classes the alignment reads (vocabulary ids): blank, then every stream token
     // ascending. The streams' labels index this list.
     std::vector<int> columns;
+    // Whether the transcript contained any explicit <spk:N> speaker tags.
+    bool has_speaker_tags = false;
 };
 
 // NeMo's _prepare for one transcript: words (parse_sot_words, timestamp_units), speaker streams,
@@ -213,7 +215,25 @@ struct AlignmentResult {
     std::vector<WordRow> words;
     std::vector<Segment> diarization;
     RefinementStats refinement;
+    // True when align_transcript() fell back from per-speaker alignment to global alignment
+    // because per-speaker alignment dropped streams or violated transcript order.
+    bool used_global_fallback = false;
+    // Number of per-speaker streams that failed prior to global fallback (0 if fallback was
+    // triggered solely by transcript-order violation or if no fallback occurred).
+    int fallback_failed_streams = 0;
 };
+
+// Whether `words` keep the transcript's order in time: no word ends before an earlier word of the
+// transcript (by unit index) starts. Each stream is monotonic by construction, so a false means the
+// <spk:N> order and the audio's speaker turns disagree: every per-stream search was legal, but the
+// transcript as a whole reads backwards. NeMo's aligner never looks at this. Issue #112.
+bool transcript_order_holds(const std::vector<WordRow>& words);
+
+// The status an alignment is published under: "aligned", or "unavailable" when its words do not
+// keep the transcript's order (transcript_order_holds is false). A transcript whose <spk:N> tags
+// contradict the audio's speaker turns has no usable word times, so it must not claim "aligned";
+// the caller pairs "unavailable" with failure_reason "ctc_alignment_inconsistent". Issue #112.
+const char* alignment_status(const AlignmentResult& result);
 
 struct AlignmentInputs {
     const float* log_probs = nullptr;  // frames x targets.columns.size(), frame-major
@@ -236,6 +256,24 @@ struct AlignmentInputs {
 // reported in failed_streams and its words are left out. Throws std::invalid_argument on
 // inconsistent inputs.
 AlignmentResult align_record(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs,
+    const AlignmentConfig& config = {});
+
+// Global transcript-ordered CTC alignment over all frames without restricting any stream to a
+// single Sortformer column. Preserves each word's original speaker tag; when `has_speaker_tags`
+// and `speaker_probs` are present, attaches the dominant active diarizer column over each aligned
+// word's frames.
+AlignmentResult align_record_global(
+    const AlignmentTargets& targets, const AlignmentInputs& inputs,
+    const AlignmentConfig& config = {});
+
+// Production alignment policy for a transcript (Issue #112):
+// - When the transcript has no explicit <spk:N> tags (or only one stream), aligns over all frames
+//   without restricting the transcript to a single diarizer column.
+// - When multiple <spk:N> streams are present, runs NeMo's per-speaker `align_record` first to
+//   preserve exact NeMo parity (including simultaneous/overlapping speech), and falls back to
+//   `align_record_global` if per-speaker alignment fails or violates transcript order.
+AlignmentResult align_transcript(
     const AlignmentTargets& targets, const AlignmentInputs& inputs,
     const AlignmentConfig& config = {});
 
