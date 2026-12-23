@@ -36,6 +36,48 @@ constexpr int CF_MAX_WIN = 64 + 10 * 5;
 constexpr int CF_PF = 16;  // window elements per thread: CF_BK * 128 / 128
 constexpr int CF_STAGES = 2;
 
+// Streaming state in a slot arena (the batched NanoCodec decoder): stream b reads its history from
+// arena row crow[b] and the op writes the next history to row wrow[b] (a different row: the
+// decoder alternates each slot between two rows), so no gather or scatter runs around the op.
+__device__ __forceinline__ long
+cf_row(const int* crow, int b) {
+    return crow ? crow[b] : b;
+}
+
+struct cf_state_wb {
+    float* arena = nullptr;  // nullptr: no write-back from this launch
+    const float* x = nullptr;
+    const int* crow = nullptr;  // rows read (the current history)
+    const int* wrow = nullptr;  // rows written (the next history)
+    long xs = 0, xb = 0, cb = 0;
+    int len = 0, C = 0, T = 0, batch = 0;
+};
+
+// Next history of every stream: the last len columns of [history | x]. Spread over every thread of
+// the launch; reads row crow[b] and writes row wrow[b], which nothing in the op reads.
+__device__ __forceinline__ void
+cf_state_writeback(const cf_state_wb& wb) {
+    if (!wb.arena)
+        return;
+    const long threads = (long)blockDim.x * blockDim.y * blockDim.z;
+    const long block = blockIdx.x + (long)gridDim.x * (blockIdx.y + (long)gridDim.y * blockIdx.z);
+    const long stride = (long)gridDim.x * gridDim.y * gridDim.z * threads;
+    const long per = (long)wb.len * wb.C;
+    const long total = per * wb.batch;
+    for (long i = block * threads + threadIdx.x + blockDim.x * (threadIdx.y + (long)blockDim.y *
+                                                                                  threadIdx.z);
+         i < total; i += stride) {
+        const int b = (int)(i / per);
+        const long r = i - b * per;
+        const int c = (int)(r / wb.len);
+        const int t = (int)(r - (long)c * wb.len);
+        const int col = wb.T - wb.len + t;  // column of x; negative: still in the history
+        const float v = col >= 0 ? wb.x[b * wb.xb + c * wb.xs + col]
+                                 : wb.arena[wb.crow[b] * wb.cb + (long)c * wb.len + wb.T + t];
+        wb.arena[wb.wrow[b] * wb.cb + (long)c * wb.len + t] = v;
+    }
+}
+
 struct conv1d_fused_params {
     const half* activated;  // optional [group][cache_len+T][cin_pad], prepared once
     const float* x;
@@ -67,6 +109,8 @@ struct conv1d_fused_params {
     // window of win_s = pad + t_out rows is staged consecutively, so one weight chunk in shared
     // memory serves spt streams instead of one stream with mostly padding rows
     int spt;
+    const int* crow;  // slot arena: stream b's history is cache row crow[b] (nullptr: row b)
+    cf_state_wb wb;   // slot arena: the next histories, written by the op's first launch
 };
 
 __device__ __forceinline__ void
@@ -95,6 +139,7 @@ mma_16816(float (&c)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
 // Pack and activate once per element, instead of once per output-channel tile.
 __global__ void
 conv1d_activate_pack(conv1d_fused_params p, half* dst) {
+    cf_state_writeback(p.wb);
     const int ci = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     const int bg = blockIdx.z;  // b * groups + group
@@ -105,7 +150,7 @@ conv1d_activate_pack(conv1d_fused_params p, half* dst) {
     float v = 0.0f;
     if (ci < p.cin) {
         const int cb = (p.shared_input ? 0 : grp * p.cin) + ci;
-        v = t < p.cache_len ? p.cache[(size_t)bat * p.cb + (size_t)cb * p.cs + t]
+        v = t < p.cache_len ? p.cache[(size_t)cf_row(p.crow, bat) * p.cb + (size_t)cb * p.cs + t]
                             : p.x[(size_t)bat * p.xb + (size_t)cb * p.xs + t - p.cache_len];
         if (p.alpha) {
             if (ci < p.snake_ch) {
@@ -136,6 +181,7 @@ conv1d_fused_kernel(const conv1d_fused_params p) {
     GGML_UNUSED(p);
     NEMO_NO_DEVICE_CODE;  // unreachable: conv1d_fused_supports() requires Ampere code
 #else
+    cf_state_writeback(p.wb);
     constexpr int WARPS_M = 2;  // 4 warps: 2x2 (BM 64: 32x16 warp tiles; BM 32: 16x16)
     constexpr int WARPS_N = 4 / WARPS_M;
     constexpr int WM = BM / WARPS_M;
@@ -149,7 +195,7 @@ conv1d_fused_kernel(const conv1d_fused_params p) {
     const int spt = MULTI ? p.spt : 1;
     const int bat0 = MULTI ? (int)blockIdx.x * spt : bat;
     const float* px = p.x + (size_t)bat * p.xb;
-    const float* pcache = p.cache ? p.cache + (size_t)bat * p.cb : nullptr;
+    const float* pcache = p.cache ? p.cache + (size_t)cf_row(p.crow, bat) * p.cb : nullptr;
     float* py = p.y + (size_t)bat * p.yb;
     const float* pres = p.residual ? p.residual + (size_t)bat * p.rb : nullptr;
     const half* pact = p.activated
@@ -254,8 +300,8 @@ conv1d_fused_kernel(const conv1d_fused_params p) {
                     if (ci < p.cin) {
                         const size_t b = (size_t)(bat0 + s);
                         v = g < pad_g
-                                ? p.cache
-                                      [b * p.cb + (size_t)(cin_base + ci) * p.cs + cache_col0 + g]
+                                ? p.cache[(size_t)cf_row(p.crow, (int)b) * p.cb +
+                                          (size_t)(cin_base + ci) * p.cs + cache_col0 + g]
                                 : p.x[b * p.xb + (size_t)(cin_base + ci) * p.xs + (g - pad_g)];
                     }
                 }
@@ -596,7 +642,8 @@ __global__ void
 pack_kernel(
     const float* x, const float* cache, const float* alpha, const float* inv_b, half* dst, int T,
     int max_pad, int cin, int cin_pad, int groups, int shared_input, long xs, long xb, long cs,
-    long cb, int snake_ch, float slope) {
+    long cb, int snake_ch, float slope, const int* crow, cf_state_wb wb) {
+    cf_state_writeback(wb);
     __shared__ float tile[32][33];
     const int bg = blockIdx.z, b = bg / groups, g = bg - b * groups;
     const int Tp = max_pad + T;
@@ -607,7 +654,7 @@ pack_kernel(
         float v = 0.0f;
         if (c < cin && t < Tp) {
             const long src = (shared_input ? 0 : (long)g * cin) + c;
-            v = t < max_pad ? cache[(long)b * cb + src * cs + t]
+            v = t < max_pad ? cache[cf_row(crow, b) * cb + src * cs + t]
                             : x[(long)b * xb + src * xs + (t - max_pad)];
             if (alpha) {
                 if (c < snake_ch) {
@@ -840,6 +887,8 @@ struct params3 {
     long w_off[3];
     int order[3];
     int tiles_t, tiles_n, splits;
+    const int* crow;
+    cf_state_wb wb;
 };
 
 template <int BM, int BN, int WARPS_M, int WARPS_N>
@@ -849,6 +898,7 @@ __launch_bounds__(WARPS_M* WARPS_N * 32) conv3_kernel(const params3 p) {
     GGML_UNUSED(p);
     NEMO_NO_DEVICE_CODE;
 #else
+    cf_state_writeback(p.wb);
     constexpr int THREADS = WARPS_M * WARPS_N * 32;
     constexpr int WTM = BM / WARPS_M, WTN = BN / WARPS_N;
     constexpr int FM = WTM / 16, FN = WTN / 8;
@@ -882,7 +932,7 @@ __launch_bounds__(WARPS_M* WARPS_N * 32) conv3_kernel(const params3 p) {
     const half* wg = p.w + p.w_off[g];
     const long cin_base = p.shared_input ? 0 : (long)g * p.cin;
     const float* xsrc = p.x + (long)s * p.xb;
-    const float* csrc = p.cache ? p.cache + (long)s * p.cb : nullptr;
+    const float* csrc = p.cache ? p.cache + cf_row(p.crow, s) * p.cb : nullptr;
 
     // window element pairs of this thread: (row u, channel pair jp) with u fastest (coalesced)
     float pf[PAIRS][2];
@@ -1136,6 +1186,10 @@ conv1d_fused_supports(const struct ggml_tensor* op, int device, int cc, int high
     const ggml_tensor* residual = op->src[6];
     if (residual && (residual->type != GGML_TYPE_F32 || residual->nb[0] != sizeof(float)))
         return false;
+    const ggml_tensor* rows = op->src[7];  // slot arena rows (see conv1d_fused in custom_ops.h)
+    if (rows && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || !cache ||
+                 !ggml_is_contiguous(cache)))
+        return false;
     return true;
 }
 
@@ -1239,7 +1293,8 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
     p.cs = cache ? (long)(cache->nb[1] / sizeof(float)) : 0;
     p.ys = (long)(dst->nb[1] / sizeof(float));
     p.T = (int)x->ne[0];
-    p.cache_len = cache ? (int)cache->ne[0] : 0;
+    // slot arena (src[7]): cache is [max_pad * C, rows], see below
+    p.cache_len = dst->src[7] ? (int)prm.max_pad : cache ? (int)cache->ne[0] : 0;
     p.t_out = (int)dst->ne[0];
     p.cin = (int)x->ne[1];
     p.cin_pad = (int)w->ne[0];
@@ -1288,6 +1343,29 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
     p.cb = cache ? (long)(cache->nb[2] / sizeof(float)) : 0;
     p.yb = (long)(dst->nb[2] / sizeof(float));
     p.rb = residual ? (long)(residual->nb[2] / sizeof(float)) : 0;
+    // Slot arena: cache is [max_pad * C, rows], stream b's history is row rows[b] and the next
+    // history goes to row rows[batch + b]; the op's first launch writes it (no gather / scatter).
+    const ggml_tensor* rows = dst->src[7];
+    if (rows) {
+        GGML_ASSERT(cache && rows->ne[0] == p.batch && rows->ne[1] == 2);
+        const int C = (int)x->ne[1];
+        p.cache_len = prm.max_pad;
+        p.cs = p.cache_len;
+        p.cb = (long)(cache->nb[1] / sizeof(float));
+        GGML_ASSERT(cache->ne[0] == (int64_t)p.cache_len * C);
+        p.crow = (const int*)rows->data;
+        p.wb.arena = (float*)cache->data;
+        p.wb.x = p.x;
+        p.wb.crow = p.crow;
+        p.wb.wrow = p.crow + p.batch;
+        p.wb.xs = p.xs;
+        p.wb.xb = p.xb;
+        p.wb.cb = p.cb;
+        p.wb.len = p.cache_len;
+        p.wb.C = C;
+        p.wb.T = p.T;
+        p.wb.batch = p.batch;
+    }
 
     cudaStream_t stream = static_cast<cudaStream_t>(ctx->stream);
     // Sets the kernels' shared-memory limits on first use, and holds this stream's split-K
@@ -1296,6 +1374,10 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
 
     // Split-K scratch for one launch: the stream's static scratch when it is there and large
     // enough, else pool memory with counters zeroed on the stream. false: run unsplit.
+    // The ggml pool frees in reverse allocation order (VMM pool: a stack). The packed activations
+    // are allocated before any split-K scratch, so they are declared first (destroyed last).
+    PoolAlloc<half> v2_act(ctx);     // v2 (pack + shifted-load kernel): packed, activated input
+    PoolAlloc<half> activated(ctx);  // original kernel, grouped: packed, activated input
     PoolAlloc<float> pool_partials(ctx);
     PoolAlloc<int> pool_counters(ctx);
     auto split_scratch = [&](size_t floats, size_t tiles, float*& partials, int*& counters) {
@@ -1354,6 +1436,8 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
         q.shared_input = p.shared_input;
         q.residual_shared = p.residual_shared;
         q.slope = p.slope;
+        q.crow = p.crow;
+        q.wb = p.wb;
         for (int i = 0; i < 3; ++i) {
             q.Kg[i] = p.Kg[i];
             q.dg[i] = p.dg[i];
@@ -1391,7 +1475,6 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
     }
     // The pack kernel needs its packed input; without memory for it the original kernel computes
     // the same convolution.
-    PoolAlloc<half> v2_act(ctx);
     const int Tp = p.cache_len + p.T;
     if (use_v2 && v2_act.try_alloc((size_t)p.batch * p.groups * Tp * p.cin_pad) != nullptr) {
         const int M = p.batch * p.t_out;
@@ -1399,7 +1482,7 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
             dim3((Tp + 31) / 32, (p.cin_pad + 31) / 32, p.batch * p.groups), dim3(32, 8), 0,
             stream>>>(
             p.x, p.cache, p.alpha, p.inv_b, v2_act.get(), p.T, p.cache_len, p.cin, p.cin_pad,
-            p.groups, p.shared_input, p.xs, p.xb, p.cs, p.cb, p.snake_ch, p.slope);
+            p.groups, p.shared_input, p.xs, p.xb, p.cs, p.cb, p.snake_ch, p.slope, p.crow, p.wb);
         v2::params q{};
         q.act = v2_act.get();
         q.w = p.w;
@@ -1517,7 +1600,6 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
     }();
     // Grouped convolutions read a packed, activated copy of the input. Without memory for it the
     // unpacked kernel computes the same convolution.
-    PoolAlloc<half> activated(ctx);
     const bool packed = pack_on && p.groups > 1 && p.tiles_n > 1 && p.cache_len + p.T <= 65535 &&
                         activated.try_alloc(
                             (size_t)p.batch * p.groups * (p.cache_len + p.T) * p.cin_pad) != nullptr;
@@ -1526,6 +1608,7 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
         conv1d_activate_pack<<<
             dim3((p.cin_pad + 127) / 128, p.cache_len + p.T, p.groups * p.batch), 128, 0, stream>>>(
             p, activated.get());
+        p.wb.arena = nullptr;  // written by the pack launch
     }
     if (spt >= 2) {
         p.spt = spt;

@@ -211,13 +211,26 @@ doubled, and throughput stayed within 3%. It is off by default.
 - **Batched codec (GB10):** the fused convolution packs several streams into a
   64-row tile when a layer's time extent is short (32 or less): each stream
   keeps its own input window, channel-chunk order and split-K partition, so the
-  audio is bit-identical, and each weight chunk in shared memory serves up to 16
+  audio is bit-identical with the original kernel (the default kernels below pick
+  other kernels for batched residual layers than for single streams, which round
+  differently; `test_nanocodec_batch_stream`), and each weight chunk in shared memory serves up to 16
   streams (convolution GPU time per second of audio 7.8 -> 5.5 ms batched,
   11.4 ms per request). The batched decoder takes at most 8 chunks of one frame
   count per call (oldest first), pads to 1/2/4/8, and returns each call's chunks
   as soon as it finishes. One worker stream is enough (2-4 measured slightly
   slower); the codec fence must stay on (without it decoding outruns the codec).
   Used automatically from 16 slots (`tts.codec-batch-min-slots`).
+- **Codec stream state in the convolutions (GB10):** each causal convolution of the
+  batched codec keeps its streams' histories (the last `(K - 1) * dilation`
+  inputs) in a slot arena. The fused convolution op now reads a stream's history
+  straight from its arena row and its first kernel writes the next history,
+  replacing a `get_rows` gather and a `set_rows` scatter (and a `concat` for chunks
+  shorter than the history) per convolution: about 48% of the codec graph's
+  launches. Each slot owns two rows of every arena and alternates between them
+  (`slot_rw`: rows read, rows written), so a call never overwrites a history it
+  may still read. Bit-identical audio; batched codec alone 299 -> 315 s of audio
+  per second (16 streams), end to end RTFx +1% at 64 concurrent requests (within
+  noise at 16): the codec runs between the persistent decoder launches.
 - **Fused kernels, 32 requests per launch (GB10):** the GEMV phases quantize and
   multiply lanes in groups of 32 against the weight tile staged once in shared
   memory (each group reloads its register fragments from there: keeping them live

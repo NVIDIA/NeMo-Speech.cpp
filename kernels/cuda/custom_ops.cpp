@@ -196,12 +196,32 @@ fused_attn_cached(
         scale, merge_heads);
 }
 
+// The history of a conv1d_fused op: per-stream [pad, C, batch], or a slot arena [pad * C, rows]
+// with cache_rows I32 [batch, 2] (rows read, then rows written).
+static void
+check_conv_cache(
+    const struct ggml_tensor* x, const struct ggml_tensor* cache,
+    const struct ggml_tensor* cache_rows, int64_t pad) {
+    if (cache_rows == nullptr) {
+        GGML_ASSERT(
+            cache == nullptr ||
+            (cache->type == GGML_TYPE_F32 && cache->ne[0] == pad && cache->ne[1] == x->ne[1] &&
+             cache->ne[2] == x->ne[2] && cache->ne[3] == 1));
+        return;
+    }
+    GGML_ASSERT(cache != nullptr && pad > 0);
+    GGML_ASSERT(cache->type == GGML_TYPE_F32 && ggml_is_contiguous(cache));
+    GGML_ASSERT(cache->ne[0] == pad * x->ne[1] && cache->ne[2] == 1 && cache->ne[3] == 1);
+    GGML_ASSERT(cache_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(cache_rows));
+    GGML_ASSERT(cache_rows->ne[0] == x->ne[2] && cache_rows->ne[1] == 2);
+}
+
 struct ggml_tensor*
 conv1d_fused(
     struct ggml_context* ctx, struct ggml_tensor* x, struct ggml_tensor* cache,
     struct ggml_tensor* w_packed, struct ggml_tensor* bias, struct ggml_tensor* alpha,
     struct ggml_tensor* alpha_inv, int kernel, int dilation, int cout, int snake_channels,
-    float slope) {
+    float slope, struct ggml_tensor* cache_rows) {
     register_cuda_ops();
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
@@ -213,17 +233,14 @@ conv1d_fused(
     const int64_t pad = static_cast<int64_t>(kernel - 1) * dilation;
     // ne[2] of x, cache and the result is a batch of independent streams sharing the weights
     GGML_ASSERT(x->ne[3] == 1);
-    GGML_ASSERT(
-        cache == nullptr ||
-        (cache->type == GGML_TYPE_F32 && cache->ne[0] == pad && cache->ne[1] == x->ne[1] &&
-         cache->ne[2] == x->ne[2] && cache->ne[3] == 1));
+    check_conv_cache(x, cache, cache_rows, pad);
     GGML_ASSERT(cache != nullptr || pad == 0);
     GGML_ASSERT((alpha == nullptr) == (alpha_inv == nullptr));
-    const int64_t cache_len = cache ? cache->ne[0] : 0;
+    const int64_t cache_len = cache ? pad : 0;
     const int64_t t_out = cache_len + x->ne[0] - pad;
     GGML_ASSERT(t_out > 0);
 
-    struct ggml_tensor* args[6] = {x, w_packed, bias, cache, alpha, alpha_inv};
+    struct ggml_tensor* args[8] = {x, w_packed, bias, cache, alpha, alpha_inv, nullptr, cache_rows};
     Conv1dFusedParams params{};
     params.slope = slope;
     params.snake_channels = snake_channels;
@@ -237,7 +254,8 @@ conv1d_fused(
     params.residual_shared = 0;
 
     return ggml_custom_op_ext(
-        ctx, GGML_TYPE_F32, t_out, cout, x->ne[2], 1, args, 6, kOpConv1dFused, &params, sizeof(params));
+        ctx, GGML_TYPE_F32, t_out, cout, x->ne[2], 1, args, cache_rows ? 8 : 6, kOpConv1dFused,
+        &params, sizeof(params));
 }
 
 struct ggml_tensor*
@@ -246,7 +264,7 @@ conv1d_fused_grouped(
     struct ggml_tensor* w_packed, struct ggml_tensor* bias, struct ggml_tensor* alpha,
     struct ggml_tensor* alpha_inv, struct ggml_tensor* residual, int groups, const int* kernels,
     const int* dilations, int cout, int snake_channels, float slope, bool shared_input,
-    bool residual_shared) {
+    bool residual_shared, struct ggml_tensor* cache_rows) {
     register_cuda_ops();
 
     GGML_ASSERT(groups >= 1 && groups <= 3);
@@ -262,10 +280,7 @@ conv1d_fused_grouped(
     }
     // ne[2] of x, cache, residual and the result is a batch of streams sharing the weights
     GGML_ASSERT(x->ne[3] == 1);
-    GGML_ASSERT(
-        cache == nullptr ||
-        (cache->type == GGML_TYPE_F32 && cache->ne[0] == max_pad && cache->ne[1] == x->ne[1] &&
-         cache->ne[2] == x->ne[2] && cache->ne[3] == 1));
+    check_conv_cache(x, cache, cache_rows, max_pad);
     GGML_ASSERT(cache != nullptr || max_pad == 0);
     GGML_ASSERT(bias == nullptr || ggml_nelements(bias) == static_cast<int64_t>(cout) * groups);
     GGML_ASSERT((alpha == nullptr) == (alpha_inv == nullptr));
@@ -276,7 +291,7 @@ conv1d_fused_grouped(
          residual->ne[2] == x->ne[2]));
     const int64_t t_out = x->ne[0];
 
-    struct ggml_tensor* args[7] = {x, w_packed, bias, cache, alpha, alpha_inv, residual};
+    struct ggml_tensor* args[8] = {x, w_packed, bias, cache, alpha, alpha_inv, residual, cache_rows};
     Conv1dFusedParams params{};
     params.slope = slope;
     params.snake_channels = snake_channels;
@@ -294,8 +309,8 @@ conv1d_fused_grouped(
     params.residual_shared = residual_shared ? 1 : 0;
 
     return ggml_custom_op_ext(
-        ctx, GGML_TYPE_F32, t_out, static_cast<int64_t>(cout) * groups, x->ne[2], 1, args, 7,
-        kOpConv1dFused, &params, sizeof(params));
+        ctx, GGML_TYPE_F32, t_out, static_cast<int64_t>(cout) * groups, x->ne[2], 1, args,
+        cache_rows ? 8 : 7, kOpConv1dFused, &params, sizeof(params));
 }
 
 struct ggml_tensor*

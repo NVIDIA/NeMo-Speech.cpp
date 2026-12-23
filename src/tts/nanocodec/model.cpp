@@ -1134,6 +1134,11 @@ struct nc_stream_graph_io {
     // `gathered` tensors and writes them back by index (slot_rows64, I64 [batch]).
     ggml_tensor* slot_rows = nullptr;
     ggml_tensor* slot_rows64 = nullptr;
+    // I32 [batch, 2]: the rows read, then the rows written. Each slot owns two rows of every arena
+    // (slot and slot + slots) and alternates between them, so a call never overwrites a history it
+    // may still read: the fused convs read and write the arenas themselves (conv1d_fused
+    // cache_rows), the other caches gather by slot_rows and write back by slot_rows64.
+    ggml_tensor* slot_rw = nullptr;
     int64_t batch = 1;
     std::vector<std::pair<ggml_tensor*, ggml_tensor*>> gathered;  // (graph view, arena)
     // Write-back row indices per channel count C: I64 [C * batch], row slot * C + c of the arena
@@ -1281,9 +1286,10 @@ nc_stream_decode_graph_free(nc_stream_decode_graph& graph) {
 // state's tensor context on first use. Shapes are independent of the chunk size, so any
 // stream graph built for this state (one per chunk size) shares the same tensors.
 static ggml_tensor*
-nc_stream_cache_tensor(
+nc_stream_cache_tensor_impl(
     ggml_context* graph_ctx, nc_stream_state& state, nc_stream_graph_io& io,
-    nc_stream_cache_kind kind, size_t index, int64_t len, int64_t channels) {
+    nc_stream_cache_kind kind, size_t index, int64_t len, int64_t channels,
+    ggml_tensor** arena_out, bool gather) {
     std::vector<ggml_tensor*>& caches =
         kind == NC_STREAM_CACHE_CONV ? state.conv_caches : state.deconv_tails;
     if (state.slots > 0) {
@@ -1301,8 +1307,9 @@ nc_stream_cache_tensor(
             if (index >= caches.size()) {
                 caches.resize(index + 1, nullptr);
             }
-            arena =
-                ggml_new_tensor_2d(state.tensor_ctx(), GGML_TYPE_F32, len * channels, state.slots);
+            // two rows per slot: see nc_stream_graph_io::slot_rw
+            arena = ggml_new_tensor_2d(
+                state.tensor_ctx(), GGML_TYPE_F32, len * channels, 2 * (int64_t)state.slots);
             const std::string name =
                 std::string(
                     kind == NC_STREAM_CACHE_CONV ? "nanocodec_batch_conv_cache_"
@@ -1310,6 +1317,10 @@ nc_stream_cache_tensor(
                 std::to_string(index);
             ggml_set_name(arena, name.c_str());
             caches[index] = arena;
+        }
+        if (!gather) {
+            *arena_out = arena;
+            return nullptr;
         }
         ggml_tensor* rows = ggml_get_rows(graph_ctx, arena, io.slot_rows);  // [len * C, batch]
         ggml_tensor* view = ggml_reshape_3d(graph_ctx, rows, len, channels, io.batch);
@@ -1337,6 +1348,25 @@ nc_stream_cache_tensor(
     ggml_set_name(tensor, name.c_str());
     caches[index] = tensor;
     return tensor;
+}
+
+static ggml_tensor*
+nc_stream_cache_tensor(
+    ggml_context* graph_ctx, nc_stream_state& state, nc_stream_graph_io& io,
+    nc_stream_cache_kind kind, size_t index, int64_t len, int64_t channels) {
+    return nc_stream_cache_tensor_impl(graph_ctx, state, io, kind, index, len, channels, nullptr, true);
+}
+
+// Batched graphs: the slot arena [len * channels, 2 * slots] of conv cache `index` itself (no
+// gather), for an op that reads and writes it by io.slot_rw.
+[[maybe_unused]] static ggml_tensor*
+nc_stream_cache_arena(
+    ggml_context* graph_ctx, nc_stream_state& state, nc_stream_graph_io& io, size_t index,
+    int64_t len, int64_t channels) {
+    ggml_tensor* arena = nullptr;
+    nc_stream_cache_tensor_impl(
+        graph_ctx, state, io, NC_STREAM_CACHE_CONV, index, len, channels, &arena, false);
+    return arena;
 }
 
 // Schedule an in-graph copy of `next` (a possibly strided view of this chunk's data)
@@ -1421,13 +1451,21 @@ nc_stream_conv1d_act(
     const int64_t T = x->ne[0];
     const int64_t C = x->ne[1];
     const int cout = (int)conv.w->ne[2];
+    const int snake_channels = act ? (int)act->alpha->ne[1] : 0;
+    if (left_pad > 0 && state.slots > 0) {
+        // batched: the op reads and writes the streams' rows of the slot arena itself
+        ggml_tensor* arena = nc_stream_cache_arena(ctx, state, io, state.conv_pos++, left_pad, C);
+        return nemo_speech::kernels::conv1d_fused(
+            ctx, x, arena, conv.w_packed, conv.b, act ? act->alpha : nullptr,
+            act ? act->alpha_inv : nullptr, kernel, conv.dilation, cout, snake_channels, 0.01f,
+            io.slot_rw);
+    }
     ggml_tensor* cache = nullptr;
     if (left_pad > 0) {
         const size_t cache_index = state.conv_pos++;
         cache =
             nc_stream_cache_tensor(ctx, state, io, NC_STREAM_CACHE_CONV, cache_index, left_pad, C);
     }
-    const int snake_channels = act ? (int)act->alpha->ne[1] : 0;
     ggml_tensor* y = nemo_speech::kernels::conv1d_fused(
         ctx, x, cache, conv.w_packed, conv.b, act ? act->alpha : nullptr,
         act ? act->alpha_inv : nullptr, kernel, conv.dilation, cout, snake_channels, 0.01f);
@@ -1510,6 +1548,13 @@ nc_stream_grouped_conv(
     for (int g = 0; g < gc.groups; ++g) max_pad = std::max(max_pad, (gc.K[g] - 1) * gc.d[g]);
     const int64_t T = x->ne[0];
     const int64_t C = x->ne[1];
+    if (max_pad > 0 && state.slots > 0) {
+        // batched: the op reads and writes the streams' rows of the slot arena itself
+        ggml_tensor* arena = nc_stream_cache_arena(ctx, state, io, state.conv_pos++, max_pad, C);
+        return nemo_speech::kernels::conv1d_fused_grouped(
+            ctx, x, arena, gc.w, gc.b, gc.alpha, gc.alpha_inv, residual, gc.groups, gc.K, gc.d,
+            gc.cout, gc.snake, 0.01f, shared_input, residual_shared, io.slot_rw);
+    }
     ggml_tensor* cache = nullptr;
     if (max_pad > 0) {
         const size_t cache_index = state.conv_pos++;
@@ -1850,6 +1895,9 @@ nc_stream_batch_graph_init(
     graph.io.slot_rows64 = ggml_new_tensor_1d(graph.ctx, GGML_TYPE_I64, batch);
     ggml_set_name(graph.io.slot_rows64, "nanocodec_batch_slot_rows64");
     ggml_set_input(graph.io.slot_rows64);
+    graph.io.slot_rw = ggml_new_tensor_2d(graph.ctx, GGML_TYPE_I32, batch, 2);
+    ggml_set_name(graph.io.slot_rw, "nanocodec_batch_slot_rw");
+    ggml_set_input(graph.io.slot_rw);
     try {
         graph.latent =
             ggml_new_tensor_3d(graph.ctx, GGML_TYPE_F32, chunk_frames, h.latent_dim, batch);
@@ -2407,6 +2455,10 @@ struct NanoCodecBatchDecoder::Impl {
     std::vector<Job*> pending;
     std::vector<char> in_use;
     std::vector<char> needs_reset;
+    // Which of a slot's two arena rows holds its history (nc_stream_graph_io::slot_rw); a call
+    // reads that row, writes the other and flips the parity. Only the worker running the slot's
+    // call touches it (a slot is in at most one call at a time).
+    std::vector<char> parity;
     bool stopping = false;
 
     Impl(const nc_model& m, std::vector<ggml_backend_t> backends, int n_streams, int n_batch)
@@ -2414,6 +2466,7 @@ struct NanoCodecBatchDecoder::Impl {
         state.slots = streams + max_batch * (int)backends.size();
         in_use.assign((size_t)streams, 0);
         needs_reset.assign((size_t)state.slots, 0);
+        parity.assign((size_t)state.slots, 0);
         for (size_t i = 0; i < backends.size(); ++i) {
             auto w = std::make_unique<Worker>();
             w->index = (int)i;
@@ -2468,12 +2521,17 @@ struct NanoCodecBatchDecoder::Impl {
 
     // Zero a slot's rows of every cache arena (no batch reads the slot: it was just acquired).
     void resetSlot(Worker& w, int slot) {
+        parity[(size_t)slot] = 0;
         if (!state.allocated())
             return;  // allocation zeroes everything
         for (auto* caches : {&state.conv_caches, &state.deconv_tails}) {
             for (ggml_tensor* t : *caches) {
-                if (t)
-                    ggml_backend_tensor_memset(t, 0, (size_t)slot * t->nb[1], t->nb[1]);
+                if (!t)
+                    continue;
+                // both of the slot's rows (slot and slot + slots)
+                ggml_backend_tensor_memset(t, 0, (size_t)slot * t->nb[1], t->nb[1]);
+                ggml_backend_tensor_memset(
+                    t, 0, (size_t)(slot + state.slots) * t->nb[1], t->nb[1]);
             }
         }
         (void)w;
@@ -2515,16 +2573,23 @@ struct NanoCodecBatchDecoder::Impl {
         }
         const nc_hparams& h = model.hparams;
         const size_t per_stream = (size_t)frames * h.latent_dim;
-        std::vector<int32_t> rows((size_t)bucket);
-        std::vector<int64_t> rows64((size_t)bucket);
+        std::vector<int32_t> rows((size_t)bucket);    // read rows
+        std::vector<int64_t> rows64((size_t)bucket);  // write rows
+        std::vector<int32_t> rw((size_t)bucket * 2);  // read rows, then write rows
+        std::vector<int> slots((size_t)bucket);
         std::vector<float> one;
         std::fill(g->latent_data.begin(), g->latent_data.end(), 0.0f);
         for (int b = 0; b < bucket; ++b) {
             // padding rows use this worker's own spare slots
             const int slot =
                 b < n ? jobs[first + (size_t)b]->slot : streams + w.index * max_batch + b;
-            rows[(size_t)b] = slot;
-            rows64[(size_t)b] = slot;
+            const int cur = parity[(size_t)slot] ? slot + state.slots : slot;
+            const int next = parity[(size_t)slot] ? slot : slot + state.slots;
+            slots[(size_t)b] = slot;
+            rows[(size_t)b] = cur;
+            rows64[(size_t)b] = next;
+            rw[(size_t)b] = cur;
+            rw[(size_t)(bucket + b)] = next;
             if (b < n) {
                 try {
                     dequantize_tokens_padded(h, *jobs[first + (size_t)b]->frames, frames, one);
@@ -2545,11 +2610,13 @@ struct NanoCodecBatchDecoder::Impl {
         if (g->io.slot_rows64->buffer)
             ggml_backend_tensor_set(
                 g->io.slot_rows64, rows64.data(), 0, rows64.size() * sizeof(int64_t));
+        if (g->io.slot_rw->buffer)
+            ggml_backend_tensor_set(g->io.slot_rw, rw.data(), 0, rw.size() * sizeof(int32_t));
         for (const auto& [C, idx] : g->io.scatter_rows) {
             std::vector<int64_t> v((size_t)(C * bucket));
             for (int b = 0; b < bucket; ++b)
                 for (int64_t c = 0; c < C; ++c)
-                    v[(size_t)(b * C + c)] = (int64_t)rows[(size_t)b] * C + c;
+                    v[(size_t)(b * C + c)] = rows64[(size_t)b] * C + c;
             ggml_backend_tensor_set(idx, v.data(), 0, v.size() * sizeof(int64_t));
         }
         ggml_backend_tensor_set(
@@ -2575,6 +2642,7 @@ struct NanoCodecBatchDecoder::Impl {
                 ggml_status_to_string(status));
             return;
         }
+        for (int slot : slots) parity[(size_t)slot] ^= 1;  // the next histories are current
         ggml_backend_tensor_get(
             g->audio, g->audio_data.data(), 0, g->audio_data.size() * sizeof(float));
         for (int b = 0; b < n; ++b) {

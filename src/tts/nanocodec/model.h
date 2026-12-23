@@ -74,7 +74,9 @@ class NanoCodecModel {
 // decoder's state (acquire / release). decode() blocks until the decoder's thread has decoded
 // that chunk: it takes every chunk waiting at that moment, groups them by frame count and runs
 // each group as one batched graph (the batch padded to a power of two with spare slots). A
-// stream's audio is the same as NanoCodecDecoder::decodeStream's on its own state.
+// stream's audio is the same as NanoCodecDecoder::decodeStream's on its own state with the
+// original convolution kernel (NEMO_SPEECH_CONV1D_IMPL=1); by default batched calls pick other
+// kernels for the residual layers, which round differently (test_nanocodec_batch_stream).
 class NanoCodecBatchDecoder {
    public:
     // streams: slots for concurrent streams; max_batch: streams per batched call.

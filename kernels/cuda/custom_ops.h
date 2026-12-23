@@ -111,11 +111,15 @@ struct ggml_tensor* fused_attn_cached(
     struct ggml_tensor* cache_state, int64_t cache_len, float scale, bool merge_heads);
 
 // Fused causal 1-D convolution with optional half-snake / leaky-ReLU activation.
+// cache: the streams' histories [pad, C, batch], or with cache_rows a slot arena [pad * C, rows]
+// (F32, contiguous): stream b reads row cache_rows[b] and the op writes its next history (the
+// last pad columns of [history | x]) to row cache_rows[batch + b] (cache_rows I32 [batch, 2],
+// rows that must differ from every row read), so no gather or scatter runs around the op.
 struct ggml_tensor* conv1d_fused(
     struct ggml_context* ctx, struct ggml_tensor* x, struct ggml_tensor* cache,
     struct ggml_tensor* w_packed, struct ggml_tensor* bias, struct ggml_tensor* alpha,
     struct ggml_tensor* alpha_inv, int kernel, int dilation, int cout, int snake_channels,
-    float slope);
+    float slope, struct ggml_tensor* cache_rows = nullptr);
 
 // Grouped fused causal 1-D convolution (up to 3 kernel-size branches).
 struct ggml_tensor* conv1d_fused_grouped(
@@ -123,7 +127,7 @@ struct ggml_tensor* conv1d_fused_grouped(
     struct ggml_tensor* w_packed, struct ggml_tensor* bias, struct ggml_tensor* alpha,
     struct ggml_tensor* alpha_inv, struct ggml_tensor* residual, int groups, const int* kernels,
     const int* dilations, int cout, int snake_channels, float slope, bool shared_input,
-    bool residual_shared);
+    bool residual_shared, struct ggml_tensor* cache_rows = nullptr);
 
 // Transposed 1-D convolution of a batch of streams (CUDA only), for the NanoCodec upsampling
 // layers: grouped convolutions with two input channels per output channel, stored dense.
