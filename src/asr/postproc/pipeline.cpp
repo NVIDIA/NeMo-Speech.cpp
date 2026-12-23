@@ -343,12 +343,24 @@ Postprocessor::apply_cpu(
     const auto _t1 = _clk::now();
     const Itn* normalizer = itn_->select(language_code);
     if (normalizer && normalizer->enabled() && !opts.verbatim_transcripts) {
-        std::string alignment;
-        const std::string normalized =
-            normalizer->normalize(text, words && !words->empty() ? &alignment : nullptr);
-        if (words && !words->empty() && normalized != text)
-            update_word_timings(*words, alignment);
-        text = normalized;
+        const bool speaker_changes =
+            words &&
+            std::adjacent_find(words->begin(), words->end(), [](const auto& a, const auto& b) {
+                return a.speaker_tag != b.speaker_tag;
+            }) != words->end();
+        if (speaker_changes) {
+            text = normalize_speaker_spans(
+                text, *words, [normalizer](const std::string& span, std::string* alignment) {
+                    return normalizer->normalize(span, alignment);
+                });
+        } else {
+            std::string alignment;
+            const std::string normalized =
+                normalizer->normalize(text, words && !words->empty() ? &alignment : nullptr);
+            if (words && !words->empty() && normalized != text)
+                update_word_timings(*words, alignment);
+            text = normalized;
+        }
     }
     const auto _t2 = _clk::now();
     if (t_log) {

@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from conversion.asr import _pick_dtype
 from conversion.asr import convert as convert_asr
-from conversion.asr import detect_head_type, reshape_for_emission
+from conversion.asr import detect_head_type, remap_for_ctc, remap_for_rnnt, reshape_for_emission
 from conversion.asr_aed import remap as remap_aed
 from conversion.diarization import is_high_resolution_v3
 from conversion.diarization import remap as remap_diarization
@@ -155,6 +155,168 @@ class ConverterContractTest(unittest.TestCase):
                     np.testing.assert_array_equal(
                         tensors[name].data, values.squeeze(-1).half().numpy()
                     )
+
+    def test_multitalker_metadata_and_tensors(self) -> None:
+        w = torch.randn(32, 32, dtype=torch.float32)
+        b = torch.randn(32, dtype=torch.float32)
+        config = {
+            "encoder": {
+                "d_model": 32,
+                "n_layers": 2,
+                "n_heads": 4,
+                "conv_kernel_size": 3,
+                "feat_in": 128,
+                "pos_emb_max_len": 32,
+                "att_context_size": [[70, 13]],
+                "att_context_style": "chunked_limited",
+                "conv_norm_type": "layer_norm",
+                "conv_context_size": "causal",
+            },
+            "decoder": {"vocab_size": 32},
+            "joint": {"num_classes": 32},
+            "spk_kernel_type": "ff",
+            "spk_kernel_layers": [0, 1],
+            "add_bg_spk_kernel": True,
+        }
+        state_dict = {"encoder.layers.0.feed_forward1.linear1.weight": w}
+        kernels = [
+            f"{prefix}.{layer}.{projection}"
+            for prefix in ("spk_kernels", "bg_spk_kernels")
+            for layer in (0, 1)
+            for projection in (0, 3)
+        ]
+        for name in kernels:
+            state_dict[f"{name}.weight"] = w
+            state_dict[f"{name}.bias"] = b
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            torch.save(state_dict, root / "model_weights.ckpt")
+            (root / "model_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+            output = root / "multitalker.gguf"
+            with redirect_stdout(io.StringIO()):
+                convert_asr(root, output, "rnnt", "q8_0")
+            reader = GGUFReader(output)
+            metadata = {
+                "enabled": True,
+                "spk_kernel_type": "ff",
+                "spk_kernel_layers": [0, 1],
+                "add_bg_spk_kernel": True,
+                "num_speakers": 4,
+            }
+            for key, value in metadata.items():
+                self.assertEqual(reader.fields[f"asr.multitalker.{key}"].contents(), value, key)
+            tensors = {t.name: t for t in reader.tensors}
+            for name in kernels:
+                self.assertEqual(tensors[f"{name}.weight"].tensor_type, GGMLQuantizationType.Q8_0)
+                self.assertEqual(tensors[f"{name}.bias"].tensor_type, GGMLQuantizationType.F32)
+
+            (root / "model_config.yaml").write_text(
+                yaml.safe_dump(dict(config, spk_kernel_type="conv")), encoding="utf-8"
+            )
+            with mock.patch("conversion.asr.load_state_dict") as load_weights:
+                with self.assertRaisesRegex(ValueError, "Unsupported multitalker spk_kernel_type"):
+                    convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+                load_weights.assert_not_called()
+
+            non_streaming = dict(config["encoder"], att_context_style="regular")
+            failures = (
+                (dict(config, num_speakers=0), "Invalid multitalker num_speakers=0"),
+                (dict(config, encoder=non_streaming), "requires a cache-aware RNNT"),
+            )
+            for invalid, message in failures:
+                with self.subTest(message=message):
+                    (root / "model_config.yaml").write_text(
+                        yaml.safe_dump(invalid), encoding="utf-8"
+                    )
+                    with self.assertRaisesRegex(ValueError, message), redirect_stdout(
+                        io.StringIO()
+                    ):
+                        convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+
+            (root / "model_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+            for missing in ("spk_kernels.0.0.bias", "bg_spk_kernels.1.3.weight"):
+                with self.subTest(missing=missing):
+                    incomplete = dict(state_dict)
+                    del incomplete[missing]
+                    torch.save(incomplete, root / "model_weights.ckpt")
+                    with mock.patch("conversion.asr.GGUFWriter") as writer:
+                        with self.assertRaisesRegex(
+                            ValueError, f"Missing multitalker tensor {missing}"
+                        ):
+                            convert_asr(root, root / "bad.gguf", "rnnt", "q8_0")
+                        writer.assert_not_called()
+
+    def test_asr_unmapped_tensor_raises(self) -> None:
+        for name in (
+            "preprocessor.featurizer.fb",
+            "encoder.pos_enc.pe",
+            "aux_ctc.decoder.decoder_layers.0.weight",
+            "aux_ctc.decoder.decoder_layers.0.bias",
+            "decoder.decoder_layers.0.weight",
+            "decoder.decoder_layers.0.bias",
+        ):
+            self.assertIsNone(remap_for_rnnt(name), name)
+        self.assertIsNone(remap_for_ctc("aux_ctc.decoder.decoder_layers.0.weight"))
+        ctc_head = "decoder.decoder_layers.0.weight"
+        self.assertEqual(remap_for_ctc(ctc_head), ctc_head)
+        for name in ("spk_kernels.0.0.weight", "bg_spk_kernels.0.3.bias"):
+            self.assertEqual(remap_for_rnnt(name), name)
+        self.assertEqual(
+            remap_for_rnnt("decoder.prediction.dec_rnn.lstm.weight_ih_l0"),
+            "decoder.prediction.dec_rnn.lstm.ih_l0.weight",
+        )
+        with self.assertRaisesRegex(RuntimeError, "Unmapped RNNT checkpoint tensor"):
+            remap_for_rnnt("mystery_module.0.weight")
+        with self.assertRaisesRegex(RuntimeError, "Unmapped CTC checkpoint tensor"):
+            remap_for_ctc("mystery_module.0.weight")
+
+    def test_hybrid_rnnt_ctc_checkpoint_converts_cleanly(self) -> None:
+        w = torch.randn(32, 32, dtype=torch.float32)
+        b = torch.randn(32, dtype=torch.float32)
+        config = {
+            "encoder": {
+                "d_model": 32,
+                "n_layers": 1,
+                "n_heads": 4,
+                "conv_kernel_size": 3,
+                "feat_in": 128,
+                "pos_emb_max_len": 32,
+                "att_context_size": [[70, 3]],
+                "att_context_style": "chunked_limited",
+            },
+            "decoder": {"vocab_size": 32},
+            "joint": {"num_classes": 32},
+        }
+        state_dict = {
+            "encoder.layers.0.feed_forward1.linear1.weight": w,
+            "joint.enc.weight": w,
+            "joint.enc.bias": b,
+            "aux_ctc.decoder.decoder_layers.0.weight": torch.randn(33, 32, 1),
+            "aux_ctc.decoder.decoder_layers.0.bias": torch.randn(33),
+            "decoder.decoder_layers.0.weight": torch.randn(33, 32, 1),
+            "decoder.decoder_layers.0.bias": torch.randn(33),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            torch.save(state_dict, root / "model_weights.ckpt")
+            (root / "model_config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+            output = root / "hybrid.gguf"
+            with redirect_stdout(io.StringIO()):
+                convert_asr(root, output, "rnnt", "fp16")
+            tensor_names = {t.name for t in GGUFReader(output).tensors}
+            self.assertIn("encoder.layers.0.feed_forward1.linear1.weight", tensor_names)
+            self.assertIn("joint.enc.weight", tensor_names)
+            self.assertNotIn("aux_ctc.decoder.decoder_layers.0.weight", tensor_names)
+            self.assertNotIn("decoder.decoder_layers.0.weight", tensor_names)
+
+            # Truly unknown tensors must still fail fast.
+            bad_sd = dict(state_dict)
+            bad_sd["unexpected_head.0.weight"] = w
+            torch.save(bad_sd, root / "model_weights.ckpt")
+            with self.assertRaisesRegex(RuntimeError, "Unmapped RNNT checkpoint tensor"):
+                with redirect_stdout(io.StringIO()):
+                    convert_asr(root, root / "hybrid-bad.gguf", "rnnt", "fp16")
 
     def _checkpoint(self, root: Path, name: str, config: dict) -> Path:
         checkpoint = root / f"{name}.nemo"
@@ -1039,6 +1201,13 @@ class ConverterContractTest(unittest.TestCase):
             self.assertEqual(Path(command[2]), snapshot)
             self.assertEqual(command[-2:], ["--outtype", "f16"])
             self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_rnnt_remap_skips_ctc_decoder(self) -> None:
+        import conversion.asr as conv_asr
+
+        self.assertIsNone(conv_asr.remap_for_rnnt("ctc_decoder.decoder_layers.0.weight"))
+        self.assertIsNone(conv_asr.remap_for_rnnt("ctc_decoder.decoder_layers.0.bias"))
+        self.assertIsNone(conv_asr.remap_for_rnnt("aux_ctc.decoder.decoder_layers.0.weight"))
 
 
 if __name__ == "__main__":

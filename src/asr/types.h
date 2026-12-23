@@ -140,6 +140,11 @@ struct SpeechLmDetails {
     int prompt_tokens = 0, audio_tokens = 0, completion_tokens = 0;
 };
 
+struct SpeakerPunctuation {
+    int32_t speaker_tag;
+    std::string text;
+};
+
 struct Result {  // proto: Streaming/SpeechRecognitionResult
     // Ranked best-first and capped by max_alternatives.
     std::vector<Alternative> alternatives;
@@ -152,6 +157,7 @@ struct Result {  // proto: Streaming/SpeechRecognitionResult
     // Streaming only: sentence punctuation emitted after the previous final's
     // endpoint. Append it to that final; it is not part of this result's text.
     std::string late_punctuation;
+    std::vector<SpeakerPunctuation> speaker_punctuation;
     // Speech-LLM details (null for other backends).
     std::shared_ptr<const SpeechLmDetails> speechlm;
 };

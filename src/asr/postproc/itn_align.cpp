@@ -4,11 +4,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "transcript_word_span.h"
 
 namespace nemo_speech::asr::postproc {
 namespace {
@@ -202,7 +205,8 @@ update_word_timings(std::vector<WordTiming>& timings, const std::string& alignme
                 WordTiming{
                     outs[remaining_output.front()], timings[remaining_spoken.front()].start_frame,
                     timings[remaining_spoken.back()].end_frame,
-                    average_confidence(timings, remaining_spoken)});
+                    average_confidence(timings, remaining_spoken),
+                    timings[remaining_spoken.front()].speaker_tag});
             continue;
         }
 
@@ -213,6 +217,7 @@ update_word_timings(std::vector<WordTiming>& timings, const std::string& alignme
             const int64_t end = timings[remaining_spoken.back()].end_frame;
             const int64_t span = end - start;
             const float confidence = average_confidence(timings, remaining_spoken);
+            const int speaker_tag = timings[remaining_spoken.front()].speaker_tag;
             for (size_t i = 0; i < remaining_output.size(); ++i) {
                 result.emplace_back(
                     base + remaining_output[i],
@@ -222,7 +227,7 @@ update_word_timings(std::vector<WordTiming>& timings, const std::string& alignme
                                     static_cast<int64_t>(remaining_output.size()),
                         start + span * static_cast<int64_t>(i + 1) /
                                     static_cast<int64_t>(remaining_output.size()),
-                        confidence});
+                        confidence, speaker_tag});
             }
             continue;
         }
@@ -238,7 +243,8 @@ update_word_timings(std::vector<WordTiming>& timings, const std::string& alignme
                 base + remaining_output[i],
                 WordTiming{
                     outs[remaining_output[i]], timings[slice.front()].start_frame,
-                    timings[slice.back()].end_frame, average_confidence(timings, slice)});
+                    timings[slice.back()].end_frame, average_confidence(timings, slice),
+                    timings[slice.front()].speaker_tag});
             offset += take;
         }
     }
@@ -252,6 +258,48 @@ update_word_timings(std::vector<WordTiming>& timings, const std::string& alignme
         timings.clear();
         for (auto& entry : result) timings.push_back(std::move(entry.second));
     }
+}
+
+std::string
+normalize_speaker_spans(
+    const std::string& text, std::vector<WordTiming>& timings,
+    const std::function<std::string(const std::string&, std::string*)>& normalize) {
+    std::vector<size_t> starts;
+    starts.reserve(timings.size());
+    size_t cursor = 0;
+    for (const auto& word : timings) {
+        if (!nemo_speech::text::match_transcript_word(text, word.word, cursor))
+            return text;  // The speaker boundaries cannot safely be located.
+        starts.push_back(cursor);
+        cursor += word.word.size();
+    }
+
+    std::string normalized;
+    std::vector<WordTiming> updated;
+    updated.reserve(timings.size());
+    cursor = 0;
+    for (size_t first = 0; first < timings.size();) {
+        size_t next = first + 1;
+        while (next < timings.size() && timings[next].speaker_tag == timings[first].speaker_tag)
+            ++next;
+        const size_t end = starts[next - 1] + timings[next - 1].word.size();
+        const auto span = text.substr(starts[first], end - starts[first]);
+        normalized.append(text, cursor, starts[first] - cursor);
+        std::vector<WordTiming> words(timings.begin() + first, timings.begin() + next);
+        std::string alignment;
+        auto replacement = normalize(span, &alignment);
+        if (replacement != span)
+            update_word_timings(words, alignment);
+        normalized += replacement;
+        updated.insert(
+            updated.end(), std::make_move_iterator(words.begin()),
+            std::make_move_iterator(words.end()));
+        cursor = end;
+        first = next;
+    }
+    normalized.append(text, cursor, std::string::npos);
+    timings = std::move(updated);
+    return normalized;
 }
 
 }  // namespace nemo_speech::asr::postproc

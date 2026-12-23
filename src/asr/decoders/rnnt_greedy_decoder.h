@@ -161,6 +161,9 @@ class RnntGreedyDecoder : public Decoder {
     // enc_out: joint encoder projection (joint_dim, T) flat-packed. The model
     // computes it once per chunk, after optional language-prompt fusion.
     std::vector<int> step(const float* enc_out, int d_model, int T, int64_t frame_offset) override;
+    std::vector<int> step(
+        const float* enc_out, int d_model, int T, int64_t frame_offset,
+        std::vector<int64_t>& emission_frames);
     std::vector<int> step_device(
         const ggml_runtime::DeviceTensor& enc_out, int d_model, int T,
         int64_t frame_offset) override;
@@ -169,12 +172,22 @@ class RnntGreedyDecoder : public Decoder {
 
     void set_compute_timestamps(bool on) override { compute_ts_ = on; }
     const std::vector<WordTiming>& word_timings() const override { return words_; }
+    std::optional<WordTiming> open_word_timing() const override {
+        if (cur_open_ && !cur_.word.empty())
+            return cur_;
+        return std::nullopt;
+    }
     void finalize() override;  // flush the trailing in-progress word
     int64_t last_emit_frame() const override { return last_emit_frame_; }
     int64_t last_speech_frame() const override { return last_speech_frame_; }
+    bool has_late_punctuation(bool end_of_stream) const {
+        return !late_punctuation_.empty() || (end_of_stream && !late_punctuation_pending_.empty());
+    }
     std::string take_late_punctuation(bool end_of_stream = false) override {
-        if (end_of_stream && !late_punctuation_pending_.empty())
-            late_punctuation_ = std::exchange(late_punctuation_pending_, {});
+        if (end_of_stream && !late_punctuation_pending_.empty()) {
+            late_punctuation_ += late_punctuation_pending_;
+            late_punctuation_pending_.clear();
+        }
         return std::exchange(late_punctuation_, {});
     }
     const RnntDecodeStats& stats() const { return stats_; }
@@ -182,7 +195,7 @@ class RnntGreedyDecoder : public Decoder {
    private:
     std::vector<int> step_impl(
         const float* enc_out, const ggml_runtime::DeviceTensor* device_enc_out, int d_model, int T,
-        int64_t frame_offset);
+        int64_t frame_offset, std::vector<int64_t>* emission_frames = nullptr);
     void flush_word();
     bool present_token(int token, int64_t frame);
 
@@ -249,6 +262,11 @@ class TdtGreedyDecoder : public Decoder {
     const std::vector<std::string>& vocab() const override { return engine_->vocab(); }
     void set_compute_timestamps(bool on) override { compute_ts_ = on; }
     const std::vector<WordTiming>& word_timings() const override { return words_; }
+    std::optional<WordTiming> open_word_timing() const override {
+        if (cur_open_ && !cur_.word.empty())
+            return cur_;
+        return std::nullopt;
+    }
     void finalize() override;
     int64_t last_emit_frame() const override { return last_emit_frame_; }
     const RnntDecodeStats& stats() const { return stats_; }

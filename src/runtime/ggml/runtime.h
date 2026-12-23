@@ -165,6 +165,7 @@ class GGUFLoader {
     bool get_bool(const std::string& key, bool def = false) const;
     std::string get_str(const std::string& key, const std::string& def = "") const;
     std::vector<int32_t> get_i32_array(const std::string& key) const;
+    std::vector<uint32_t> get_u32_array(const std::string& key) const;
     std::vector<std::string> get_str_array(const std::string& key) const;
     bool has_key(const std::string& key) const;
 

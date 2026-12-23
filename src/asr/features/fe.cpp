@@ -1088,6 +1088,14 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
     return results;
 }
 
+int64_t
+streaming_mel_frame_count(const MelSpectrogramExtractor& fe, size_t audio_end) {
+    const size_t right_context = static_cast<size_t>(fe.n_fft() / 2);
+    return audio_end < right_context
+               ? 0
+               : static_cast<int64_t>((audio_end - right_context) / fe.hop_length()) + 1;
+}
+
 int
 produce_new_mel_frames(
     MelSpectrogramExtractor& fe, const std::vector<float>& audio, size_t audio_base,
@@ -1099,10 +1107,7 @@ produce_new_mel_frames(
     const int n_fft = fe.n_fft();
     GGML_ASSERT(n_mels > 0 && hop > 0 && n_fft > 0);
     out.clear();
-    const size_t audio_end = audio_base + audio.size();
-    const int64_t i_max = (audio_end >= static_cast<size_t>(n_fft / 2))
-                              ? static_cast<int64_t>((audio_end - n_fft / 2) / hop) + 1
-                              : 0;
+    const int64_t i_max = streaming_mel_frame_count(fe, audio_base + audio.size());
     if (i_max <= i_start)
         return 0;
     std::vector<float> partial;

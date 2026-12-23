@@ -257,6 +257,30 @@ Conv2DDW::build_graph(
         conv2d_ret = ggml_conv_2d_dw_direct(
             bf_ctx.ctx, weight_tensor.tensor, input_tensor.tensor, stride, stride, padding, padding,
             dilation, dilation);
+    } else if (input_tensor.tensor->ne[3] > 1) {
+        // Stock ggml_conv_2d_dw lowers via im2col + mul_mat where the reshaped
+        // weight has ne[3] == 1 while im2col has ne[3] == batch. Backends that
+        // require a->ne[3] == b->ne[3] in MUL_MAT (e.g. Vulkan) reject that
+        // node and fall back to CPU. Repeat the tiny reshaped weight along dim
+        // 3 so MUL_MAT stays on-device for batched inputs.
+        ggml_tensor* a = weight_tensor.tensor;
+        ggml_tensor* b = input_tensor.tensor;
+        ggml_tensor* new_a =
+            ggml_reshape_4d(bf_ctx.ctx, a, a->ne[0], a->ne[1], 1, a->ne[2] * a->ne[3]);
+        ggml_tensor* im2col = ggml_im2col(
+            bf_ctx.ctx, new_a,
+            ggml_reshape_4d(bf_ctx.ctx, b, b->ne[0], b->ne[1], 1, b->ne[2] * b->ne[3]), stride,
+            stride, padding, padding, dilation, dilation, true,
+            a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32 : GGML_TYPE_F16);
+        ggml_tensor* new_b = ggml_reshape_4d(
+            bf_ctx.ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1], b->ne[2], b->ne[3]);
+        new_a = ggml_reshape_4d(
+            bf_ctx.ctx, new_a, new_a->ne[0] * new_a->ne[1], new_a->ne[2], new_a->ne[3], 1);
+        new_a =
+            ggml_repeat_4d(bf_ctx.ctx, new_a, new_a->ne[0], new_a->ne[1], new_a->ne[2], b->ne[3]);
+        ggml_tensor* result = ggml_mul_mat(bf_ctx.ctx, new_a, new_b);
+        conv2d_ret =
+            ggml_reshape_4d(bf_ctx.ctx, result, im2col->ne[1], im2col->ne[2], b->ne[2], b->ne[3]);
     } else {
         conv2d_ret = ggml_conv_2d_dw(
             bf_ctx.ctx, weight_tensor.tensor, input_tensor.tensor, stride, stride, padding, padding,

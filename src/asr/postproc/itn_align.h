@@ -10,6 +10,7 @@
 // covering their combined span).
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -21,5 +22,10 @@ namespace nemo_speech::asr::postproc {
 // carrying the spoken spans across the rewrite. No-op if either is empty or the
 // links don't parse.
 void update_word_timings(std::vector<WordTiming>& timings, const std::string& alignment_links);
+
+// Apply ITN independently to consecutive runs of words with the same speaker tag.
+std::string normalize_speaker_spans(
+    const std::string& text, std::vector<WordTiming>& timings,
+    const std::function<std::string(const std::string&, std::string*)>& normalize);
 
 }  // namespace nemo_speech::asr::postproc

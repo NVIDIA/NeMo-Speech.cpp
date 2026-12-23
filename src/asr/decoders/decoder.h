@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -104,6 +105,8 @@ struct WordTiming {
     int64_t start_frame = 0;
     int64_t end_frame = 0;
     float confidence = 1.0f;
+    // 1-based speaker id when natively tagged by a multitalker runner (0 = untagged).
+    int32_t speaker_tag = 0;
 };
 
 // One N-best hypothesis. Times use the same encoder-frame clock as WordTiming.
@@ -258,6 +261,9 @@ class Decoder {
         static const std::vector<WordTiming> kEmpty;
         return kEmpty;
     }
+    // Unfinished trailing word currently open in the decoder (not yet closed by
+    // a word boundary or finalize()), for interim display before endpoint/EOS.
+    virtual std::optional<WordTiming> open_word_timing() const { return std::nullopt; }
 
     // Additional hypotheses beyond the top result, best-first and capped at
     // max_alternatives - 1. Greedy decoders return none.
