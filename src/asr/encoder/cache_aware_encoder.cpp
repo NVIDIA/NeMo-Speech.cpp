@@ -71,9 +71,10 @@ class CacheAwareEncoder::EncoderBatcher {
     struct Key {
         int mel_frames, mask_len, tail_dim;
         bool device_output;
+        bool is_first_chunk;
         bool operator==(const Key& o) const {
             return mel_frames == o.mel_frames && mask_len == o.mask_len && tail_dim == o.tail_dim &&
-                   device_output == o.device_output;
+                   device_output == o.device_output && is_first_chunk == o.is_first_chunk;
         }
     };
     struct Request {
@@ -92,7 +93,7 @@ class CacheAwareEncoder::EncoderBatcher {
               const ggml_nvtx::range nvtx("asr.encoder.batch");
               const int B = static_cast<int>(req.size());
               const int M = owner_->n_mels_;
-              const int Tout = owner_->cfg_.cache_chunk_frames;
+              const int Tout = owner_->output_frames_locked(key.mel_frames, key.is_first_chunk);
               std::vector<float> mel(static_cast<size_t>(M) * key.mel_frames * B);
               std::vector<float> mask(static_cast<size_t>(key.mask_len) * B);
               // K and V cache planes use the same stream slots. Upload the two
@@ -127,8 +128,11 @@ class CacheAwareEncoder::EncoderBatcher {
               std::vector<float> packed;
               if (!device_only)
                   packed.resize(static_cast<size_t>(owner_->output_dim_) * Tout * B);
+              const char* mel_input_name = key.is_first_chunk
+                                               ? FastConformerEncoder::kFirstChunkFeaturesInput
+                                               : "input.features";
               std::vector<ggml_runtime::Session::Input> inputs = {
-                  {"input.features", GGML_TYPE_F32, mel.data(), {M, key.mel_frames, 1, B}},
+                  {mel_input_name, GGML_TYPE_F32, mel.data(), {M, key.mel_frames, 1, B}},
                   {owner_->encoder_->attn_mask_name(),
                    GGML_TYPE_F32,
                    mask.data(),
@@ -152,7 +156,11 @@ class CacheAwareEncoder::EncoderBatcher {
               }
               {
                   const ggml_nvtx::range compute_nvtx("asr.encoder.session");
-                  owner_->session_->run(inputs, outputs);
+                  ggml_runtime::Session* target =
+                      owner_->is_full_chunk_locked(key.mel_frames, key.is_first_chunk)
+                          ? owner_->session_.get()
+                          : owner_->ensure_tail_session();
+                  target->run(inputs, outputs);
               }
               const size_t item = static_cast<size_t>(owner_->output_dim_) * Tout;
               std::vector<Result> result(static_cast<size_t>(B));
@@ -170,7 +178,8 @@ class CacheAwareEncoder::EncoderBatcher {
           }) {}
     Result run(
         int slot, int ring_head, const float* mel, int mel_frames, const float* mask, int mask_len,
-        const float* tail, int tail_dim, bool reset, bool device_output) {
+        const float* tail, int tail_dim, bool reset, bool device_output, bool is_first_chunk) {
+        const int Tout = owner_->output_frames_locked(mel_frames, is_first_chunk);
         Request r;
         r.slot = slot;
         r.ring_head = ring_head;
@@ -178,9 +187,10 @@ class CacheAwareEncoder::EncoderBatcher {
         r.mel.assign(mel, mel + static_cast<size_t>(owner_->n_mels_) * mel_frames);
         r.mask.assign(mask, mask + mask_len);
         if (tail)
-            r.tail.assign(
-                tail, tail + static_cast<size_t>(tail_dim) * owner_->cfg_.cache_chunk_frames);
-        return queue_.run({mel_frames, mask_len, tail ? tail_dim : 0, device_output}, std::move(r));
+            r.tail.assign(tail, tail + static_cast<size_t>(tail_dim) * Tout);
+        return queue_.run(
+            {mel_frames, mask_len, tail ? tail_dim : 0, device_output, is_first_chunk},
+            std::move(r));
     }
     BatchMetrics metrics() const { return queue_.metrics(); }
 
@@ -284,6 +294,27 @@ CacheAwareEncoder::ensure_session() {
     session_->run(inputs, outputs);
 }
 
+ggml_runtime::Session*
+CacheAwareEncoder::ensure_tail_session() {
+    std::lock_guard<std::mutex> lock(mu_);
+    ensure_session();
+    if (!tail_session_) {
+        tail_session_ = std::make_unique<ggml_runtime::Session>(*bm_, root_.get(), loader_);
+        tail_session_->set_run_cache_capacity(1);
+        tail_session_->set_shared_named_arena(true);
+        tail_session_->setup_shared_model_tensors(*session_);
+    }
+    return tail_session_.get();
+}
+
+bool
+CacheAwareEncoder::is_full_chunk_locked(int n_mel_frames, bool is_first_chunk) const {
+    if (is_first_chunk)
+        return n_mel_frames == cfg_.cache_first_chunk_mel_frames();
+    const int steady_mel = 1 + cfg_.subsampling_factor * (cfg_.cache_chunk_frames + 1);
+    return n_mel_frames == steady_mel;
+}
+
 CacheAwareEncoder::State
 CacheAwareEncoder::make_state() {
     {
@@ -370,11 +401,32 @@ CacheAwareEncoder::chunk_frames() {
     return cfg_.cache_chunk_frames;
 }
 
+int
+CacheAwareEncoder::output_frames_locked(int n_mel_frames, bool is_first_chunk) const {
+    const int sub_T = cfg_.subsample_time_length(n_mel_frames);
+    const int drop = is_first_chunk ? 0 : cfg_.cache_drop_extra;
+    const int Tout = sub_T - drop;
+    if (Tout <= 0 || Tout > cfg_.cache_chunk_frames) {
+        throw std::invalid_argument(
+            "CacheAwareEncoder: invalid chunk length (mel=" + std::to_string(n_mel_frames) +
+            ", first=" + std::to_string(is_first_chunk ? 1 : 0) + ", Tout=" + std::to_string(Tout) +
+            ")");
+    }
+    return Tout;
+}
+
+int
+CacheAwareEncoder::output_frames(int n_mel_frames, bool is_first_chunk) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ensure_session();
+    return output_frames_locked(n_mel_frames, is_first_chunk);
+}
+
 void
 CacheAwareEncoder::encode(
     State& state, const float* mel, int n_mel_frames, const float* attn_mask, int attn_mask_len,
     std::vector<float>& enc_out, int& T_enc, const float* tail_input, int tail_input_dim,
-    ggml_runtime::DeviceTensor* device_output) {
+    ggml_runtime::DeviceTensor* device_output, bool is_first_chunk) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         ensure_session();
@@ -385,7 +437,7 @@ CacheAwareEncoder::encode(
         throw std::runtime_error("CacheAwareEncoder: invalid tail input width");
     auto result = batcher_->run(
         state.slot_, state.ring_head_, mel, n_mel_frames, attn_mask, attn_mask_len, tail_input,
-        tail_input_dim, state.needs_reset_, device_output != nullptr);
+        tail_input_dim, state.needs_reset_, device_output != nullptr, is_first_chunk);
     state.needs_reset_ = false;
     if (ring_cache_enabled_ && result.T > 0) {
         const int advance = std::min(cfg_.cache_left_ctx, result.T);

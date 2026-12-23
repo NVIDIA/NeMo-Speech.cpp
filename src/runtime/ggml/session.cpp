@@ -352,7 +352,7 @@ Session::setup() {
     // Weight declarations mutate modules, so this container cannot use the
     // two-pass sizing used for activation graphs.
     model_tensor_container =
-        std::make_unique<TensorContainer>(buft_list, TensorContainer::ArenaSizes{});
+        std::make_shared<TensorContainer>(buft_list, TensorContainer::ArenaSizes{});
     model_tensor_container->set_mmap_loader(gguf_loader);
     // State tensors (declared via create_state_tensor_*) live in this sibling
     // container, which is deliberately NEVER allocate_tensors_on_backend_buffers()'d:
@@ -377,6 +377,18 @@ Session::setup() {
             stderr, "[memstats] model-container device=%.2f MB\n",
             model_tensor_container->total_backend_buffer_bytes() / 1048576.0);
     }
+    return 0;
+}
+
+int
+Session::setup_shared_model_tensors(const Session& owner) {
+    std::lock_guard<std::mutex> compute_lock(backend_manager_->compute_mutex());
+    buft_list = backend_manager_->get_buft_list();
+    backends = backend_manager_->get_backends();
+    model_tensor_container = owner.model_tensor_container;
+    state_tensor_container =
+        std::make_unique<TensorContainer>(buft_list, TensorContainer::ArenaSizes{});
+    init_schedule();
     return 0;
 }
 

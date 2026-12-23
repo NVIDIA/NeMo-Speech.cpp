@@ -900,13 +900,15 @@ CacheStreamRunner::zero_caches() {
 }
 
 void
-CacheStreamRunner::upload_attn_mask() {
-    // attn_mask layout: (kv_len, 1). offset = left_ctx - cache_filled_frames:
-    // positions [0, offset) are masked (-1e9), rest are 0. Same warm-up rule
-    // as NeMo's `offset = cache_len - cache_last_channel_len` feeding
-    // _create_masks (conformer_encoder.py), expressed as an additive mask.
+CacheStreamRunner::upload_attn_mask(int chunk_frames) {
+    // attn_mask layout: (kv_len, 1) where kv_len = left_ctx + chunk_frames.
+    // offset = left_ctx - cache_filled_frames: positions [0, offset) are masked
+    // (-1e9), rest are 0. Same warm-up rule as NeMo's
+    // `offset = cache_len - cache_last_channel_len` feeding _create_masks
+    // (conformer_encoder.py), expressed as an additive mask.
     const int left_ctx = enc_cfg_.cache_left_ctx;
-    const int kv_len = static_cast<int>(attn_mask_.size());
+    const int kv_len = left_ctx + chunk_frames;
+    attn_mask_.resize(static_cast<size_t>(kv_len));
     const int offset = std::max(0, left_ctx - cache_filled_frames_);
     for (int i = 0; i < kv_len; i++) {
         attn_mask_[i] = (i < offset) ? -1e9f : 0.0f;
@@ -930,21 +932,17 @@ CacheStreamRunner::next_chunk_mel_frames() const {
 }
 
 void
-CacheStreamRunner::process_one_chunk() {
-    const int sub = enc_cfg_.subsampling_factor;
-    const int R = enc_cfg_.cache_right_ctx;
-    const int chunk_size_mel = next_chunk_mel_frames();
-    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
-    const int n_mels = model_->fe_config().n_mels;
+CacheStreamRunner::encode_and_decode_chunk(
+    int chunk_mel_frames, int chunk_enc_frames, bool is_first_chunk) {
     const int left_ctx = enc_cfg_.cache_left_ctx;
 
-    upload_attn_mask();
+    upload_attn_mask(chunk_enc_frames);
 
     static const bool t_log = std::getenv("NEMO_SPEECH_TIMING") != nullptr;
     using _clk = std::chrono::high_resolution_clock;
     auto _e0 = _clk::now();
 
-    // mel_buf_ must already hold >= chunk_size_mel frames. The model binds this
+    // mel_buf_ must already hold >= chunk_mel_frames frames. The model binds this
     // stream's device-resident cache (cache_state_), runs the encoder, and reads
     // back enc_out; the cache persists on device between chunks (in-graph
     // feedback). Allocated lazily on first use so the Session builds with final R.
@@ -954,8 +952,9 @@ CacheStreamRunner::process_one_chunk() {
     // Cached encoder activations are shared across streams, so hand the
     // projection to the decoder through stream-owned host storage.
     model_->encode_cache_aware(
-        cache_state_, mel_buf_.data() + mel_offset_, chunk_size_mel, attn_mask_.data(),
-        static_cast<int>(attn_mask_.size()), last_enc_out_, last_enc_T_, prompt_index_);
+        cache_state_, mel_buf_.data() + mel_offset_, chunk_mel_frames, attn_mask_.data(),
+        static_cast<int>(attn_mask_.size()), last_enc_out_, last_enc_T_, prompt_index_,
+        /*device_output=*/nullptr, is_first_chunk);
     auto _e1 = _clk::now();
 
     cache_filled_frames_ = std::min(cache_filled_frames_ + last_enc_T_, left_ctx);
@@ -996,6 +995,17 @@ CacheStreamRunner::process_one_chunk() {
 
     total_frames_emitted_ += last_enc_T_;
     chunks_processed_ += 1;
+}
+
+void
+CacheStreamRunner::process_one_chunk() {
+    const int sub = enc_cfg_.subsampling_factor;
+    const int R = enc_cfg_.cache_right_ctx;
+    const int chunk_size_mel = next_chunk_mel_frames();
+    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
+    const int n_mels = model_->fe_config().n_mels;
+
+    encode_and_decode_chunk(chunk_size_mel, enc_cfg_.cache_chunk_frames, first_chunk_);
 
     // Advance mel buffer: drop shift_size_mel; keep overlap_mel_frames at
     // the head so the next chunk's leading frames see the same context.
@@ -1043,7 +1053,8 @@ CacheStreamRunner::step() {
     const size_t audio_end = audio_base_ + audio_buf_.size();
     const int64_t i_start = total_mel_frames_produced_;
     std::vector<float> new_mel;
-    const int n = produce_new_mel_frames(model_->fe(), audio_buf_, audio_base_, i_start, new_mel);
+    const int n = produce_new_mel_frames(
+        model_->fe(), audio_buf_, audio_base_, i_start, new_mel, /*flush_eof=*/finalizing_);
     if (n > 0) {
         // VAD masking happens in mel space, before these frames are appended to
         // mel_buf_ and consumed by the encoder. Feed all audio not yet seen by
@@ -1217,25 +1228,20 @@ CacheStreamRunner::finalize() {
     update.late_punctuation = std::move(drained.late_punctuation);
 
     const int n_mels = model_->fe_config().n_mels;
-    const int sub = enc_cfg_.subsampling_factor;
-    const int R = enc_cfg_.cache_right_ctx;
-    const int chunk_size_mel = pre_encode_cache_size_ + sub * (1 + R);
-    const int shift_size_mel = sub * (1 + R - cache_drop_size_);
-    const size_t buffered = (mel_buf_.size() - mel_offset_) / n_mels;
-    if (buffered > 0) {
-        // Tail flush: pad enough zero mel for the final real frame to
-        // see a full right-context window AND for the RNNT predictor
-        // to get at least one all-zero enc frame to commit pending tail tokens.
-        // Real speech can surface only in these frames (late emission), so
-        // they are decoded; their words are bounded to real_frame_limit().
-        const size_t flush_pad_frames = static_cast<size_t>(chunk_size_mel + shift_size_mel);
-        mel_buf_.resize(mel_buf_.size() + flush_pad_frames * static_cast<size_t>(n_mels), 0.0f);
+    const int buffered = static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels);
+    const int rem_enc = (buffered > 0) ? (enc_cfg_.subsample_time_length(buffered) -
+                                          (first_chunk_ ? 0 : enc_cfg_.cache_drop_extra))
+                                       : 0;
+    if (buffered > 0 && rem_enc > 0) {
+        // Unpadded EOF tail: encode the exact remaining real mel frames
+        // (including pre-encode overlap for steady chunks) without appending
+        // synthetic 0.0f log-mel frames, matching offline end-of-utterance
+        // acoustics and frame count.
         const size_t before = all_tokens_.size();
         last_step_new_tokens_.clear();
-        while (static_cast<int>((mel_buf_.size() - mel_offset_) / n_mels) >=
-               next_chunk_mel_frames()) {
-            process_one_chunk();
-        }
+        encode_and_decode_chunk(buffered, rem_enc, first_chunk_);
+        mel_offset_ = mel_buf_.size();
+        first_chunk_ = false;
         for (size_t i = before; i < all_tokens_.size(); i++) {
             update.new_token_ids.push_back(all_tokens_[i]);
         }

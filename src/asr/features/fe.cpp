@@ -1091,7 +1091,7 @@ MelSpectrogramExtractor::compute_gpu_batch_via_session(std::vector<BatchRequest>
 int
 produce_new_mel_frames(
     MelSpectrogramExtractor& fe, const std::vector<float>& audio, size_t audio_base,
-    int64_t i_start, std::vector<float>& out) {
+    int64_t i_start, std::vector<float>& out, bool flush_eof) {
     // Geometry comes from the extractor itself; callers cannot desync it from
     // the frames fe.compute() actually produces.
     const int n_mels = fe.n_mels();
@@ -1100,9 +1100,14 @@ produce_new_mel_frames(
     GGML_ASSERT(n_mels > 0 && hop > 0 && n_fft > 0);
     out.clear();
     const size_t audio_end = audio_base + audio.size();
-    const int64_t i_max = (audio_end >= static_cast<size_t>(n_fft / 2))
-                              ? static_cast<int64_t>((audio_end - n_fft / 2) / hop) + 1
-                              : 0;
+    int64_t i_max = 0;
+    if (flush_eof) {
+        i_max = (audio_end > 0) ? static_cast<int64_t>(audio_end / hop) + 1 : 0;
+    } else {
+        i_max = (audio_end >= static_cast<size_t>(n_fft / 2))
+                    ? static_cast<int64_t>((audio_end - n_fft / 2) / hop) + 1
+                    : 0;
+    }
     if (i_max <= i_start)
         return 0;
     std::vector<float> partial;
@@ -1127,5 +1132,13 @@ produce_new_mel_frames(
     out.assign(
         partial.data() + skip * n_mels,
         partial.data() + (skip + take) * static_cast<int64_t>(n_mels));
+    if (flush_eof && fe.config().mask_invalid_frames) {
+        const int64_t valid_global = static_cast<int64_t>(audio_end / hop);
+        for (int64_t j = 0; j < take; ++j) {
+            if (i_start + j >= valid_global) {
+                std::fill_n(out.data() + j * static_cast<int64_t>(n_mels), n_mels, 0.0f);
+            }
+        }
+    }
     return static_cast<int>(take);
 }

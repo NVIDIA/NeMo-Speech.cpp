@@ -1047,10 +1047,22 @@ ConformerLayer::build_mha_cached(
     }
 
     // Positional projection: precomputed once per geometry (chunk-invariant)
-    // as [d_k, kv+chunk-1, n_head] — see build_precompute_graph. Already
-    // head-split, so it slots in as p_p / the fused kernel's P directly.
+    // as [d_k, left_ctx + 2*cache_chunk_frames - 1, n_head] with row 0 at
+    // relative distance +(left_ctx + cache_chunk_frames - 1) — see
+    // build_precompute_graph. For shorter unpadded tail chunks (chunk_len <
+    // cache_chunk_frames), slice from row (cache_chunk_frames - chunk_len) so
+    // row 0 anchors at +(left_ctx + chunk_len - 1) for both the CUDA fused
+    // attention op and the GEMM fallback.
     GGML_ASSERT(cache->pos_proj != nullptr && "cached MHA requires precomputed pos_proj");
     ggml_tensor* p_p = cache->pos_proj;
+    const int64_t pos_off = static_cast<int64_t>(cfg_.cache_chunk_frames) - chunk_len;
+    const int64_t pos_len = kv_len + chunk_len - 1;
+    GGML_ASSERT(pos_off >= 0 && pos_off + pos_len <= p_p->ne[1]);
+    if (pos_off > 0 || pos_len != p_p->ne[1]) {
+        p_p = ggml_view_3d(
+            bf_ctx.ctx, p_p, d_k, pos_len, n_head, p_p->nb[1], p_p->nb[2],
+            static_cast<size_t>(pos_off) * p_p->nb[1]);
+    }
 
     const int64_t batch = x.tensor->ne[2];
     const float scale = 1.0f / std::sqrt(static_cast<float>(d_k));
@@ -1556,12 +1568,13 @@ FastConformerEncoder::build_graph(
         pre.set_first_tensor(ggml_runtime::ggml_bf_tensor(x_scaled, x.buft));
     }
 
-    // Only subsequent chunks carry overlap. The shorter first-chunk shape
-    // already produces exactly cache_chunk_frames, with causal padding handled
-    // independently by each subsampling convolution. A shape-based distinction
-    // also keeps concurrent first/steady-state streams in separate graph keys.
+    // Only subsequent chunks carry overlap. The caller threads is_first_chunk
+    // explicitly via the input tensor name (kFirstChunkFeaturesInput) so
+    // partial first chunks (ne[1] < cache_first_chunk_mel_frames()) do not
+    // drop leading frames and stay distinct from steady chunks in Session's
+    // run cache.
     const bool first_chunk =
-        input_tensors.get_tensor(0).tensor->ne[1] == cfg_.cache_first_chunk_mel_frames();
+        std::string(input_tensors.get_tensor(0).tensor->name) == kFirstChunkFeaturesInput;
     // Then drop the leading `cache_drop_extra` frames from the subsampled
     // output so the visible chunk length is exactly cache_chunk_frames
     // (= 1 + R). The dropped frames overlap with the tail of the previous

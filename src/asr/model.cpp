@@ -2157,13 +2157,13 @@ void
 RnntModel::encode_cache_aware(
     CacheAwareEncoder::State& state, const float* mel, int n_mel_frames, const float* attn_mask,
     int attn_mask_len, std::vector<float>& enc_out, int& T_enc, int prompt_index,
-    ggml_runtime::DeviceTensor* device_output) {
+    ggml_runtime::DeviceTensor* device_output, bool is_first_chunk) {
     if (!cache_encoder_)
         throw std::runtime_error("model encoder does not support cache-aware streaming");
     std::vector<float> onehot;
     const float* tail_input = nullptr;
     if (prompt_fusion_ && prompt_index >= 0 && prompt_index < num_prompts_) {
-        const int T = cache_encoder_->chunk_frames();
+        const int T = cache_encoder_->output_frames(n_mel_frames, is_first_chunk);
         onehot.assign(static_cast<size_t>(num_prompts_) * T, 0.0f);
         for (int t = 0; t < T; ++t)
             onehot[static_cast<size_t>(t) * num_prompts_ + prompt_index] = 1.0f;
@@ -2171,7 +2171,7 @@ RnntModel::encode_cache_aware(
     }
     cache_encoder_->encode(
         state, mel, n_mel_frames, attn_mask, attn_mask_len, enc_out, T_enc, tail_input,
-        tail_input ? num_prompts_ : 0, device_output);
+        tail_input ? num_prompts_ : 0, device_output, is_first_chunk);
 }
 
 }  // namespace nemo_speech::asr

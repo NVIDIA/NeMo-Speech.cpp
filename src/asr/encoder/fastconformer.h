@@ -447,6 +447,7 @@ class FastConformerEncoder : public ggml_runtime::Module {
     // triggered once by CacheAwareEncoder right after setup. Chunk graphs
     // then consume the tensors read-only via LayerCacheIO::pos_proj.
     static constexpr const char* kPrecomputeTrigger = "encoder.precompute.trigger";
+    static constexpr const char* kFirstChunkFeaturesInput = "input.features.first";
     std::string pos_proj_name(int layer) const;
     // Depthwise-conv weight repacked channel-inner for the cwhn direct
     // kernel; filled by the same precompute run as pos_proj.

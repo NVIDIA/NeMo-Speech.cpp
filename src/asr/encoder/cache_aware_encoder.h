@@ -61,26 +61,33 @@ class CacheAwareEncoder {
     State make_state();
     void reset_state(State& state);
 
-    // Fixed number of encoder frames produced per cache-aware step (1 + R).
+    // Fixed number of encoder frames produced per full cache-aware step (1 + R).
     int chunk_frames();
+    // Actual encoder frames produced for a (possibly short/unpadded) chunk.
+    int output_frames(int n_mel_frames, bool is_first_chunk);
 
     // One cache-aware encoder step for the stream owning `state`. `mel` is
-    // (n_mels x n_mel_frames) frame-major: first chunk = 1+sub*R; subsequent
-    // chunks = pre_encode_cache_size+sub*(1+R). Both produce 1+R encoder frames.
-    // The stream's K/V/conv cache lives in `state` (device-resident,
-    // updated in-graph). `enc_out` receives (output_dim x T_enc) flat-packed
-    // (d_model without a tail); T_enc = 1 + R. Thread-safe.
+    // (n_mels x n_mel_frames) frame-major: full first chunk = 1+sub*R; full
+    // steady chunks = pre_encode_cache_size+sub*(1+R); unpadded EOF tail chunks
+    // may have fewer frames. The stream's K/V/conv cache lives in `state`
+    // (device-resident, updated in-graph). `enc_out` receives (output_dim x
+    // T_enc) flat-packed (d_model without a tail). Thread-safe.
     void encode(
         State& state, const float* mel, int n_mel_frames, const float* attn_mask, int attn_mask_len,
         std::vector<float>& enc_out, int& T_enc, const float* tail_input = nullptr,
-        int tail_input_dim = 0, ggml_runtime::DeviceTensor* device_output = nullptr);
+        int tail_input_dim = 0, ggml_runtime::DeviceTensor* device_output = nullptr,
+        bool is_first_chunk = false);
 
     // Null before the first use builds the session.
     ggml_runtime::Session* session() const { return session_.get(); }
+    size_t steady_run_cache_misses() const { return session_ ? session_->run_cache_misses() : 0; }
     BatchMetrics batch_metrics() const;
 
    private:
     void ensure_session();  // build the Session on first use; called under mu_
+    ggml_runtime::Session* ensure_tail_session();
+    int output_frames_locked(int n_mel_frames, bool is_first_chunk) const;
+    bool is_full_chunk_locked(int n_mel_frames, bool is_first_chunk) const;
 
     ggml_runtime::BackendManager* bm_ = nullptr;
     ggml_runtime::GGUFLoader* loader_ = nullptr;
@@ -98,6 +105,10 @@ class CacheAwareEncoder {
     std::unique_ptr<FastConformerEncoder> encoder_;
     std::unique_ptr<EncoderRoot> root_;
     std::unique_ptr<ggml_runtime::Session> session_;
+    // Dedicated low-capacity Session for variable-length unpadded EOF tails.
+    // Shares model weights and K/V/conv cache arenas with session_ so tail
+    // shapes never evict steady-state graphs or bloat VRAM.
+    std::unique_ptr<ggml_runtime::Session> tail_session_;
     class EncoderBatcher;
     std::unique_ptr<EncoderBatcher> batcher_;
     std::mutex slots_mu_;
