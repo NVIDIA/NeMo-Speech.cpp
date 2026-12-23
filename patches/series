@@ -31,3 +31,5 @@ ggml-cuda-honor-ggml_prec_f32-on-f32-products-with-fp32-math.patch
 ggml-cuda-keep-mul-mat-batch-dimensions.patch
 ggml-cuda-pool-allocation-that-reports-out-of-memory.patch
 ggml-custom-op-hooks-for-cublas-recoverable-allocation-and-cpu-functions.patch
+ggml-cpu-yield-in-long-barrier-waits.patch
+ggml-cpu-tinyblas-f16-x-f32-on-arm-with-fp16-vector-arithmetic.patch
