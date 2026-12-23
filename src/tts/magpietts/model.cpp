@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <ctime>
 #include <fstream>
 #include <iostream>
@@ -319,6 +320,22 @@ magpietts_backend_tensor_get_staged(
         return;
     }
     ggml_backend_tensor_get(tensor, data, offset, nbytes);
+}
+
+struct MagpieInputStaging {
+    std::mutex mutex;
+    MagpiePinnedHostScratch scratch;
+};
+
+static std::mutex magpietts_input_staging_init_mutex;
+
+static MagpieInputStaging&
+magpietts_input_staging(const magpietts_model& model) {
+    std::lock_guard<std::mutex> lock(magpietts_input_staging_init_mutex);
+    if (!model.input_staging) {
+        model.input_staging = std::make_shared<MagpieInputStaging>();
+    }
+    return *model.input_staging;
 }
 
 static bool
@@ -651,6 +668,7 @@ MagpieModel::operator=(MagpieModel&& other) noexcept {
         buffer = other.buffer;
         cuda_unified_memory = other.cuda_unified_memory;
         owns_resources = other.owns_resources;
+        input_staging = std::move(other.input_staging);
         text_embedding = other.text_embedding;
         audio_embeddings = std::move(other.audio_embeddings);
         baked_context = other.baked_context;
@@ -718,6 +736,7 @@ MagpieModel::view(const MagpieModel& base, ggml_backend_t backend) {
 
 void
 MagpieModel::reset() {
+    input_staging.reset();  // pinned memory: freed before the backend
     if (!owns_resources) {
         // a view: the base model owns these
         buffer = nullptr;
@@ -1624,7 +1643,10 @@ compute_graph(
 
     {
         const ggml_nvtx::range nvtx_inputs("magpietts_graph_set_inputs");
-        MagpiePinnedHostScratch input_staging;
+        // ggml_backend_tensor_set is synchronous, so the scratch is free again once it returns
+        MagpieInputStaging& staging = magpietts_input_staging(model);
+        std::lock_guard<std::mutex> staging_lock(staging.mutex);
+        MagpiePinnedHostScratch& input_staging = staging.scratch;
         for (const auto& it : i32_inputs) {
             ggml_tensor* t = ggml_graph_get_tensor(gf, it.first.c_str());
             if (!t) {

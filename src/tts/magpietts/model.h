@@ -270,6 +270,8 @@ class MagpieLongformAttentionPriorState {
     std::vector<float> prior_;
 };
 
+struct MagpieInputStaging;  // model.cpp
+
 class MagpieModel {
    public:
     MagpieModel() = default;
@@ -304,6 +306,10 @@ class MagpieModel {
     bool cuda_unified_memory = false;
     // False for a view(): reset() forgets the handles instead of freeing them.
     bool owns_resources = true;
+    // Pinned staging for compute_graph()'s inputs, kept across calls: allocating and freeing
+    // pinned memory per graph cost ~1.4 ms per cudaFreeHost on the batch scheduler thread.
+    // Created on first use (compute_graph takes the model const); a view has its own.
+    mutable std::shared_ptr<MagpieInputStaging> input_staging;
 
     ggml_tensor* text_embedding = nullptr;
     std::vector<ggml_tensor*> audio_embeddings;
