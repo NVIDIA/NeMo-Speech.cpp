@@ -19,6 +19,7 @@ greedy decoding may pick another word when the batch composition changes.
 Each concurrent run must also have used the configuration it is named after. The engine
 reports the path it ran, and a run that fell back to another one fails the check.
 """
+
 import argparse
 import pathlib
 import re

@@ -197,10 +197,11 @@ SubSampling::build_graph_masked(
                 .tensor;
         };
         ggml_tensor* mask = !stage_masks.empty() ? stage_masks[0].tensor : nullptr;
-        bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-            nemo_speech::kernels::conv_stem(
-                bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
-            x.buft));
+        bag.set_first_tensor(
+            ggml_runtime::ggml_bf_tensor(
+                nemo_speech::kernels::conv_stem(
+                    bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+                x.buft));
         first_module = 2;  // Conv2D, ReLU
         stage = 1;
     }
@@ -220,10 +221,11 @@ SubSampling::build_graph_masked(
                     .tensor;
             };
             ggml_tensor* mask = stage < stage_masks.size() ? stage_masks[stage].tensor : nullptr;
-            bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-                nemo_speech::kernels::conv_pointwise(
-                    bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
-                x.buft));
+            bag.set_first_tensor(
+                ggml_runtime::ggml_bf_tensor(
+                    nemo_speech::kernels::conv_pointwise(
+                        bf_ctx.ctx, x.tensor, tensor(".weight"), tensor(".bias"), mask),
+                    x.buft));
             ++stage;
             ++mi;  // its ReLU
             continue;
@@ -234,8 +236,9 @@ SubSampling::build_graph_masked(
             if (stage < stage_masks.size() && stage_masks[stage].tensor != nullptr) {
                 auto t = bag.get_tensor(0);
                 auto bf_ctx = session_tensor_container->get_ctx_of_buffer_type(t.buft);
-                bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-                    ggml_mul(bf_ctx.ctx, t.tensor, stage_masks[stage].tensor), t.buft));
+                bag.set_first_tensor(
+                    ggml_runtime::ggml_bf_tensor(
+                        ggml_mul(bf_ctx.ctx, t.tensor, stage_masks[stage].tensor), t.buft));
             }
             ++stage;
         }
@@ -596,8 +599,9 @@ ConformerConv::build_graph(
     if (input_tensors.tensor_count() >= 2) {
         // optional post-GLU valid mask [T, 1, B] (EncoderConfig::mask_conv_after_glu)
         auto x = out_bag.get_tensor(0);
-        out_bag.set_first_tensor(ggml_runtime::ggml_bf_tensor(
-            ggml_mul(bf_ctx.ctx, x.tensor, input_tensors.get_tensor(1).tensor), x.buft));
+        out_bag.set_first_tensor(
+            ggml_runtime::ggml_bf_tensor(
+                ggml_mul(bf_ctx.ctx, x.tensor, input_tensors.get_tensor(1).tensor), x.buft));
     }
 
     return build_post_glu(
@@ -875,10 +879,11 @@ ConformerLayer::build_graph(
         if (cfg_.mask_conv_after_glu && input_tensors.tensor_count() >= 4) {
             // [1, T, B] valid mask -> [T, 1, B], the post-GLU (T, C, B) layout
             auto valid = input_tensors.get_tensor(3);
-            conv_in.add_tensor(ggml_runtime::ggml_bf_tensor(
-                ggml_reshape_3d(
-                    bf_ctx.ctx, valid.tensor, valid.tensor->ne[1], 1, valid.tensor->ne[2]),
-                valid.buft));
+            conv_in.add_tensor(
+                ggml_runtime::ggml_bf_tensor(
+                    ggml_reshape_3d(
+                        bf_ctx.ctx, valid.tensor, valid.tensor->ne[1], 1, valid.tensor->ne[2]),
+                    valid.buft));
         }
         conv_in = conv_->build_graph(session, conv_in, session_tensor_container);
     } else if (cache->dw_conv_w_ct != nullptr && conv_->supports_ct_layout()) {

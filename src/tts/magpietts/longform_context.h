@@ -76,9 +76,8 @@ append_longform_history_context(
     context_len += current_chunk_len;
     if (max_tokens > 0 && context_len > max_tokens) {
         context.erase(
-            context.begin(),
-            context.begin() +
-                (std::ptrdiff_t)((size_t)(context_len - max_tokens) * (size_t)n_embd));
+            context.begin(), context.begin() + (std::ptrdiff_t)((size_t)(context_len - max_tokens) *
+                                                                (size_t)n_embd));
         context_len = max_tokens;
     }
     return true;
