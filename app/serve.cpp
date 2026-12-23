@@ -185,6 +185,13 @@ run_server(int argc, char** argv) {
         },
         "Bounded HTTP worker count");
     parser.Register(
+        "http.max-realtime-sessions",
+        [&](const std::string& value) {
+            server_config.max_realtime_sessions =
+                parse_int(value, "http.max-realtime-sessions", 1, 1024);
+        },
+        "Maximum concurrent realtime WebSocket sessions");
+    parser.Register(
         "http.max-upload-mb",
         [&](const std::string& value) {
             server_config.max_upload_bytes =
