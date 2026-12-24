@@ -70,7 +70,8 @@ decode_single(
 // Every stream on its own thread, all decoding at once so their chunks share batched calls.
 bool
 decode_batched(
-    nc::NanoCodecBatchDecoder& decoder, const std::vector<std::vector<nc::NanoCodecFrames>>& streams,
+    nc::NanoCodecBatchDecoder& decoder,
+    const std::vector<std::vector<nc::NanoCodecFrames>>& streams,
     std::vector<std::vector<float>>& audio) {
     audio.assign(streams.size(), {});
     std::atomic<int> ready{0};
@@ -155,7 +156,8 @@ main(int argc, char** argv) {
         for (size_t s = 0; s < streams.size(); ++s) {
             std::vector<float> want;
             if (!decode_single(model, streams[s], want)) {
-                std::fprintf(stderr, "round %d stream %zu: single-stream decode failed\n", round, s);
+                std::fprintf(
+                    stderr, "round %d stream %zu: single-stream decode failed\n", round, s);
                 return 1;
             }
             double max_diff = 0.0;

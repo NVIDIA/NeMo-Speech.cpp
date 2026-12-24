@@ -187,8 +187,7 @@ try_fuse_conv_transpose_1d_grouped2(
         return 0;
     }
 
-    launch_conv_transpose_1d_grouped2(
-        static_cast<cudaStream_t>(ctx->stream), src0, src1, dst, s0);
+    launch_conv_transpose_1d_grouped2(static_cast<cudaStream_t>(ctx->stream), src0, src1, dst, s0);
     return 1;
 }
 

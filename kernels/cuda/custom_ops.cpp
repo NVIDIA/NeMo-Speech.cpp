@@ -291,7 +291,8 @@ conv1d_fused_grouped(
          residual->ne[2] == x->ne[2]));
     const int64_t t_out = x->ne[0];
 
-    struct ggml_tensor* args[8] = {x, w_packed, bias, cache, alpha, alpha_inv, residual, cache_rows};
+    struct ggml_tensor* args[8] = {x,     w_packed,  bias,     cache,
+                                   alpha, alpha_inv, residual, cache_rows};
     Conv1dFusedParams params{};
     params.slope = slope;
     params.snake_channels = snake_channels;

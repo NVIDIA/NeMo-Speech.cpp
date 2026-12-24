@@ -980,7 +980,8 @@ nc_conv_transpose_full(ggml_context* ctx, const nc_conv& conv, ggml_tensor* x) {
         ggml_tensor* out = nullptr;
         for (int64_t b = 0; b < x->ne[2]; ++b) {
             ggml_tensor* xb = ggml_view_2d(ctx, x, x->ne[0], x->ne[1], x->nb[1], b * x->nb[2]);
-            ggml_tensor* yb = ggml_conv_transpose_1d(ctx, weight, ggml_cont(ctx, xb), conv.stride, 0, 1);
+            ggml_tensor* yb =
+                ggml_conv_transpose_1d(ctx, weight, ggml_cont(ctx, xb), conv.stride, 0, 1);
             out = out ? ggml_concat(ctx, out, yb, 2) : yb;
         }
         return out;
@@ -1288,8 +1289,8 @@ nc_stream_decode_graph_free(nc_stream_decode_graph& graph) {
 static ggml_tensor*
 nc_stream_cache_tensor_impl(
     ggml_context* graph_ctx, nc_stream_state& state, nc_stream_graph_io& io,
-    nc_stream_cache_kind kind, size_t index, int64_t len, int64_t channels,
-    ggml_tensor** arena_out, bool gather) {
+    nc_stream_cache_kind kind, size_t index, int64_t len, int64_t channels, ggml_tensor** arena_out,
+    bool gather) {
     std::vector<ggml_tensor*>& caches =
         kind == NC_STREAM_CACHE_CONV ? state.conv_caches : state.deconv_tails;
     if (state.slots > 0) {
@@ -1354,7 +1355,8 @@ static ggml_tensor*
 nc_stream_cache_tensor(
     ggml_context* graph_ctx, nc_stream_state& state, nc_stream_graph_io& io,
     nc_stream_cache_kind kind, size_t index, int64_t len, int64_t channels) {
-    return nc_stream_cache_tensor_impl(graph_ctx, state, io, kind, index, len, channels, nullptr, true);
+    return nc_stream_cache_tensor_impl(
+        graph_ctx, state, io, kind, index, len, channels, nullptr, true);
 }
 
 // Batched graphs: the slot arena [len * channels, 2 * slots] of conv cache `index` itself (no
@@ -2530,8 +2532,7 @@ struct NanoCodecBatchDecoder::Impl {
                     continue;
                 // both of the slot's rows (slot and slot + slots)
                 ggml_backend_tensor_memset(t, 0, (size_t)slot * t->nb[1], t->nb[1]);
-                ggml_backend_tensor_memset(
-                    t, 0, (size_t)(slot + state.slots) * t->nb[1], t->nb[1]);
+                ggml_backend_tensor_memset(t, 0, (size_t)(slot + state.slots) * t->nb[1], t->nb[1]);
             }
         }
         (void)w;
@@ -2615,8 +2616,7 @@ struct NanoCodecBatchDecoder::Impl {
         for (const auto& [C, idx] : g->io.scatter_rows) {
             std::vector<int64_t> v((size_t)(C * bucket));
             for (int b = 0; b < bucket; ++b)
-                for (int64_t c = 0; c < C; ++c)
-                    v[(size_t)(b * C + c)] = rows64[(size_t)b] * C + c;
+                for (int64_t c = 0; c < C; ++c) v[(size_t)(b * C + c)] = rows64[(size_t)b] * C + c;
             ggml_backend_tensor_set(idx, v.data(), 0, v.size() * sizeof(int64_t));
         }
         ggml_backend_tensor_set(

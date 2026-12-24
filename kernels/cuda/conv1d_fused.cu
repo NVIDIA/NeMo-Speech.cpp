@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-#include <cstring>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -64,8 +64,8 @@ cf_state_writeback(const cf_state_wb& wb) {
     const long stride = (long)gridDim.x * gridDim.y * gridDim.z * threads;
     const long per = (long)wb.len * wb.C;
     const long total = per * wb.batch;
-    for (long i = block * threads + threadIdx.x + blockDim.x * (threadIdx.y + (long)blockDim.y *
-                                                                                  threadIdx.z);
+    for (long i = block * threads + threadIdx.x +
+                  blockDim.x * (threadIdx.y + (long)blockDim.y * threadIdx.z);
          i < total; i += stride) {
         const int b = (int)(i / per);
         const long r = i - b * per;
@@ -300,8 +300,9 @@ conv1d_fused_kernel(const conv1d_fused_params p) {
                     if (ci < p.cin) {
                         const size_t b = (size_t)(bat0 + s);
                         v = g < pad_g
-                                ? p.cache[(size_t)cf_row(p.crow, (int)b) * p.cb +
-                                          (size_t)(cin_base + ci) * p.cs + cache_col0 + g]
+                                ? p.cache
+                                      [(size_t)cf_row(p.crow, (int)b) * p.cb +
+                                       (size_t)(cin_base + ci) * p.cs + cache_col0 + g]
                                 : p.x[b * p.xb + (size_t)(cin_base + ci) * p.xs + (g - pad_g)];
                     }
                 }
@@ -1600,9 +1601,10 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
     }();
     // Grouped convolutions read a packed, activated copy of the input. Without memory for it the
     // unpacked kernel computes the same convolution.
-    const bool packed = pack_on && p.groups > 1 && p.tiles_n > 1 && p.cache_len + p.T <= 65535 &&
-                        activated.try_alloc(
-                            (size_t)p.batch * p.groups * (p.cache_len + p.T) * p.cin_pad) != nullptr;
+    const bool packed =
+        pack_on && p.groups > 1 && p.tiles_n > 1 && p.cache_len + p.T <= 65535 &&
+        activated.try_alloc((size_t)p.batch * p.groups * (p.cache_len + p.T) * p.cin_pad) !=
+            nullptr;
     if (packed) {
         p.activated = activated.get();
         conv1d_activate_pack<<<
@@ -1614,9 +1616,8 @@ conv1d_fused_compute(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tens
         p.spt = spt;
         const int tiles_x = (p.batch + spt - 1) / spt;
         const size_t tiles = (size_t)tiles_x * g.tiles_n;
-        if (g.splits > 1 && !split_scratch(
-                                (size_t)g.splits * tiles * 64 * CF_BN, tiles, p.partials,
-                                p.counters)) {
+        if (g.splits > 1 &&
+            !split_scratch((size_t)g.splits * tiles * 64 * CF_BN, tiles, p.partials, p.counters)) {
             g.splits = 1;
             g.chunks_per_split = p.n_chunks;
         }
