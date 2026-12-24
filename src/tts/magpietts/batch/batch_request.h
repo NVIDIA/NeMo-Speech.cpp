@@ -26,7 +26,13 @@ struct MagpieBatchRequestLimits {
 
 class MagpieBatchRequestFactory {
    public:
-    MagpieBatchRequestFactory(magpietts_model& magpie, const nanocodec::NanoCodecModel& codec);
+    // codec_lanes: NanoCodec backends (CUDA streams) requests decode on, round robin; requests on
+    // one lane take turns. 0 = the default (4).
+    // batch_codec_streams > 0: decode the requests' audio in batched codec calls
+    // (nanocodec::NanoCodecBatchDecoder, CUDA) with that many stream slots; else on the lanes.
+    MagpieBatchRequestFactory(
+        magpietts_model& magpie, const nanocodec::NanoCodecModel& codec, int codec_lanes = 0,
+        int batch_codec_streams = 0, bool priority_first_chunk = false, bool defer_encoder = false);
     ~MagpieBatchRequestFactory();
 
     MagpieBatchRequestFactory(const MagpieBatchRequestFactory&) = delete;

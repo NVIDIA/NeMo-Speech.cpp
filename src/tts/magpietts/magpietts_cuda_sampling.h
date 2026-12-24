@@ -88,3 +88,25 @@ bool magpietts_cuda_copy_sampled_code_to_device(
 bool magpietts_cuda_copy_sampled_codebooks(
     magpietts_cuda_sampler* sampler, int codebooks, int32_t* codes_out, int32_t* argmax_out,
     char* error, size_t error_size);
+
+// Batched rows for the ggml batched local transformer: per-row configs (set_row, then upload
+// once per step), one launch per codebook round for all rows (codes stay on the device; each
+// row's code is also written to next_codes[row], the next round's input), one read per step
+// ([rows][rounds] codes and argmax, row-major). Each row's codes equal the single-row sampler's.
+struct magpietts_cuda_batch_sampler;
+magpietts_cuda_batch_sampler* magpietts_cuda_batch_sampler_create(int max_rows, int rounds);
+void magpietts_cuda_batch_sampler_free(magpietts_cuda_batch_sampler* sampler);
+bool magpietts_cuda_batch_sampler_set_row(
+    magpietts_cuda_batch_sampler* sampler, int row, bool use_cfg, float cfg_scale,
+    float temperature, int top_k, bool forbid_audio_eos, uint64_t seed, int frame_index);
+bool magpietts_cuda_batch_sampler_upload(
+    magpietts_cuda_batch_sampler* sampler, int rows, void* stream, char* error, size_t error_size);
+// logits_cond / logits_uncond: row 0's logits; row r's are logits_row_stride floats further.
+bool magpietts_cuda_batch_sample_round(
+    magpietts_cuda_batch_sampler* sampler, void* stream, const float* logits_cond,
+    const float* logits_uncond, int rows, int64_t logits_row_stride, int vocab_size,
+    int audio_codebook_size, int audio_eos_id, int round, int32_t* next_codes, char* error,
+    size_t error_size);
+bool magpietts_cuda_batch_sampler_read(
+    magpietts_cuda_batch_sampler* sampler, int rows, void* stream, const int32_t** codes,
+    const int32_t** argmax, char* error, size_t error_size);

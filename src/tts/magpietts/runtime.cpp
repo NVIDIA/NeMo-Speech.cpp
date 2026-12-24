@@ -11,9 +11,11 @@
 #include <utility>
 
 #include "batch/batch_engine.h"
+#include "graph.h"
 #include "magpietts.h"
 #include "model_logging.h"
 #include "token_utils.h"
+#include "tts/nanocodec/model.h"
 
 namespace nemo_speech::tts {
 namespace {
@@ -143,6 +145,7 @@ class MagpieTtsRuntime::Impl {
             speaker_names_ = default_speaker_names(stream_->speakerCount());
         }
         model_name_ = "magpietts";
+        nanocodec::set_codec_fence(config_.codec_fence);
         if (config_.max_batch_size > 1) {
             MagpieBatchConfig batch;
             batch.max_slots = config_.max_batch_size;
@@ -151,6 +154,21 @@ class MagpieTtsRuntime::Impl {
             batch.lt_backend = to_internal(config_.lt_backend);
             batch.sampling_backend = to_internal(config_.sampling_backend);
             batch.lt_fp32 = config_.lt_fp32;
+            batch.codec_lanes = config_.codec_lanes;
+            batch.async_prefill = config_.async_prefill;
+            batch.codec_batch =
+                config_.codec_batch || (config_.codec_batch_min_slots > 0 &&
+                                        config_.max_batch_size >= config_.codec_batch_min_slots);
+            batch.kv_f16 = config_.batch_kv_f16;
+            batch.codec_priority_first_chunk = config_.codec_priority_first_chunk;
+            batch.batched_prefill = config_.batched_prefill;
+            batch.prefill_buckets = magpietts_text_buckets_enabled();
+            batch.max_prefills_per_iter = std::max(1, config_.batch_prefills_per_iter);
+            // batched prefill: a backlog of 8 or more waiting requests prefills 8 at a time
+            batch.burst_prefills_per_iter =
+                config_.batched_prefill && !config_.async_prefill ? 8 : 0;
+            batch.max_decode_steps_before_prefill =
+                std::max(0, config_.batch_decode_steps_per_prefill);
             std::string error;
             batch_ = stream_->createBatchEngine(batch, &error);
             if (!batch_) {
@@ -215,6 +233,7 @@ class MagpieTtsRuntime::Impl {
         params.steps = options.steps > 0 ? options.steps : config_.steps;
         params.top_k = options.top_k > 0 ? options.top_k : config_.top_k;
         params.chunk_frames = config_.chunk_frames;
+        params.first_chunk_frames = config_.first_chunk_frames;
         params.codec_queue_depth = config_.codec_queue_depth;
         params.codec_history_frames = config_.codec_history_frames;
         params.codec_future_frames = config_.codec_future_frames;

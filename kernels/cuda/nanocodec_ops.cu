@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+#include <cstdint>
 #include <cstring>
 
 #include "cuda_common.cuh"
+#include "custom_ops.h"
 
 namespace nemo_speech::kernels {
 
@@ -63,13 +65,29 @@ conv_transpose_1d_use_nanocodec_grouped2(
     return shape_matches && is_nanocodec_up_weight;
 }
 
+void
+launch_conv_transpose_1d_grouped2(
+    cudaStream_t stream, const ggml_tensor* src0, const ggml_tensor* src1, ggml_tensor* dst,
+    const int s0) {
+    const int64_t output_size = ggml_nelements(dst);
+    const int num_blocks =
+        static_cast<int>((output_size + kConvTranspose1dBlockSize - 1) / kConvTranspose1dBlockSize);
+    conv_transpose_1d_grouped2_kernel<<<num_blocks, kConvTranspose1dBlockSize, 0, stream>>>(
+        s0, static_cast<int>(output_size), static_cast<int>(src0->ne[0]),
+        static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), static_cast<int>(src1->ne[1]),
+        static_cast<int>(dst->ne[0]), static_cast<int>(dst->ne[1]),
+        static_cast<const float*>(src0->data), static_cast<const float*>(src1->data),
+        static_cast<float*>(dst->data));
+}
+
 template <typename T>
 __global__ void
 half_snake_kernel(
     const T* __restrict__ x_snake, const T* __restrict__ x_lrelu, const float* __restrict__ a,
     const float* __restrict__ inv_b, T* __restrict__ dst, const int total, const int T_len,
     const int snake_channels, const int lrelu_channels, const int channels,
-    const float negative_slope) {
+    const float negative_slope, const long plane_snake, const long plane_lrelu) {
+    // plane_*: elements between batch planes of each input view (rows are contiguous)
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) {
         return;
@@ -80,13 +98,13 @@ half_snake_kernel(
     const int plane = idx / (T_len * channels);
 
     if (c < snake_channels) {
-        const int src_idx = plane * T_len * snake_channels + c * T_len + t;
+        const long src_idx = plane * plane_snake + static_cast<long>(c) * T_len + t;
         const float xi = cuda_cast<float>(x_snake[src_idx]);
         const float s = sinf(a[c] * xi);
         dst[idx] = cuda_cast<T>(xi + s * s * inv_b[c]);
     } else {
         const int lc = c - snake_channels;
-        const int src_idx = plane * T_len * lrelu_channels + lc * T_len + t;
+        const long src_idx = plane * plane_lrelu + static_cast<long>(lc) * T_len + t;
         const float xi = cuda_cast<float>(x_lrelu[src_idx]);
         dst[idx] = cuda_cast<T>(fmaxf(xi, 0.0f) + fminf(xi, 0.0f) * negative_slope);
     }
@@ -104,6 +122,8 @@ launch_half_snake(
     const int lrelu_channels = static_cast<int>(x_lrelu->ne[1]);
     const int channels = static_cast<int>(dst->ne[1]);
     const int total = static_cast<int>(ggml_nelements(dst));
+    const long plane_snake = static_cast<long>(x_snake->nb[2] / ggml_element_size(x_snake));
+    const long plane_lrelu = static_cast<long>(x_lrelu->nb[2] / ggml_element_size(x_lrelu));
 
     const int block_size = 256;
     const int grid_size = (total + block_size - 1) / block_size;
@@ -116,20 +136,20 @@ launch_half_snake(
             half_snake_kernel<<<grid_size, block_size, 0, stream>>>(
                 static_cast<const float*>(x_snake->data), static_cast<const float*>(x_lrelu->data),
                 a_d, inv_b_d, static_cast<float*>(dst->data), total, T, snake_channels,
-                lrelu_channels, channels, negative_slope);
+                lrelu_channels, channels, negative_slope, plane_snake, plane_lrelu);
             break;
         case GGML_TYPE_F16:
             half_snake_kernel<<<grid_size, block_size, 0, stream>>>(
                 static_cast<const half*>(x_snake->data), static_cast<const half*>(x_lrelu->data),
                 a_d, inv_b_d, static_cast<half*>(dst->data), total, T, snake_channels,
-                lrelu_channels, channels, negative_slope);
+                lrelu_channels, channels, negative_slope, plane_snake, plane_lrelu);
             break;
         case GGML_TYPE_BF16:
             half_snake_kernel<<<grid_size, block_size, 0, stream>>>(
                 static_cast<const nv_bfloat16*>(x_snake->data),
                 static_cast<const nv_bfloat16*>(x_lrelu->data), a_d, inv_b_d,
                 static_cast<nv_bfloat16*>(dst->data), total, T, snake_channels, lrelu_channels,
-                channels, negative_slope);
+                channels, negative_slope, plane_snake, plane_lrelu);
             break;
         default:
             GGML_ABORT("half_snake: unsupported type");
@@ -167,16 +187,7 @@ try_fuse_conv_transpose_1d_grouped2(
         return 0;
     }
 
-    const int64_t output_size = ggml_nelements(dst);
-    const int num_blocks =
-        static_cast<int>((output_size + kConvTranspose1dBlockSize - 1) / kConvTranspose1dBlockSize);
-    conv_transpose_1d_grouped2_kernel<<<
-        num_blocks, kConvTranspose1dBlockSize, 0, static_cast<cudaStream_t>(ctx->stream)>>>(
-        s0, static_cast<int>(output_size), static_cast<int>(src0->ne[0]),
-        static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), static_cast<int>(src1->ne[1]),
-        static_cast<int>(dst->ne[0]), static_cast<int>(dst->ne[1]),
-        static_cast<const float*>(src0->data), static_cast<const float*>(src1->data),
-        static_cast<float*>(dst->data));
+    launch_conv_transpose_1d_grouped2(static_cast<cudaStream_t>(ctx->stream), src0, src1, dst, s0);
     return 1;
 }
 
@@ -238,7 +249,12 @@ try_fuse_half_snake(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgrap
         concat->ne[3] == x_snake->ne[3] && alpha->type == GGML_TYPE_F32 &&
         inv_b->type == GGML_TYPE_F32 && ggml_is_contiguous(alpha) && ggml_is_contiguous(inv_b) &&
         ggml_nelements(alpha) == x_snake->ne[1] && ggml_nelements(inv_b) == x_snake->ne[1] &&
-        ggml_is_contiguous(x_snake) && ggml_is_contiguous(view_l) && ggml_is_contiguous(concat);
+        // the two views may be planes of a batch: contiguous rows, one plane stride
+        x_snake->nb[0] == ggml_element_size(x_snake) &&
+        x_snake->nb[1] == x_snake->ne[0] * ggml_element_size(x_snake) &&
+        view_l->nb[0] == ggml_element_size(view_l) &&
+        view_l->nb[1] == view_l->ne[0] * ggml_element_size(view_l) &&
+        x_snake->nb[2] == view_l->nb[2] && x_snake->ne[3] == 1 && ggml_is_contiguous(concat);
 
     if (!type_ok || !shape_ok) {
         return 0;
@@ -253,9 +269,23 @@ try_fuse_half_snake(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgrap
     const char* lrl_beg = static_cast<const char*>(view_l->data);
     const char* lrl_end = lrl_beg + ggml_nbytes(view_l);
 
-    const bool disjoint =
+    bool disjoint =
         (snk_end <= dst_beg || dst_end <= snk_beg) && (lrl_end <= dst_beg || dst_end <= lrl_beg);
-    const bool exact_inplace = dst_beg == snk_beg && lrl_beg == snk_end && dst_end == lrl_end;
+    bool exact_inplace = dst_beg == snk_beg && lrl_beg == snk_end && dst_end == lrl_end;
+    if (x_snake->ne[2] > 1) {
+        // a batch: the two views interleave plane by plane inside their parent, so compare the
+        // output with the parent: disjoint from all of it, or the parent itself in place (same
+        // layout, the views at their channel offsets, so each thread again reads and writes one
+        // address)
+        const ggml_tensor* parent = x_snake->view_src;
+        const char* par_beg = static_cast<const char*>(parent->data);
+        const char* par_end = par_beg + ggml_nbytes(parent);
+        disjoint = dst_end <= par_beg || par_end <= dst_beg;
+        exact_inplace = dst_beg == par_beg && snk_beg == par_beg &&
+                        lrl_beg == par_beg + x_snake->ne[1] * parent->nb[1] &&
+                        ggml_are_same_shape(concat, parent) && ggml_is_contiguous(parent) &&
+                        concat->nb[1] == parent->nb[1] && concat->nb[2] == parent->nb[2];
+    }
 
     if (!disjoint && !exact_inplace) {
         return 0;
@@ -264,6 +294,36 @@ try_fuse_half_snake(const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_cgrap
     launch_half_snake(
         static_cast<cudaStream_t>(ctx->stream), x_snake, view_l, alpha, inv_b, lrelu, concat);
     return 8;
+}
+
+
+bool
+conv_transpose_1d_grouped2_supports(
+    const struct ggml_tensor* op, int device, int cc, int highest_compiled_arch) {
+    (void)device;
+    (void)cc;
+    (void)highest_compiled_arch;
+    const ggml_tensor* w = op->src[0];
+    const ggml_tensor* x = op->src[1];
+    ConvTranspose1dGrouped2Params prm{};
+    std::memcpy(&prm, ggml_custom_op_ext_params(op), sizeof(prm));
+    // int indexing in the kernel
+    return w != nullptr && x != nullptr && op->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+           x->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && ggml_is_contiguous(x) &&
+           ggml_is_contiguous(op) && prm.stride >= 1 && w->ne[0] == 2 * prm.stride &&
+           w->ne[2] == 2 * w->ne[1] && x->ne[1] == w->ne[2] && op->ne[1] == w->ne[1] &&
+           op->ne[2] == x->ne[2] && op->ne[0] == (x->ne[0] - 1) * prm.stride + w->ne[0] &&
+           ggml_nelements(op) <= INT32_MAX && ggml_nelements(x) <= INT32_MAX;
+}
+
+void
+conv_transpose_1d_grouped2_compute(
+    const struct ggml_cuda_custom_op_ctx* ctx, struct ggml_tensor* dst) {
+    ConvTranspose1dGrouped2Params prm{};
+    std::memcpy(&prm, ggml_custom_op_ext_params(dst), sizeof(prm));
+    launch_conv_transpose_1d_grouped2(
+        static_cast<cudaStream_t>(ctx->stream), dst->src[0], dst->src[1], dst, prm.stride);
+    NEMO_CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace nemo_speech::kernels

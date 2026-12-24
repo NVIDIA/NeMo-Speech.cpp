@@ -302,6 +302,10 @@ MagpieBatchDecoder::init(std::string* error) {
     cache_config.row_dim = h.n_embd;
     cache_config.cache_len = cache_len_;
     cache_config.layout = layout_;
+    // Seeding a slot queues its copies on the model's stream: the slot's first decode step and
+    // the next prefill (which reuses the source caches) run on that stream after them.
+    cache_config.copy_backend = model_.backend;
+    cache_config.type = config_.kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
     cache_ = std::make_unique<batching::SlotRingCache>(cache_config);
     // [cross_dim * text_capacity, layers, slots]: a slot's rows of every layer are one block.
     batching::SlotMemoryConfig memory_config;
@@ -310,6 +314,7 @@ MagpieBatchDecoder::init(std::string* error) {
     memory_config.row_dim = static_cast<int64_t>(tr.n_cross_head) * tr.n_cross_dhead;
     memory_config.capacity = text_capacity_;
     memory_config.arena_slots = layout_.arena_slots;
+    memory_config.copy_backend = model_.backend;
     memory_ = std::make_unique<batching::SlotMemory>(memory_config);
 
     const bool gpu = magpietts_backend_is_cuda(model_.backend);
@@ -397,6 +402,12 @@ MagpieBatchDecoder::setSlotCross(int slot, const DecoderCrossKvCache& cross, int
     }
     memory_->setLength(slot, text_len);
     return true;
+}
+
+void
+MagpieBatchDecoder::setCopyBackend(ggml_backend_t backend) {
+    cache_->setCopyBackend(backend);
+    memory_->setCopyBackend(backend);
 }
 
 void

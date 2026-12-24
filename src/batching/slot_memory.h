@@ -19,6 +19,8 @@ struct SlotMemoryConfig {
     int64_t row_dim = 0;  // K/V row width
     int capacity = 0;     // rows per slot
     int arena_slots = 0;  // includes the dummy slot
+    // When set, copies are queued on this backend's stream (see SlotRingCacheConfig).
+    ggml_backend_t copy_backend = nullptr;
 };
 
 class SlotMemory {
@@ -26,6 +28,7 @@ class SlotMemory {
     explicit SlotMemory(SlotMemoryConfig config);
 
     const SlotMemoryConfig& config() const { return config_; }
+    void setCopyBackend(ggml_backend_t backend) { config_.copy_backend = backend; }
     int dummySlot() const { return config_.arena_slots - 1; }
 
     void defineTensors(ggml_runtime::TensorContainer* tc) const;

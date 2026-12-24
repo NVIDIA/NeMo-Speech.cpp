@@ -49,8 +49,8 @@ SlotMemory::copy(
     const int64_t floats = config_.row_dim * len;
     const size_t dst =
         static_cast<size_t>(slot) * k_->nb[2] + static_cast<size_t>(layer) * k_->nb[1];
-    copy_tensor_floats(k_src, src_offset, k_, dst, floats);
-    copy_tensor_floats(v_src, src_offset, v_, dst, floats);
+    copy_tensor_floats(k_src, src_offset, k_, dst, floats, config_.copy_backend);
+    copy_tensor_floats(v_src, src_offset, v_, dst, floats, config_.copy_backend);
 }
 
 void

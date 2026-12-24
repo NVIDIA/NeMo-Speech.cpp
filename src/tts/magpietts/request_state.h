@@ -92,6 +92,7 @@ struct MagpieTextChunkState {
     size_t index = 0;
     const std::vector<int32_t>* tokens = nullptr;  // the chunk's own tokens (no history)
     std::vector<int32_t> text_window;              // history + chunk tokens fed to the encoder
+    bool encoder_deferred = false;  // batched prefill: the prefill runs the encoder on text_window
     int text_len = 0;
     bool first = false;
     bool final = false;

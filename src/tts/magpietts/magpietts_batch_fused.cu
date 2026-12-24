@@ -47,10 +47,15 @@ bf_now() {
 namespace {
 
 constexpr int BF_MAX_LANES = MAGPIETTS_BATCH_FUSED_MAX_LANES;
+// A GEMV phase quantizes and multiplies its lanes in groups of BF_LANE_GROUP (the shared-memory
+// input buffers hold one group) while each warp keeps its weight rows in registers.
+constexpr int BF_LANE_GROUP = 32;
 // Lane buffers hold one extra lane: a lane pair at the end of an odd lane count reads it (the
-// result is discarded).
-constexpr int BF_LANE_ALLOC = BF_MAX_LANES + 1;
-constexpr int BF_MAX_ROWS = BF_MAX_LANES;
+// result is discarded). BF_LANE_ALLOC sizes the per-group shared buffers, BF_LANES_GLOBAL the
+// per-lane device buffers.
+constexpr int BF_LANE_ALLOC = BF_LANE_GROUP + 1;
+constexpr int BF_LANES_GLOBAL = BF_MAX_LANES + 1;
+constexpr int BF_MAX_ROWS = 32;  // requests per launch (cross-attention contexts in s_x)
 // Widest input a GEMV phase quantizes in its own prologue (n_embd, cross dim); wider inputs
 // (the FFN hidden) arrive producer-quantized.
 constexpr int BF_MAX_PROLOGUE_K = 768;
@@ -75,8 +80,8 @@ struct bf_gemv_smem {
     __align__(16) float s_d[BF_LANE_ALLOC * (BF_MAX_PROLOGUE_K / 32)];
     float s_red[4 * LTF_WARPS];
     float s_part[2 * BF_LANE_ALLOC * LTF_WARPS];  // per-lane partial sums of a reduction
-    float s_mean[BF_LANE_ALLOC + 1];
-    float s_rstd[BF_LANE_ALLOC + 1];
+    float s_mean[BF_LANES_GLOBAL + 1];
+    float s_rstd[BF_LANES_GLOBAL + 1];
     union {
         __align__(16) float s_x[BF_SX];
         bdf_input_rows input_rows;
@@ -109,9 +114,16 @@ struct bf_phase_args {
     int n_emb = 0;
     float emb_scale = 1.f;
     const void* const* pos_rows = nullptr;  // [rows] positional rows (assemble 1)
-    int rows = 1;                           // requests: lane l belongs to request l % rows
-    const float* h_in = nullptr;            // [L][K] (assemble 2)
-    const void* pos_row = nullptr;          // positional row (assemble 2)
+    // assemble 1 from the tokens (the row tables above live in s_x, which the products of the
+    // first lane group overwrite when a phase has more than BF_LANE_GROUP lanes)
+    const void* const* emb_base = nullptr;  // [n_emb] embedding tables (device)
+    const int32_t* tokens = nullptr;        // [rows][n_emb]
+    const void* pos_base = nullptr;
+    const int32_t* positions = nullptr;  // [rows]
+    size_t emb_row_bytes = 0, pos_row_bytes = 0;
+    int rows = 1;                   // requests: lane l belongs to request l % rows
+    const float* h_in = nullptr;    // [L][K] (assemble 2)
+    const void* pos_row = nullptr;  // positional row (assemble 2)
     int emb_type = 0, pos_type = 0;
     float* x_store = nullptr;       // residual stream [L][K] initialized by tile 0 (assemble)
     const float* norm_w = nullptr;  // in-block LayerNorm weight (assemble)
@@ -134,6 +146,7 @@ struct bf_phase_args {
     // K/V rows (qkv phase): lane l writes row kv_row[l] (or kv_row_const) of lane kv_lane[l] (or l)
     float* kcache = nullptr;
     float* vcache = nullptr;
+    int kv_half = 0;  // kcache / vcache hold __half
     size_t kv_lane_stride = 0, kv_row_stride = 0;
     const int32_t* kv_lane = nullptr;
     const int32_t* kv_row = nullptr;
@@ -144,6 +157,19 @@ __device__ __forceinline__ float
 bf_input(const bf_phase_args& a, int l, int k) {
     if (a.assemble == 1) {
         const int row = l % a.rows;
+        if (a.tokens) {
+            const float p = ltf_load_scalar(
+                reinterpret_cast<const char*>(a.pos_base) +
+                    (size_t)a.positions[row] * a.pos_row_bytes,
+                a.pos_type, (size_t)k);
+            float s = 0.f;
+            for (int i = 0; i < a.n_emb; ++i)
+                s += ltf_load_scalar(
+                    reinterpret_cast<const char*>(a.emb_base[i]) +
+                        (size_t)a.tokens[(size_t)row * a.n_emb + i] * a.emb_row_bytes,
+                    a.emb_type, (size_t)k);
+            return s * a.emb_scale + p;
+        }
         const float p = ltf_load_scalar(a.pos_rows[row], a.pos_type, (size_t)k);
         const void* const* er = a.emb_rows + (size_t)row * BF_MAX_CODEBOOKS;
         float s = 0.f;
@@ -224,108 +250,113 @@ bf_chain_gemv(const bf_phase_args& a, int tile, Smem& sm) {
     if (staged) {
         // an unconditional lane's assembled input is its request's conditional input
         const int distinct = a.assemble == 1 ? min(NL, a.rows) : NL;
-        for (int l = 0; l < distinct; ++l) {
-            float s0 = 0.f, q0 = 0.f;
+        // in groups of BF_LANE_GROUP distinct lanes (s_part holds one group)
+        for (int d0 = 0; d0 < distinct; d0 += BF_LANE_GROUP) {
+            const int d1 = min(distinct, d0 + BF_LANE_GROUP);
+            for (int l = d0; l < d1; ++l) {
+                float s0 = 0.f, q0 = 0.f;
 #pragma unroll 3
-            for (int k = tid; k < K; k += LTF_THREADS) {
-                const float x0 = bf_input(a, l, k);
-                if (tile == 0)
-                    for (int dup = l; dup < NL; dup += distinct)
-                        a.x_store[(size_t)dup * K + k] = x0;
-                s0 += x0;
-                q0 += x0 * x0;
+                for (int k = tid; k < K; k += LTF_THREADS) {
+                    const float x0 = bf_input(a, l, k);
+                    if (tile == 0)
+                        for (int dup = l; dup < NL; dup += distinct)
+                            a.x_store[(size_t)dup * K + k] = x0;
+                    s0 += x0;
+                    q0 += x0 * x0;
+                }
+                s0 = ltf_warp_sum(s0);
+                q0 = ltf_warp_sum(q0);
+                if (lane == 0) {
+                    g.s_part[((l - d0) * 2 + 0) * LTF_WARPS + warp] = s0;
+                    g.s_part[((l - d0) * 2 + 1) * LTF_WARPS + warp] = q0;
+                }
             }
-            s0 = ltf_warp_sum(s0);
-            q0 = ltf_warp_sum(q0);
-            if (lane == 0) {
-                g.s_part[(l * 2 + 0) * LTF_WARPS + warp] = s0;
-                g.s_part[(l * 2 + 1) * LTF_WARPS + warp] = q0;
-            }
-        }
-        __syncthreads();
-        for (int l = tid; l < NL; l += LTF_THREADS) {
-            const int src = l % distinct;
-            float S0 = 0.f, Q0 = 0.f;
+            __syncthreads();
+            for (int l = tid; l < NL; l += LTF_THREADS) {
+                const int src = l % distinct;
+                if (src < d0 || src >= d1)
+                    continue;
+                float S0 = 0.f, Q0 = 0.f;
 #pragma unroll
-            for (int w = 0; w < LTF_WARPS; ++w) {
-                S0 += g.s_part[(src * 2 + 0) * LTF_WARPS + w];
-                Q0 += g.s_part[(src * 2 + 1) * LTF_WARPS + w];
+                for (int w = 0; w < LTF_WARPS; ++w) {
+                    S0 += g.s_part[((src - d0) * 2 + 0) * LTF_WARPS + w];
+                    Q0 += g.s_part[((src - d0) * 2 + 1) * LTF_WARPS + w];
+                }
+                const float m0 = S0 / (float)K;
+                g.s_mean[l] = m0;
+                g.s_rstd[l] = rsqrtf(fmaxf(Q0 / (float)K - m0 * m0, 0.f) + a.ln_eps);
             }
-            const float m0 = S0 / (float)K;
-            g.s_mean[l] = m0;
-            g.s_rstd[l] = rsqrtf(fmaxf(Q0 / (float)K - m0 * m0, 0.f) + a.ln_eps);
+            __syncthreads();
         }
-        __syncthreads();
     } else if (a.stats) {
         bf_stats_all(a.stats, NL, K, a.ln_eps, g);
     }
 
-    // Prologue: quantize the inputs of the lanes that need the product (int8, 32-blocks).
-    if (!a.xq) {
-        const int group = lane >> 3;
-        const int sub = lane & 7;
-        const int total = active * blocks;
-        for (int base = warp * 4; base < total; base += LTF_WARPS * 4) {
-            const int idx = base + group;
-            const bool valid = idx < total;
-            const int l = valid ? idx / blocks : 0;
-            const int b = valid ? idx - l * blocks : 0;
-            const int k0 = b * 32 + sub * 4;
-            float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (valid) {
-                if (a.x_smem && !staged) {
-                    x = *reinterpret_cast<const float4*>(a.x_smem + (size_t)l * K + k0);
-                } else {
-                    x = make_float4(
-                        bf_input(a, l, k0), bf_input(a, l, k0 + 1), bf_input(a, l, k0 + 2),
-                        bf_input(a, l, k0 + 3));
+    // Lanes in groups of BF_LANE_GROUP (s_q / s_d hold one group's quantized inputs). One group:
+    // the original single pass. More: every group is multiplied against the weight rows each
+    // warp keeps in registers, so the weights are read once for all lanes.
+    float* acc_s = g.s_x;
+    auto prologue = [&](int g0, int g_end) {
+        // Prologue: quantize the inputs of the lanes that need the product (int8, 32-blocks).
+        if (!a.xq) {
+            const int group = lane >> 3;
+            const int sub = lane & 7;
+            const int total = (g_end - g0) * blocks;
+            for (int base = warp * 4; base < total; base += LTF_WARPS * 4) {
+                const int idx = base + group;
+                const bool valid = idx < total;
+                const int lg = valid ? idx / blocks : 0;  // lane within the group
+                const int l = g0 + lg;
+                const int b = valid ? idx - lg * blocks : 0;
+                const int k0 = b * 32 + sub * 4;
+                float4 x = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (valid) {
+                    if (a.x_smem && !staged) {
+                        x = *reinterpret_cast<const float4*>(a.x_smem + (size_t)l * K + k0);
+                    } else {
+                        x = make_float4(
+                            bf_input(a, l, k0), bf_input(a, l, k0 + 1), bf_input(a, l, k0 + 2),
+                            bf_input(a, l, k0 + 3));
+                    }
+                    if (staged) {
+                        const float m = g.s_mean[l];
+                        const float r = g.s_rstd[l];
+                        const float4 w4 = *reinterpret_cast<const float4*>(a.norm_w + k0);
+                        x.x = (x.x - m) * r * w4.x;
+                        x.y = (x.y - m) * r * w4.y;
+                        x.z = (x.z - m) * r * w4.z;
+                        x.w = (x.w - m) * r * w4.w;
+                    }
                 }
-                if (staged) {
-                    const float m = g.s_mean[l];
-                    const float r = g.s_rstd[l];
-                    const float4 w4 = *reinterpret_cast<const float4*>(a.norm_w + k0);
-                    x.x = (x.x - m) * r * w4.x;
-                    x.y = (x.y - m) * r * w4.y;
-                    x.z = (x.z - m) * r * w4.z;
-                    x.w = (x.w - m) * r * w4.w;
+                float amax = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                if (valid) {
+                    const float inv = amax > 0.f ? 127.f / amax : 0.f;
+                    const int q0 = __float2int_rn(x.x * inv) & 0xff;
+                    const int q1 = __float2int_rn(x.y * inv) & 0xff;
+                    const int q2 = __float2int_rn(x.z * inv) & 0xff;
+                    const int q3 = __float2int_rn(x.w * inv) & 0xff;
+                    g.s_q[((size_t)lg * (K >> 2)) + b * 8 + sub] =
+                        q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+                    if (sub == 0)
+                        g.s_d[lg * blocks + b] = amax / 127.f;
                 }
-            }
-            float amax = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            if (valid) {
-                const float inv = amax > 0.f ? 127.f / amax : 0.f;
-                const int q0 = __float2int_rn(x.x * inv) & 0xff;
-                const int q1 = __float2int_rn(x.y * inv) & 0xff;
-                const int q2 = __float2int_rn(x.z * inv) & 0xff;
-                const int q3 = __float2int_rn(x.w * inv) & 0xff;
-                g.s_q[((size_t)l * (K >> 2)) + b * 8 + sub] =
-                    q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
-                if (sub == 0)
-                    g.s_d[l * blocks + b] = amax / 127.f;
             }
         }
-    }
-    ltf_cp_async_wait_all();
-    // The first decoder GEMV finishes reading input_rows before reusing the storage as s_x.
-    __syncthreads();
-
-    // Products of the active lanes go to shared memory ([lane][rows_valid], lane 0's warp sum as
-    // in the two-lane kernels); the epilogue then runs one (lane, row) per thread.
-    float* acc_s = g.s_x;
-    if (wrow0 < rows_valid) {
-        ltf_q8_prefetch<R, MB> pf;
-        ltf_chain_load_staged<R, MB>(sm, K, rows_valid, wrow0, lane, pf);
-        for (int l0 = 0; l0 < active; l0 += 2) {
+    };
+    auto dot = [&](int g0, int g_end, ltf_q8_prefetch<R, MB>& pf) {
+        for (int l0 = g0; l0 < g_end; l0 += 2) {
             float acc0[R], acc1[R];
 #pragma unroll
             for (int r = 0; r < R; ++r) acc0[r] = acc1[r] = 0.f;
             {
                 if (!a.xq) {
+                    const int lg = l0 - g0;
                     ltf_dot_q8_prefetched<R, MB>(
-                        pf, K, g.s_q + (size_t)l0 * (K >> 2), g.s_q + (size_t)(l0 + 1) * (K >> 2),
-                        g.s_d + (size_t)l0 * blocks, g.s_d + (size_t)(l0 + 1) * blocks, lane, acc0,
+                        pf, K, g.s_q + (size_t)lg * (K >> 2), g.s_q + (size_t)(lg + 1) * (K >> 2),
+                        g.s_d + (size_t)lg * blocks, g.s_d + (size_t)(lg + 1) * blocks, lane, acc0,
                         acc1);
                 } else if (a.xgroup == 32) {
                     ltf_dot_q8_prefetched_xq<R, MB, 32>(
@@ -347,10 +378,38 @@ bf_chain_gemv(const bf_phase_args& a, int tile, Smem& sm) {
                     if (wrow0 + r >= rows_valid)
                         break;  // rows past this block's range belong to another block
                     acc_s[(size_t)l0 * rows_valid + wrow0 + r] = acc0[r];
-                    if (l0 + 1 < active)
+                    if (l0 + 1 < g_end)
                         acc_s[(size_t)(l0 + 1) * rows_valid + wrow0 + r] = acc1[r];
                 }
             }
+        }
+    };
+    if (active <= BF_LANE_GROUP) {
+        prologue(0, active);
+        ltf_cp_async_wait_all();
+        // The first decoder GEMV finishes reading input_rows before reusing the storage as s_x.
+        __syncthreads();
+        if (wrow0 < rows_valid) {
+            ltf_q8_prefetch<R, MB> pf;
+            ltf_chain_load_staged<R, MB>(sm, K, rows_valid, wrow0, lane, pf);
+            dot(0, active, pf);
+        }
+    } else {
+        // the weight tile stays staged in shared memory; each group reloads its register
+        // fragments from there (keeping them live across the next prologue spills registers)
+        for (int g0 = 0; g0 < active; g0 += BF_LANE_GROUP) {
+            const int g_end = min(active, g0 + BF_LANE_GROUP);
+            prologue(g0, g_end);
+            if (g0 == 0)
+                ltf_cp_async_wait_all();
+            __syncthreads();
+            if (wrow0 < rows_valid) {
+                ltf_q8_prefetch<R, MB> pf;
+                ltf_chain_load_staged<R, MB>(sm, K, rows_valid, wrow0, lane, pf);
+                dot(g0, g_end, pf);
+            }
+            if (g_end < active)
+                __syncthreads();  // the next group's prologue overwrites s_q / s_d
         }
     }
     __syncthreads();  // all warps done with the staged weights; products complete
@@ -380,7 +439,11 @@ bf_chain_gemv(const bf_phase_args& a, int tile, Smem& sm) {
             const int f = row < 2 * K ? row - K : row - 2 * K;
             const int al = a.kv_lane ? a.kv_lane[l] : l;
             const int kr = a.kv_row ? a.kv_row[l] : a.kv_row_const;
-            cache[(size_t)al * a.kv_lane_stride + (size_t)kr * a.kv_row_stride + f] = v;
+            const size_t at = (size_t)al * a.kv_lane_stride + (size_t)kr * a.kv_row_stride + f;
+            if (a.kv_half)
+                reinterpret_cast<__half*>(cache)[at] = __float2half(v);
+            else
+                cache[at] = v;
         }
     }
     __syncthreads();
@@ -450,13 +513,15 @@ struct bdf_args {
     float ln_eps, attn_scale, xattn_scale, emb_scale;
     bdf_layer layers[BF_MAX_LAYERS];
     const void* audio_emb[BF_MAX_CODEBOOKS];
+    const void* const* emb_table;  // the same pointers in device memory
     int emb_type;
     const void* pos_emb;
     int pos_type;
     const float* norm_out;
     const float* cross_k;
     const float* cross_v;
-    size_t plane_stride;  // floats between the K and V planes of a layer arena
+    size_t plane_stride;  // elements between the K and V planes of a layer arena
+    int kv_half;          // arenas hold __half
     int n_collect;
     // step
     int B, NL;
@@ -489,10 +554,36 @@ struct bdf_args {
     unsigned int* barrier;
 };
 
-template <class Smem>
+// One element / eight consecutive elements of a K or V arena row, F32 or F16 storage.
+template <bool HALF>
+__device__ __forceinline__ float
+bf_kv_load(const void* base, size_t i) {
+    if constexpr (HALF)
+        return __half2float(reinterpret_cast<const __half*>(base)[i]);
+    else
+        return reinterpret_cast<const float*>(base)[i];
+}
+template <bool HALF>
+__device__ __forceinline__ void
+bf_kv_load8(const void* base, size_t i, float4& lo, float4& hi) {
+    if constexpr (HALF) {
+        const uint4 raw =
+            *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(base) + i);
+        const __half2* h = reinterpret_cast<const __half2*>(&raw);
+        const float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
+        const float2 f2 = __half22float2(h[2]), f3 = __half22float2(h[3]);
+        lo = make_float4(f0.x, f0.y, f1.x, f1.y);
+        hi = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        lo = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(base) + i);
+        hi = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(base) + i + 4);
+    }
+}
+
+template <bool HALF, class Smem>
 __device__ __forceinline__ void
 bdf_self_attention(
-    const bdf_args& a, const float* kbase, const float* vbase, int tile, int nblocks, Smem& sm) {
+    const bdf_args& a, const void* kbase, const void* vbase, int tile, int nblocks, Smem& sm) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -515,9 +606,7 @@ bdf_self_attention(
         const int j0 = sp * per_split;
         const int j1 = min(n_keys, j0 + per_split);
         const int range = max(0, j1 - j0);
-        const size_t lane_off = (size_t)a.arena_lane[l] * cache_ss;
-        const float* Kh = kbase + lane_off + hd * 64;
-        const float* Vh = vbase + lane_off + hd * 64;
+        const size_t lane_off = (size_t)a.arena_lane[l] * cache_ss + hd * 64;  // elements
         const int phys0 = ring_head + a.cache_len - valid;
         __syncthreads();
         if (tid < 64)
@@ -533,8 +622,8 @@ bdf_self_attention(
             if (j < j1) {
                 int p = phys0 + j;
                 p -= (p >= a.cache_len) ? a.cache_len : 0;
-                const float4 ka = *reinterpret_cast<const float4*>(Kh + (size_t)p * E + d8);
-                const float4 kb = *reinterpret_cast<const float4*>(Kh + (size_t)p * E + d8 + 4);
+                float4 ka, kb;
+                bf_kv_load8<HALF>(kbase, lane_off + (size_t)p * E + d8, ka, kb);
                 score = ka.x * qa.x + ka.y * qa.y + ka.z * qa.z + ka.w * qa.w + kb.x * qb.x +
                         kb.y * qb.y + kb.z * qb.z + kb.w * qb.w;
             }
@@ -575,7 +664,7 @@ bdf_self_attention(
         for (int i = part; i < range; i += 4) {
             int p = phys0 + j0 + i;
             p -= (p >= a.cache_len) ? a.cache_len : 0;
-            acc += scores[i] * Vh[(size_t)p * E + d];
+            acc += scores[i] * bf_kv_load<HALF>(vbase, lane_off + (size_t)p * E + d);
         }
         vpart[part * 64 + d] = acc;
         __syncthreads();
@@ -838,8 +927,11 @@ bdf_kernel(const bdf_args a) {
     ltf_chain_stage(a.layers[0].qkv, E, 3 * E, tile, sm);
     for (int il = 0; il < a.n_layers; ++il) {
         const bdf_layer& L = a.layers[il];
+        // the layer's K and V planes (F32 or F16 elements)
         float* kbase = L.kv_arena;
-        float* vbase = kbase + a.plane_stride;
+        float* vbase = reinterpret_cast<float*>(
+            reinterpret_cast<char*>(kbase) +
+            a.plane_stride * (a.kv_half ? sizeof(__half) : sizeof(float)));
         if (a.prefetch) {
             ltf_chain_prefetch_l2(L.o, E, E, tile);
             if (L.flags & 1)
@@ -861,6 +953,14 @@ bdf_kernel(const bdf_args a) {
                 g.emb_type = a.emb_type;
                 g.pos_rows = sm.u.g.input_rows.pos;
                 g.pos_type = a.pos_type;
+                if (a.NL > BF_LANE_GROUP) {
+                    g.emb_base = a.emb_table;
+                    g.tokens = a.tokens;
+                    g.pos_base = a.pos_emb;
+                    g.positions = a.positions;
+                    g.emb_row_bytes = (size_t)E * emb_elem;
+                    g.pos_row_bytes = (size_t)E * pos_elem;
+                }
                 g.rows = a.B;
                 g.norm_w = L.norm_self;
                 g.x_store = a.h;
@@ -873,6 +973,7 @@ bdf_kernel(const bdf_args a) {
             }
             g.kcache = kbase;
             g.vcache = vbase;
+            g.kv_half = a.kv_half;
             g.kv_lane_stride = (size_t)a.cache_len * E;
             g.kv_row_stride = (size_t)E;
             g.kv_lane = a.arena_lane;
@@ -882,8 +983,12 @@ bdf_kernel(const bdf_args a) {
         ltf_chain_stage(L.o, E, E, tile, sm);
         sync();
         BF_STAMP(0, 0);  // qkv
-        bdf_self_attention(a, kbase, vbase, tile, (int)nblocks, sm);
+        if (a.kv_half)
+            bdf_self_attention<true>(a, kbase, vbase, tile, (int)nblocks, sm);
+        else
+            bdf_self_attention<false>(a, kbase, vbase, tile, (int)nblocks, sm);
         sync();
+        BF_STAMP(0, 7);  // self-attention items (slot 1 then times the combine pass)
         // Beyond a request the context is combined once for the grid (one more barrier) instead
         // of by every block's o-projection prologue.
         const bool combine_pass = a.NL > 2;
@@ -1459,14 +1564,15 @@ magpietts_batch_fused_timing_report() {
     unsigned long long t[2][16] = {}, n[2] = {};
     cudaMemcpyFromSymbol(t, g_bf_timing, sizeof(t));
     cudaMemcpyFromSymbol(n, g_bf_launches, sizeof(n));
-    static const char* names[2][7] = {
-        {"qkv", "self-attn", "o-proj+cross tail", "cross-o", "ff1", "ff2", "final"},
-        {"qkv+attn", "o-proj", "ff1", "ff2", "out-proj+sample", "", ""}};
+    static const char* names[2][8] = {
+        {"qkv", "attn-combine", "o-proj+cross tail", "cross-o", "ff1", "ff2", "final",
+         "attn-items"},
+        {"qkv+attn", "o-proj", "ff1", "ff2", "out-proj+sample", "", "", ""}};
     for (int k = 0; k < 2; ++k) {
         if (!n[k])
             continue;
         fprintf(stderr, "batched %s: %llu launches, us per launch:", k ? "LT" : "decoder", n[k]);
-        for (int p = 0; p < 7; ++p)
+        for (int p = 0; p < 8; ++p)
             if (names[k][p][0])
                 fprintf(stderr, " %s=%.1f", names[k][p], t[k][p] / 1000.0 / n[k]);
         fprintf(stderr, "\n");
@@ -1596,7 +1702,7 @@ magpietts_batch_decoder_fused_create(
         magpietts_batch_decoder_fused_free(f);
         return nullptr;
     }
-    const size_t L = BF_LANE_ALLOC;
+    const size_t L = BF_LANES_GLOBAL;
     const size_t B = BF_MAX_ROWS;
     size_t total = 0;
     auto reserve = [&](size_t n_floats) {
@@ -1640,6 +1746,20 @@ magpietts_batch_decoder_fused_create(
     a.xattn_scale = 1.0f / sqrtf((float)CD);
     a.emb_scale = 1.0f / (float)w.n_codebooks;
     for (int c = 0; c < w.n_codebooks; ++c) a.audio_emb[c] = w.audio_emb[c];
+    {
+        void* table = nullptr;
+        if (cudaMalloc(&table, BF_MAX_CODEBOOKS * sizeof(void*)) != cudaSuccess ||
+            cudaMemcpy(
+                table, a.audio_emb, BF_MAX_CODEBOOKS * sizeof(void*), cudaMemcpyHostToDevice) !=
+                cudaSuccess) {
+            ltf_set_error(error, error_size, "batched fused decoder: allocation failed");
+            magpietts_batch_decoder_fused_free(f);
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        f->owned.push_back(table);
+        a.emb_table = static_cast<const void* const*>(table);
+    }
     a.emb_type = w.emb_type;
     a.pos_emb = w.pos_emb;
     a.pos_type = w.pos_type;
@@ -1647,6 +1767,7 @@ magpietts_batch_decoder_fused_create(
     a.cross_k = cache.cross_k;
     a.cross_v = cache.cross_v;
     a.plane_stride = (size_t)cache.arena_lanes * cache.cache_len * E;
+    a.kv_half = cache.kv_half ? 1 : 0;
     a.n_collect = n_collect;
     a.h = reinterpret_cast<float*>(base + off_h);
     a.h_q = reinterpret_cast<int8_t*>(base + off_hq);
@@ -1816,7 +1937,7 @@ magpietts_batch_lt_fused_create(
         magpietts_batch_lt_fused_free(f);
         return nullptr;
     }
-    const size_t L = BF_LANE_ALLOC;
+    const size_t L = BF_LANES_GLOBAL;
     const size_t cache = (size_t)w.n_layers * L * w.pos_rows * K;
     size_t total = 0;
     auto reserve = [&](size_t n) {

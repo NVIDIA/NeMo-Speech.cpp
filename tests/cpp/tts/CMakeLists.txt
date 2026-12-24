@@ -20,6 +20,17 @@ add_executable(test_nanocodec_decode_guard test_nanocodec_decode_guard.cpp)
 target_link_libraries(test_nanocodec_decode_guard PRIVATE nemo_speech_tts_nanocodec)
 add_test(NAME nanocodec_decode_guard COMMAND test_nanocodec_decode_guard)
 
+# Batched streaming codec decoding against single-stream decoding (CUDA; needs
+# NEMO_SPEECH_TEST_CODEC_MODEL, skipped otherwise): bit-identical with the original convolution
+# kernel everywhere, within a tolerance with the default (shape-picked) kernels.
+add_executable(test_nanocodec_batch_stream test_nanocodec_batch_stream.cpp)
+target_link_libraries(test_nanocodec_batch_stream PRIVATE nemo_speech_tts_nanocodec Threads::Threads)
+add_test(NAME nanocodec_batch_stream COMMAND test_nanocodec_batch_stream)
+add_test(NAME nanocodec_batch_stream_kernels COMMAND test_nanocodec_batch_stream --tolerance 1e-2)
+set_tests_properties(nanocodec_batch_stream PROPERTIES ENVIRONMENT NEMO_SPEECH_CONV1D_IMPL=1)
+set_tests_properties(nanocodec_batch_stream nanocodec_batch_stream_kernels PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 # Needs a real graph and a real allocator, so it links ggml directly rather than
 # testing the kernel in isolation -- the bug it guards is invisible to a
 # kernel-level test. The fusion and its guard only exist in the patched ggml, so

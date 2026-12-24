@@ -144,6 +144,13 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
     p.Register("steps", &c.steps, "Maximum decoder frames; -1 uses model default");
     p.Register("top-k", &c.top_k, "Top-k sampling; -1 uses model default");
     p.Register("chunk-frames", &c.chunk_frames, "Codec frames per streamed audio chunk");
+    p.Register(
+        "first-chunk-frames", &c.first_chunk_frames,
+        "Codec frames of a request's first audio chunk (default 2); 0 = chunk-frames");
+    p.Register(
+        "codec-priority-first-chunk", &c.codec_priority_first_chunk,
+        "In-flight batching: decode each request's first audio chunk on a highest-priority codec "
+        "stream");
     p.Register("codec-queue-depth", &c.codec_queue_depth, "Codec worker queue depth");
     p.Register("codec-history-frames", &c.codec_history_frames, "Rolling codec history frames");
     p.Register("codec-future-frames", &c.codec_future_frames, "Rolling codec future frames");
@@ -151,6 +158,50 @@ register_runtime_config(common::ParameterParser& p, MagpieRuntimeConfig& c) {
     p.Register(
         "max-batch-size", &c.max_batch_size,
         "Concurrent requests that share batched decoder steps (in-flight batching); 1 = serial");
+    p.Register(
+        "batch-prefills-per-iter", &c.batch_prefills_per_iter,
+        "In-flight batching: request prefills run between two decode steps (default 2; with "
+        "batched prefill a backlog of 8+ waiting requests prefills 8 at a time)");
+    p.Register(
+        "batch-decode-steps-per-prefill", &c.batch_decode_steps_per_prefill,
+        "In-flight batching: decode steps that may run while requests wait for prefill (default "
+        "1)");
+    p.Register(
+        "codec-fence", &c.codec_fence,
+        "In-flight batching: run queued codec chunks before each decode step's GPU work (default "
+        "on; audio unchanged)");
+    register_negated_bool(
+        p, "no-codec-fence", &c.codec_fence, "tts.no-codec-fence",
+        "In-flight batching: let decode steps go ahead of queued codec chunks");
+    p.Register(
+        "codec-lanes", &c.codec_lanes,
+        "In-flight batching: codec streams for request audio; 0 = auto (one per slot, 4 to 64)");
+    p.Register(
+        "batch-kv-f16", &c.batch_kv_f16,
+        "In-flight batching on the fused CUDA kernels: keep the self-attention K/V in F16 (default "
+        "on; faster attention, audio differs slightly)");
+    register_negated_bool(
+        p, "no-batch-kv-f16", &c.batch_kv_f16, "tts.no-batch-kv-f16",
+        "Keep the batched self-attention K/V in F32 (bit-exact with the serial runtime)");
+    p.Register(
+        "batched-prefill", &c.batched_prefill,
+        "In-flight batching on CUDA: prefill the requests admitted together in one batched pass "
+        "(default on)");
+    register_negated_bool(
+        p, "no-batched-prefill", &c.batched_prefill, "tts.no-batched-prefill",
+        "Prefill admitted requests one at a time");
+    p.Register(
+        "codec-batch-min-slots", &c.codec_batch_min_slots,
+        "In-flight batching on CUDA: use batched codec calls from this many slots up (default 16; "
+        "0 = only with tts.codec-batch)");
+    p.Register(
+        "codec-batch", &c.codec_batch,
+        "In-flight batching on CUDA: decode the requests' audio chunks together in batched codec "
+        "calls");
+    p.Register(
+        "async-prefill", &c.async_prefill,
+        "In-flight batching on CUDA: prefill new requests on their own thread and stream while "
+        "the others decode");
     p.Register(
         "temperature",
         [&c](const std::string& value) {

@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
+#include "batching/async_worker.h"
 #include "ggml-alloc.h"
 #include "lt.h"
 #include "nvtx_utils.h"
@@ -15,7 +17,25 @@
 
 #include "ggml-cuda.h"
 #include "magpietts_batch_fused.h"
+
+namespace nemo_speech::tts::nanocodec {
+// tts/nanocodec/model.h (not included: its name collides with magpietts/model.h)
+bool codec_fence_enabled();
+void codec_fence_wait(void* cuda_stream);
+}  // namespace nemo_speech::tts::nanocodec
 #endif
+
+namespace nemo_speech::tts::nanocodec {
+// tts/nanocodec/model.h: the codec hold (see codec_hold_scope there)
+void codec_hold_begin();
+void codec_hold_end();
+struct codec_hold_scope {
+    codec_hold_scope() { codec_hold_begin(); }
+    ~codec_hold_scope() { codec_hold_end(); }
+    codec_hold_scope(const codec_hold_scope&) = delete;
+    codec_hold_scope& operator=(const codec_hold_scope&) = delete;
+};
+}  // namespace nemo_speech::tts::nanocodec
 
 namespace nemo_speech::tts {
 
@@ -79,15 +99,64 @@ struct MagpieBatchModelBackend::Fused {
 struct MagpieBatchModelBackend::Fused {};
 #endif
 
+// Asynchronous prefill: a second backend (its own CUDA stream) on the model's device, a view of
+// the model that runs there, per-slot first-frame hidden states, and the worker thread.
+struct MagpieBatchModelBackend::AsyncPrefill {
+    struct Job {
+        std::vector<int> slots;
+        std::vector<const MagpieBatchRowInput*> rows;
+    };
+    struct Result {
+        int slot = -1;
+        const MagpieBatchRowInput* row = nullptr;
+        bool ok = false;
+        MagpieBatchRowOutput out;  // the prefill's alignment; codes come from firstFrame
+    };
+    ggml_backend_t backend = nullptr;
+    std::unique_ptr<magpietts_model> model;  // view of the backend's model on `backend`
+    magpietts_backend_tensor slot_hidden;    // [n_embd, 2 * slots]: cond, uncond per slot
+    ggml_context* view_ctx = nullptr;        // views of slot_hidden, two per slot
+    std::vector<ggml_tensor*> cond_views, uncond_views;
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    // Recorded on the decoder's stream at each submission (after the requests' text encoder
+    // work); the prefill stream waits for it before reading their text.
+    cudaEvent_t inputs_ready = nullptr;
+#endif
+    std::unique_ptr<batching::AsyncWorker<Job, Result>> worker;  // last: stops first
+
+    ~AsyncPrefill() {
+        worker.reset();
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+        if (inputs_ready)
+            cudaEventDestroy(inputs_ready);
+#endif
+        if (view_ctx)
+            ggml_free(view_ctx);
+        model.reset();
+        if (backend)
+            ggml_backend_free(backend);
+    }
+};
+
 MagpieBatchModelBackend::MagpieBatchModelBackend(
     const magpietts_model& model, const MagpieBatchConfig& config)
-    : model_(model), config_(config), decoder_(model, config), prefill_decoder_(model) {}
+    : model_(model), config_(config), decoder_(model, config),
+      prefill_decoder_(std::make_unique<MagpieDecoder>(model)) {}
 
 MagpieBatchModelBackend::~MagpieBatchModelBackend() {
+    if (async_) {
+        async_->worker.reset();  // no prefill runs past this point
+    }
     if (prefill_allocr_)
         ggml_gallocr_free(prefill_allocr_);
     if (cross_allocr_)
         ggml_gallocr_free(cross_allocr_);
+    prefill_decoder_.reset();  // before the model view it may run on
+    prefill_encoder_.reset();
+    async_.reset();
+    prefill_model_.reset();
+    if (prefill_backend_)
+        ggml_backend_free(prefill_backend_);
 }
 
 bool
@@ -137,13 +206,25 @@ MagpieBatchModelBackend::init(std::string* error) {
     if (config_.use_fused_kernels && cuda_sampling && lt_model == &model_) {
         std::string reason;
         if (initFused(&reason)) {
+#if defined(MAGPIETTS_CUDA_SAMPLING)
             fprintf(
                 stderr,
-                "MagpieTTS batch: fused CUDA decoder + local-transformer kernels (%d slots)\n",
-                config_.max_slots);
+                "MagpieTTS batch: fused CUDA decoder + local-transformer kernels (%d slots, up to "
+                "%d per launch)\n",
+                config_.max_slots, fused_->max_rows);
+#endif
         } else {
             fprintf(stderr, "MagpieTTS batch: using the ggml graphs (%s)\n", reason.c_str());
         }
+    }
+    if (config_.kv_f16 && !fused_) {
+        // the ggml graphs read F32 arenas: the engine retries with F32 (batch_engine.cpp)
+        if (error)
+            *error = "kv_f16 needs the fused CUDA kernels";
+        return false;
+    }
+    if (config_.kv_f16) {
+        fprintf(stderr, "MagpieTTS batch: F16 self-attention K/V arenas\n");
     }
     if (!fused_) {
         fprintf(
@@ -151,7 +232,218 @@ MagpieBatchModelBackend::init(std::string* error) {
             ggml_backend_name(lt_->backend()), config_.lt_fp32 ? "FP32" : "native",
             cuda_sampling ? "CUDA" : "CPU");
     }
+    if (config_.async_prefill && cuda_model) {
+        std::string reason;
+        if (initAsyncPrefill(&reason)) {
+            fprintf(stderr, "MagpieTTS batch: asynchronous prefill on its own CUDA stream\n");
+        } else {
+            async_.reset();
+            fprintf(stderr, "MagpieTTS batch: synchronous prefill (%s)\n", reason.c_str());
+        }
+    }
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    static const bool prefill_priority = [] {
+        // off by default: a top-priority prefill stream measured no change on GB10 (priority
+        // only orders pending blocks; the codec's running blocks still hold the SMs)
+        const char* v = std::getenv("NEMO_SPEECH_TTS_PREFILL_PRIORITY");
+        return v && std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0;
+    }();
+    if (prefill_priority && !async_ && cuda_model) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(model_.backend);
+        prefill_backend_ = dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+        if (prefill_backend_ && magpietts_backend_is_cuda(prefill_backend_)) {
+            int least = 0, greatest = 0;
+            (void)cudaDeviceGetStreamPriorityRange(&least, &greatest);
+            ggml_backend_cuda_set_stream_priority(prefill_backend_, greatest);
+            prefill_model_ = magpietts_model::view(model_, prefill_backend_);
+            prefill_decoder_ = std::make_unique<MagpieDecoder>(*prefill_model_);
+            decoder_.setCopyBackend(prefill_backend_);
+            fprintf(
+                stderr, "MagpieTTS batch: prefill on its own CUDA stream (priority %d)\n",
+                greatest);
+        } else if (prefill_backend_) {
+            ggml_backend_free(prefill_backend_);
+            prefill_backend_ = nullptr;
+        }
+    }
+#endif
+    batched_prefill_ = config_.batched_prefill && cuda_model && config_.use_cfg &&
+                       model_.hparams.dec_kernel == 1 && model_.decoder.has_cross;
+    if (batched_prefill_) {
+        fprintf(
+            stderr,
+            "MagpieTTS batch: batched prefill (%d requests per pass, %d when %d or more wait)\n",
+            config_.max_prefills_per_iter,
+            std::max(config_.max_prefills_per_iter, config_.burst_prefills_per_iter),
+            config_.burst_prefills_per_iter);
+    }
+    if (config_.use_cfg && (config_.prefill_buckets || config_.batched_prefill)) {
+        // The bucketed and batched prefills reuse the unconditional half, which only the regular
+        // prefill computes. Fill it here with a throwaway one-token text, so the first request
+        // does not pay for it: otherwise prefillSlot runs that request twice, regular then
+        // bucketed, to keep every request on the same path.
+        const magpietts_hparams& h = model_.hparams;
+        const std::vector<float> text(static_cast<size_t>(h.n_embd), 0.0f);
+        std::vector<std::vector<int32_t>> bos(static_cast<size_t>(h.audio_codebooks));
+        for (auto& codes : bos)
+            codes.assign(static_cast<size_t>(h.frame_stacking_factor), h.audio_bos_id);
+        cross_.clear();
+        if (!prefill_decoder_->prefillPair(
+                text, 1, bos, 0, config_.threads, cond_kv_, uncond_kv_, nullptr, &hidden_cond_,
+                &hidden_uncond_, &cross_, nullptr, staging_, nullptr, &prefill_allocr_,
+                &cross_allocr_)) {
+            fprintf(stderr, "MagpieTTS batch: prefill warm-up failed (first request unbucketed)\n");
+        }
+        cross_.clear();
+        cond_kv_.clear();
+        uncond_kv_.clear();
+    }
     return true;
+}
+
+bool
+MagpieBatchModelBackend::initAsyncPrefill(std::string* reason) {
+    auto a = std::make_unique<AsyncPrefill>();
+    ggml_backend_dev_t dev = ggml_backend_get_device(model_.backend);
+    a->backend = dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+    if (!a->backend || !magpietts_backend_is_cuda(a->backend)) {
+        *reason = "no second CUDA backend";
+        return false;
+    }
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    // Above the decoder (0), below the codec lanes (-2): queued prefill kernels run as soon as
+    // the GPU frees up, ahead of the next decode step's.
+    ggml_backend_cuda_set_stream_priority(a->backend, -1);
+    if (cudaEventCreateWithFlags(&a->inputs_ready, cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        *reason = "event creation failed";
+        return false;
+    }
+#endif
+    a->model = magpietts_model::view(model_, a->backend);
+    const int E = model_.hparams.n_embd;
+    const int slots = decoder_.dummySlot();
+    if (!a->slot_hidden.alloc2d(
+            model_, GGML_TYPE_F32, E, 2 * slots, "magpietts_batch_prefill_slot_hidden")) {
+        *reason = "slot hidden-state allocation failed";
+        return false;
+    }
+    ggml_init_params params = {ggml_tensor_overhead() * (size_t)(2 * slots + 1), nullptr, true};
+    a->view_ctx = ggml_init(params);
+    ggml_tensor* t = a->slot_hidden.tensor;
+    for (int s = 0; s < slots; ++s) {
+        for (int lane = 0; lane < 2; ++lane) {
+            ggml_tensor* v = ggml_view_1d(a->view_ctx, t, E, (size_t)(2 * s + lane) * t->nb[1]);
+            ggml_backend_view_init(v);
+            (lane == 0 ? a->cond_views : a->uncond_views).push_back(v);
+        }
+    }
+    // the prefill decoder and the slot seeding move to the new stream
+    prefill_decoder_ = std::make_unique<MagpieDecoder>(*a->model);
+    decoder_.setCopyBackend(a->backend);
+    AsyncPrefill* raw = a.get();
+    a->worker = std::make_unique<batching::AsyncWorker<AsyncPrefill::Job, AsyncPrefill::Result>>(
+        [this, raw](AsyncPrefill::Job& job) {
+            std::vector<AsyncPrefill::Result> results(job.slots.size());
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+            // the rows' encoded text was written on the decoder's stream
+            (void)cudaStreamWaitEvent(
+                static_cast<cudaStream_t>(ggml_backend_cuda_get_stream(raw->backend)),
+                raw->inputs_ready, 0);
+#endif
+            {
+                std::vector<MagpieBatchRowOutput> outs(job.slots.size());
+                std::vector<char> oks;
+                if (batched_prefill_ && asyncBatchedPass(*raw, job.slots, job.rows, outs, oks)) {
+                    for (size_t i = 0; i < job.slots.size(); ++i) {
+                        results[i].slot = job.slots[i];
+                        results[i].row = job.rows[i];
+                        results[i].ok = oks[i] != 0;
+                        results[i].out = std::move(outs[i]);
+                    }
+                    return results;
+                }
+            }
+            for (size_t i = 0; i < job.slots.size(); ++i) {
+                AsyncPrefill::Result& r = results[i];
+                r.slot = job.slots[i];
+                r.row = job.rows[i];
+                r.ok = prefillSlot(r.slot, *r.row, r.out);
+                if (r.ok) {
+                    ggml_backend_tensor_copy_async(
+                        raw->backend, raw->backend, hidden_cond_.tensor,
+                        raw->cond_views[static_cast<size_t>(r.slot)]);
+                    if (config_.use_cfg) {
+                        ggml_backend_tensor_copy_async(
+                            raw->backend, raw->backend, hidden_uncond_.tensor,
+                            raw->uncond_views[static_cast<size_t>(r.slot)]);
+                    }
+                }
+                // Finish the row before the next one reuses the prefill scratch: its last
+                // copies (the alignment read back among them) read host staging that the next
+                // prefill overwrites. On the scheduler thread the first-frame sampling used to
+                // end each prefill with this wait; here it only holds the worker.
+                ggml_backend_synchronize(raw->backend);
+            }
+            // the slots' caches, cross memory and hidden states are complete before the
+            // scheduler takes these results
+            ggml_backend_synchronize(raw->backend);
+            return results;
+        });
+    async_ = std::move(a);
+    return true;
+}
+
+void
+MagpieBatchModelBackend::prefillBatch(
+    const std::vector<int>& slots, const std::vector<const MagpieBatchRowInput*>& rows,
+    std::vector<MagpieBatchRowOutput>& out, std::vector<char>& ok) {
+    out.assign(rows.size(), MagpieBatchRowOutput{});
+    ok.assign(rows.size(), 0);
+    if (!async_ && batched_prefill_ && prefillRowsBatched(slots, rows, out, ok)) {
+        return;
+    }
+    if (!async_) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            ok[i] = prefill(slots[i], *rows[i], out[i]) ? 1 : 0;
+        }
+        return;
+    }
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    if (cudaEventRecord(
+            async_->inputs_ready, static_cast<cudaStream_t>(ggml_backend_cuda_get_stream(
+                                      model_.backend))) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;  // ok stays 0: nothing started
+    }
+#endif
+    async_->worker->submit(AsyncPrefill::Job{slots, rows});
+    ok.assign(rows.size(), 1);  // started
+}
+
+void
+MagpieBatchModelBackend::collectPrefills(
+    std::vector<int>& slots, std::vector<MagpieBatchRowOutput>& out, std::vector<char>& ok,
+    bool wait) {
+    slots.clear();
+    out.clear();
+    ok.clear();
+    if (!async_) {
+        return;
+    }
+    std::vector<AsyncPrefill::Result> done = async_->worker->collect(wait);
+    for (AsyncPrefill::Result& r : done) {
+        bool good = r.ok;
+        if (good) {
+            const size_t s = static_cast<size_t>(r.slot);
+            good = firstFrame(
+                *r.row, async_->cond_views[s], config_.use_cfg ? async_->uncond_views[s] : nullptr,
+                r.out);
+        }
+        slots.push_back(r.slot);
+        out.push_back(std::move(r.out));
+        ok.push_back(good ? 1 : 0);
+    }
 }
 
 bool
@@ -165,8 +457,14 @@ MagpieBatchModelBackend::initFused(std::string* reason) {
     const magpietts_hparams& h = model_.hparams;
     const magpietts_transformer& tr = model_.decoder;
     const int lanes_per = config_.use_cfg ? 2 : 1;
-    if (config_.max_slots * lanes_per > MAGPIETTS_BATCH_FUSED_MAX_LANES) {
-        return fail("too many slots for the fused kernels");
+    // One launch decodes up to MAX_LANES lanes; a step with more rows runs several launches over
+    // the same arenas (decodeFused), each row with the same arithmetic.
+    int rows_per_launch = std::min(config_.max_slots, MAGPIETTS_BATCH_FUSED_MAX_LANES / lanes_per);
+    if (const char* v = std::getenv("NEMO_SPEECH_TTS_FUSED_ROWS_PER_LAUNCH")) {
+        rows_per_launch = std::max(1, std::min(rows_per_launch, std::atoi(v)));  // A/B and tests
+    }
+    if (rows_per_launch < 1) {
+        return fail("too many lanes per request for the fused kernels");
     }
     if (tr.n_cross_head != 1) {
         return fail("the fused decoder needs one cross-attention head");
@@ -233,6 +531,7 @@ MagpieBatchModelBackend::initFused(std::string* reason) {
     cache.arena_slots = decoder_.layout().arena_slots;
     cache.cross_k = decoder_.crossK();
     cache.cross_v = decoder_.crossV();
+    cache.kv_half = config_.kv_f16 ? 1 : 0;
     auto f = std::make_unique<Fused>();
     char error[256] = {};
     f->decoder = magpietts_batch_decoder_fused_create(w, cache, error, sizeof(error));
@@ -297,8 +596,8 @@ MagpieBatchModelBackend::initFused(std::string* reason) {
     }
 
     f->stream = (cudaStream_t)ggml_backend_cuda_get_stream(model_.backend);
-    f->max_rows = config_.max_slots;
-    f->max_lanes = config_.max_slots * lanes_per;
+    f->max_rows = rows_per_launch;
+    f->max_lanes = rows_per_launch * lanes_per;
     f->n_cb = rounds;
     f->text_capacity = decoder_.textCapacity();
     f->E = h.n_embd;
@@ -344,8 +643,29 @@ MagpieBatchModelBackend::initFused(std::string* reason) {
 bool
 MagpieBatchModelBackend::prefill(
     int slot, const MagpieBatchRowInput& row, MagpieBatchRowOutput& out) {
+    return prefillSlot(slot, row, out) &&
+           firstFrame(row, hidden_cond_.tensor, hidden_uncond_.tensor, out);
+}
+
+bool
+MagpieBatchModelBackend::prefillSlot(
+    int slot, const MagpieBatchRowInput& row, MagpieBatchRowOutput& out) {
     const ggml_nvtx::range nvtx_range("magpietts_batch_backend_prefill");
+    const nanocodec::codec_hold_scope codec_hold;
     const magpietts_hparams& h = model_.hparams;
+    if (!row.text_cond_device && row.text_tokens && !row.text_tokens->empty()) {
+        // the request deferred its text encoder to the prefill
+        if (!prefill_encoder_)
+            prefill_encoder_ = std::make_unique<MagpieEncoder>(
+                async_ ? *async_->model : (prefill_model_ ? *prefill_model_ : model_));
+        if (!prefill_encoder_->evalDevice(*row.text_tokens, config_.threads, prefill_text_)) {
+            return false;
+        }
+        MagpieBatchRowInput encoded = row;
+        encoded.text_cond_device = &prefill_text_;
+        encoded.text_tokens = nullptr;
+        return prefillSlot(slot, encoded, out);
+    }
     if (row.text_len <= 0 || row.text_len > decoder_.textCapacity() ||
         (!row.text_cond_device && (!row.text_cond || row.text_cond->empty()))) {
         fprintf(stderr, "MagpieTTS batch: invalid prefill input (text_len %d)\n", row.text_len);
@@ -367,15 +687,35 @@ MagpieBatchModelBackend::prefill(
     cross_.clear();
     bool ok = false;
     if (config_.use_cfg) {
-        ok = prefill_decoder_.prefillPair(
-            text_cond, row.text_len, bos, row.speaker, config_.threads, cond_kv_, uncond_kv_,
-            text_device, &hidden_cond_, &hidden_uncond_, &cross_, attention_arg, staging_, nullptr,
-            &prefill_allocr_, &cross_allocr_);
+        // config_.prefill_buckets: text padded to a bucket length and prebuilt graphs (replayed
+        // CUDA graphs); -1 when not applicable, then the regular prefill.
+        auto bucketed_prefill = [&]() {
+            return config_.prefill_buckets ? prefill_decoder_->prefillPairBucketed(
+                                                 row.text_len, bos, row.speaker, config_.threads,
+                                                 cond_kv_, uncond_kv_, text_device, &hidden_cond_,
+                                                 &hidden_uncond_, &cross_, attention_arg, nullptr)
+                                           : -1;
+        };
+        const int bucketed = bucketed_prefill();
+        ok = bucketed == 1;
+        if (bucketed == -1) {
+            cross_.clear();
+            ok = prefill_decoder_->prefillPair(
+                text_cond, row.text_len, bos, row.speaker, config_.threads, cond_kv_, uncond_kv_,
+                text_device, &hidden_cond_, &hidden_uncond_, &cross_, attention_arg, staging_,
+                nullptr, &prefill_allocr_, &cross_allocr_);
+            // The first prefill fills the unconditional cache the bucketed path needs: redo
+            // this request on it, so every request of the process takes the same path.
+            if (ok && config_.prefill_buckets) {
+                const int again = bucketed_prefill();
+                ok = again != 0;
+            }
+        }
     } else {
         cond_kv_.clear();
         decoder_result result;
         result.logits_required = false;
-        ok = prefill_decoder_.evalCached(
+        ok = prefill_decoder_->evalCached(
             text_cond, row.text_len, bos, row.speaker, true, config_.threads, cond_kv_, result,
             nullptr, text_device, &hidden_cond_, &cross_, attention_arg);
     }
@@ -384,10 +724,188 @@ MagpieBatchModelBackend::prefill(
         fprintf(stderr, "MagpieTTS batch: prefill failed for slot %d\n", slot);
         return false;
     }
+    if (prefill_backend_) {
+        ggml_backend_synchronize(prefill_backend_);  // seeded before the next decode step
+    }
+    return true;
+}
+
+bool
+MagpieBatchModelBackend::asyncBatchedPass(
+    AsyncPrefill& a, const std::vector<int>& slots,
+    const std::vector<const MagpieBatchRowInput*>& rows, std::vector<MagpieBatchRowOutput>& outs,
+    std::vector<char>& oks) {
+    // Background thread: the rows' encoder, cross K/V and baked-context prefill in one batched
+    // pass on the prefill stream; the first frames are sampled on the scheduler thread
+    // (collectPrefills) from the per-slot hidden states.
+    const ggml_nvtx::range nvtx_range("magpietts_batch_async_prefill_batched");
+    const nanocodec::codec_hold_scope codec_hold;
+    const magpietts_hparams& h = model_.hparams;
+    const int R = static_cast<int>(rows.size());
+    oks.assign(static_cast<size_t>(R), 0);
+    std::vector<MagpieBatchedPrefillRow> prow(static_cast<size_t>(R));
+    for (int i = 0; i < R; ++i) {
+        const MagpieBatchRowInput& r = *rows[static_cast<size_t>(i)];
+        if (!r.text_tokens || (int)r.text_tokens->size() != r.text_len || r.text_len <= 0 ||
+            r.text_len > decoder_.textCapacity()) {
+            return false;
+        }
+        prow[static_cast<size_t>(i)].tokens = r.text_tokens;
+        prow[static_cast<size_t>(i)].speaker = r.speaker;
+        prow[static_cast<size_t>(i)].prior = r.prior;
+        prow[static_cast<size_t>(i)].alignment =
+            r.collect_alignment ? &outs[static_cast<size_t>(i)].alignment : nullptr;
+    }
+    std::vector<std::vector<int32_t>> bos(static_cast<size_t>(h.audio_codebooks));
+    for (auto& codes : bos)
+        codes.assign(static_cast<size_t>(h.frame_stacking_factor), h.audio_bos_id);
+    if (prefill_decoder_->prefillBatched(
+            prow, bos, config_.threads, uncond_kv_, &hidden_uncond_, batched_out_) != 1) {
+        for (auto& o : outs) o.alignment.clear();
+        return false;
+    }
+    ggml_init_params params = {ggml_tensor_overhead() * (size_t)R, nullptr, true};
+    ggml_context* vctx = ggml_init(params);
+    for (int i = 0; i < R; ++i) {
+        const int slot = slots[static_cast<size_t>(i)];
+        const bool good =
+            decoder_.seedSlot(slot, batched_out_.cond_kv[static_cast<size_t>(i)], &uncond_kv_) &&
+            decoder_.setSlotCross(
+                slot, batched_out_.cross[static_cast<size_t>(i)],
+                rows[static_cast<size_t>(i)]->text_len);
+        oks[static_cast<size_t>(i)] = good ? 1 : 0;
+        if (good) {
+            ggml_tensor* c = ggml_view_1d(
+                vctx, batched_out_.hidden, h.n_embd, (size_t)i * batched_out_.hidden->nb[1]);
+            ggml_backend_view_init(c);
+            ggml_backend_tensor_copy_async(
+                a.backend, a.backend, c, a.cond_views[static_cast<size_t>(slot)]);
+            ggml_backend_tensor_copy_async(
+                a.backend, a.backend, hidden_uncond_.tensor,
+                a.uncond_views[static_cast<size_t>(slot)]);
+        }
+    }
+    ggml_backend_synchronize(a.backend);
+    ggml_free(vctx);
+    return true;
+}
+
+bool
+MagpieBatchModelBackend::prefillRowsBatched(
+    const std::vector<int>& slots, const std::vector<const MagpieBatchRowInput*>& rows,
+    std::vector<MagpieBatchRowOutput>& out, std::vector<char>& ok) {
+    const ggml_nvtx::range nvtx_range("magpietts_batch_backend_prefill_batched");
+    const nanocodec::codec_hold_scope codec_hold;  // the pass gets the GPU's SMs
+    const magpietts_hparams& h = model_.hparams;
+    const int R = static_cast<int>(rows.size());
+    if (R <= 0) {
+        return false;
+    }
+    std::vector<MagpieBatchedPrefillRow> prow(static_cast<size_t>(R));
+    for (int i = 0; i < R; ++i) {
+        const MagpieBatchRowInput& r = *rows[static_cast<size_t>(i)];
+        if (!r.text_tokens || (int)r.text_tokens->size() != r.text_len || r.text_len <= 0 ||
+            r.text_len > decoder_.textCapacity() || (fused_ && !canSampleFused(r.top_k))) {
+            return false;  // one at a time (prefillSlot encodes deferred text)
+        }
+        prow[static_cast<size_t>(i)].tokens = r.text_tokens;
+        prow[static_cast<size_t>(i)].speaker = r.speaker;
+        prow[static_cast<size_t>(i)].prior = r.prior;
+        prow[static_cast<size_t>(i)].alignment =
+            r.collect_alignment ? &out[static_cast<size_t>(i)].alignment : nullptr;
+    }
+    std::vector<std::vector<int32_t>> bos(static_cast<size_t>(h.audio_codebooks));
+    for (auto& codes : bos)
+        codes.assign(static_cast<size_t>(h.frame_stacking_factor), h.audio_bos_id);
+    const int status = prefill_decoder_->prefillBatched(
+        prow, bos, config_.threads, uncond_kv_, &hidden_uncond_, batched_out_);
+    if (status != 1) {
+        if (status == 0)
+            fprintf(stderr, "MagpieTTS batch: batched prefill failed\n");
+        for (auto& o : out) o.alignment.clear();
+        return false;  // -1: not yet applicable (the first prefill fills the uncond cache)
+    }
+    for (int i = 0; i < R; ++i) {
+        const int slot = slots[static_cast<size_t>(i)];
+        if (!decoder_.seedSlot(slot, batched_out_.cond_kv[static_cast<size_t>(i)], &uncond_kv_) ||
+            !decoder_.setSlotCross(
+                slot, batched_out_.cross[static_cast<size_t>(i)],
+                rows[static_cast<size_t>(i)]->text_len)) {
+            fprintf(stderr, "MagpieTTS batch: prefill failed for slot %d\n", slot);
+            return true;  // ok stays 0 for every row
+        }
+    }
+    if (prefill_backend_) {
+        ggml_backend_synchronize(prefill_backend_);  // seeded before the next decode step
+    }
+    // first frames, all rows in one local-transformer launch
+    const size_t E = static_cast<size_t>(h.n_embd);
+    std::vector<MagpieBatchRowOutput> frames;
+    bool sampled = false;
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    if (fused_) {
+        const char* cond = static_cast<const char*>(batched_out_.hidden->data);
+        const void* uncond = hidden_uncond_.tensor->data;
+        // in launches of at most max_rows rows (the fused local transformer's limit)
+        Fused& f = *fused_;
+        sampled = true;
+        for (int base = 0; base < R && sampled; base += f.max_rows) {
+            const int k = std::min(f.max_rows, R - base);
+            for (int j = 0; j < k && sampled; ++j) {
+                const int i = base + j;
+                sampled =
+                    cudaMemcpyAsync(
+                        f.hidden + (size_t)(2 * j) * f.E, cond + (size_t)i * E * sizeof(float),
+                        E * sizeof(float), cudaMemcpyDeviceToDevice, f.stream) == cudaSuccess &&
+                    cudaMemcpyAsync(
+                        f.hidden + (size_t)(2 * j + 1) * f.E, uncond, E * sizeof(float),
+                        cudaMemcpyDeviceToDevice, f.stream) == cudaSuccess;
+            }
+            const std::vector<const MagpieBatchRowInput*> sub(
+                rows.begin() + base, rows.begin() + base + k);
+            std::vector<MagpieBatchRowOutput> part;
+            sampled = sampled && sampleFused(k, sub, part);
+            for (auto& p : part) frames.push_back(std::move(p));
+        }
+    }
+#endif
+    if (!fused_) {
+        // ggml local transformer: one first frame per row
+        ggml_init_params params = {ggml_tensor_overhead() * (size_t)R, nullptr, true};
+        ggml_context* vctx = ggml_init(params);
+        frames.resize(static_cast<size_t>(R));
+        sampled = true;
+        for (int i = 0; i < R && sampled; ++i) {
+            ggml_tensor* c = ggml_view_2d(
+                vctx, batched_out_.hidden, (int64_t)E, 1, batched_out_.hidden->nb[1],
+                (size_t)i * batched_out_.hidden->nb[1]);
+            ggml_backend_view_init(c);
+            sampled = firstFrame(
+                *rows[static_cast<size_t>(i)], c, hidden_uncond_.tensor,
+                frames[static_cast<size_t>(i)]);
+        }
+        ggml_free(vctx);
+    }
+    if (!sampled || static_cast<int>(frames.size()) < R) {
+        fprintf(stderr, "MagpieTTS batch: batched first-frame sampling failed\n");
+        return true;
+    }
+    for (int i = 0; i < R; ++i) {
+        out[static_cast<size_t>(i)].codes = std::move(frames[static_cast<size_t>(i)].codes);
+        out[static_cast<size_t>(i)].argmax = std::move(frames[static_cast<size_t>(i)].argmax);
+        ok[static_cast<size_t>(i)] = 1;
+    }
+    return true;
+}
+
+bool
+MagpieBatchModelBackend::firstFrame(
+    const MagpieBatchRowInput& row, ggml_tensor* cond, ggml_tensor* uncond,
+    MagpieBatchRowOutput& out) {
     if (canSampleFused(row.top_k)) {
         std::vector<const MagpieBatchRowInput*> rows = {&row};
         std::vector<MagpieBatchRowOutput> outs;
-        if (!sampleFused(1, rows, outs, true)) {
+        if (!sampleFused(1, rows, outs, cond->data, uncond ? uncond->data : nullptr)) {
             return false;
         }
         out.codes = std::move(outs[0].codes);
@@ -407,8 +925,7 @@ MagpieBatchModelBackend::prefill(
                 ggml_tensor* dst = ggml_view_1d(ctx, input, model_.hparams.n_embd, lane * col);
                 ggml_backend_view_init(dst);
                 ggml_backend_tensor_copy_async(
-                    model_.backend, lt_->backend(),
-                    lane == 0 ? hidden_cond_.tensor : hidden_uncond_.tensor, dst);
+                    model_.backend, lt_->backend(), lane == 0 ? cond : uncond, dst);
             }
             ggml_free(ctx);
             return true;
@@ -508,6 +1025,12 @@ MagpieBatchModelBackend::decodeGraphs(
     }
     ggml_runtime::DeviceTensor hidden;
     std::vector<std::vector<float>> alignment;
+#if defined(MAGPIETTS_CUDA_SAMPLING)
+    // As on the fused path: codec chunks already queued run before this step's graphs.
+    if (ggml_backend_is_cuda(model_.backend)) {
+        nanocodec::codec_fence_wait(ggml_backend_cuda_get_stream(model_.backend));
+    }
+#endif
     if (!decoder_.step(decoder_rows, bucket, hidden, alignment)) {
         return false;
     }
@@ -538,19 +1061,19 @@ MagpieBatchModelBackend::decodeGraphs(
 bool
 MagpieBatchModelBackend::sampleFused(
     int rows, const std::vector<const MagpieBatchRowInput*>& in,
-    std::vector<MagpieBatchRowOutput>& out, bool from_prefill) {
+    std::vector<MagpieBatchRowOutput>& out, const void* prefill_cond, const void* prefill_uncond) {
 #if defined(MAGPIETTS_CUDA_SAMPLING)
     Fused& f = *fused_;
     const int n_cb = f.n_cb;
-    if (from_prefill) {
-        // prefill: the first frame's hidden states come from the prefill scratch
+    if (prefill_cond) {
+        // prefill: the first frame's hidden states come from the prefill
         const size_t bytes = (size_t)f.E * sizeof(float);
-        if (cudaMemcpyAsync(
-                f.hidden, hidden_cond_.tensor->data, bytes, cudaMemcpyDeviceToDevice, f.stream) !=
+        if (cudaMemcpyAsync(f.hidden, prefill_cond, bytes, cudaMemcpyDeviceToDevice, f.stream) !=
                 cudaSuccess ||
-            (config_.use_cfg && cudaMemcpyAsync(
-                                    f.hidden + f.E, hidden_uncond_.tensor->data, bytes,
-                                    cudaMemcpyDeviceToDevice, f.stream) != cudaSuccess)) {
+            (config_.use_cfg &&
+             (!prefill_uncond || cudaMemcpyAsync(
+                                     f.hidden + f.E, prefill_uncond, bytes,
+                                     cudaMemcpyDeviceToDevice, f.stream) != cudaSuccess))) {
             return false;
         }
     }
@@ -575,6 +1098,7 @@ MagpieBatchModelBackend::sampleFused(
     la.argmax = reinterpret_cast<int32_t*>(f.d_out + f.off_argmax);
     la.audio_codebook_size = model_.hparams.audio_codebook_size;
     la.audio_eos_id = model_.hparams.audio_eos_id;
+    nanocodec::codec_fence_wait(f.stream);
     char error[256] = {};
     if (!magpietts_batch_lt_fused_run(f.lt, f.stream, la, error, sizeof(error))) {
         fprintf(stderr, "MagpieTTS batch: %s\n", error);
@@ -601,7 +1125,8 @@ MagpieBatchModelBackend::sampleFused(
     (void)rows;
     (void)in;
     (void)out;
-    (void)from_prefill;
+    (void)prefill_cond;
+    (void)prefill_uncond;
     return false;
 #endif
 }
@@ -613,6 +1138,23 @@ MagpieBatchModelBackend::decodeFused(
 #if defined(MAGPIETTS_CUDA_SAMPLING)
     const ggml_nvtx::range nvtx_range("magpietts_batch_fused_step");
     Fused& f = *fused_;
+    if (static_cast<int>(rows.size()) > f.max_rows) {
+        // more rows than one launch holds: consecutive launches of up to max_rows rows
+        out.clear();
+        out.reserve(rows.size());
+        for (size_t begin = 0; begin < rows.size(); begin += static_cast<size_t>(f.max_rows)) {
+            const size_t end = std::min(rows.size(), begin + static_cast<size_t>(f.max_rows));
+            const std::vector<int> sub_slots(slots.begin() + begin, slots.begin() + end);
+            const std::vector<const MagpieBatchRowInput*> sub_rows(
+                rows.begin() + begin, rows.begin() + end);
+            std::vector<MagpieBatchRowOutput> sub_out;
+            if (!decodeFused(sub_slots, sub_rows, sub_out)) {
+                return false;
+            }
+            for (auto& o : sub_out) out.push_back(std::move(o));
+        }
+        return true;
+    }
     const int B = static_cast<int>(rows.size());
     const int lanes_per = config_.use_cfg ? 2 : 1;
     const int L = B * lanes_per;
@@ -682,6 +1224,8 @@ MagpieBatchModelBackend::decodeFused(
     st.mask = f.dev<float>(f.off_mask);
     st.hidden = f.hidden;
     st.alignment = any_alignment ? reinterpret_cast<float*>(f.d_out + f.off_align) : nullptr;
+    // Let codec chunks already queued run before the persistent kernel takes every SM.
+    nanocodec::codec_fence_wait(f.stream);
     char error[256] = {};
     if (!magpietts_batch_decoder_fused_step(f.decoder, f.stream, st, error, sizeof(error))) {
         fprintf(stderr, "MagpieTTS batch: %s\n", error);
@@ -694,7 +1238,7 @@ MagpieBatchModelBackend::decodeFused(
         return false;
     }
     // sampleFused uploads the configs again (already current) and reads the codes back
-    if (!sampleFused(B, rows, out, false)) {
+    if (!sampleFused(B, rows, out)) {
         return false;
     }
     const float* align = reinterpret_cast<const float*>(f.h_out + f.off_align);

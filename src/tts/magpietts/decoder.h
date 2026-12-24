@@ -3,8 +3,10 @@
 #pragma once
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <vector>
 
 #include "model.h"
@@ -112,6 +114,22 @@ struct magpietts_cuda_sample_request {
     std::vector<int32_t> argmax_codes;
 };
 
+// One request of a batched prefill (prefillBatched).
+struct MagpieBatchedPrefillRow {
+    const std::vector<int32_t>* tokens = nullptr;  // text tokens (the encoder runs in the batch)
+    int speaker = 0;
+    const std::vector<float>* prior = nullptr;  // attention prior over the text, or nullptr
+    std::vector<float>* alignment = nullptr;    // when set: the mean cross-attention of the step
+};
+
+// Results of a batched prefill: per request a view of its conditional self-attention and cross
+// K/V (valid until the next batched prefill), and the conditional hidden states [n_embd, rows].
+struct MagpieBatchedPrefillOutput {
+    std::vector<DecoderKvCache> cond_kv;
+    std::vector<DecoderCrossKvCache> cross;
+    ggml_tensor* hidden = nullptr;
+};
+
 class MagpieDecoder {
    public:
     explicit MagpieDecoder(const magpietts_model& model);
@@ -171,6 +189,29 @@ class MagpieDecoder {
         const magpietts_decoder_attention* attention, MagpiePinnedHostScratch& staging,
         ggml_backend_t backend, ggml_gallocr_t* keep_allocr,
         ggml_gallocr_t* cross_allocr = nullptr) const;
+    // Bucketed baked-context prefill (CFG pair, BOS audio, device text): the text is padded to
+    // a fixed bucket length and masked in the cross-attention, and the cross K/V build and the
+    // prefill run as graphs prebuilt per bucket, so the CUDA backend replays their captured CUDA
+    // graphs. Returns 1 on success, 0 on failure and -1 when not applicable (the caller then
+    // runs prefillPair): alignment collection, the unconditional cache not yet filled, or no
+    // device text.
+    int prefillPairBucketed(
+        int text_len, const std::vector<std::vector<int32_t>>& audio_codes, int speaker,
+        int threads, DecoderKvCache& cond_kv, DecoderKvCache& uncond_kv,
+        const magpietts_backend_tensor* text_cond_device, magpietts_backend_tensor* cond_hidden_out,
+        magpietts_backend_tensor* uncond_hidden_out, DecoderCrossKvCache* cond_cross_kv,
+        const magpietts_decoder_attention* attention, ggml_backend_t backend) const;
+    // True batched prefill: the text encoder, the cross K/V build and the baked-context prefill of
+    // several requests in one graph (batch dimension; every request attends only to its own text
+    // and context). Texts are padded to a common bucket length and masked; the request count is
+    // padded to a power of two so the prebuilt graphs are replayed. The unconditional lane comes
+    // from the decoder's cache into uncond_kv / uncond_hidden_out. Returns 1, 0 on failure, -1
+    // when not applicable (the unconditional cache is not filled yet).
+    int prefillBatched(
+        const std::vector<MagpieBatchedPrefillRow>& rows,
+        const std::vector<std::vector<int32_t>>& audio_codes, int threads,
+        DecoderKvCache& uncond_kv, magpietts_backend_tensor* uncond_hidden_out,
+        MagpieBatchedPrefillOutput& out) const;
     // Finish a deferred alignment readback (see magpietts_decoder_attention::defer_alignment);
     // a no-op when nothing is pending.
     bool completeAlignment(const magpietts_decoder_attention* attention) const;
@@ -185,12 +226,22 @@ class MagpieDecoder {
 
    private:
     class PersistentDecoderRuntime;
+    struct BucketedGraph;
 
     const magpietts_model& model_;
     mutable MagpiePinnedHostScratch output_staging_;
     mutable magpietts_uncond_prefill_cache uncond_prefill_cache_;
     mutable std::unique_ptr<PersistentDecoderRuntime> persistent_runtime_;
     mutable bool persistent_owns_kv_ = false;  // KV contents live in the persistent arena
+    // prefillPairBucketed: graphs per (backend, kind, bucket), and the padded text they read
+    mutable std::mutex bucketed_mutex_;
+    mutable std::map<std::tuple<ggml_backend_t, int, int>, std::shared_ptr<BucketedGraph>>
+        bucketed_graphs_;
+    mutable magpietts_backend_tensor bucketed_text_;
+    // prefillBatched: graphs per (padded rows, text bucket) and the K/V arenas they write
+    struct BatchedGraph;
+    mutable std::map<std::pair<int, int>, std::shared_ptr<BatchedGraph>> batched_graphs_;
+    mutable magpietts_backend_tensor batched_k_, batched_v_, batched_cross_k_, batched_cross_v_;
 };
 
 class MagpieCodebookSampler {

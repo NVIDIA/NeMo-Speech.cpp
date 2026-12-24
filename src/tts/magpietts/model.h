@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <utility>
@@ -177,6 +178,10 @@ struct magpietts_layer {
     ggml_tensor* norm_ff = nullptr;
     std::vector<ggml_tensor*> ff_proj;
     std::vector<ggml_tensor*> ff_out;
+    // kernel > 1: the taps joined along the input dimension ([kernel * C_in, C_out], tap 0
+    // first), so a causal convolution is one GEMM over the stacked shifted inputs
+    ggml_tensor* ff_proj_cat = nullptr;
+    ggml_tensor* ff_out_cat = nullptr;
 
     bool has_cross = false;
     int kernel = 1;
@@ -265,6 +270,8 @@ class MagpieLongformAttentionPriorState {
     std::vector<float> prior_;
 };
 
+struct MagpieInputStaging;  // model.cpp
+
 class MagpieModel {
    public:
     MagpieModel() = default;
@@ -280,6 +287,10 @@ class MagpieModel {
         bool force_cpu = false, bool verbose = false);
     void reset();
     bool loaded() const { return gguf != nullptr && ctx != nullptr && backend != nullptr; }
+    // A view of a loaded model whose graphs run on `backend` (for example another stream on the
+    // same GPU): it shares the base model's weights and context and frees nothing, not even
+    // `backend`. The base model must outlive it.
+    static std::unique_ptr<MagpieModel> view(const MagpieModel& base, ggml_backend_t backend);
 
     magpietts_hparams hparams;
     std::string tokenizer_profile;
@@ -289,7 +300,16 @@ class MagpieModel {
     ggml_context* ctx = nullptr;
     ggml_backend_t backend = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
+    // derived weights built at load (joined convolution taps)
+    ggml_context* aux_ctx = nullptr;
+    ggml_backend_buffer_t aux_buffer = nullptr;
     bool cuda_unified_memory = false;
+    // False for a view(): reset() forgets the handles instead of freeing them.
+    bool owns_resources = true;
+    // Pinned staging for compute_graph()'s inputs, kept across calls: allocating and freeing
+    // pinned memory per graph cost ~1.4 ms per cudaFreeHost on the batch scheduler thread.
+    // Created on first use (compute_graph takes the model const); a view has its own.
+    mutable std::shared_ptr<MagpieInputStaging> input_staging;
 
     ggml_tensor* text_embedding = nullptr;
     std::vector<ggml_tensor*> audio_embeddings;

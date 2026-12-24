@@ -16,6 +16,25 @@ struct MagpieBatchConfig {
     // Requests decoding together (slots of the K/V arenas). Each one owns its self-attention
     // cache rows and its cross-attention (text) rows until it finishes.
     int max_slots = 8;
+    // NanoCodec lanes (CUDA streams) for the requests' audio; 0 = auto (one per slot, 4 to 64).
+    int codec_lanes = 0;
+    // CUDA: run the baked-context prefill and slot seeding on a worker thread with its own stream,
+    // alongside decode steps (see MagpieBatchModelBackend::prefillsAsync).
+    bool async_prefill = false;
+    // CUDA: decode the requests' audio chunks together in batched NanoCodec calls.
+    bool codec_batch = false;
+    // Fused CUDA kernels: keep the self-attention K/V arenas in F16 (half the attention reads;
+    // the audio differs slightly from the F32 arenas'). Requires the fused kernels.
+    bool kv_f16 = false;
+    // Decode each request's first audio chunk on a dedicated highest-priority codec stream.
+    bool codec_priority_first_chunk = false;
+    // CFG prefill over the text padded to a length bucket, with the padding masked, as prebuilt
+    // graphs replayed as CUDA graphs (MagpieDecoder::prefillPairBucketed). Faster, but not
+    // bit-identical to the serial runtime's prefill; the runtime turns it on.
+    bool prefill_buckets = false;
+    // CUDA, CFG, fused sampling: prefill the rows admitted together in one batched pass
+    // (MagpieDecoder::prefillBatched); the requests then defer their text encoder to it.
+    bool batched_prefill = false;
     // Every request of the engine runs classifier-free guidance (two lanes per request:
     // conditional and unconditional), or none does (one lane).
     bool use_cfg = true;
@@ -33,6 +52,7 @@ struct MagpieBatchConfig {
     // runs between two decode steps, and how many decode steps may run back to back while
     // requests wait for prefill.
     int max_prefills_per_iter = 2;
+    int burst_prefills_per_iter = 0;  // see batching::SchedulerConfig
     int max_decode_steps_before_prefill = 1;
     // Requests waiting for a slot; submissions beyond it are rejected.
     size_t max_queue_depth = 256;
@@ -48,6 +68,7 @@ struct MagpieBatchConfig {
         batching::SchedulerConfig c;
         c.max_slots = max_slots;
         c.max_prefills_per_iter = max_prefills_per_iter;
+        c.burst_prefills_per_iter = burst_prefills_per_iter;
         c.max_decode_steps_before_prefill = max_decode_steps_before_prefill;
         // Leave room to reuse every decoder slot while a full batch drains its codec workers.
         c.max_live_requests = 2 * static_cast<size_t>(std::max(0, max_slots));
